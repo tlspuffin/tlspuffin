@@ -2714,6 +2714,7 @@ version = "0.1.0"
 dependencies = [
  "bindgen 0.69.5",
  "comparable",
+ "constructor-macro",
  "criterion",
  "env_logger 0.10.2",
  "extractable-macro",

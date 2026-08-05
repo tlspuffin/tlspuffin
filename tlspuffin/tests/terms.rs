@@ -58,13 +58,13 @@ fn test_replace_bitstring_multiple(put: &str) {
     let ctx = runner.execute(&trace, &mut 0).unwrap();
 
     let _step0_before = vec![
-        22, 3, 3, // path=0: fn_protocol_version12 -> ProtocolVersion,
+        22, 3, 3, // path=0: fn_protocolversion_tlsv1_2 -> ProtocolVersion,
         0, 217, 1, 0, 0, 213, 3, 3, // Client Hello structure
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        1, 1, // path=1: fn_new_random -> Random,
+        1, 1, // path=1: fn_random -> Random,
         32, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-        3, 3, 3, // path=2: fn_new_session_id -> SessionID,
-        0, 2, 19, 1, // path=fn_append_cipher_suite(...)
+        3, 3, 3, // path=2: fn_sessionid -> SessionID,
+        0, 2, 19, 1, // path=fn_list_ciphersuite_append(...)
         1, 0, // path= 4 fn_compressions -> Vec<Compression>,
         // path = 5 until the end
         0, 138, // path = 5,0,0,0,0,0,0  (empty) -> 44, 44, 0, 10, 0, 4, 0, 2, 0, 24, 44, 44
@@ -78,36 +78,49 @@ fn test_replace_bitstring_multiple(put: &str) {
         6, 91, 73, 108, 166, 52, 213, 220, 99, 189, 233, 31, 0, 43, 0, 3, 2, 3, 4, 0, 45, 0, 2, 1,
         1, // psk_key_exchange_modes extension
     ];
-    // Structure of the ClientHello of `seed_client_attacker_full` (path of each sub-term):
-    // fn_client_hello(
-    //     fn_protocol_version12 -> ProtocolVersion,           // 0
-    //     fn_new_random -> Random,                            // 1
-    //     fn_new_session_id -> SessionID,                     // 2
-    //     fn_cipher_suites_make(                              // 3
-    //         fn_append_cipher_suite(                         // 3,0
-    //             fn_new_cipher_suites,                       // 3,0,0
-    //             fn_cipher_suite13_aes_128_gcm_sha256        // 3,0,1
-    //         )
-    //     ) -> Vec<CipherSuite>,
-    //     fn_compressions -> Vec<Compression>,                // 4
-    //     fn_client_extensions_make(                          // 5 (see the bytes above)
-    //         fn_client_extensions_append(                    // 5,0
-    //             fn_client_extensions_append(                // 5,0,0
-    //                 fn_client_extensions_append(            // 5,0,0,0
-    //                     fn_client_extensions_append(        // 5,0,0,0,0
-    //                         fn_client_extensions_append(    // 5,0,0,0,0,0
-    //                             fn_client_extensions_new,   // 5,0,0,0,0,0,0 (empty)
-    //                             fn_support_group_extension_make(...) // 5,0,0,0,0,0,1
-    //                         ),
-    //                         fn_signature_algorithm_extension(...)    // 5,0,0,0,0,1
-    //                     ),
-    //                     fn_key_share_extension_make(...)            // 5,0,0,0,1
-    //                 ),
-    //                 fn_supported_versions13_extension               // 5,0,0,1
-    //             ),
-    //             fn_psk_exchange_mode_dhe_ke_extension               // 5,0,1
-    //         )
-    //     ) -> ClientExtensions
+    // Recipe of step 0. The indices are argument positions inside `fn_clienthellopayload`, which
+    // is at path [1, 0, 1, 0]: prefix them with it to get the paths used below.
+    //
+    // fn_message(
+    //   fn_protocolversion_tlsv1_2 -> ProtocolVersion,
+    //   fn_messagepayload_handshake(fn_handshakemessagepayload(
+    //     fn_handshaketype_clienthello -> HandshakeType,
+    //     fn_handshakepayload_clienthello(fn_clienthellopayload(
+    //       fn_protocolversion_tlsv1_2 -> ProtocolVersion,   // 0
+    //       fn_random -> Random,                         // 1
+    //       fn_sessionid -> SessionID,                  // 2
+    //       fn_ciphersuites(                                 // 3
+    //           fn_list_ciphersuite_append(
+    //               fn_list_ciphersuite_empty -> Vec<CipherSuite>,
+    //               fn_ciphersuite_tls13_aes_128_gcm_sha256 -> CipherSuite
+    //           ) -> Vec<CipherSuite>
+    //       ) -> CipherSuites,
+    //       fn_compressions(                                 // 4
+    //           fn_list_compression_append(
+    //               fn_list_compression_empty -> Vec<Compression>,
+    //               fn_compression_null -> Compression
+    //           ) -> Vec<Compression>
+    //       ) -> Compressions,
+    //       fn_clientextensions(                             // 5, the bytes annotated above
+    //           fn_list_clientextension_append(
+    //               fn_list_clientextension_append(
+    //                   fn_list_clientextension_append(
+    //                       fn_list_clientextension_append(
+    //                           fn_list_clientextension_append(
+    //                               fn_list_clientextension_empty -> Vec<ClientExtension>,
+    //                               fn_clientextension_namedgroups(..) -> ClientExtension
+    //                           ) -> Vec<ClientExtension>,
+    //                           fn_clientextension_signaturealgorithms(..) -> ClientExtension
+    //                       ) -> Vec<ClientExtension>,
+    //                       fn_clientextension_keyshare(..) -> ClientExtension
+    //                   ) -> Vec<ClientExtension>,
+    //                   fn_clientextension_supportedversions(..) -> ClientExtension
+    //               ) -> Vec<ClientExtension>,
+    //               fn_clientextension_presharedkeymodes(..) -> ClientExtension
+    //           ) -> Vec<ClientExtension>
+    //       ) -> ClientExtensions
+    //     )) -> HandshakePayload
+    //   )) -> MessagePayload
     // ) -> Message
 
     // This one operates below encryption! (we are able to replace payload under encryption:
@@ -125,7 +138,7 @@ fn test_replace_bitstring_multiple(put: &str) {
     // This one is tricky since it replaces an empty bitstring with an nonempty one, thus it
     // requires to find it using left or right brother
     let step_nb = 0;
-    let path = vec![5, 0, 0, 0, 0, 0, 0];
+    let path = vec![1, 0, 1, 0, 5, 0, 0, 0, 0, 0, 0];
     let new_vec = vec![44, 44, 0, 10, 0, 4, 0, 2, 0, 24, 44, 44];
     let expected_vec = vec![
         22, 3, 3, 0, 217, 1, 0, 0, 213, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
@@ -148,7 +161,7 @@ fn test_replace_bitstring_multiple(put: &str) {
     // Tricky since the previse byte location to operate the replace is impacted (hence `shift`
     // in `replace_payloads`).
     let step_nb = 0;
-    let path = vec![5, 0, 0, 0, 0, 0, 1];
+    let path = vec![1, 0, 1, 0, 5, 0, 0, 0, 0, 0, 1];
     let new_vec = vec![41, 41, 0, 40, 0, 4, 0, 2, 0, 24, 37, 37];
     let expected_vec = vec![
         22, 3, 3, 0, 217, 1, 0, 0, 213, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
@@ -168,7 +181,7 @@ fn test_replace_bitstring_multiple(put: &str) {
 
     // This one drops all previous payloads below path 5!
     let step_nb = 0;
-    let path = vec![5];
+    let path = vec![1, 0, 1, 0, 5];
     let new_vec = vec![0, 132, 0, 10, 0, 4, 0, 2, 0, 24, 0];
     let expected_vec = vec![
         22, 3, 3, 0, 217, 1, 0, 0, 213, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
@@ -179,7 +192,7 @@ fn test_replace_bitstring_multiple(put: &str) {
     test_one_replace(&mut trace, &ctx, step_nb, path, new_vec, expected_vec);
 
     let step_nb = 0;
-    let path = vec![3, 0, 1];
+    let path = vec![1, 0, 1, 0, 3, 0, 1];
     let new_vec = vec![19, 1, 11];
     let expected_vec = vec![
         22, 3, 3, 0, 217, 1, 0, 0, 213, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
@@ -191,7 +204,7 @@ fn test_replace_bitstring_multiple(put: &str) {
 
     // Tricky as well, similar to what is required to process path [5, 0, 0, 0, 1] above
     let step_nb = 0;
-    let path = vec![4];
+    let path = vec![1, 0, 1, 0, 4];
     let new_vec = vec![33, 33, 33, 33];
     let expected_vec = vec![
         22, 3, 3, 0, 217, 1, 0, 0, 213, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
