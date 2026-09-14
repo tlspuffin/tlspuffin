@@ -64,12 +64,11 @@ fn test_replace_bitstring_multiple(put: &str) {
         1, 1, // path=1: fn_random -> Random,
         32, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
         3, 3, 3, // path=2: fn_sessionid -> SessionID,
-        0, 2, 19, 1, // path=fn_list_ciphersuite_append(...)
+        0, 2, 19, 1, // path=3: fn_ciphersuites([..]) -> CipherSuites,
         1, 0, // path= 4 fn_compressions -> Vec<Compression>,
         // path = 5 until the end
-        0, 138, // path = 5,0,0,0,0,0,0  (empty) -> 44, 44, 0, 10, 0, 4, 0, 2, 0, 24, 44, 44
-        0, 10, 0, 4, 0, 2, 0,
-        24, // path = 5,0,0,0,0,0,1 -> 41, 41, 0, 40, 0, 4, 0, 2, 0, 24, 37, 37
+        0, 138, // path = 5: length of the extension list
+        0, 10, 0, 4, 0, 2, 0, 24, // path = 5,0,0 -> 41, 41, 0, 40, 0, 4, 0, 2, 0, 24, 37, 37
         0, 13, 0, 6, 0, 4, 4, 1, 8, 4, 0, 51, 0, 103, 0, 101, 0, 24, 0, 97, 4, 83, 62, 229, 191,
         64, 236, 45, 103, 152, 139, 119, 243, 23, 72, 155, 182, 223, 149, 41, 37, 199, 9, 252, 3,
         129, 17, 26, 89, 86, 242, 215, 88, 17, 14, 89, 211, 215, 193, 114, 158, 44, 13, 112, 234,
@@ -90,34 +89,19 @@ fn test_replace_bitstring_multiple(put: &str) {
     //       fn_random -> Random,                         // 1
     //       fn_sessionid -> SessionID,                  // 2
     //       fn_ciphersuites(                                 // 3
-    //           fn_list_ciphersuite_append(
-    //               fn_list_ciphersuite_empty -> Vec<CipherSuite>,
-    //               fn_ciphersuite_tls13_aes_128_gcm_sha256 -> CipherSuite
-    //           ) -> Vec<CipherSuite>
+    //           [fn_ciphersuite_tls13_aes_128_gcm_sha256] -> Vec<CipherSuite>
     //       ) -> CipherSuites,
     //       fn_compressions(                                 // 4
-    //           fn_list_compression_append(
-    //               fn_list_compression_empty -> Vec<Compression>,
-    //               fn_compression_null -> Compression
-    //           ) -> Vec<Compression>
+    //           [fn_compression_null] -> Vec<Compression>
     //       ) -> Compressions,
     //       fn_clientextensions(                             // 5, the bytes annotated above
-    //           fn_list_clientextension_append(
-    //               fn_list_clientextension_append(
-    //                   fn_list_clientextension_append(
-    //                       fn_list_clientextension_append(
-    //                           fn_list_clientextension_append(
-    //                               fn_list_clientextension_empty -> Vec<ClientExtension>,
-    //                               fn_clientextension_namedgroups(..) -> ClientExtension
-    //                           ) -> Vec<ClientExtension>,
-    //                           fn_clientextension_signaturealgorithms(..) -> ClientExtension
-    //                       ) -> Vec<ClientExtension>,
-    //                       fn_clientextension_keyshare(..) -> ClientExtension
-    //                   ) -> Vec<ClientExtension>,
-    //                   fn_clientextension_supportedversions(..) -> ClientExtension
-    //               ) -> Vec<ClientExtension>,
+    //           [
+    //               fn_clientextension_namedgroups(..) -> ClientExtension,
+    //               fn_clientextension_signaturealgorithms(..) -> ClientExtension,
+    //               fn_clientextension_keyshare(..) -> ClientExtension,
+    //               fn_clientextension_supportedversions(..) -> ClientExtension,
     //               fn_clientextension_presharedkeymodes(..) -> ClientExtension
-    //           ) -> Vec<ClientExtension>
+    //           ] -> Vec<ClientExtension>
     //       ) -> ClientExtensions
     //     )) -> HandshakePayload
     //   )) -> MessagePayload
@@ -135,39 +119,15 @@ fn test_replace_bitstring_multiple(put: &str) {
     ];
     test_one_replace(&mut trace, &ctx, step_nb, path, new_vec, expected_vec);
 
-    // This one is tricky since it replaces an empty bitstring with an nonempty one, thus it
-    // requires to find it using left or right brother
+    // First element of the extension list (named groups).
     let step_nb = 0;
-    let path = vec![1, 0, 1, 0, 5, 0, 0, 0, 0, 0, 0];
-    let new_vec = vec![44, 44, 0, 10, 0, 4, 0, 2, 0, 24, 44, 44];
-    let expected_vec = vec![
-        22, 3, 3, 0, 217, 1, 0, 0, 213, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 32, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-        3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 2, 19, 1, 1, 0, 0, 138, 44, 44, 0,
-        10, 0, 4, 0, 2, 0, 24, 44,
-        44, // was empty, adding this! (compare with `step0_before` above)
-        0, 10, 0, 4, 0, 2, 0, 24, 0, 13, 0, 6, 0, 4, 4, 1, 8, 4, 0, 51, 0, 103, 0, 101, 0, 24, 0,
-        97, 4, 83, 62, 229, 191, 64, 236, 45, 103, 152, 139, 119, 243, 23, 72, 155, 182, 223, 149,
-        41, 37, 199, 9, 252, 3, 129, 17, 26, 89, 86, 242, 215, 88, 17, 14, 89, 211, 215, 193, 114,
-        158, 44, 13, 112, 234, 247, 115, 230, 18, 1, 22, 66, 109, 226, 67, 106, 47, 95, 221, 127,
-        229, 79, 175, 149, 43, 4, 253, 19, 245, 22, 206, 98, 127, 137, 210, 1, 157, 76, 135, 150,
-        149, 158, 67, 51, 199, 6, 91, 73, 108, 166, 52, 213, 220, 99, 189, 233, 31, 0, 43, 0, 3, 2,
-        3, 4, 0, 45, 0, 2, 1, 1,
-    ];
-    test_one_replace(&mut trace, &ctx, step_nb, path, new_vec, expected_vec);
-
-    // Also tricky because the path 5,0,0,1 is located right after the previous location that
-    // was an empty bitstring but is now, after replacement, a 12-bytes bitstring!
-    // Tricky since the previse byte location to operate the replace is impacted (hence `shift`
-    // in `replace_payloads`).
-    let step_nb = 0;
-    let path = vec![1, 0, 1, 0, 5, 0, 0, 0, 0, 0, 1];
+    let path = vec![1, 0, 1, 0, 5, 0, 0];
     let new_vec = vec![41, 41, 0, 40, 0, 4, 0, 2, 0, 24, 37, 37];
     let expected_vec = vec![
         22, 3, 3, 0, 217, 1, 0, 0, 213, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 32, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-        3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 2, 19, 1, 1, 0, 0, 138, 44, 44, 0,
-        10, 0, 4, 0, 2, 0, 24, 44, 44, // from previous replacement
+        3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 2, 19, 1, 1, 0, 0,
+        138, // header
         41, 41, 0, 40, 0, 4, 0, 2, 0, 24, 37, 37, // replace
         0, 13, 0, 6, 0, 4, 4, 1, 8, 4, 0, 51, 0, 103, 0, 101, 0, 24, 0, 97, 4, 83, 62, 229, 191,
         64, 236, 45, 103, 152, 139, 119, 243, 23, 72, 155, 182, 223, 149, 41, 37, 199, 9, 252, 3,
@@ -192,7 +152,7 @@ fn test_replace_bitstring_multiple(put: &str) {
     test_one_replace(&mut trace, &ctx, step_nb, path, new_vec, expected_vec);
 
     let step_nb = 0;
-    let path = vec![1, 0, 1, 0, 3, 0, 1];
+    let path = vec![1, 0, 1, 0, 3, 0, 0];
     let new_vec = vec![19, 1, 11];
     let expected_vec = vec![
         22, 3, 3, 0, 217, 1, 0, 0, 213, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
@@ -202,7 +162,7 @@ fn test_replace_bitstring_multiple(put: &str) {
     ];
     test_one_replace(&mut trace, &ctx, step_nb, path, new_vec, expected_vec);
 
-    // Tricky as well, similar to what is required to process path [5, 0, 0, 0, 1] above
+    // Tricky as well: the compressions follow the cipher suites replaced just before
     let step_nb = 0;
     let path = vec![1, 0, 1, 0, 4];
     let new_vec = vec![33, 33, 33, 33];
