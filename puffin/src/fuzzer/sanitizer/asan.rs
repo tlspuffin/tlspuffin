@@ -22,8 +22,8 @@ unsafe extern "C" fn iter_libs(
 /// campaign otherwise spends most of its time storing them).
 pub const DEFAULT_OPTIONS: &CStr = c"abort_on_error=1:detect_leaks=0:malloc_context_size=0";
 
-/// ASan's hook for [`DEFAULT_OPTIONS`], called only if the binary exports it (puffin-build links
-/// PUTs with ASan so). libafl_targets' `sanitizers_flags` feature, left off, would define another.
+/// ASan's hook for [`DEFAULT_OPTIONS`], called only if the binary exports it, as release builds of
+/// PUTs with ASan do. libafl_targets' `sanitizers_flags` feature, left off, would define another.
 #[no_mangle]
 pub extern "C" fn __asan_default_options() -> *const libc::c_char {
     DEFAULT_OPTIONS.as_ptr()
