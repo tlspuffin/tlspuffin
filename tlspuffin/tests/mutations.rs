@@ -1,6 +1,6 @@
 use puffin::agent::AgentName;
 use puffin::algebra::dynamic_function::{DescribableFunction, TypeShape};
-use puffin::algebra::{DYTerm, Term, TermType};
+use puffin::algebra::{DYTerm, Term, TermRef, TermType};
 use puffin::execution::{run_in_subprocess, TraceRunner};
 use puffin::fuzzer::bit_mutations::{ByteFlipMutatorDY, ByteInterestingMutatorDY, MakeMessage};
 use puffin::fuzzer::mutations::{
@@ -32,7 +32,7 @@ use tlspuffin::tls::TLS_SIGNATURE;
 /// The `ClientHelloPayload` of `term`, if `term` is a `Message` that really is a ClientHello.
 /// The handshake type byte is a separate, independently mutable argument, so it must be checked
 /// alongside the payload constructor.
-fn client_hello_payload(term: &Term<TLSProtocolTypes>) -> Option<&Term<TLSProtocolTypes>> {
+fn client_hello_payload(term: &Term<TLSProtocolTypes>) -> Option<TermRef<'_, TLSProtocolTypes>> {
     if term.name() != fn_message.name() {
         return None;
     }
@@ -294,7 +294,7 @@ fn test_byte_remove_payloads(put: &str) {
         if let Some(first) = trace.steps.get(0) {
             match &first.action {
                 Action::Input(input) => {
-                    if let DYTerm::Application(_fd, args) = &input.recipe.term {
+                    if let DYTerm::Application(_fd, args) = &*input.recipe.clone().term() {
                         // We revert to original trace if we applied MakeMessage on an invalid
                         // subterm
                         if !input.recipe.is_symbolic() {
@@ -310,7 +310,7 @@ fn test_byte_remove_payloads(put: &str) {
                         {
                             log::debug!(
                                 "Found term with payload in the message payload argument: {}",
-                                &input.recipe.term
+                                &*input.recipe.term()
                             );
                             log::debug!(
                                 "MakeMessage created at step {i} new payloads in a strict sub-term: {:?}",
@@ -336,7 +336,7 @@ fn test_byte_remove_payloads(put: &str) {
         if let Some(first) = trace.steps.get(0) {
             match &first.action {
                 Action::Input(input) => {
-                    if let DYTerm::Application(_fd, args) = &input.recipe.term {
+                    if let DYTerm::Application(_fd, args) = &*input.recipe.term() {
                         let payload_arg = args.last().expect("fn_message takes two arguments");
                         if !input.recipe.is_symbolic() {
                             if payload_arg.payloads_to_replace().is_empty()
@@ -346,7 +346,7 @@ fn test_byte_remove_payloads(put: &str) {
                                     "MakeMessage created new payloads at step {i} in the
     client hello {} and removed payloads in the strict sub-terms. New paylaod: {:?}",
                                     &input.recipe,
-                                    input.recipe.payloads.as_ref().unwrap()
+                                    input.recipe.payloads().as_ref().unwrap()
                                 );
                                 break;
                             } else {
@@ -629,7 +629,7 @@ fn search_for_seed_cve_2021_3449(
 
         if let Some(last) = mutate.steps.iter().last() {
             match &last.action {
-                Action::Input(input) => match &input.recipe.term {
+                Action::Input(input) => match &*input.recipe.clone().term() {
                     DYTerm::Variable(_) | DYTerm::Deconstructor(..) => {}
                     DYTerm::Application(_, subterms) | DYTerm::List(_, subterms) => {
                         if let Some(first_subterm) = subterms.iter().next() {
@@ -668,12 +668,12 @@ fn search_for_seed_cve_2021_3449(
 
         if let Some(last) = mutate.steps.iter().last() {
             match &last.action {
-                Action::Input(input) => match &input.recipe.term {
+                Action::Input(input) => match &*input.recipe.clone().term() {
                     DYTerm::Variable(_) | DYTerm::Deconstructor(..) => {}
                     DYTerm::Application(_, subterms) | DYTerm::List(_, subterms) => {
                         if let Some(last_subterm) = subterms
                             .iter()
-                            .filter(|sb| *sb.get_type_shape() == TypeShape::of::<u64>())
+                            .filter(|sb| sb.get_type_shape() == TypeShape::of::<u64>())
                             .last()
                         {
                             log::warn!("mutational result last subterm: {}", last_subterm);
@@ -703,7 +703,11 @@ fn search_for_seed_cve_2021_3449(
     attempts = 0;
 
     // Remove sig algo
-    let mut mutator = RemoveAndLiftMutator::new(config.term_constraints, config.with_dy);
+    let mut mutator = RemoveAndLiftMutator::new(
+        config.term_constraints,
+        config.with_dy,
+        config.strategy_weights,
+    );
 
     for _i in 0..loop_tries {
         attempts += 1;
@@ -712,7 +716,7 @@ fn search_for_seed_cve_2021_3449(
         if let MutationResult::Mutated = result {
             if let Some(last) = mutate.steps.iter().last() {
                 match &last.action {
-                    Action::Input(input) => match &input.recipe.term {
+                    Action::Input(input) => match &*input.recipe.clone().term() {
                         DYTerm::Variable(_) | DYTerm::Deconstructor(..) => {}
                         DYTerm::Application(_, subterms) | DYTerm::List(_, subterms) => {
                             if let Some(first_subterm) = subterms.iter().next() {
@@ -720,12 +724,12 @@ fn search_for_seed_cve_2021_3449(
                                 // Scope the counting to the ClientHello being sent: a
                                 // whole-subtree count also sees the transcript's ClientHello.
                                 let hello = client_hello_payload(first_subterm);
-                                let sig_alg_extensions = hello.map_or(1, |h| {
+                                let sig_alg_extensions = hello.as_ref().map_or(1, |h| {
                                     h.count_functions_by_name(
                                         fn_clientextension_signaturealgorithms.name(),
                                     )
                                 });
-                                let support_groups_extensions = hello.map_or(0, |h| {
+                                let support_groups_extensions = hello.as_ref().map_or(0, |h| {
                                     h.count_functions_by_name(fn_clientextension_namedgroups.name())
                                 });
                                 if sig_alg_extensions == 0 && support_groups_extensions == 1 {
@@ -765,7 +769,7 @@ fn search_for_seed_cve_2021_3449(
 
         if let Some(last) = mutate.steps.iter().last() {
             match &last.action {
-                Action::Input(input) => match &input.recipe.term {
+                Action::Input(input) => match &*input.recipe.clone().term() {
                     DYTerm::Variable(_) | DYTerm::Deconstructor(..) => {}
                     DYTerm::Application(_, subterms) | DYTerm::List(_, subterms) => {
                         if let Some(first_subterm) = subterms.iter().next() {

@@ -21,14 +21,14 @@ fn test_one_replace(
         let e_before = term.evaluate(ctx).expect("OUPS1");
         log::debug!("Term: {term}\nTerm eval: {e_before:?}.");
 
-        let sub = find_term_by_term_path_mut(term, &mut path.clone()).expect("OUPS2");
+        let mut sub = find_term_by_term_path_mut(term, &mut path.clone()).expect("OUPS2");
         sub.erase_payloads_subterms(false);
         sub.make_payload(ctx).unwrap(); // will remove payloads in strict sub-terms, as expected
         let sub_before = sub.clone();
         let e_sub_before = sub_before.evaluate_symbolic(ctx).expect("OUPS3"); // evaluate_symbolic:
                                                                               // mimicking term::make_payload ! We loose all previous mutations on sub-terms!
         log::debug!("Subterm before: {sub_before}\nSubterm eval_symbolic before: {e_sub_before:?}");
-        if let Some(p) = &mut sub.payloads {
+        if let Some(p) = &mut *sub.payloads_mut() {
             p.payload = new_sub_vec.clone().into();
             log::debug!("Payload_0: {:?}", p.payload_0);
         } else {

@@ -44,6 +44,7 @@ pub mod error;
 pub mod list_types;
 pub mod macros;
 pub mod readable_types;
+pub mod sharing;
 pub mod signature;
 pub mod term;
 
@@ -210,6 +211,17 @@ pub mod test_signature {
 
     pub fn fn_new_random() -> Result<Random, FnError> {
         Ok(Random)
+    }
+
+    thread_local! {
+        /// Number of calls of [`fn_counted_extension`] on this thread.
+        pub static COUNTED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Counts its own evaluations, to check that a shared node is evaluated only once.
+    pub fn fn_counted_extension() -> Result<ClientExtension, FnError> {
+        COUNTED_CALLS.with(|calls| calls.set(calls.get() + 1));
+        Ok(ClientExtension)
     }
 
     pub fn fn_support_group_extension(_group: &Group) -> Result<ClientExtension, FnError> {
@@ -418,6 +430,7 @@ pub mod test_signature {
         fn_new_random
         fn_support_group_extension
         fn_signature_algorithm_extension
+        fn_counted_extension
         fn_ec_point_formats_extension
         fn_signed_certificate_timestamp_extension
         fn_renegotiation_info_extension
@@ -746,7 +759,7 @@ mod tests {
     use crate::algebra::dynamic_function::{DescribableFunction, TypeShape};
     use crate::algebra::signature::Signature;
     use crate::algebra::term::TermType;
-    use crate::algebra::{AnyMatcher, DYTerm, Term};
+    use crate::algebra::{AnyMatcher, DYTerm, Term, TermDAG, TermTree};
     use crate::put::{PutDescriptor, PutOptions};
     use crate::put_registry::{Factory, PutRegistry};
     use crate::term;
@@ -982,7 +995,10 @@ mod tests {
 
         assert_eq!(with_parens, without_parens);
         assert_eq!(with_parens, mixed);
-        assert_eq!(with_parens.size(), without_parens.size());
+        assert_eq!(
+            TermTree::size(&with_parens),
+            TermTree::size(&without_parens)
+        );
     }
 
     /// Nested applications without wrapping parentheses still work next to variable and constant
@@ -1007,9 +1023,9 @@ mod tests {
     }
 
     /// The query of the variable at the root of `term`, which must be one.
-    fn root_query(term: &TestTerm) -> &Query<AnyMatcher> {
-        match &term.term {
-            DYTerm::Variable(variable) => &variable.query,
+    fn root_query(term: &TestTerm) -> Query<AnyMatcher> {
+        match &*term.term() {
+            DYTerm::Variable(variable) => variable.query.clone(),
             other => panic!("expected a variable at the root, got {other}"),
         }
     }
@@ -1028,7 +1044,7 @@ mod tests {
             assert_eq!(query.source, Some(Source::Agent(client)));
             assert_eq!(query.matcher, Some(AnyMatcher));
             assert_eq!(query.counter, 3);
-            assert_eq!(term.get_type_shape(), &TypeShape::of::<Random>());
+            assert_eq!(term.get_type_shape(), TypeShape::of::<Random>());
         }
 
         assert!(!root_query(&knowledge).is_claim);
@@ -1064,8 +1080,8 @@ mod tests {
             let argument = term
                 .get(&[0])
                 .expect("fn_renegotiation_info_extension takes one argument");
-            assert_eq!(argument.get_type_shape(), &TypeShape::of::<Vec<u8>>());
-            assert_eq!(root_query(argument).is_claim, is_claim);
+            assert_eq!(argument.get_type_shape(), TypeShape::of::<Vec<u8>>());
+            assert_eq!(root_query(&argument).is_claim, is_claim);
         }
     }
 
@@ -1124,14 +1140,14 @@ mod tests {
         let deconstructor = byte_container_deconstructor(0);
 
         // The result type is the stored TypeShape.
-        assert_eq!(deconstructor.get_type_shape(), &TypeShape::of::<Vec<u8>>());
+        assert_eq!(deconstructor.get_type_shape(), TypeShape::of::<Vec<u8>>());
         assert_eq!(
             deconstructor.name(),
             TypeShape::<TestProtocolTypes>::of::<Vec<u8>>().name
         );
 
         // The source term is a real subterm: size counts it and `get` reaches it.
-        assert_eq!(deconstructor.size(), 2);
+        assert_eq!(TermTree::size(&deconstructor), 2);
         assert_eq!(
             deconstructor.get(&[0]).unwrap().name(),
             fn_make_byte_container.name()
@@ -1181,9 +1197,9 @@ mod tests {
         };
 
         let arg = term.get(&[0]).unwrap();
-        assert!(matches!(&arg.term, DYTerm::Deconstructor(..)));
+        assert!(matches!(&*arg.term(), DYTerm::Deconstructor(..)));
         // The target type was inferred to be `Vec<u8>` (the argument type), not spelled out.
-        assert_eq!(arg.get_type_shape(), &TypeShape::of::<Vec<u8>>());
+        assert_eq!(arg.get_type_shape(), TypeShape::of::<Vec<u8>>());
 
         // It also evaluates: the inner Vec<u8> is extracted and fed to the function.
         let context = empty_context();
@@ -1228,7 +1244,7 @@ mod tests {
 
         let inferred: TestTerm = term! { fn_renegotiation_info_extension(D(fn_make_byte_pair, 1)) };
         let arg = inferred.get(&[0]).unwrap();
-        assert_eq!(arg.get_type_shape(), &TypeShape::of::<Vec<u8>>());
+        assert_eq!(arg.get_type_shape(), TypeShape::of::<Vec<u8>>());
         assert!(inferred.evaluate_dy(&context).is_ok());
     }
 
@@ -1256,10 +1272,10 @@ mod tests {
 
         assert_eq!(
             list.get_type_shape(),
-            &TypeShape::of::<Vec<ClientExtension>>()
+            TypeShape::of::<Vec<ClientExtension>>()
         );
         // The elements are regular subterms: size counts them and `get` reaches them.
-        assert_eq!(list.size(), 3);
+        assert_eq!(TermTree::size(&list), 3);
         assert_eq!(
             list.get(&[1]).unwrap().name(),
             fn_ec_point_formats_extension.name()
@@ -1293,10 +1309,10 @@ mod tests {
         };
 
         let extensions = client_hello.get(&[5]).unwrap();
-        assert!(matches!(&extensions.term, DYTerm::List(_, elements) if elements.is_empty()));
+        assert!(matches!(&*extensions.term(), DYTerm::List(_, elements) if elements.is_empty()));
         assert_eq!(
             extensions.get_type_shape(),
-            &TypeShape::of::<Vec<ClientExtension>>()
+            TypeShape::of::<Vec<ClientExtension>>()
         );
         assert!(client_hello.evaluate_dy(&context).is_ok());
     }
@@ -1336,11 +1352,306 @@ mod tests {
         assert!(empty.is_list() && filled.is_list());
         assert!(!filled.is_opaque() && !filled.is_get());
         assert!(empty.is_leaf() && !filled.is_leaf());
-        assert_eq!(empty.size(), 1);
+        assert_eq!(TermTree::size(&empty), 1);
 
         // Iteration visits the elements and the list node itself.
         assert_eq!(filled.into_iter().count(), 2);
         assert!(empty.to_string().contains("[]"));
         assert!(filled.to_string().contains("signature_algorithm_extension"));
+    }
+
+    /// A list of `ClientExtension`s.
+    fn list_of(elements: Vec<TestTerm>) -> TestTerm {
+        Term::from(DYTerm::list(TypeShape::of::<Vec<ClientExtension>>(), elements).unwrap())
+    }
+
+    /// A list sharing one `fn_counted_extension` `count` times.
+    fn shared_extension_list(count: usize) -> (TestTerm, TestTerm) {
+        let extension: TestTerm = term! { fn_counted_extension };
+        let list = list_of((0..count).map(|_| extension.share()).collect());
+        (extension, list)
+    }
+
+    /// A trace of one input step per recipe, with `prior` as prior traces.
+    fn trace_of(prior: Vec<TestTrace>, recipes: Vec<TestTerm>) -> TestTrace {
+        use crate::trace::{Action, InputAction, Step, Trace};
+        let step = |recipe| Step {
+            agent: AgentName::first(),
+            action: Action::Input(InputAction {
+                precomputations: vec![],
+                recipe,
+            }),
+        };
+        Trace {
+            prior_traces: prior,
+            steps: recipes.into_iter().map(step).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// `share` and `@var` share a node, `clone` and `clone_detached` copy it (keeping the internal
+    /// sharing); sharing does not change the denoted term.
+    #[test_log::test]
+    fn sharing_and_copying() {
+        let extension: TestTerm = term! { fn_signature_algorithm_extension };
+        let shared = term! { [(@extension), (@extension)] / Vec<ClientExtension> };
+        let unshared = term! {
+            [fn_signature_algorithm_extension, fn_signature_algorithm_extension] / Vec<ClientExtension>
+        };
+        assert!(shared.get(&[0]).unwrap().is_shared_with(&extension));
+        assert!(shared.get(&[1]).unwrap().is_shared_with(&extension));
+        assert!(!unshared
+            .get(&[0])
+            .unwrap()
+            .is_shared_with(&unshared.get(&[1]).unwrap()));
+        assert_eq!(shared, unshared);
+        assert_eq!(TermTree::size(&shared), TermTree::size(&unshared));
+        let context = empty_context();
+        assert_eq!(
+            shared.evaluate_symbolic(&context).unwrap(),
+            unshared.evaluate_symbolic(&context).unwrap()
+        );
+
+        let copy = shared.clone_detached();
+        assert_eq!(copy, shared);
+        assert!(copy
+            .get(&[0])
+            .unwrap()
+            .is_shared_with(&copy.get(&[1]).unwrap()));
+        assert!(!copy.get(&[0]).unwrap().is_shared_with(&extension));
+        assert!(!shared.clone().is_shared_with(&shared));
+    }
+
+    /// The copy-on-write accessors change one occurrence: the node is copied, its untouched
+    /// sub-terms stay shared, and so does a payload in the other occurrences.
+    #[test_log::test]
+    fn copy_on_write_changes_one_occurrence() {
+        let original: TestTerm = term! { fn_encrypt12(fn_finished, fn_seq_0) };
+        let mut copy = original.share();
+        let DYTerm::Application(_, args) = copy.dy_mut() else {
+            panic!("expected an application");
+        };
+        args[1] = term! { fn_seq_1 };
+        assert!(!copy.is_shared_with(&original));
+        assert!(original.to_string().contains("seq_0"));
+        assert!(copy
+            .get(&[0])
+            .unwrap()
+            .is_shared_with(&original.get(&[0]).unwrap()));
+
+        let mut extension: TestTerm = term! { fn_signature_algorithm_extension };
+        extension.add_payload(vec![1, 2, 3]);
+        let mut list = list_of(vec![extension.share(), extension.share()]);
+        assert_eq!(list.all_payloads().len(), 2);
+        let DYTerm::List(_, elements) = list.dy_mut() else {
+            panic!("expected a list");
+        };
+        elements[0].make_symbolic();
+        assert!(elements[0].is_symbolic() && !elements[1].is_symbolic());
+        assert!(elements[1].is_shared_with(&extension));
+    }
+
+    /// The sharing is kept by the serialization, in a term and between the terms of a trace, for
+    /// a text and a binary format; a shared node is written once.
+    #[test_log::test]
+    fn sharing_is_kept_through_serialization() {
+        let (_, shared) = shared_extension_list(2);
+        let DYTerm::List(_, elements) = &*shared.term() else {
+            panic!("expected a list");
+        };
+        let mut elements: Vec<_> = elements.iter().map(Term::share).collect();
+        elements.push(term! { fn_counted_extension });
+        let list = list_of(elements);
+        let check = |list: &TestTerm| {
+            assert!(list
+                .get(&[0])
+                .unwrap()
+                .is_shared_with(&list.get(&[1]).unwrap()));
+            assert!(!list
+                .get(&[0])
+                .unwrap()
+                .is_shared_with(&list.get(&[2]).unwrap()));
+        };
+        let json: TestTerm = serde_json::from_str(&serde_json::to_string(&list).unwrap()).unwrap();
+        let bytes: TestTerm = postcard::from_bytes(&postcard::to_allocvec(&list).unwrap()).unwrap();
+        for term in [&list, &json, &bytes] {
+            check(term);
+            assert_eq!(term, &list);
+        }
+
+        let unshared = term! {
+            [fn_counted_extension, fn_counted_extension, fn_counted_extension] / Vec<ClientExtension>
+        };
+        let (_, shared) = shared_extension_list(3);
+        assert!(
+            postcard::to_allocvec(&shared).unwrap().len()
+                < postcard::to_allocvec(&unshared).unwrap().len()
+        );
+
+        let node: TestTerm = term! { fn_encrypt12(fn_finished, fn_seq_0) };
+        let trace = trace_of(
+            vec![trace_of(vec![], vec![node.share()])],
+            vec![node.share(), node],
+        );
+        let check = |trace: &TestTrace| {
+            let recipes = trace.terms();
+            assert_eq!(recipes.len(), 3);
+            assert!(recipes.iter().all(|r| r.is_shared_with(recipes[0])));
+        };
+        check(&trace);
+        check(&serde_json::from_str(&serde_json::to_string(&trace).unwrap()).unwrap());
+        check(&postcard::from_bytes(&postcard::to_allocvec(&trace).unwrap()).unwrap());
+    }
+
+    /// No cycle can be created: putting a term inside itself through the copy-on-write `dy_mut`
+    /// builds a new node, and `mutate` refuses a term containing the target.
+    #[test_log::test]
+    fn no_cycle_can_be_created() {
+        let mut x: TestTerm = term! { fn_encrypt12(fn_finished, fn_seq_0) };
+        let old = x.share();
+        let DYTerm::Application(_, args) = x.dy_mut() else {
+            panic!("expected an application");
+        };
+        args[0] = old.share();
+        assert!(x.get(&[0]).unwrap().is_shared_with(&old));
+        x.assert_dag();
+        old.assert_dag();
+
+        let mut term: TestTerm = term! { fn_encrypt12(fn_finished, fn_seq_0) };
+        let before = term.clone_detached();
+        let query = Query {
+            source: None,
+            matcher: None,
+            counter: 0,
+            is_claim: false,
+        };
+        let wrapper = DYTerm::Deconstructor(term.get_type_shape(), Box::new(term.share()), query);
+        assert!(term.mutate(Term::from(wrapper)).is_err());
+        assert_eq!(term, before);
+        term.assert_dag();
+    }
+
+    /// `assert_dag` detects a node reachable from itself (built behind the API's back, leaked).
+    #[test_log::test]
+    #[should_panic(expected = "cycle")]
+    fn assert_dag_panics_on_a_cycle() {
+        let term: TestTerm = term! { fn_encrypt12(fn_finished, fn_seq_0) };
+        if let DYTerm::Application(_, args) = &mut term.rc().borrow_mut().term {
+            args[0] = term.share();
+        }
+        term.assert_dag();
+    }
+
+    /// `find_term_mut` copies nothing: `replace` and `mutate` under a root shared by two steps
+    /// change both; after `unshare_term`, only the occurrence at the path changes.
+    #[test_log::test]
+    fn in_place_changes_and_unshare() {
+        use crate::fuzzer::utils::{find_term, find_term_mut, unshare_term};
+
+        let root: TestTerm = term! { fn_encrypt12(fn_finished, fn_seq_0) };
+        let root_id = root.node_id();
+        let mut trace = trace_of(vec![], vec![root.share(), root]);
+        let at = |trace: &TestTrace, step| find_term(trace, &(step, vec![1])).unwrap().to_string();
+
+        find_term_mut(&mut trace, &(0, vec![1]))
+            .unwrap()
+            .replace(term! { fn_seq_1 })
+            .unwrap();
+        assert!(at(&trace, 1).contains("seq_1"));
+        assert_eq!(find_term(&trace, &(1, vec![])).unwrap().node_id(), root_id);
+        find_term_mut(&mut trace, &(0, vec![1]))
+            .unwrap()
+            .mutate(term! { fn_seq_0 })
+            .unwrap();
+        assert!(at(&trace, 1).contains("seq_0"));
+
+        unshare_term(&mut trace, &(0, vec![1])).unwrap();
+        find_term_mut(&mut trace, &(0, vec![1]))
+            .unwrap()
+            .mutate(term! { fn_seq_1 })
+            .unwrap();
+        assert!(at(&trace, 0).contains("seq_1") && at(&trace, 1).contains("seq_0"));
+        let (first, second) = (
+            find_term(&trace, &(0, vec![0])),
+            find_term(&trace, &(1, vec![0])),
+        );
+        assert!(first.unwrap().is_shared_with(&second.unwrap()));
+    }
+
+    /// `mutate` copies the node of `other` only, sharing its sub-terms; an inserted list element
+    /// keeps its node; a view `.clone()`d is a copy.
+    #[test_log::test]
+    fn mutate_and_insert_share_the_given_nodes() {
+        let other: TestTerm = term! { fn_encrypt12(fn_finished, fn_seq_0) };
+        let mut term: TestTerm = term! { fn_encrypt12(fn_finished, fn_seq_1) };
+        term.mutate(other.share()).unwrap();
+        assert!(!term.is_shared_with(&other));
+        assert!(term
+            .get(&[1])
+            .unwrap()
+            .is_shared_with(&other.get(&[1]).unwrap()));
+        term.assert_dag();
+
+        let extension: TestTerm = term! { fn_signature_algorithm_extension };
+        let mut list: TestTerm = term! { [] / Vec<ClientExtension> };
+        list.insert_element(0, extension.share()).unwrap();
+        let view = list.get(&[0]).unwrap();
+        assert!(view.is_shared_with(&extension));
+        assert!(!view.clone().is_shared_with(&view));
+    }
+
+    /// A shared node is evaluated once for all the terms evaluated with the same context, an
+    /// unshared one at every place.
+    #[test_log::test]
+    fn shared_node_is_evaluated_once() {
+        let context = empty_context();
+        let calls = |term: &TestTerm| {
+            COUNTED_CALLS.with(|calls| calls.set(0));
+            term.evaluate(&context).unwrap();
+            COUNTED_CALLS.with(std::cell::Cell::get)
+        };
+        let (extension, shared) = shared_extension_list(3);
+        let unshared = term! {
+            [fn_counted_extension, fn_counted_extension, fn_counted_extension] / Vec<ClientExtension>
+        };
+        assert_eq!(calls(&unshared), 3);
+        assert_eq!(calls(&shared), 1);
+        assert_eq!(calls(&shared), 0);
+        assert_eq!(calls(&list_of(vec![extension.share()])), 0);
+    }
+
+    /// Cloning a trace (or a step with `clone_detached`) keeps its structure and internal sharing
+    /// but shares no node with the original.
+    #[test_log::test]
+    fn cloning_a_trace_shares_nothing_with_the_original() {
+        use crate::trace::Action;
+
+        let node: TestTerm = term! { fn_encrypt12(fn_finished, fn_seq_0) };
+        let original = trace_of(
+            vec![trace_of(vec![], vec![node.share()])],
+            vec![node.share(), term! { fn_seq_1 }],
+        );
+        let copy = original.clone();
+        let (originals, copies) = (original.terms(), copy.terms());
+        assert_eq!(originals, copies);
+        assert!(copies[0].is_shared_with(copies[1]));
+        assert!(!copies[0].is_shared_with(copies[2]));
+        let ids = |trace: &TestTrace| {
+            trace
+                .terms()
+                .into_iter()
+                .flat_map(|r| r.into_iter().map(|t| t.node_id()))
+                .collect::<std::collections::HashSet<_>>()
+        };
+        assert!(ids(&original).is_disjoint(&ids(&copy)));
+
+        let (Action::Input(step), Action::Input(detached)) = (
+            &original.steps[0].action,
+            &original.steps[0].clone_detached().action,
+        ) else {
+            unreachable!()
+        };
+        assert!(!detached.recipe.is_shared_with(&step.recipe));
+        assert_eq!(detached.recipe, step.recipe);
     }
 }

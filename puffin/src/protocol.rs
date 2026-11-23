@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::agent::{AgentDescriptor, ProtocolDescriptorConfig};
 use crate::algebra::signature::Signature;
-use crate::algebra::{Matcher, TermType};
+use crate::algebra::{Matcher, TermTree};
 use crate::claims::{Claim, SecurityViolationPolicy};
 use crate::codec;
 use crate::differential::TraceDifference;
@@ -305,7 +305,7 @@ fn oversized_step<PT: ProtocolTypes>(
         .enumerate()
         .find_map(|(i, step)| match &step.action {
             Action::Input(input) => {
-                let size = input.recipe.size();
+                let size = TermTree::size(&input.recipe);
                 (size >= max_result_term_size).then_some((i, size))
             }
             Action::Output(_) => None,

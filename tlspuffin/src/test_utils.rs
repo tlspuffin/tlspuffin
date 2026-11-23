@@ -2,7 +2,6 @@ use std::cmp::{max, min};
 use std::collections::HashSet;
 use std::time::Duration;
 
-use itertools::Itertools;
 use puffin::agent::AgentName;
 use puffin::algebra::dynamic_function::{DescribableFunction, TypeShape};
 use puffin::algebra::signature::FunctionDefinition;
@@ -600,8 +599,7 @@ pub fn add_payloads_randomly<
     rand: &mut R,
     ctx: &TraceContext<PB>,
 ) {
-    let all_subterms: Vec<&Term<PT>> = t.into_iter().collect_vec();
-    let nb_subterms = all_subterms.len() as i32;
+    let nb_subterms = t.into_iter().count() as i32;
     let mut i = 0;
     let nb = (1..max(4, nb_subterms / 3))
         .collect::<Vec<i32>>()
@@ -635,7 +633,7 @@ pub fn test_pay<PT: ProtocolTypes>(term: &Term<PT>) {
         whole_term: &Term<PT>,
     ) {
         let already_found = already_found || !term.is_symbolic();
-        match &term.term {
+        match &*term.term() {
             DYTerm::Variable(_) => {}
             DYTerm::Application(_, sub) | DYTerm::List(_, sub) => {
                 for ti in sub {
@@ -710,10 +708,10 @@ pub fn add_one_payload_randomly<
         // number_shapes: 201, number_terms: 78800, eval_count: 184, count_payload_fail: 31,
         // count_lazy_fail: 4018, count_any_encode_fail: 0 Diff = 3
     ) {
-        let st = find_term_by_term_path_mut(t, &mut path).unwrap();
+        let mut st = find_term_by_term_path_mut(t, &mut path).unwrap();
         if let Ok(()) = st.make_payload(ctx) {
-            log::debug!("Added payload for subterm at path {path:?}, step{step},\n - sub_term: {st_}\n  - whole_term {trace}\n  - evaluated={:?}, ", st.payloads.as_ref().unwrap().payload_0);
-            if let Some(payloads) = &mut st.payloads {
+            log::debug!("Added payload for subterm at path {path:?}, step{step},\n - sub_term: {st_}\n  - whole_term {trace}\n  - evaluated={:?}, ", st.payloads().as_ref().unwrap().payload_0);
+            if let Some(payloads) = &mut *st.payloads_mut() {
                 let mut a: Vec<u8> = payloads.payload.clone().into();
                 a.push(2); // TODO: make something random here! (I suggest mutate with bit-level mutations)
                 a.push(2);

@@ -20,8 +20,8 @@ use super::utils::{
     choose_filtered, choose_term_path_filtered, find_term, find_term_mut, TermConstraints,
     TracePath,
 };
-use crate::algebra::{Term, TermType};
-use crate::fuzzer::utils::choose_term_filtered_mut;
+use crate::algebra::{TermMut, TermType};
+use crate::fuzzer::mutations::{MutationStrategy, StrategyWeights};
 use crate::protocol::{ProtocolBehavior, ProtocolTypes};
 use crate::trace::{ConfigTrace, Spawner, Trace, TraceContext};
 
@@ -269,7 +269,7 @@ fn make_message_term<PT: ProtocolTypes, PB: ProtocolBehavior<ProtocolTypes = PT>
         e
     })?;
 
-    let t = find_term_mut(tr, path).expect("make_message_term - Should never happen.");
+    let mut t = find_term_mut(tr, path).expect("make_message_term - Should never happen.");
     t.make_payload(ctx)?;
     Ok(())
 }
@@ -394,6 +394,11 @@ where
                 MM_EXEC.increment();
             }
             BIT_EXEC.increment();
+            MutationStrategy::new(self.config.strategy_weights).prepare(
+                trace,
+                &trace_path,
+                state.rand_mut(),
+            );
             match make_message_term(trace, &trace_path, &mut ctx) {
                 // TODO: possibly we would need to make sure the mutated trace can be executed (if
                 // not directly dropped by the feedback loop once executed).
@@ -481,10 +486,10 @@ fn read_message_term<PT: ProtocolTypes, PB: ProtocolBehavior<ProtocolTypes = PT>
         e
     })?;
 
-    let t = find_term_mut(tr, path).expect("read_message_term - Should never happen.");
+    let mut t = find_term_mut(tr, path).expect("read_message_term - Should never happen.");
     log::debug!(
         "[mutation::ReadMessage] [read_message_term] Mutate ReadMessage on term\n{}\n Trying read for type shape: {} and type id : {:?}",
-        t, t.get_type_shape(), t.term.type_id()
+        t, t.get_type_shape(), (*t.term()).type_id()
     );
     // Evaluate the term and try to read it into the term type
     let eval = t.evaluate(ctx)?; // We do not measure failure or not for this specific eval (less
@@ -502,7 +507,7 @@ fn read_message_term<PT: ProtocolTypes, PB: ProtocolBehavior<ProtocolTypes = PT>
     #[cfg(any(debug_assertions, feature = "debug"))]
     if PB::try_read_bytes(&eval_read, t.get_type_shape().clone().into()).is_err() {
         log::error!("[mutation::ReadMessage] [read_message_term] Failed to read eval_read\n - t: {t}\n - eval: {eval:?}\n - read_term: {read_term:?}\n - eval_read: {eval_read:?}\n - type shape: {:?} and type id : {:?}",
-            t.get_type_shape(), t.term.type_id());
+            t.get_type_shape(), (*t.term()).type_id());
     }
 
     t.add_payload_readable(eval_read);
@@ -573,7 +578,8 @@ where
                 log::debug!("[ReadMessage] Initially picked term at {chosen_path:?}");
                 let term = find_term_mut(trace, &chosen_path)
                     .expect("mutation::ReadMessage::mutate - Should never happen!");
-                let payloads = term.payloads.as_ref().expect(
+                let payloads = term.payloads();
+                let payloads = payloads.as_ref().expect(
                     "mutation::ReadMessage::mutate - Should never happen, we should have filtered out symbolic terms",
                 );
                 if !payloads.has_changed() {
@@ -629,6 +635,11 @@ where
             MM_EXEC.increment();
         }
         BIT_EXEC.increment();
+        MutationStrategy::new(self.config.strategy_weights).prepare(
+            trace,
+            &chosen_path,
+            state.rand_mut(),
+        );
         match read_message_term(trace, &chosen_path, &mut ctx) {
             Ok(_) => {
                 if self.config.with_focus {
@@ -667,7 +678,6 @@ where
 
 use paste::paste;
 
-use crate::algebra::bitstrings::PayloadMetadata;
 use crate::algebra::signature::Signature;
 use crate::fuzzer::mutations::{
     dy_mutations, GenerateMutator, ListMutator, MakeDeconstructorMutator,
@@ -731,10 +741,11 @@ impl<S, PT> Mutator<Trace<PT>, S> for [<$mutation  DY>]<S, PT>
             state,
             &self.config.term_constraints,
             self.config.with_focus,
+            self.config.strategy_weights,
         ) {
-            Some(to_mutate) => {
+            Some(mut to_mutate) => {
                 log::debug!("[Mutation-bit] Mutate {} on term\n{to_mutate}", self.name(),);
-                if let Some(payloads) = &mut to_mutate.payloads {
+                if let Some(payloads) = &mut *to_mutate.payloads_mut() {
                     $mutation.mutate(state, &mut payloads.payload)
                               .and_then(|r| {
                                payloads.set_changed();
@@ -867,10 +878,11 @@ where
             state,
             &self.config.term_constraints,
             self.config.with_focus,
+            self.config.strategy_weights,
         ) {
-            Some(to_mutate) => {
+            Some(mut to_mutate) => {
                 log::debug!("[Mutation-bit] Mutate {} on term\n{to_mutate}", self.name(),);
-                if let Some(payloads) = &mut to_mutate.payloads {
+                if let Some(payloads) = &mut *to_mutate.payloads_mut() {
                     BytesSwapMutator::mutate(&mut self.tmp_buf, state, &mut payloads.payload).map(
                         |r| {
                             payloads.set_changed();
@@ -949,10 +961,11 @@ where
             state,
             &self.config.term_constraints,
             self.config.with_focus,
+            self.config.strategy_weights,
         ) {
-            Some(to_mutate) => {
+            Some(mut to_mutate) => {
                 log::debug!("[Mutation-bit] Mutate {} on term\n{to_mutate}", self.name(),);
-                if let Some(payloads) = &mut to_mutate.payloads {
+                if let Some(payloads) = &mut *to_mutate.payloads_mut() {
                     BytesInsertCopyMutator::mutate(&mut self.tmp_buf, state, &mut payloads.payload)
                         .map(|r| {
                             payloads.set_changed();
@@ -995,7 +1008,8 @@ pub fn choose_term_with_payload_mut<'a, PT, S>(
     state: &mut S,
     term_constraints: &TermConstraints,
     with_focus: bool,
-) -> Option<&'a mut Term<PT>>
+    strategy_weights: StrategyWeights,
+) -> Option<TermMut<'a, PT>>
 where
     S: HasRand + HasMaxSize,
     PT: ProtocolTypes,
@@ -1003,7 +1017,8 @@ where
     if with_focus {
         if let Some(path_trace) = trace.get_focus() {
             log::debug!("choose_term_with_payload_mut -- Focused path: {path_trace:?}");
-            let term = find_term_mut(trace, &path_trace.clone())
+            let term = MutationStrategy::new(strategy_weights)
+                .find_term_mut(trace, &path_trace.clone(), state.rand_mut())
                 .expect("choose_term_with_payload_mut -- should never happen");
             Some(term)
         } else {
@@ -1011,7 +1026,7 @@ where
             None // First MakeMessage failed, we won't apply further mutations then
         }
     } else {
-        let res = choose_term_filtered_mut(
+        let res = MutationStrategy::new(strategy_weights).choose_term_filtered_mut(
             trace,
             |x| x.is_symbolic().not(),
             term_constraints,
@@ -1049,34 +1064,36 @@ where
 }
 */
 
+/// Returns the focused or a randomly chosen term carrying a payload of at least 2 bytes, see
+/// [`choose_term_with_payload_mut`]. Its payloads are changed through [`TermMut::payloads_mut`].
 pub fn choose_payload_mut<'a, PT, S>(
     trace: &'a mut Trace<PT>,
     state: &mut S,
     config: &MutationConfig,
-) -> Option<(&'a mut Vec<u8>, &'a mut PayloadMetadata)>
+) -> Option<TermMut<'a, PT>>
 where
     S: HasRand + HasMaxSize,
     PT: ProtocolTypes,
 {
-    match choose_term_with_payload_mut(trace, state, &config.term_constraints, config.with_focus) {
-        Some(term) => {
-            let payloads = term
-                .payloads
-                .as_mut()
-                .expect("[choose_payload_mut] should never happen");
-            let input = payloads.payload.as_mut();
-            if input.len() < 2 {
-                log::debug!(
-                    "[choose_payload_mut] Skipped because payload is too small: {} bytes",
-                    input.len()
-                );
-                None
-            } else {
-                Some((input, &mut payloads.metadata))
-            }
-        }
-        None => None,
+    let term = choose_term_with_payload_mut(
+        trace,
+        state,
+        &config.term_constraints,
+        config.with_focus,
+        config.strategy_weights,
+    )?;
+    let len = term
+        .payloads()
+        .as_ref()
+        .expect("[choose_payload_mut] should never happen")
+        .payload
+        .mutator_bytes()
+        .len();
+    if len < 2 {
+        log::debug!("[choose_payload_mut] Skipped because payload is too small: {len} bytes");
+        return None;
     }
+    Some(term)
 }
 
 // /// Returns the focused payload or randomly choose over a vector of all payloads a payload in a
@@ -1245,10 +1262,17 @@ where
             return Ok(MutationResult::Skipped);
         }
 
-        let Some((input, metadata)) = choose_payload_mut(trace, state, &self.config) else {
+        let Some(mut chosen) = choose_payload_mut(trace, state, &self.config) else {
             log::debug!("       Skipped {}", self.name());
             return Ok(MutationResult::Skipped);
         };
+        // The payloads are changed in place, for all the occurrences of the node.
+        let mut chosen_payloads = chosen.payloads_mut();
+        let chosen_payloads_ref = chosen_payloads
+            .as_mut()
+            .expect("[choose_payload_mut] the term has payloads");
+        let input: &mut Vec<u8> = chosen_payloads_ref.payload.as_mut();
+        let metadata = &mut chosen_payloads_ref.metadata;
 
         // Inlined from libafl::mutators::mutations pub struct CrossoverInsertMutator
         let size = input.len();
@@ -1289,9 +1313,13 @@ where
         let other_size = {
             let other_testcase = state.corpus().get(idx)?.borrow_mut();
             // Input will already be loaded.
-            let other_input = other_testcase.input().as_ref().unwrap().all_payloads()[payload_idx]
-                .payload
-                .mutator_bytes();
+            let other_payloads = other_testcase
+                .input()
+                .as_ref()
+                .unwrap()
+                .all_payloads()
+                .swap_remove(payload_idx);
+            let other_input = other_payloads.payload.mutator_bytes();
             other_input.len()
         };
         //
@@ -1318,9 +1346,13 @@ where
         // let other = other_testcase.input().as_ref().unwrap();
         let other_testcase = state.corpus().get(idx)?.borrow_mut();
         // Input will already be loaded.
-        let other_input = other_testcase.input().as_ref().unwrap().all_payloads()[payload_idx]
-            .payload
-            .mutator_bytes();
+        let other_payloads = other_testcase
+            .input()
+            .as_ref()
+            .unwrap()
+            .all_payloads()
+            .swap_remove(payload_idx);
+        let other_input = other_payloads.payload.mutator_bytes();
         let _other_size = other_input.len();
 
         unsafe {
@@ -1328,6 +1360,8 @@ where
         }
         metadata.has_changed = true;
 
+        drop(chosen_payloads);
+        drop(chosen);
         log::debug!("[Mutation-bit] Mutate {} on trace {trace:?} crossing over with corpus id {idx} and payload id {payload_idx}", self.name());
         log::trace!("Trace: {trace}");
         Ok(MutationResult::Mutated)
@@ -1400,10 +1434,17 @@ where
             return Ok(MutationResult::Skipped);
         }
 
-        let Some((input, metadata)) = choose_payload_mut(trace, state, &self.config) else {
+        let Some(mut chosen) = choose_payload_mut(trace, state, &self.config) else {
             log::debug!("       Skipped {}", self.name());
             return Ok(MutationResult::Skipped);
         };
+        // The payloads are changed in place, for all the occurrences of the node.
+        let mut chosen_payloads = chosen.payloads_mut();
+        let chosen_payloads_ref = chosen_payloads
+            .as_mut()
+            .expect("[choose_payload_mut] the term has payloads");
+        let input: &mut Vec<u8> = chosen_payloads_ref.payload.as_mut();
+        let metadata = &mut chosen_payloads_ref.metadata;
 
         // Inlined from libafl::mutators::mutations pub struct CrossoverReplaceMutator
         let size = input.len();
@@ -1442,9 +1483,13 @@ where
         let other_size = {
             let other_testcase = state.corpus().get(idx)?.borrow_mut();
             // Input will already be loaded.
-            let other_input = other_testcase.input().as_ref().unwrap().all_payloads()[payload_idx]
-                .payload
-                .mutator_bytes();
+            let other_payloads = other_testcase
+                .input()
+                .as_ref()
+                .unwrap()
+                .all_payloads()
+                .swap_remove(payload_idx);
+            let other_input = other_payloads.payload.mutator_bytes();
             other_input.len()
         };
         //
@@ -1466,15 +1511,21 @@ where
         // let other = other_testcase.input().as_ref().unwrap();
         let other_testcase = state.corpus().get(idx)?.borrow_mut();
         // Input will already be loaded.
-        let other_input = other_testcase.input().as_ref().unwrap().all_payloads()[payload_idx]
-            .payload
-            .mutator_bytes();
+        let other_payloads = other_testcase
+            .input()
+            .as_ref()
+            .unwrap()
+            .all_payloads()
+            .swap_remove(payload_idx);
+        let other_input = other_payloads.payload.mutator_bytes();
 
         unsafe {
             buffer_copy(input, other_input, range.start, target, range.len());
         }
         metadata.has_changed = true;
 
+        drop(chosen_payloads);
+        drop(chosen);
         log::debug!("[Mutation-bit] Mutate {} on trace {trace:?} crossing over with corpus id {idx} and payload id {payload_idx}", self.name());
         log::trace!("Trace: {trace}");
         Ok(MutationResult::Mutated)
@@ -1537,11 +1588,18 @@ where
             return Ok(MutationResult::Skipped);
         }
 
-        let Some((input, metadata)) = choose_payload_mut(trace, state, &self.config) else {
+        let Some(mut chosen) = choose_payload_mut(trace, state, &self.config) else {
             log::trace!("choose_payload_mut failed");
             log::debug!("       Skipped {}", self.name());
             return Ok(MutationResult::Skipped);
         };
+        // The payloads are changed in place, for all the occurrences of the node.
+        let mut chosen_payloads = chosen.payloads_mut();
+        let chosen_payloads_ref = chosen_payloads
+            .as_mut()
+            .expect("[choose_payload_mut] the term has payloads");
+        let input: &mut Vec<u8> = chosen_payloads_ref.payload.as_mut();
+        let metadata = &mut chosen_payloads_ref.metadata;
 
         // Inlined from libafl::mutators::mutations pub struct SpliceMutator
         // We don't want to use the testcase we're already using for splicing
@@ -1573,9 +1631,13 @@ where
         let _other_size = {
             let other_testcase = state.corpus().get(idx)?.borrow_mut();
             // Input will already be loaded.
-            let other_input = other_testcase.input().as_ref().unwrap().all_payloads()[payload_idx]
-                .payload
-                .mutator_bytes();
+            let other_payloads = other_testcase
+                .input()
+                .as_ref()
+                .unwrap()
+                .all_payloads()
+                .swap_remove(payload_idx);
+            let other_input = other_payloads.payload.mutator_bytes();
             other_input.len()
         };
         //
@@ -1583,9 +1645,13 @@ where
         let (first_diff, last_diff) = {
             let other_testcase = state.corpus().get(idx)?.borrow_mut();
             // Input will already be loaded.
-            let other_input = other_testcase.input().as_ref().unwrap().all_payloads()[payload_idx]
-                .payload
-                .mutator_bytes();
+            let other_payloads = other_testcase
+                .input()
+                .as_ref()
+                .unwrap()
+                .all_payloads()
+                .swap_remove(payload_idx);
+            let other_input = other_payloads.payload.mutator_bytes();
 
             let mut counter: u32 = 0;
             loop {
@@ -1607,13 +1673,19 @@ where
 
         let other_testcase = state.corpus().get(idx)?.borrow_mut();
         // Input will already be loaded.
-        let other_input = other_testcase.input().as_ref().unwrap().all_payloads()[payload_idx]
-            .payload
-            .mutator_bytes();
+        let other_payloads = other_testcase
+            .input()
+            .as_ref()
+            .unwrap()
+            .all_payloads()
+            .swap_remove(payload_idx);
+        let other_input = other_payloads.payload.mutator_bytes();
 
         input.splice(split_at.., other_input[split_at..].iter().copied());
         metadata.has_changed = true;
 
+        drop(chosen_payloads);
+        drop(chosen);
         log::debug!("[Mutation-bit] Mutate {} on trace {trace:?} crossing over with corpus id {idx} and payload id {payload_idx}", self.name());
         log::trace!("Trace: {trace}");
         Ok(MutationResult::Mutated)

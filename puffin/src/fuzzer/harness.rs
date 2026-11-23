@@ -3,7 +3,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use libafl::executors::ExitKind;
 use rand::Rng;
 
-use crate::algebra::{DYTerm, Term, TermType};
+use crate::algebra::{DYTerm, Term, TermTree};
 use crate::error::Error;
 use crate::execution::{DifferentialRunner, Runner, TraceRunner};
 use crate::fuzzer::feedback::{FAIL_AT_STEP, OBJECTIVE_HASH, OBJECTIVE_TRIGGERED};
@@ -71,14 +71,16 @@ pub fn harness<PB: ProtocolBehavior + 'static>(
 /// Feeds the introspection stats every trace execution reports: the payloads and term sizes of
 /// the trace, and the length and element diversity of each of its lists.
 fn record_trace_stats<PT: ProtocolTypes>(input: &Trace<PT>, fail_at_step: &usize) {
-    NB_PAYLOAD.update(input.all_payloads().len());
-    for payload in input.all_payloads() {
+    let mut nb_payloads = 0;
+    input.for_each_payload(&mut |payload| {
+        nb_payloads += 1;
         PAYLOAD_LENGTH.update(payload.len());
-    }
+    });
+    NB_PAYLOAD.update(nb_payloads);
     for (idx, step) in input.steps.iter().enumerate() {
         match &step.action {
             Action::Input(input) => {
-                TERM_SIZE.update(input.recipe.size());
+                TERM_SIZE.update(TermTree::size(&input.recipe));
                 record_list_stats(&input.recipe, idx < *fail_at_step);
             }
             Action::Output(_) => {}
@@ -92,7 +94,7 @@ fn record_trace_stats<PT: ProtocolTypes>(input: &Trace<PT>, fail_at_step: &usize
 /// payload is skipped -- which is also the list the mutators leave alone.
 fn record_list_stats<PT: ProtocolTypes>(recipe: &Term<PT>, executable: bool) {
     for subterm in recipe {
-        let DYTerm::List(typ, elements) = &subterm.term else {
+        let DYTerm::List(typ, elements) = &*subterm.term() else {
             continue;
         };
         let distinct = count_distinct(elements);

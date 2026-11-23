@@ -309,15 +309,23 @@ fn benchmark_test_term_payloads_mutate_eval(c: &mut Criterion) {
             while tries < 1_000 {
                 let mut mutant = term_with_payloads.clone();
                 tries += 1;
-                let mut all_payloads = mutant.all_payloads_mut();
-                let idx = state.rand_mut().between(0, all_payloads.len() - 1);
-                let payload_to_mutate = all_payloads.remove(idx);
-                let payload_to_mutate_orig = payload_to_mutate.payload_0.clone();
-                let payload_to_mutate = &mut payload_to_mutate.payload;
-                match libafl::mutators::mutations::BitFlipMutator
-                    .mutate(&mut state, payload_to_mutate)
-                    .unwrap()
-                {
+                let idx = state.rand_mut().between(0, mutant.all_payloads().len() - 1);
+                let mut index = 0;
+                let mut outcome = None;
+                mutant.for_each_payload_mut(&mut |payloads| {
+                    if index == idx {
+                        let orig = payloads.payload_0.clone();
+                        let result = libafl::mutators::mutations::BitFlipMutator
+                            .mutate(&mut state, &mut payloads.payload)
+                            .unwrap();
+                        outcome = Some((result, orig, payloads.payload.clone()));
+                    }
+                    index += 1;
+                });
+                let (result, payload_to_mutate_orig, payload_to_mutate) =
+                    outcome.expect("idx is below the number of payloads");
+                let payload_to_mutate = &payload_to_mutate;
+                match result {
                     MutationResult::Mutated => {
                         if payload_to_mutate_orig == *payload_to_mutate {
                             log::warn!("Mutated payload is the same as original: {payload_to_mutate_orig:?} == {payload_to_mutate:?}");

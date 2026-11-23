@@ -1,11 +1,12 @@
 use std::any::TypeId;
+use std::cell::Ref;
 use std::fmt::Display;
 
 use libafl::inputs::{BytesInput, HasMutatorBytes};
 use serde::{Deserialize, Serialize};
 
 use crate::algebra::dynamic_function::TypeShape;
-use crate::algebra::{remove_prefix, ConcreteMessage, DYTerm, Matcher, Term, TermType};
+use crate::algebra::{remove_prefix, ConcreteMessage, DYTerm, Matcher, Term, TermRef, TermType};
 use crate::error::Error;
 use crate::error::Error::TermBug;
 use crate::fuzzer::stats_stage::{
@@ -66,12 +67,27 @@ impl Display for Payloads {
     }
 }
 /// Payload with the context related to the term it originates from
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct PayloadContext<'a, PT: ProtocolTypes> {
     // not used if no payload to replace
-    of_term: &'a Term<PT>,  // point to the corresponding term
-    payloads: &'a Payloads, // point to the corresponding term.payload
-    path: TermPath,         // path of the sub-term from which this payload originates
+    of_term: TermRef<'a, PT>, // the corresponding term, which carries the payloads
+    path: TermPath,           // path of the sub-term from which this payload originates
+}
+
+impl<'a, PT: ProtocolTypes> PayloadContext<'a, PT> {
+    fn new(of_term: &Term<PT>, path: TermPath) -> Self {
+        Self {
+            of_term: TermRef::new(of_term),
+            path,
+        }
+    }
+
+    /// The payloads of the term.
+    fn payloads(&self) -> Ref<'_, Payloads> {
+        Ref::map(self.of_term.payloads(), |payloads| {
+            payloads.as_ref().expect("a payload context has payloads")
+        })
+    }
 }
 
 impl<'a, PT: ProtocolTypes> Display for PayloadContext<'a, PT> {
@@ -79,7 +95,9 @@ impl<'a, PT: ProtocolTypes> Display for PayloadContext<'a, PT> {
         write!(
             f,
             "\n{{ of_term:\n{}\n, payloads: {}, path: {:?}\n}}",
-            self.of_term, self.payloads, self.path
+            self.of_term,
+            *self.payloads(),
+            self.path
         )
     }
 }
@@ -174,8 +192,9 @@ pub fn find_unique_match_rec<PT: ProtocolTypes>(
     // `path_to_search`
     let mut path_to_search = path_to_search;
     let mut eval_tree = eval_tree;
-    let mut term = whole_term;
-    let mut start_pos = 0; // Current byte position of `term` in the original root term (encoded evaluations thereof)
+    let mut term = TermRef::new(whole_term);
+    let mut start_pos = 0; // Current byte position of `term` in the original root term (encoded
+                           // evaluations thereof)
     let eval_to_search = eval_tree
         .get(path_to_search)?
         .encode
@@ -202,7 +221,8 @@ pub fn find_unique_match_rec<PT: ProtocolTypes>(
         let parent_is_get = term.is_get();
         // Only the cons-shaped `[list]` symbols: a flat `DYTerm::List` encodes its elements back
         // to back, which the generic search below already positions exactly.
-        let parent_is_list = matches!(&term.term, DYTerm::Application(func, _) if func.is_list());
+        let parent_is_list =
+            matches!(&*term.term(), DYTerm::Application(func, _) if func.is_list());
         let nb_children = eval_tree.args.len();
         let child_arg_number = path_to_search[0];
         log::debug!("[find_unique_match_rec] while step: {path_to_search:?}, nb_children: {nb_children}, child_arg: {child_arg_number}");
@@ -213,7 +233,8 @@ pub fn find_unique_match_rec<PT: ProtocolTypes>(
         let children = &eval_tree.args;
 
         // Updating the term, eval_tree, path_to_search to the child
-        eval_tree = eval_tree.get(&[child_arg_number])?; // we move to the next child for the future while iteration
+        eval_tree = eval_tree.get(&[child_arg_number])?; // we move to the next child for the future
+                                                         // while iteration
         let eval_child = eval_tree
             .encode
             .as_ref()
@@ -269,7 +290,7 @@ pub fn find_unique_match_rec<PT: ProtocolTypes>(
         // list. This could be extremely costly when the list is long, e.g., same element is
         // repeated many times. We assume there is no nested list of same type: that is if to_search
         // and parents are in a list of the same type, it should be the same list.
-        if parent_is_list && is_to_search_in_list && !is_get_in_path(term, path_to_search) {
+        if parent_is_list && is_to_search_in_list && !is_get_in_path(&term, path_to_search) {
             // do not proceed with the heuristics if there is a get symbol above the target
             if child_arg_number == 0 && path_to_search.iter().all(|x| *x == 0) {
                 log::debug!("[find_unique_match_rec] [S2:special-list] [Nil*] Child is the NIL starting the list, pos is 0!");
@@ -466,20 +487,25 @@ pub fn replace_payloads<PT: ProtocolTypes>(
 ) -> Result<ConcreteMessage, Error> {
     log::trace!("[replace_payload] --------> START");
     let mut shift = 0_isize; // Number of bytes we need to shift on the right to operate the
-                             // replacement (i.e., apply the splicing, taking into account previous payloads replacements).
-                             // We assume the aforementioned invariant.
+                             // replacement (i.e., apply the splicing, taking into account previous
+                             // payloads replacements). We assume the
+                             // aforementioned invariant.
     let mut to_modify: Vec<u8> = eval_tree.encode.as_ref().unwrap().clone(); // unwrap: eval_until_opaque
-                                                                             // returned an error if it cannot compute the encoding of the root having payloads
+                                                                             // returned an error if
+                                                                             // it cannot compute
+                                                                             // the encoding of the
+                                                                             // root having payloads
     log::trace!("to_modify before: {to_modify:?}");
     for payload_context in &payloads {
         let path_payload = &payload_context.path;
-        log::trace!("[replace_payload] --------> treating {} at path {:?} on message of length = {}. Shift = {shift}", payload_context.payloads, payload_context.path, to_modify.len());
+        let context_payloads = payload_context.payloads();
+        log::trace!("[replace_payload] --------> treating {} at path {:?} on message of length = {}. Shift = {shift}", *context_payloads, payload_context.path, to_modify.len());
         let old_bitstring = if term.has_variable() {
             // We prefer looking for the payload in the term evaluation in case it has changed since
             // MakeMessage because of variables (that might contain different values now)
             eval_tree.get(path_payload)?.encode.as_ref().unwrap()
         } else {
-            payload_context.payloads.payload_0.mutator_bytes()
+            context_payloads.payload_0.mutator_bytes()
         };
 
         // Consistency checks in debug mode, except when failures are to be expected
@@ -487,7 +513,7 @@ pub fn replace_payloads<PT: ProtocolTypes>(
         if !term.has_variable() && !term.has_no_det() {
             assert_eq!(
                 eval_tree.get(path_payload)?.encode.as_ref().unwrap(),
-                payload_context.payloads.payload_0.mutator_bytes()
+                context_payloads.payload_0.mutator_bytes()
             );
         }
 
@@ -497,19 +523,20 @@ pub fn replace_payloads<PT: ProtocolTypes>(
         } else {
             let path_parent = &path_payload[0..path_payload.len() - 1];
             matches!(
-                &term
+                &*term
                     .get(path_parent)
                     .expect("[replace_payload] Should never happen")
-                    .term,
+                    .term(),
                 DYTerm::Application(func, _) if func.is_list()
             )
         };
         let (pos_start, encountered_get_symbol) =
             find_unique_match(path_payload, eval_tree, term, is_to_search_in_list)?;
         let old_bitstring_len = old_bitstring.len();
-        let new_bitstring = payload_context.payloads.payload.mutator_bytes();
+        let new_bitstring = context_payloads.payload.mutator_bytes();
 
-        let start = (pos_start as isize + shift) as usize; // taking previous replacements into account, we need to shift the start
+        let start = (pos_start as isize + shift) as usize; // taking previous replacements into
+                                                           // account, we need to shift the start
         let end = start + old_bitstring_len;
 
         if (pos_start as isize + shift) < 0 || start + old_bitstring_len > to_modify.len() {
@@ -544,7 +571,7 @@ pub fn replace_payloads<PT: ProtocolTypes>(
                 payload_context.path,
                 old_bitstring,
                 to_modify[start..end].to_vec(),
-                payload_context.payloads,
+                *context_payloads,
             );
             if !encountered_get_symbol {
                 log::error!("{ft}");
@@ -574,8 +601,8 @@ impl<PT: ProtocolTypes> Term<PT> {
     /// Evaluates the sub-terms of an [`DYTerm::Application`] or a [`DYTerm::List`], returning
     /// their values, the payload contexts collected along the way and their eval trees.
     fn eval_args<'a, PB>(
-        &'a self,
-        args: &'a [Term<PT>],
+        &self,
+        args: &[Term<PT>],
         eval_tree: &EvalTree,
         ctx: &TraceContext<PB>,
         with_payloads: bool,
@@ -613,8 +640,8 @@ impl<PT: ProtocolTypes> Term<PT> {
                         }
                         e
                     })?; // This may fail for good or bad reasons, we don't distinguish for now
-                         // We must make sure that we read correctly and avoided cases where read and
-                         // encode are not inverse of each other.
+                         // We must make sure that we read correctly and avoided cases where read
+                         // and encode are not inverse of each other.
                          // Otherwise, later payload replacements will fail.
                 if &di.get_encoding()[..] != &bi[..] {
                     return Err(Error::Term(format!(
@@ -659,6 +686,25 @@ impl<PT: ProtocolTypes> Term<PT> {
         Ok((dynamic_args, all_payloads, eval_tree_args))
     }
 
+    /// Returns the value of this node if it is shared and was already evaluated; otherwise
+    /// computes it with `compute` and remembers it if the node is shared.
+    fn eval_cached<PB, E>(
+        &self,
+        ctx: &TraceContext<PB>,
+        compute: impl FnOnce() -> Result<Box<dyn EvaluatedTerm<PT>>, E>,
+    ) -> Result<Box<dyn EvaluatedTerm<PT>>, E>
+    where
+        PB: ProtocolBehavior<ProtocolTypes = PT>,
+    {
+        if let Some(value) = ctx.cached_eval(self) {
+            println!("Using cached value for {:?}", &self);
+            return Ok(value);
+        }
+        let value = compute()?;
+        ctx.store_eval(self, value.as_ref());
+        Ok(value)
+    }
+
     /// Evaluate a term without replacing the payloads (returning the payloads with the
     /// corresponding paths instead, i.e., a `Vec<PayloadContext>` accumulator), except when
     /// reaching an opaque term with payloads as strict sub-terms. In the latter case, fully
@@ -669,14 +715,16 @@ impl<PT: ProtocolTypes> Term<PT> {
     /// arguments first.
     /// When `with_payloads` is false, then this should be equivalent to `evaluate_lazy_test` and it
     /// always return empty `PayloadContext` vectors.
-    pub(crate) fn eval_until_opaque<PB>(
+    // The payload contexts are views of `self` or of its sub-terms, valid as long as the caller
+    // borrows the evaluated term: `'a` is that borrow.
+    pub(crate) fn eval_until_opaque<'a, PB>(
         &self,
         eval_tree: &mut EvalTree,
         ctx: &TraceContext<PB>,
         with_payloads: bool,
         sibling_has_payloads: bool,
         type_term: &TypeShape<PT>,
-    ) -> Result<(Box<dyn EvaluatedTerm<PT>>, Vec<PayloadContext<'_, PT>>), Error>
+    ) -> Result<(Box<dyn EvaluatedTerm<PT>>, Vec<PayloadContext<'a, PT>>), Error>
     where
         PB: ProtocolBehavior<ProtocolTypes = PT>,
     {
@@ -684,7 +732,8 @@ impl<PT: ProtocolTypes> Term<PT> {
         // We optimize here by bypassing evaluation and directly read over the payload when the term
         // has no variable. Indeed, variables may contain different values since when we ran
         // MakeMessage
-        if let (true, Some(payload)) = (with_payloads && !self.has_variable(), &self.payloads) {
+        let self_payloads = self.payloads();
+        if let (true, Some(payload)) = (with_payloads && !self.has_variable(), &*self_payloads) {
             log::trace!(
                 "[eval_until_opaque] Trying to read payload_0 to skip further computations... payload_0: {:?}",
                 payload.payload_0.mutator_bytes(),
@@ -707,11 +756,7 @@ impl<PT: ProtocolTypes> Term<PT> {
                     log::trace!("Read EvaluatedTerm was: {di:?}");
                 } else {
                     log::trace!("[eval_until_opaque] Successfully read term: {:?}", di);
-                    let p_c = vec![PayloadContext {
-                        of_term: self,
-                        payloads: payload,
-                        path: eval_tree.path.clone(),
-                    }];
+                    let p_c = vec![PayloadContext::new(self, eval_tree.path.clone())];
                     eval_tree.encode = Some(payload.payload_0.mutator_bytes().to_vec());
                     return Ok((di, p_c));
                 }
@@ -728,7 +773,7 @@ impl<PT: ProtocolTypes> Term<PT> {
         // Specific case of readable terms (originated from ReadMessage): if the term is a readable
         // term, we MUST read it directly from payload!
         if with_payloads && self.is_readable() {
-            let payload = self.payloads.as_ref().ok_or(TermBug(format!("[eval_until_opaque] Try to read a readable term without payload, should never happen!")))?;
+            let payload = self_payloads.as_ref().ok_or(TermBug(format!("[eval_until_opaque] Try to read a readable term without payload, should never happen!")))?;
             log::trace!(
                 "[eval_until_opaque] Trying to read payload (originated from ReadMessage): {:?}",
                 payload.payload.mutator_bytes(),
@@ -748,35 +793,49 @@ impl<PT: ProtocolTypes> Term<PT> {
             }
         }
 
-        match &self.term {
+        // A shared node already evaluated is not evaluated again, unless its sub-terms are needed
+        // to locate payloads or to encode siblings.
+        if matches!(&*self.term(), DYTerm::Application(..) | DYTerm::List(..))
+            && (!with_payloads || (!sibling_has_payloads && !self.has_payload_to_replace()))
+        {
+            if let Some(value) = ctx.cached_eval(self) {
+                log::trace!("[eval_until_opaque] Already evaluated shared term: {self}");
+                return Ok((value, vec![]));
+            }
+        }
+
+        match &*self.term() {
             DYTerm::Variable(variable) => {
                 VARIABLE_EVAL.increment();
-                let d = if variable.query.is_claim {
-                    if let Some(Source::Agent(agent_name)) = &variable.query.source {
-                        ctx.find_claim(*agent_name, variable.typ.clone())
-                    } else {
-                        None
-                    }
-                    .ok_or_else(|| {
-                        VARIABLE_EVAL_FAIL.increment();
-                        Error::Term(format!("--> Unable to find claim {variable}!"))
-                    })?
-                } else {
-                    ctx.find_variable(variable.typ.clone(), &variable.query)
-                        .map(|data| data.boxed())
-                        .or_else(|| {
-                            if let Some(Source::Agent(agent_name)) = &variable.query.source {
-                                ctx.find_claim(*agent_name, variable.typ.clone())
-                            } else {
-                                // Claims doesn't have precomputations as source
-                                None
-                            }
-                        })
+                let d = self.eval_cached(ctx, || {
+                    let d = if variable.query.is_claim {
+                        if let Some(Source::Agent(agent_name)) = &variable.query.source {
+                            ctx.find_claim(*agent_name, variable.typ.clone())
+                        } else {
+                            None
+                        }
                         .ok_or_else(|| {
                             VARIABLE_EVAL_FAIL.increment();
-                            Error::Term(format!("--> Unable to find variable {variable}!"))
+                            Error::Term(format!("--> Unable to find claim {variable}!"))
                         })?
-                };
+                    } else {
+                        ctx.find_variable(variable.typ.clone(), &variable.query)
+                            .map(|data| data.boxed())
+                            .or_else(|| {
+                                if let Some(Source::Agent(agent_name)) = &variable.query.source {
+                                    ctx.find_claim(*agent_name, variable.typ.clone())
+                                } else {
+                                    // Claims doesn't have precomputations as source
+                                    None
+                                }
+                            })
+                            .ok_or_else(|| {
+                                VARIABLE_EVAL_FAIL.increment();
+                                Error::Term(format!("--> Unable to find variable {variable}!"))
+                            })?
+                    };
+                    Ok::<_, Error>(d)
+                })?;
 
                 if with_payloads {
                     // TODO: we might want to relax this a bit and only do this for nodes that are
@@ -785,16 +844,9 @@ impl<PT: ProtocolTypes> Term<PT> {
                     let eval = PB::any_get_encoding(d.as_ref());
                     log::trace!("        / Variable evaluated into: {eval:?}");
                     eval_tree.encode = Some(eval);
-                    if self.payloads.is_some() {
-                        log::trace!("[eval_until_opaque] [Var] Add a payload for a leaf at path: {:?}, payload is: {:?} and eval is: {:?}", eval_tree.path, self.payloads.as_ref().unwrap(), PB::any_get_encoding(d.as_ref()));
-                        return Ok((
-                            d,
-                            vec![PayloadContext {
-                                of_term: self,
-                                payloads: self.payloads.as_ref().unwrap(),
-                                path: eval_tree.path.clone(),
-                            }],
-                        ));
+                    if let Some(payloads) = &*self_payloads {
+                        log::trace!("[eval_until_opaque] [Var] Add a payload for a leaf at path: {:?}, payload is: {:?} and eval is: {:?}", eval_tree.path, payloads, PB::any_get_encoding(d.as_ref()));
+                        return Ok((d, vec![PayloadContext::new(self, eval_tree.path.clone())]));
                     }
                 }
                 log::trace!("[eval_until_opaque] [Var] Did not add a payload for a leaf at path: {:?} and eval is: {:?}", eval_tree.path, PB::any_get_encoding(d.as_ref()));
@@ -809,19 +861,18 @@ impl<PT: ProtocolTypes> Term<PT> {
                     self.eval_args(args, eval_tree, ctx, with_payloads)?;
                 log::trace!("[eval_until_opaque] Now calling the function symbol {} implementation and then updating payloads...", func.name());
                 let dynamic_fn = &func.dynamic_fn();
-                let result: Box<dyn EvaluatedTerm<PT>> = dynamic_fn(&dynamic_args)?; // evaluation of the function symbol implementation
+                let result: Box<dyn EvaluatedTerm<PT>> =
+                    self.eval_cached(ctx, || dynamic_fn(&dynamic_args))?; // evaluation of the
+                                                                          // function symbol
+                                                                          // implementation
 
-                if with_payloads && self.payloads.is_some() {
-                    all_payloads.push(PayloadContext {
-                        of_term: self,
-                        payloads: self.payloads.as_ref().unwrap(),
-                        path: eval_tree.path.clone(),
-                    });
+                if with_payloads && self_payloads.is_some() {
+                    all_payloads.push(PayloadContext::new(self, eval_tree.path.clone()));
                 }
 
                 // Sanity check!
                 #[cfg(any(debug_assertions, feature = "debug"))]
-                if let (true, Some(payload)) = (with_payloads, &self.payloads) {
+                if let (true, Some(payload)) = (with_payloads, &*self_payloads) {
                     log::trace!("[eval_until_opaque] Checking consistency of new evaluation!");
                     let new_payload_0 = PB::any_get_encoding(result.as_ref());
                     if new_payload_0 != payload.payload_0.mutator_bytes() {
@@ -862,14 +913,10 @@ impl<PT: ProtocolTypes> Term<PT> {
                 let (values, mut all_payloads, eval_tree_args) =
                     self.eval_args(elements, eval_tree, ctx, with_payloads)?;
                 let result: Box<dyn EvaluatedTerm<PT>> =
-                    PT::signature().build_list(typ, &values)?;
+                    self.eval_cached(ctx, || PT::signature().build_list(typ, &values))?;
 
-                if with_payloads && self.payloads.is_some() {
-                    all_payloads.push(PayloadContext {
-                        of_term: self,
-                        payloads: self.payloads.as_ref().unwrap(),
-                        path: eval_tree.path.clone(),
-                    });
+                if with_payloads && self_payloads.is_some() {
+                    all_payloads.push(PayloadContext::new(self, eval_tree.path.clone()));
                 }
 
                 if with_payloads && (!all_payloads.is_empty() || sibling_has_payloads) {
@@ -893,6 +940,7 @@ impl<PT: ProtocolTypes> Term<PT> {
                 // first builds a concretized term by evaluating its inner (source) term, then uses
                 // `query` to extract, out of the knowledge reachable from that concretized term, a
                 // sub-value whose type matches `target_type` (the deconstructor's result type).
+                let result = self.eval_cached(ctx, || {
                 let target_type_id: TypeId = target_type.clone().into();
                 let local_source = Source::Label(None);
 
@@ -965,6 +1013,8 @@ impl<PT: ProtocolTypes> Term<PT> {
                             self
                         ))
                     })?;
+                Ok(result)
+                })?;
 
                 if with_payloads {
                     let eval = PB::any_get_encoding(result.as_ref());
@@ -973,14 +1023,10 @@ impl<PT: ProtocolTypes> Term<PT> {
                     // As for a variable: the node's own payload has to be handed up. The fast path
                     // at the top only catches it when the source holds no variable. The source's
                     // own payloads were consumed above, so they are not propagated.
-                    if let Some(payloads) = &self.payloads {
+                    if self_payloads.is_some() {
                         return Ok((
                             result,
-                            vec![PayloadContext {
-                                of_term: self,
-                                payloads,
-                                path: eval_tree.path.clone(),
-                            }],
+                            vec![PayloadContext::new(self, eval_tree.path.clone())],
                         ));
                     }
                 }

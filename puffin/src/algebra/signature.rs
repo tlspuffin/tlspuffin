@@ -122,7 +122,7 @@ pub struct Signature<PT: ProtocolTypes> {
 struct Cost {
     /// Levels needed, in the sense of the term zoo's depth budget: `1` for a constant.
     depth: u16,
-    /// Nodes needed, in the sense of [`crate::algebra::TermType::size`]: `1` for a constant.
+    /// Nodes needed, in the sense of [`crate::algebra::TermTree::size`]: `1` for a constant.
     size: usize,
 }
 
