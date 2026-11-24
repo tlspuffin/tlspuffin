@@ -848,9 +848,7 @@ fn authenticated_user(ctx: &TraceContext<SshProtocolBehavior>, agent: AgentName)
 
 /// The harnesses authorize a user name only if it is exactly an allowed one, here with the right
 /// password: a name longer than a claim holds is refused on every PUT, and so is a name with an
-/// embedded NUL on wolfSSH. libssh hands its harness the name as a C string, cut at the NUL, so a
-/// libssh PUT that accepts "user\0x" can only claim "user": that is libssh's decision (an open
-/// divergence), never a name the client did not send.
+/// embedded NUL on wolfSSH.
 #[test]
 fn a_user_name_that_is_not_an_allowed_one_is_refused() {
     let server = AgentName::first();
