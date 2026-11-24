@@ -7,6 +7,7 @@ Re-done on `pr/ssh/ddyf-artifact` (bb8574845); the first versions are on the `cv
 - [CVE-2025-11625](CVE-2025-11625.md) — wolfSSH `<= 1.4.20` (base `wolfssh1420`), auth-bypass (CWE-287), claim oracle ("Host authentication bypass", a one-sided client-side flag), **Tier-1: done** (violation on `wolfssh1420-asan-only-CVE-2025-11625`; 1.4.20 `-fix-all`, 1.4.21 and 1.6.0 reject the NEWKEYS), **Tier-2: done** (Q2 organic 5/5 in 10–23 s on 3 cores; Q4 distance 1 from the honest server-attacker seed). `by_puffin=false`.
 
 - [WOLFSSH-F-7628](WOLFSSH-F-7628.md) — wolfSSH `>= 1.4.22, < 1.6.0` (base `wolfssh150`), no CVE (wolfSSL's issue F-7628, fixed in 1.6.0 by wolfssh#1147; a regression of the CVE-2025-14942 fix), auth-bypass (CWE-841, our assessment), claim oracle ("Authentication bypass", C2 of the entity-authentication oracle), **Tier-1: done** (violation on `wolfssh150-asan-only-WOLFSSH-F-7628`; `-fix-all` and 1.6.0 reject the message; the 1.4.21 patch of CVE-2025-14942 now carries #1147's line), **found by the entity-auth hunt** after 15–21 s, 1.6.0 confirmed fixed. `by_puffin=false`.
+- [CVE-2023-1667](CVE-2023-1667.md) — libssh `0.9.1–0.9.6 || 0.10.0–0.10.4` (base `libssh0104`), dos (NULL deref, CWE-476), crash oracle (SEGV), **Tier-1: done** (witness = the honest rekey seed with `first_kex_packet_follows` set; crash on `libssh0104-asan-only-CVE-2023-1667`, nothing on `-fix-all` and 0.12.2), **Tier-2: done** (Q2 organic 5/5 in 8–14 s on 3 cores; no mapper symbol added). `by_puffin=false`.
 
 ## Oracles
 
