@@ -106,7 +106,8 @@ The `ClientStates` enum is ordered, so `>=` means "authenticated or beyond".
 ## Validation (on bb8574845)
 
 - **Unit tests** in `violation.rs`: 3/3. **Catalogue** (wolfSSH, 14 tests, including 1.5.0): green;
-  the CVE-2025-14942 and CVE-2025-11625 witnesses raise only their own violation.
+  the CVE-2025-14942 and CVE-2025-11625 witnesses raise only their own violation. With
+  WOLFSSH-F-7628 there are 23 tests (three witnesses on seven builds), all green.
 - **Accessors compiled in** (`nm`):
   - all wolfSSH accessors in 1.4.20 ×2, 1.4.21 ×2, 1.5.0 and 1.6.0;
   - all four libssh accessors in 0.10.4, 0.11.4 and 0.12.2;
@@ -133,6 +134,19 @@ The `ClientStates` enum is ordered, so `>=` means "authenticated or beyond".
     of about 4.9k traces.
   - C1, C2 and S1 together on libssh 0.12.2: **0 objectives**. About 1.75 M executions (~970/s on 6
     cores), a corpus of 5,075 traces, and 3,244 of 13,535 edges.
+
+## Hunt: a bug it was not written for
+
+- **Setup:** seven single-PUT ASan campaigns of 12 hours, from `with-divergent`, with the three
+  invariants active.
+- **The find:** C2 fired on two wolfSSH builds where CVE-2025-14942 is fixed, `wolfssh150-asan` and
+  `wolfssh1421-asan-fix-all`, 15–21 s after start.
+- **The bug:** WOLFSSH-F-7628, a regression of the CVE-2025-14942 fix that wolfSSL closed in 1.6.0
+  without a CVE. Its trigger is a connection message rather than a user-auth one, so the invariant
+  caught a trigger it was not written for. It is now a catalogue entry:
+  [WOLFSSH-F-7628.md](WOLFSSH-F-7628.md).
+- **Elsewhere:** C1 and S1 never fired. Nothing fired on wolfSSH 1.6.0 in the full 12 h (34.6 M
+  executions), nor on libssh 0.11.4 (15.6 M) or libssh 0.12.2 (18.2 M), stopped after 4.6 h.
 
 ## Files
 
