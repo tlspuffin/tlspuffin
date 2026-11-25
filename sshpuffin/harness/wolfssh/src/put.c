@@ -48,6 +48,9 @@ extern int puffin_wolfssh_authed_while_keying(WOLFSSH *ssh) __attribute__((weak)
 extern int puffin_wolfssh_client_keyed(WOLFSSH *ssh) __attribute__((weak));
 /* Server-side safety accessor of the entity-auth invariant S1. */
 extern int puffin_wolfssh_server_user_authed(WOLFSSH *ssh) __attribute__((weak));
+/* The key log of the wire tap (instrument_keylog.cmake); absent on a build without it. */
+extern size_t puffin_wolfssh_keylog_take(WOLFSSH *ssh, unsigned char *buf, size_t cap)
+    __attribute__((weak));
 #endif /* HAS_CLAIMS */
 
 /* ── Internal state ──────────────────────────────────────────────────────── */
@@ -271,9 +274,18 @@ static int public_key_check_callback(const uint8_t *publicKey, uint32_t publicKe
 
 /* ── PUT interface table ─────────────────────────────────────────────────── */
 
+/* The key log of the wire tap: pure observation, see instrument_keylog.cmake. */
+static size_t wolfssh_take_keylog(AGENT agent, uint8_t *buf, size_t cap)
+{
+    if (agent == NULL || agent->ssh == NULL || puffin_wolfssh_keylog_take == NULL)
+        return 0;
+    return puffin_wolfssh_keylog_take(agent->ssh, buf, cap);
+}
+
 static const SSH_PUT_INTERFACE WOLFSSH_PUT = {
     .create = wolfssh_create,
     .rng_reseed = wolfssh_rng_reseed,
+    .take_keylog = wolfssh_take_keylog,
     .agent_interface =
         {
             .destroy = wolfssh_destroy,

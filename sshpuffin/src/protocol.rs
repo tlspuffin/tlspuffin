@@ -290,7 +290,10 @@ impl ProtocolTypes for SshProtocolTypes {
     }
 
     fn differential_fuzzing_claims_blacklist() -> Option<Vec<TypeId>> {
-        None
+        // The wire claims (`crate::wiretap`): one per agent session, carrying its wire log. Two
+        // stacks' wires differ by construction (their own ephemeral keys), and what they mean is
+        // compared by the wire oracle, not here.
+        Some(vec![TypeId::of::<crate::wiretap::WireTap>()])
     }
 
     fn differential_fuzzing_uniformise_put_config(mut trace: Trace<Self>) -> Trace<Self> {

@@ -20,6 +20,7 @@ use crate::put_registry::bindings::{
     Claim, AGENT, CLAIMER_CB, SSH_AGENT_DESCRIPTOR, SSH_AGENT_ROLE, SSH_PUT_INTERFACE,
 };
 use crate::ssh::deframe::SshMessageDeframer;
+use crate::wiretap::{Role, WireTap};
 
 // ── Claim FFI bridge ──────────────────────────────────────────────────────
 //
@@ -222,6 +223,19 @@ pub struct CAgent {
     /// dereferences it later in `SendKexInit`, so these must stay alive for the
     /// whole agent lifetime — not just across `create()`. Kept here for that.
     _algos: Vec<std::ffi::CString>,
+    /// The wire log of the current session (`crate::wiretap`), claimed once per session.
+    tap: WireTap,
+    /// The trace's claim list, where each session's wire claim goes.
+    claims: GlobalClaimList<SshClaim>,
+}
+
+/// Start a session's wire log and claim it for `agent_name`.
+fn claim_new_tap(claims: &GlobalClaimList<SshClaim>, agent_name: AgentName, role: Role) -> WireTap {
+    let tap = WireTap::new(role);
+    claims
+        .deref_borrow_mut()
+        .claim_sized(SshClaim::wire(agent_name, tap.clone()));
+    tap
 }
 
 impl CAgent {
@@ -291,6 +305,8 @@ impl CAgent {
             unsafe { register(c_agent, &*claimer as *const _) };
         }
 
+        let tap = claim_new_tap(claims, descriptor.name, role_of(descriptor));
+
         Ok(Self {
             put: put.clone(),
             descriptor: descriptor.clone(),
@@ -303,13 +319,43 @@ impl CAgent {
                 .into_iter()
                 .flatten()
                 .collect(),
+            tap,
+            claims: claims.clone(),
         })
+    }
+}
+
+fn role_of(descriptor: &AgentDescriptor<SshDescriptorConfig>) -> Role {
+    match descriptor.protocol_config.typ {
+        AgentType::Client => Role::Client,
+        AgentType::Server => Role::Server,
+    }
+}
+
+impl CAgent {
+    /// Move the harness's key-log records (one per key derivation since the last call) into the
+    /// current session's wire log. A build without the key-log instrument has none.
+    fn drain_keylog(&mut self) {
+        let Some(take) = self.put.interface.take_keylog else {
+            return;
+        };
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let len = unsafe { take(self.c_agent, buf.as_mut_ptr(), buf.len()) };
+            if len == 0 || len > buf.len() {
+                return;
+            }
+            self.tap.record(|log| log.record_keys(&buf[..len]));
+        }
     }
 }
 
 impl Put<SshProtocolBehavior> for CAgent {
     fn progress(&mut self) -> Result<(), Error> {
-        r_ccall!(self.put, progress, self.c_agent)?;
+        let result = r_ccall!(self.put, progress, self.c_agent);
+        // Keys derived during this tick, whatever the tick returned.
+        self.drain_keylog();
+        result?;
         Ok(())
     }
 
@@ -319,7 +365,10 @@ impl Put<SshProtocolBehavior> for CAgent {
         if let Some(claimer) = &self.claimer {
             unsafe { (*(claimer.context as *mut ClaimerContext)).agent_name = new_name };
         }
+        self.drain_keylog(); // the old session's last records go to its own log
         r_ccall!(self.put, reset, self.c_agent, new_name.into(), 0u8)?;
+        // A new session, so a new wire log under the new name.
+        self.tap = claim_new_tap(&self.claims, new_name, role_of(&self.descriptor));
         // The C side restarts the session (a fresh handshake, plaintext again), so
         // the deframer must drop any buffered bytes AND its post-NewKeys encrypted
         // state — otherwise the new handshake's plaintext KEXINIT would be treated
@@ -354,6 +403,7 @@ impl Put<SshProtocolBehavior> for CAgent {
 
 impl Stream<SshProtocolBehavior> for CAgent {
     fn add_to_inbound(&mut self, message: &puffin::algebra::ConcreteMessage) {
+        self.tap.record(|log| log.record_inbound(message));
         let mut written = 0usize;
         let result = r_ccall!(
             self.put,
@@ -370,6 +420,8 @@ impl Stream<SshProtocolBehavior> for CAgent {
             // down on malformed input, not a harness error — log at DEBUG so it
             // doesn't flood error.log and mask real failures.
             log::debug!("SSH C PUT add_to_inbound() failed: {}", cerror.reason);
+            // The PUT refuses input: for the wire log, its end of the connection is closed.
+            self.tap.record(|log| log.record_closed());
         }
     }
 
@@ -386,6 +438,7 @@ impl Stream<SshProtocolBehavior> for CAgent {
                 let mut reader = CReader {
                     put: &self.put,
                     c_agent: self.c_agent,
+                    tap: &self.tap,
                 };
 
                 match self.deframer.read(&mut reader) {
@@ -427,6 +480,8 @@ impl Drop for CAgent {
 struct CReader<'a> {
     put: &'a CPut,
     c_agent: AGENT,
+    /// Every byte read from the harness also goes to the wire log, before any framing.
+    tap: &'a WireTap,
 }
 
 impl<'a> Read for CReader<'a> {
@@ -443,7 +498,10 @@ impl<'a> Read for CReader<'a> {
         );
 
         match result {
-            Ok(_) => Ok(readbytes),
+            Ok(_) => {
+                self.tap.record(|log| log.record_outbound(&buf[..readbytes.min(buf.len())]));
+                Ok(readbytes)
+            }
             Err(cerror) => Err(cerror.into()),
         }
     }

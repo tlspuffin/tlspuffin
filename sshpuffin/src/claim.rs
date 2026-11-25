@@ -8,6 +8,7 @@ use puffin::trace::{Knowledge, Source, StepNumber};
 use puffin::{codec, dummy_codec, dummy_extract_knowledge, dummy_extract_knowledge_codec};
 
 use crate::protocol::SshProtocolTypes;
+use crate::wiretap::WireTap;
 
 /// A PUT's entity-authentication belief — the SSH analogue of TLS's FINISHED
 /// claim — and its session id. The harnesses (put.c) emit up to two per agent,
@@ -73,6 +74,12 @@ pub struct SshClaim {
     /// per-agent auth belief in `inner` is the security-relevant comparison.
     #[comparable_ignore]
     step: Option<StepNumber>,
+    /// Set on a wire claim: the handle on the agent session's wire log (`crate::wiretap`), which
+    /// `CAgent` claims once per session and keeps writing. Its `id()` is then `WireTap`'s, so
+    /// `find_claim` for `Box<SshClaimInner>` never resolves to it, and the differential leaves it
+    /// out (`differential_fuzzing_claims_blacklist`).
+    #[comparable_ignore]
+    wire: Option<WireTap>,
 }
 
 impl SshClaim {
@@ -81,7 +88,24 @@ impl SshClaim {
             agent_name,
             inner: Box::new(inner),
             step: None,
+            wire: None,
         }
+    }
+
+    /// The wire claim of an agent session: it carries the handle on the session's wire log, and
+    /// default (empty, unflagged) claim fields.
+    pub fn wire(agent_name: AgentName, tap: WireTap) -> Self {
+        Self {
+            agent_name,
+            inner: Box::default(),
+            step: None,
+            wire: Some(tap),
+        }
+    }
+
+    /// The wire log's handle, on a wire claim.
+    pub fn wire_tap(&self) -> Option<&WireTap> {
+        self.wire.as_ref()
     }
 
     /// The decoded claim fields, for the security oracle.
@@ -103,11 +127,17 @@ impl Claim for SshClaim {
         // Must match the concrete type `inner()` yields (a `Box<SshClaimInner>`,
         // the registered EvaluatedTerm type) so a decryption-recipe Variable typed
         // `Box<SshClaimInner>` resolves via `find_claim` (which matches on `id()`).
-        TypeShape::of::<Box<SshClaimInner>>()
+        match &self.wire {
+            Some(_) => TypeShape::of::<WireTap>(),
+            None => TypeShape::of::<Box<SshClaimInner>>(),
+        }
     }
 
     fn inner(&self) -> Box<dyn EvaluatedTerm<SshProtocolTypes>> {
-        Box::new(self.inner.clone())
+        match &self.wire {
+            Some(tap) => Box::new(tap.clone()),
+            None => Box::new(self.inner.clone()),
+        }
     }
 
     fn set_step(&mut self, step: Option<StepNumber>) {

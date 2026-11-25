@@ -132,6 +132,16 @@ extern "C"
          */
         void (*const rng_reseed)(const uint8_t *buffer, size_t length);
 
+        /*
+         * The key log of the wire tap (hunt/ENTITY-AUTH-GENERALISATION-PLAN.md, section 4.2): copy
+         * <agent>'s oldest key-derivation record not yet taken into <buf> and return its length, or 0
+         * if there is none. A record is three fields, each a big-endian uint32 length and its bytes:
+         * K exactly as the library's KDF hashes it, the exchange hash H, and the session id (RFC 4253
+         * section 7.2). sshpuffin calls it after every progress until it returns 0. NULL, or 0 on a
+         * build without the instrument, means no key log.
+         */
+        size_t (*const take_keylog)(AGENT agent, uint8_t *buf, size_t cap);
+
         AGENT_INTERFACE agent_interface;
     } SSH_PUT_INTERFACE;
 
