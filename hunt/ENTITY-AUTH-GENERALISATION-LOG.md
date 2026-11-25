@@ -52,8 +52,8 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
 | phase | scope (plan section) | exit criteria | windows | status |
 |---|---|---|---|---|
 | 1 | **Plaintext wire tap** (§4.1, part of §4.4): per-agent log of everything delivered to and emitted by each PUT, framed, cleartext packets decoded up to each direction's NEWKEYS, sealed bytes kept raw, `Closed` events; the log reaches the policy and the tests as a claim of its own type, kept out of the differential. Two first checks on cleartext, as functions only (not yet in the policy): SM1 on the initial KEX (§5.4) and the cleartext half of SEC1 (§5.3) | unit tests; every `with-divergent` seed on every build: the tap frames all cleartext, SM1 and SEC1 stay silent; the dev witnesses' row filled in (which check fires on which build); knowledge and claims unchanged for the existing tests | 2–3 | **done** (journal 2026-11-25) |
-| 2 | **Keys and decryption** (§4.2): keylog instrument (K, H, names at the KDF call) for libssh and wolfSSH; Rust KDF; the tap decrypts both directions with its own sequence numbers | 100 % of honest packets decrypt on all builds; recomputed H = claimed session id; 0 inconclusive on seeds | 3–5 | **in progress** |
-| 3 | **Single-agent properties** (§4.3, §5.1–§5.4): drain outbound at `progress` (byte-identical knowledge), output-implied beliefs O1–O5, acceptance inference, HA1, UA0–UA2, SEC1, SM1–SM6; into `SshSecurityViolationPolicy` after approach 1, with distinct strings | 0 violations on seeds × builds (incl. rejected logins); dev witnesses fire; agreement matrix with approach 1 | 4–6 | todo |
+| 2 | **Keys and decryption** (§4.2): keylog instrument (K, H, names at the KDF call) for libssh and wolfSSH; Rust KDF; the tap decrypts both directions with its own sequence numbers | 100 % of honest packets decrypt on all builds; recomputed H = claimed session id; 0 inconclusive on seeds | 3–5 | **done** (journal 2026-11-25) |
+| 3 | **Single-agent properties** (§4.3, §5.1–§5.4): drain outbound at `progress` (byte-identical knowledge), output-implied beliefs O1–O5, acceptance inference, HA1, UA0–UA2, SEC1, SM1–SM6; into `SshSecurityViolationPolicy` after approach 1, with distinct strings | 0 violations on seeds × builds (incl. rejected logins); dev witnesses fire; agreement matrix with approach 1 | 4–6 | **next** |
 | 4 | **Two-party SM7 and the held-out Tier R** (§5.4, §7.2): Terrapin check; libssh 0.8.3 CTR witness for CVE-2018-10933; wolfSSH 1.4.16 preset and witness for CVE-2024-2873; Terrapin on libssh 0.10.4; message-class sweep (§7.3) | pre-registered predictions checked; first recall table approach 1 vs 2; sweep numbers | 3–5 | todo |
 | 5 | **Identity model** (§3, §5.1 HA2/HA3, §5.2 UA3): withheld mode, new keys D/A′/E, pinning in both harnesses | the plan's Stage-0 and Stage-3 exit criteria | 3–5 | todo |
 | 6 | **Full evaluation** (§7.3, §7.4): paired library mutants, organic campaigns, precision runs, report | the §7 tables filled in | 4–7 | todo |
@@ -220,5 +220,33 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
     mlkem768x25519-sha256 with ChaCha20-Poly1305 (libssh 0.12.2 two-party).
   - libssh 0.8.3 never keys on these seeds (no AES-GCM), as known.
   - The Phase-1 checks and the dev rows are unchanged.
-- **Running:** the CTR seed on every PUT (`the_ctr_seed_decrypts_on_every_put`), and the regression
-  targets.
+- **CTR seed** (`the_ctr_seed_decrypts_on_every_put`): on all 4 libssh builds, 4 packets open
+  completely with curve25519-sha256 / aes256-ctr / hmac-sha2-256, and H agrees. That includes libssh
+  0.8.3, which validates its `dh.c` anchor.
+  - wolfSSH never keys with this seed. It offers only AES-GCM (plus CBC on 1.4.20), and the test
+    prints its offer instead of failing.
+- **Not supported**, and reported as `NoKeys` (never a violation) if ever negotiated: AES-192-GCM
+  (wolfSSH offers it, but no seed negotiates it), CBC, hmac-sha1, compression, and group exchange
+  for the H check.
+- **Regression:**
+  - `--lib`: 91 pass, 6 ignored. `determinism`: 2/2. `catalogue`: 23/23.
+  - `traces`: 13/16, with the same 3 pre-existing failures on the wolfSSH 1.4.21 builds as on the
+    base commit.
+- **Exit criteria of Phase 2: met.** 100 % of honest packets decrypt, and recomputed H equals the
+  claimed session id. There are 0 inconclusive tails on the seeds.
+- **Phase 3, starting notes:**
+  1. **Draining outbound at `progress`.** Outputs are still recorded when the trace reads them. For
+     output-implied beliefs, drain them in `progress` into the buffer `take_message_from_outbound`
+     serves. The knowledge must stay byte-identical (rerun `traces` and `determinism`).
+  2. **Beliefs O1–O5** come from `decrypt(log).packets`: the Out packets by message number.
+  3. **HA1:** verify the KEX reply's signature (field 3 of message 31) under K_S over the H that
+     `exchange_hashes` recomputes. The `rsa` crate is already used. The PUT servers use RSA
+     (`SERVER_KEY`); the attacker signs with rsa-sha2-256.
+  4. **UA1** needs the RFC 4252 §7 signed data. `fn_crypto.rs` `sign_userauth_with` builds it, so
+     mirror it for verification.
+  5. **CVE-2025-14942 and F-7628** inject cleartext 52 and 99 during KEX. Phase 1 showed that the
+     vulnerable client then emits nothing out of window within the witness. So for SM2, acceptance
+     has to come from evidence (a), the B4 belief (C2's accessor), or from a witness extended by one
+     step that lets the client act. Decide which, and log why.
+  6. In the policy, approach 1 is checked first. The wire checks get distinct strings, and run only
+     when no approach-1 flag fired.

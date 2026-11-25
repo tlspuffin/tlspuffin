@@ -24,7 +24,7 @@ use sshpuffin::ssh::vulnerabilities::{
     witness_cve_2025_11625, witness_cve_2025_14942, witness_wolfssh_f_7628,
 };
 use sshpuffin::claim::SshClaimInner;
-use sshpuffin::wire_crypto::{decrypt, exchange_hashes, HashCheck, Tail};
+use sshpuffin::wire_crypto::{decrypt, exchange_hashes, HashCheck, Kexinit, Tail};
 use sshpuffin::wire_oracle::{check_all, Verdict};
 use sshpuffin::wiretap::{Dir, WireEvent, WireTap};
 
@@ -233,8 +233,10 @@ fn seeds_decrypt_completely_and_their_exchange_hashes_agree() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
-/// AES-CTR with HMAC, which no corpus seed negotiates: the CTR seed on every PUT (libssh 0.8.3,
-/// without AES-GCM, has its key log on the older `dh.c` anchor).
+/// AES-CTR with HMAC, which no corpus seed negotiates: the CTR seed on every PUT. It must decrypt
+/// completely wherever it keys, and it must key on every libssh build (libssh 0.8.3, without AES-GCM,
+/// has its key log on the older `dh.c` anchor). Where it does not key, the PUT's own cipher offer is
+/// printed.
 #[test]
 fn the_ctr_seed_decrypts_on_every_put() {
     let server = AgentName::first().next();
@@ -257,7 +259,18 @@ fn the_ctr_seed_decrypts_on_every_put() {
             d.tail_out,
             hashes
         );
-        if d.packets.is_empty() || d.tail_in != Tail::Complete || d.tail_out != Tail::Complete {
+        if d.algorithms.is_empty() {
+            let offer = log.events().iter().find_map(|e| match e {
+                WireEvent::Plain { dir: Dir::Out, payload, .. } => Kexinit::parse(payload),
+                _ => None,
+            });
+            eprintln!("CTR {put}: does not key; its ciphers: {:?}", offer.map(|k| k.enc[1].clone()));
+        }
+        let keyed_required = put.starts_with("libssh");
+        if (keyed_required && d.packets.is_empty())
+            || d.tail_in != Tail::Complete
+            || d.tail_out != Tail::Complete
+        {
             failures.push(format!("{put}: {} packets, {:?} / {:?}", d.packets.len(), d.tail_in, d.tail_out));
         }
         if hashes.iter().any(|h| *h != HashCheck::Agrees) {
