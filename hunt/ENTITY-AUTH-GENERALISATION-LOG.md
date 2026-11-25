@@ -28,7 +28,7 @@ work.
   - The user's long evaluations sit on high cores: never take them without checking.
 - **Vendor builds** (no rebuild needed for Phases 1–3 except Phase 2's instrument): a directory of
   symlinks, `VENDOR_DIR=<worktree>/.vendor-general`, made by `tools/general/link_vendors.sh` (Phase
-  1). Its targets were built by the earlier sessions:
+  1; the exact call is in the journal). Its targets were built by the earlier sessions:
   - libssh 0.8.3, 0.10.4, 0.11.4 and 0.12.2 from `.../ae48689b-.../scratchpad/wt-ea/vendor`;
   - wolfSSH 1.4.20, 1.4.21 and 1.5.0 (vulnerable and fix-all) and 1.6.0 from
     `.../ae48689b-.../scratchpad/wt-f7628/vendor`.
@@ -60,15 +60,15 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
 
 ## Phase 1 tasks
 
-- [ ] 1.1 `sshpuffin/src/wiretap.rs`: `WireLog`, events, framing of both directions with the
+- [x] 1.1 `sshpuffin/src/wiretap.rs`: `WireLog`, events, framing of both directions with the
   existing `SshMessageDeframer`, per-direction NEWKEYS tracking and sequence numbers, the shared
   handle type.
-- [ ] 1.2 Hook it into `CAgent` (`add_to_inbound`, `take_message_from_outbound`, EPIPE → `Closed`,
+- [x] 1.2 Hook it into `CAgent` (`add_to_inbound`, `take_message_from_outbound`, EPIPE → `Closed`,
   `reset` → a new log under the new name).
-- [ ] 1.3 The channel: a wire claim per agent session (`SshClaim` with the handle, `id()` =
+- [x] 1.3 The channel: a wire claim per agent session (`SshClaim` with the handle, `id()` =
   `TypeShape::of::<WireTap>()`), blacklisted in `differential_fuzzing_claims_blacklist`;
   `find_claim(agent, TypeShape::of::<WireTap>())` reads it.
-- [ ] 1.4 Checks as functions: `sm1_initial_kex_window` and `sec1_cleartext_credential`, with unit
+- [x] 1.4 Checks as functions (in `sshpuffin/src/wire_oracle.rs`): `sm1_initial_kex_window` and `sec1_cleartext_credential`, with unit
   tests on synthetic logs.
 - [ ] 1.5 Integration test `sshpuffin/tests/wiretap.rs`: seeds × builds (framing complete, checks
   silent), dev witnesses (a report, the fixed builds must stay silent).
@@ -93,3 +93,33 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
   - Frames in `SshMessageDeframer` are `RawSshMessage::{Banner, Packet, OnWire}`, with an
     `encrypted` switch at the first NEWKEYS.
 - Next: tasks 1.1–1.3.
+
+### 2026-11-25 (cont.), Phase 1 tasks 1.1–1.4 done (commit 6c515c7e2)
+
+- **Files:**
+  - `sshpuffin/src/wiretap.rs`: `WireLog`, `WireEvent` {Banner, Plain{seq, payload}, Sealed, Unframed,
+    Closed}, and the `WireTap` handle (`Rc<RefCell<WireLog>>`; a no-op `Comparable`; dummy codec).
+    The inbound side is framed with a second `SshMessageDeframer`, the outbound side records the
+    frames `take_message_from_outbound` returns.
+  - `sshpuffin/src/put.rs`: `CAgent` holds a tap and the claim list. `new` and `reset` claim a new
+    log (`claim_new_tap`). `add_to_inbound` records the delivered bytes, and a failed delivery becomes
+    `Closed`. `take_message_from_outbound` records the frames, on its error path too.
+  - `sshpuffin/src/claim.rs`: `SshClaim::wire(agent, tap)` and `wire_tap()`. On a wire claim, `id()`
+    and `inner()` are `WireTap`'s.
+  - `sshpuffin/src/protocol.rs`: `differential_fuzzing_claims_blacklist` = `[TypeId::of::<WireTap>()]`.
+  - `sshpuffin/src/wire_oracle.rs`: `sm1_initial_kex_window`, `sec1_cleartext_credential`, `check_all`,
+    and `Verdict` {Ok, Violation(Finding), Inconclusive}. These are not wired into the policy (Phase
+    3). The violation strings are "Out-of-order message sent" (SM1) and "Credential leak" (SEC1).
+  - `sshpuffin/tests/wiretap.rs` (task 1.5): seeds × builds, and the dev-witness rows (`ROW` lines
+    with `--nocapture`).
+  - `tools/general/link_vendors.sh`.
+- **Vendor dir:** `.vendor-general` in the worktree, ignored via the repository's `.git/info/exclude`.
+  The exact call, with O = `/tmp/claude-661385/-home-lhirschi-ssh-CVE-hunt/ae48689b-e8e5-444d-9667-449def125829/scratchpad`:
+  `tools/general/link_vendors.sh .vendor-general $O/wt-ea/vendor:libssh083-asan,libssh0104-asan,libssh0114-asan,libssh0122-asan $O/wt-f7628/vendor:wolfssh1420-asan-fix-all,wolfssh1420-asan-only-CVE-2025-11625,wolfssh1421-asan-fix-all,wolfssh1421-asan-only-CVE-2025-14942,wolfssh150-asan-fix-all,wolfssh150-asan-only-WOLFSSH-F-7628,wolfssh160-asan`
+- **Scripts** (scratchpad, not committed): `../general-logs/build-unit.sh` and `../general-logs/tests.sh`,
+  next to the worktree. The build pattern is in "Resume"; the tests are run with
+  `ASAN_OPTIONS=abort_on_error=1:detect_leaks=0`.
+- **Result:** `cargo test -p sshpuffin --lib -- wiretap wire_oracle violation` gives 12/12. The build
+  (target `.cache-general`) has no warnings.
+- **Running:** the `wiretap` integration test, then `--lib`, `traces`, `determinism`, `catalogue`.
+- **Next:** read their results into this log (1.5, 1.6), then commit.

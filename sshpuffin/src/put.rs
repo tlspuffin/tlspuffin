@@ -20,6 +20,7 @@ use crate::put_registry::bindings::{
     Claim, AGENT, CLAIMER_CB, SSH_AGENT_DESCRIPTOR, SSH_AGENT_ROLE, SSH_PUT_INTERFACE,
 };
 use crate::ssh::deframe::SshMessageDeframer;
+use crate::wiretap::WireTap;
 
 // ── Claim FFI bridge ──────────────────────────────────────────────────────
 //
@@ -222,6 +223,19 @@ pub struct CAgent {
     /// dereferences it later in `SendKexInit`, so these must stay alive for the
     /// whole agent lifetime — not just across `create()`. Kept here for that.
     _algos: Vec<std::ffi::CString>,
+    /// The wire log of the current session (`crate::wiretap`), claimed once per session.
+    tap: WireTap,
+    /// The trace's claim list, where each session's wire claim goes.
+    claims: GlobalClaimList<SshClaim>,
+}
+
+/// Start a session's wire log and claim it for `agent_name`.
+fn claim_new_tap(claims: &GlobalClaimList<SshClaim>, agent_name: AgentName) -> WireTap {
+    let tap = WireTap::new();
+    claims
+        .deref_borrow_mut()
+        .claim_sized(SshClaim::wire(agent_name, tap.clone()));
+    tap
 }
 
 impl CAgent {
@@ -291,6 +305,8 @@ impl CAgent {
             unsafe { register(c_agent, &*claimer as *const _) };
         }
 
+        let tap = claim_new_tap(claims, descriptor.name);
+
         Ok(Self {
             put: put.clone(),
             descriptor: descriptor.clone(),
@@ -303,6 +319,8 @@ impl CAgent {
                 .into_iter()
                 .flatten()
                 .collect(),
+            tap,
+            claims: claims.clone(),
         })
     }
 }
@@ -320,6 +338,8 @@ impl Put<SshProtocolBehavior> for CAgent {
             unsafe { (*(claimer.context as *mut ClaimerContext)).agent_name = new_name };
         }
         r_ccall!(self.put, reset, self.c_agent, new_name.into(), 0u8)?;
+        // A new session, so a new wire log under the new name.
+        self.tap = claim_new_tap(&self.claims, new_name);
         // The C side restarts the session (a fresh handshake, plaintext again), so
         // the deframer must drop any buffered bytes AND its post-NewKeys encrypted
         // state — otherwise the new handshake's plaintext KEXINIT would be treated
@@ -354,6 +374,7 @@ impl Put<SshProtocolBehavior> for CAgent {
 
 impl Stream<SshProtocolBehavior> for CAgent {
     fn add_to_inbound(&mut self, message: &puffin::algebra::ConcreteMessage) {
+        self.tap.record(|log| log.record_inbound(message));
         let mut written = 0usize;
         let result = r_ccall!(
             self.put,
@@ -370,6 +391,8 @@ impl Stream<SshProtocolBehavior> for CAgent {
             // down on malformed input, not a harness error — log at DEBUG so it
             // doesn't flood error.log and mask real failures.
             log::debug!("SSH C PUT add_to_inbound() failed: {}", cerror.reason);
+            // The PUT refuses input: for the wire log, its end of the connection is closed.
+            self.tap.record(|log| log.record_closed());
         }
     }
 
@@ -394,6 +417,7 @@ impl Stream<SshProtocolBehavior> for CAgent {
                     Err(err) => match err.kind() {
                         std::io::ErrorKind::WouldBlock => break,
                         _ => {
+                            self.tap.record(|log| log.record_outbound(&flight.messages));
                             *output_flight = (!flight.messages.is_empty()).then_some(flight);
                             return Err(err.into());
                         }
@@ -402,6 +426,7 @@ impl Stream<SshProtocolBehavior> for CAgent {
             }
         }
 
+        self.tap.record(|log| log.record_outbound(&flight.messages));
         *output_flight = (!flight.messages.is_empty()).then_some(flight);
         Ok(())
     }
