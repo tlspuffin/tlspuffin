@@ -1,5 +1,8 @@
 # Entity-authentication oracle, approach 2: from the trace (plan)
 
+Revised by [`ENTITY-AUTH-GENERALISATION-PLAN.md`](ENTITY-AUTH-GENERALISATION-PLAN.md) (§2 there: the
+changes to this plan).
+
 Status: **plan, to implement after approach 1** (`hunt/ENTITY-AUTH-ORACLE.md`). Stage A needs no `puffin/`
 change. Stage B adds a small hook to shared `puffin/` code and Stage C changes the attacker model;
 both are **flagged for approval**, not landed. This plan supersedes "follow-on 3" of the first
