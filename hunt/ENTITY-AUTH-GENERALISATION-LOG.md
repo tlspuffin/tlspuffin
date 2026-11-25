@@ -26,8 +26,9 @@ work.
   - On 2026-11-25, 21–26 were tlspuffin experiments and 42–48 the wolfSSH 1.6.0 hunt.
   - This work uses `taskset -c 60-79`.
   - The user's long evaluations sit on high cores: never take them without checking.
-- **Vendor builds** (no rebuild needed for Phases 1–3 except Phase 2's instrument): a directory of
-  symlinks, `VENDOR_DIR=<worktree>/.vendor-general`, made by `tools/general/link_vendors.sh` (Phase
+- **Vendor builds.** From Phase 2 on, use `VENDOR_DIR=<worktree>/vendor`: the 11 builds rebuilt with
+  the key-log instrument (the journal of Phase 2 has the `mk_vendor` calls; script
+  `../general-logs/vendor-all.sh`). Phase 1 used a directory of symlinks to the older builds, `VENDOR_DIR=<worktree>/.vendor-general`, made by `tools/general/link_vendors.sh` (Phase
   1; the exact call is in the journal). Its targets were built by the earlier sessions:
   - libssh 0.8.3, 0.10.4, 0.11.4 and 0.12.2 from `.../ae48689b-.../scratchpad/wt-ea/vendor`;
   - wolfSSH 1.4.20, 1.4.21 and 1.5.0 (vulnerable and fix-all) and 1.6.0 from
@@ -51,7 +52,7 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
 | phase | scope (plan section) | exit criteria | windows | status |
 |---|---|---|---|---|
 | 1 | **Plaintext wire tap** (§4.1, part of §4.4): per-agent log of everything delivered to and emitted by each PUT, framed, cleartext packets decoded up to each direction's NEWKEYS, sealed bytes kept raw, `Closed` events; the log reaches the policy and the tests as a claim of its own type, kept out of the differential. Two first checks on cleartext, as functions only (not yet in the policy): SM1 on the initial KEX (§5.4) and the cleartext half of SEC1 (§5.3) | unit tests; every `with-divergent` seed on every build: the tap frames all cleartext, SM1 and SEC1 stay silent; the dev witnesses' row filled in (which check fires on which build); knowledge and claims unchanged for the existing tests | 2–3 | **done** (journal 2026-11-25) |
-| 2 | **Keys and decryption** (§4.2): keylog instrument (K, H, names at the KDF call) for libssh and wolfSSH; Rust KDF; the tap decrypts both directions with its own sequence numbers | 100 % of honest packets decrypt on all builds; recomputed H = claimed session id; 0 inconclusive on seeds | 3–5 | **next** |
+| 2 | **Keys and decryption** (§4.2): keylog instrument (K, H, names at the KDF call) for libssh and wolfSSH; Rust KDF; the tap decrypts both directions with its own sequence numbers | 100 % of honest packets decrypt on all builds; recomputed H = claimed session id; 0 inconclusive on seeds | 3–5 | **in progress** |
 | 3 | **Single-agent properties** (§4.3, §5.1–§5.4): drain outbound at `progress` (byte-identical knowledge), output-implied beliefs O1–O5, acceptance inference, HA1, UA0–UA2, SEC1, SM1–SM6; into `SshSecurityViolationPolicy` after approach 1, with distinct strings | 0 violations on seeds × builds (incl. rejected logins); dev witnesses fire; agreement matrix with approach 1 | 4–6 | todo |
 | 4 | **Two-party SM7 and the held-out Tier R** (§5.4, §7.2): Terrapin check; libssh 0.8.3 CTR witness for CVE-2018-10933; wolfSSH 1.4.16 preset and witness for CVE-2024-2873; Terrapin on libssh 0.10.4; message-class sweep (§7.3) | pre-registered predictions checked; first recall table approach 1 vs 2; sweep numbers | 3–5 | todo |
 | 5 | **Identity model** (§3, §5.1 HA2/HA3, §5.2 UA3): withheld mode, new keys D/A′/E, pinning in both harnesses | the plan's Stage-0 and Stage-3 exit criteria | 3–5 | todo |
@@ -172,3 +173,52 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
   - Decide first whether to export (K, H) and derive in Rust (fewer internals; it also checks the
     key schedule) or to export the derived keys (robust if K is freed early). The plan prefers (K, H).
   - Rebuilding the vendor builds with the new instrument is needed, on cores checked first.
+
+### 2026-11-25 (cont.), Phase 2: key log, raw tap, decryption
+
+- **Instrument** (pure observation): at every key derivation it records K exactly as the KDF hashes
+  it, H and the session id, per session. `puffin_*_keylog_take` hands them over oldest first.
+  - libssh: `puffin-build/vendors/libssh/instrument_keylog.cmake`, applied to `src/kex.c` and
+    `src/dh.c`. It acts only in the file that defines `ssh_generate_session_keys`. The anchor is
+    `key_len = ssh_string_len(k_string) + 4;` from 0.10 on, and
+    `k_string = ssh_make_bignum_string(crypto->k);` in 0.8.
+  - wolfSSH: `puffin-build/vendors/wolfssh/instrument_keylog.cmake`, applied to `src/internal.c`. The
+    record function is defined before `GenerateKeys`, and called from its first declaration (C89-safe).
+    K is encoded the way `GenerateKey` hashes it: uint32 length, a 0x00 pad if `doKeyPad` and the top
+    bit is set, then K.
+- **Harness ABI** (sshpuffin only, not `puffin/`): `SSH_PUT_INTERFACE.take_keylog` in
+  `sshpuffin/include/puffin/ssh.h`. `libssh_take_keylog` and `wolfssh_take_keylog` call the weak
+  accessors.
+- **Rust side:**
+  - `CAgent` drains the key log after every `progress` and before `reset`.
+  - `CReader` gives the tap every raw byte read from the harness. The tap no longer uses the
+    deframer's frames, which guessed sealed boundaries from AES-GCM's clear length (wrong for
+    ChaCha20).
+  - `wiretap.rs` frames both directions itself (lines, packets, then raw after NEWKEYS), with `Role`,
+    `KeyRecord` and `WireEvent::Keys`.
+  - `wire_crypto.rs`: KEXINIT parsing and negotiation from the wire (RFC 4253 §7.1), the strict-KEX
+    flag, the KDF (§7.2) with SHA-256/384/512 picked by the KEX name, and openers for AES-GCM
+    128/256, ChaCha20-Poly1305 and AES-CTR 128/192/256 with HMAC-SHA2-256/512, plain or EtM.
+    `decrypt(log)` follows rekeys (each NEWKEYS moves to the next key record, with that epoch's sealed
+    KEXINITs) and ends each direction with a `Tail` saying why. `exchange_hashes` recomputes each H
+    from the wire (fixed-group DH, ECDH, curve25519 and the hybrids; group exchange is not checked).
+- **Vendor builds:** all 11 rebuilt into `<worktree>/vendor` with `tools/mk_vendor make` on cores
+  60–79. The builds: `libssh:0.8.3,asan`, `libssh:0.10.4,asan`, `libssh:0.11.4,asan`,
+  `libssh:0.12.2,asan`, `wolfssh:1.6.0,asan`, `wolfssh:wolfssh1420-asan-only-CVE-2025-11625`,
+  `wolfssh:wolfssh1420-asan-fix-all`, `wolfssh:wolfssh1421-asan-only-CVE-2025-14942`,
+  `wolfssh:wolfssh1421-asan-fix-all`, `wolfssh:wolfssh150-asan-only-WOLFSSH-F-7628` and
+  `wolfssh:wolfssh150-asan-fix-all`. Every build reports "key log added" and exports
+  `puffin_*_keylog_take` (checked with `nm`).
+- **Unit tests:** 17/17. They include a cross-check: the AES-GCM opener opens what the seeds' own
+  `fn_encrypt_packet_aesgcm` seals.
+- **Integration** (`tests/wiretap.rs`, `seeds_decrypt_completely_and_their_exchange_hashes_agree`):
+  - On the 10 builds that reach encryption, every sealed byte of every seed decrypts in both
+    directions. That is 185–194 packets per build over 25 key exchanges (rekeys included).
+  - 25/25 H recomputed from the wire equal the library's record, and the first record equals the
+    claimed session id.
+  - Negotiated suites: curve25519-sha256 with AES-256-GCM or ChaCha20-Poly1305 (libssh two-party), and
+    mlkem768x25519-sha256 with ChaCha20-Poly1305 (libssh 0.12.2 two-party).
+  - libssh 0.8.3 never keys on these seeds (no AES-GCM), as known.
+  - The Phase-1 checks and the dev rows are unchanged.
+- **Running:** the CTR seed on every PUT (`the_ctr_seed_decrypts_on_every_put`), and the regression
+  targets.

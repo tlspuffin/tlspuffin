@@ -167,6 +167,7 @@ pub fn check_all(log: &WireLog) -> Vec<(&'static str, Verdict)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wiretap::Role;
 
     fn packet(payload: &[u8]) -> Vec<u8> {
         let padding = 4usize;
@@ -194,15 +195,12 @@ mod tests {
 
     /// A log of what a PUT sent: these payloads as cleartext packets after a banner.
     fn sent(payloads: &[Vec<u8>]) -> WireLog {
-        use puffin::codec::Codec;
-
-        use crate::ssh::message::RawSshMessage;
-        let mut frames = vec![RawSshMessage::Banner("SSH-2.0-test\r\n".into())];
+        let mut wire = b"SSH-2.0-test\r\n".to_vec();
         for p in payloads {
-            frames.push(RawSshMessage::read_bytes(&packet(p)).unwrap());
+            wire.extend(packet(p));
         }
-        let mut log = WireLog::new();
-        log.record_outbound(&frames);
+        let mut log = WireLog::new(Role::Client);
+        log.record_outbound(&wire);
         log
     }
 
@@ -260,8 +258,8 @@ mod tests {
     #[test]
     fn delivered_packets_are_not_the_puts_own() {
         // what the trace delivers is the attacker's choice: only the PUT's output counts
-        let mut log = WireLog::new();
-        log.record_inbound(&packet(&userauth(b"password", &[0])));
+        let mut log = WireLog::new(Role::Server);
+        log.record_inbound(&[b"SSH-2.0-test\r\n".as_slice(), &packet(&userauth(b"password", &[0]))].concat());
         assert_eq!(check_all(&log), vec![("SM1", Verdict::Ok), ("SEC1", Verdict::Ok)]);
     }
 }

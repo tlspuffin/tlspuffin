@@ -45,6 +45,9 @@ endif()
 # the libssh instrument. Pure observation; no behaviour change. src/ssh.c
 # already includes <wolfssh/internal.h>, so the WOLFSSH struct is in scope.
 list(APPEND PATCH_COMMANDS COMMAND ${CMAKE_COMMAND} -DFILE=<SOURCE_DIR>/src/ssh.c -P "${CMAKE_CURRENT_LIST_DIR}/instrument_claims.cmake")
+# The key log of the wire tap: records K, H and the session id at every key derivation
+# (GenerateKeys, src/internal.c). Pure observation, see instrument_keylog.cmake.
+list(APPEND PATCH_COMMANDS COMMAND ${CMAKE_COMMAND} -DFILE=<SOURCE_DIR>/src/internal.c -P "${CMAKE_CURRENT_LIST_DIR}/instrument_keylog.cmake")
 
 # --enable-fwd (below) builds examples/portfwd unconditionally (gated on BUILD_FWD,
 # not BUILD_EXAMPLES); that example can't link against the harness RNG shim and
