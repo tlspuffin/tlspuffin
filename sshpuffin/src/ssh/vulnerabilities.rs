@@ -95,3 +95,47 @@ pub fn witness_cve_2025_11625(client: AgentName) -> Trace<SshProtocolTypes> {
         ..Default::default()
     }
 }
+
+/// WOLFSSH-F-7628 — the wolfSSH client accepts connection-protocol messages (ID >= 80) before key
+/// exchange (no CVE; wolfSSH 1.4.22 to 1.5.0, fixed in 1.6.0 by wolfSSL/wolfssh#1147, wolfSSL's
+/// issue F-7628). The CVE-2025-14942 fix (#855) rewrote `IsMessageAllowedClient` and applied its
+/// rejection of such messages before user authentication only from CONNECT_KEYED on, so before
+/// keying they pass; `DoChannelSuccess` then sets `serverState = SERVER_DONE`. The fix drops that
+/// lower bound.
+///
+/// The CVE-2025-14942 witness with a channel message in place of its USERAUTH_SUCCESS: the
+/// attacker plays the server against a real wolfSSH CLIENT PUT, banner and KEXINIT, so the client
+/// sends KEX_ECDH_INIT and starts keying, then one cleartext CHANNEL_SUCCESS before any KEXDH
+/// reply. The vulnerable client reaches SERVER_DONE, past SERVER_USERAUTH_ACCEPT_DONE, while still
+/// keying: the harness raises `auth_while_keying` and the claim oracle reports "Authentication
+/// bypass". The fixed client (and 1.4.21, before #855) rejects the message.
+#[puffin::witness("WOLFSSH-F-7628")]
+pub fn witness_wolfssh_f_7628(client: AgentName) -> Trace<SshProtocolTypes> {
+    let server_kexinit = term! { fn_server_kexinit_aesgcm((fn_placeholder_16bytes)) };
+
+    Trace {
+        prior_traces: vec![],
+        descriptors: vec![AgentDescriptor::from_config(
+            client,
+            SshDescriptorConfig {
+                typ: AgentType::Client,
+                try_reuse: false,
+                ..Default::default()
+            },
+        )],
+        steps: vec![
+            OutputAction::new_step(client), // client banner
+            InputAction::new_step(client, term! { fn_banner(fn_puffin_banner) }),
+            OutputAction::new_step(client), // client KEXINIT
+            InputAction::new_step(client, term! { fn_packet((@server_kexinit)) }),
+            OutputAction::new_step(client), // client KEX_ECDH_INIT: now keying
+            // Out of order: a cleartext connection-protocol message during the key exchange.
+            InputAction::new_step(
+                client,
+                term! { fn_packet((fn_channel_success((fn_channel_id_0)))) },
+            ),
+            OutputAction::new_step(client),
+        ],
+        ..Default::default()
+    }
+}
