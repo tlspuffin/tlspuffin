@@ -1,0 +1,95 @@
+# Entity-auth generalisation: work log
+
+The running log of implementing [`ENTITY-AUTH-GENERALISATION-PLAN.md`](ENTITY-AUTH-GENERALISATION-PLAN.md).
+**A new session starts here:** read "Resume", then the phase table, then the last journal entry.
+Update this file at every step (what was done, the result, the next step) and commit it with the
+work.
+
+## Resume
+
+- **Branch:** `cves/entity-auth-general-ddyf`, on `cves/WOLFSSH-F-7628-ddyf` (3d1f1f17f), in the
+  repository `/home/lhirschi/ssh-CVE-hunt`. The main checkout there is on another branch: do not switch
+  it. Work in a worktree.
+  - **Worktree** of the session that started this:
+    `/tmp/claude-661385/-home-lhirschi-ssh-CVE-hunt/ba6833ce-97e6-4415-83ed-b378ed5d3f43/scratchpad/wt-general`.
+  - If it is gone (scratchpads can be wiped), make a new one:
+    `git -C /home/lhirschi/ssh-CVE-hunt worktree add <dir> cves/entity-auth-general-ddyf`.
+  - Commits are the source of truth, not the worktree.
+- **If 3d1f1f17f was amended** (the final WOLFSSH-F-7628 hunt numbers, due after the campaign ended
+  ~22:33 UTC on 2026-11-25), rebase onto the amended `cves/WOLFSSH-F-7628-ddyf`. `hunt/INDEX.md` may
+  conflict trivially.
+- **Rules:**
+  - no push, no PR, no upstream contact without the user's go;
+  - **no** `Co-Authored-By` or "Generated with" lines in commits (user rule);
+  - defensive, reproduction-for-detection only.
+- **Cores:** check before building or running anything (`ps -eo psr,pcpu,args --sort=-pcpu | head`).
+  - On 2026-11-25, 21–26 were tlspuffin experiments and 42–48 the wolfSSH 1.6.0 hunt.
+  - This work uses `taskset -c 60-79`.
+  - The user's long evaluations sit on high cores: never take them without checking.
+- **Vendor builds** (no rebuild needed for Phases 1–3 except Phase 2's instrument): a directory of
+  symlinks, `VENDOR_DIR=<worktree>/.vendor-general`, made by `tools/general/link_vendors.sh` (Phase
+  1). Its targets were built by the earlier sessions:
+  - libssh 0.8.3, 0.10.4, 0.11.4 and 0.12.2 from `.../ae48689b-.../scratchpad/wt-ea/vendor`;
+  - wolfSSH 1.4.20, 1.4.21 and 1.5.0 (vulnerable and fix-all) and 1.6.0 from
+    `.../ae48689b-.../scratchpad/wt-f7628/vendor`.
+  - If those are gone, rebuild with `tools/mk_vendor make <vendor>:<build>` (see that session's
+    `ea_build.sh` pattern: `taskset … nix-shell shell.nix --run "VENDOR_DIR=… ./tools/mk_vendor make …"`).
+- **Build and test** (inside `nix-shell /home/lhirschi/ssh-CVE-hunt/shell.nix`):
+  - build with `env -u ASAN_OPTIONS VENDOR_DIR=… CARGO_TARGET_DIR=/home/lhirschi/ssh-CVE-hunt/.cache-general
+    CARGO_BUILD_JOBS=20`;
+  - run with `ASAN_OPTIONS=abort_on_error=1:detect_leaks=0` (all builds are ASan);
+  - use a dedicated target dir per worktree: mixing them breaks the CMake caches.
+- **Budget** (Claude Pro): one Claude session at a time; heavy reasoning only on the hard parts; wait
+  for campaigns with a background watcher, never by polling.
+
+## Phases
+
+The plan's stages, reordered so that the first comparison of approach 1 and approach 2 on held-out
+bugs (Phase 4) comes before the identity model, which the three runnable held-out bugs do not need.
+Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria met and logged.
+
+| phase | scope (plan section) | exit criteria | windows | status |
+|---|---|---|---|---|
+| 1 | **Plaintext wire tap** (§4.1, part of §4.4): per-agent log of everything delivered to and emitted by each PUT, framed, cleartext packets decoded up to each direction's NEWKEYS, sealed bytes kept raw, `Closed` events; the log reaches the policy and the tests as a claim of its own type, kept out of the differential. Two first checks on cleartext, as functions only (not yet in the policy): SM1 on the initial KEX (§5.4) and the cleartext half of SEC1 (§5.3) | unit tests; every `with-divergent` seed on every build: the tap frames all cleartext, SM1 and SEC1 stay silent; the dev witnesses' row filled in (which check fires on which build); knowledge and claims unchanged for the existing tests | 2–3 | **in progress** |
+| 2 | **Keys and decryption** (§4.2): keylog instrument (K, H, names at the KDF call) for libssh and wolfSSH; Rust KDF; the tap decrypts both directions with its own sequence numbers | 100 % of honest packets decrypt on all builds; recomputed H = claimed session id; 0 inconclusive on seeds | 3–5 | todo |
+| 3 | **Single-agent properties** (§4.3, §5.1–§5.4): drain outbound at `progress` (byte-identical knowledge), output-implied beliefs O1–O5, acceptance inference, HA1, UA0–UA2, SEC1, SM1–SM6; into `SshSecurityViolationPolicy` after approach 1, with distinct strings | 0 violations on seeds × builds (incl. rejected logins); dev witnesses fire; agreement matrix with approach 1 | 4–6 | todo |
+| 4 | **Two-party SM7 and the held-out Tier R** (§5.4, §7.2): Terrapin check; libssh 0.8.3 CTR witness for CVE-2018-10933; wolfSSH 1.4.16 preset and witness for CVE-2024-2873; Terrapin on libssh 0.10.4; message-class sweep (§7.3) | pre-registered predictions checked; first recall table approach 1 vs 2; sweep numbers | 3–5 | todo |
+| 5 | **Identity model** (§3, §5.1 HA2/HA3, §5.2 UA3): withheld mode, new keys D/A′/E, pinning in both harnesses | the plan's Stage-0 and Stage-3 exit criteria | 3–5 | todo |
+| 6 | **Full evaluation** (§7.3, §7.4): paired library mutants, organic campaigns, precision runs, report | the §7 tables filled in | 4–7 | todo |
+| 7 | optional: fault injection (Tier F), Dropbear (Tier S) | — | 10–19 | not planned |
+
+## Phase 1 tasks
+
+- [ ] 1.1 `sshpuffin/src/wiretap.rs`: `WireLog`, events, framing of both directions with the
+  existing `SshMessageDeframer`, per-direction NEWKEYS tracking and sequence numbers, the shared
+  handle type.
+- [ ] 1.2 Hook it into `CAgent` (`add_to_inbound`, `take_message_from_outbound`, EPIPE → `Closed`,
+  `reset` → a new log under the new name).
+- [ ] 1.3 The channel: a wire claim per agent session (`SshClaim` with the handle, `id()` =
+  `TypeShape::of::<WireTap>()`), blacklisted in `differential_fuzzing_claims_blacklist`;
+  `find_claim(agent, TypeShape::of::<WireTap>())` reads it.
+- [ ] 1.4 Checks as functions: `sm1_initial_kex_window` and `sec1_cleartext_credential`, with unit
+  tests on synthetic logs.
+- [ ] 1.5 Integration test `sshpuffin/tests/wiretap.rs`: seeds × builds (framing complete, checks
+  silent), dev witnesses (a report, the fixed builds must stay silent).
+- [ ] 1.6 Run the existing tests that touch claims (`--lib`, `traces`, `determinism`, `catalogue`):
+  unchanged.
+- [ ] 1.7 Journal entry, commit.
+
+## Journal
+
+### 2026-11-25, session ba6833ce (Opus 5.5)
+
+- Plan written and committed (6de0529c3). The user approved it and asked for a split plan with a log.
+- This log and the phase split written.
+- Facts established for Phase 1 (no `puffin/` change needed):
+  - `Agent::put()` gives `&dyn Put` with no downcast, so a test cannot read `CAgent`'s state
+    directly; claims are the channel.
+  - `ClaimList::compare` drops the types listed by `differential_fuzzing_claims_blacklist()`,
+    a sshpuffin hook that returns `None` today (`sshpuffin/src/protocol.rs:292`).
+  - `find_claim` matches on `Claim::id()`, so a wire claim of its own type never shadows the
+    `Box<SshClaimInner>` claims the decryption recipes read.
+  - Claims carry no step (`claim_sized` sets `None`), so the log keeps its own per-agent call order.
+  - Frames in `SshMessageDeframer` are `RawSshMessage::{Banner, Packet, OnWire}`, with an
+    `encrypted` switch at the first NEWKEYS.
+- Next: tasks 1.1–1.3.

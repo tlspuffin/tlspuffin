@@ -458,6 +458,9 @@ Not core, but cross-cutting: the differential's claim comparison (`claims.rs:113
 
 ## 9. Stages and exit criteria
 
+Execution order and status: the phases of [`ENTITY-AUTH-GENERALISATION-LOG.md`](ENTITY-AUTH-GENERALISATION-LOG.md),
+which reorder these stages (the identity model after the first held-out comparison).
+
 1. **Stage 0: identities and pinning** (sshpuffin, harnesses, new key material).
    - Owned mode is bit-identical on every seed and the catalogue.
    - In withheld mode, server-attacker seeds with intended = D complete on every build, and a MITM
