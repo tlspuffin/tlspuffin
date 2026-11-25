@@ -1,0 +1,485 @@
+//! The wire tap: what each PUT agent was delivered and what it emitted, in its own order.
+//!
+//! See `hunt/ENTITY-AUTH-GENERALISATION-PLAN.md` (§4.1–§4.2). `CAgent` records every byte the trace
+//! delivers to its PUT (`add_to_inbound`) and every byte the PUT emits (read from the harness in
+//! `take_message_from_outbound`) into one `WireLog` per agent session. The log is the PUT's own view
+//! of the wire, independent of the library, and is read by the wire oracle (`crate::wire_oracle`) and
+//! the tests. It also records the library's key derivations (`CAgent` takes them from the harness's
+//! key log after every progress), so that `crate::wire_crypto` can decrypt the sealed traffic.
+//!
+//! Each direction is framed by the tap itself:
+//! - identification lines (RFC 4253 §4.2) until the one starting "SSH-";
+//! - then cleartext binary packets (§6), each with its sequence number (§6.4), up to and including
+//!   the direction's first SSH_MSG_NEWKEYS (§7.3);
+//! - everything after that is kept raw, as [`WireEvent::Sealed`] chunks, for `wire_crypto`.
+//!
+//! The log reaches the policy and the tests as a claim of its own type (`SshClaim::wire`,
+//! `id() = TypeShape::of::<WireTap>()`), which the differential leaves out
+//! (`differential_fuzzing_claims_blacklist`).
+
+use std::cell::{Ref, RefCell};
+use std::fmt;
+use std::rc::Rc;
+
+use puffin::error::Error;
+use puffin::protocol::{Extractable, ProtocolTypes};
+use puffin::trace::{Knowledge, Source};
+use puffin::{codec, dummy_codec, dummy_extract_knowledge};
+
+use crate::protocol::SshProtocolTypes;
+
+/// SSH_MSG_NEWKEYS (RFC 4253 §12).
+const NEWKEYS: u8 = 21;
+/// The longest identification line the tap waits for (RFC 4253 §4.2 allows 255 bytes with CR LF;
+/// lines before it are bounded the same way here).
+const MAX_LINE: usize = 1024;
+/// The largest packet_length the tap frames. RFC 4253 §6.1 requires 35000-byte packets and allows
+/// larger ones; anything above this is treated as a malformed stream.
+const MAX_PACKET: usize = 256 * 1024;
+
+/// Which way the bytes went, seen from the PUT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dir {
+    /// Delivered to the PUT by the trace.
+    In,
+    /// Emitted by the PUT.
+    Out,
+}
+
+/// The PUT's role in the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Client,
+    Server,
+}
+
+impl Role {
+    /// Whether the PUT's `dir` is the client-to-server direction.
+    pub fn is_c2s(self, dir: Dir) -> bool {
+        matches!((self, dir), (Role::Client, Dir::Out) | (Role::Server, Dir::In))
+    }
+}
+
+/// One key derivation of the PUT's library, as its KDF saw it (RFC 4253 §7.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRecord {
+    /// The shared secret K exactly as the KDF hashes it: an SSH mpint or string, with its length.
+    pub k: Vec<u8>,
+    /// The exchange hash H of this key exchange.
+    pub h: Vec<u8>,
+    /// The session id (the H of the first key exchange).
+    pub session_id: Vec<u8>,
+}
+
+impl KeyRecord {
+    /// Parse a harness key-log record: three fields, each a big-endian uint32 length and its bytes.
+    pub fn parse(mut rec: &[u8]) -> Option<Self> {
+        let mut field = || -> Option<Vec<u8>> {
+            let len = u32::from_be_bytes(rec.get(..4)?.try_into().ok()?) as usize;
+            let bytes = rec.get(4..4usize.checked_add(len)?)?.to_vec();
+            rec = &rec[4 + len..];
+            Some(bytes)
+        };
+        let (k, h, session_id) = (field()?, field()?, field()?);
+        rec.is_empty().then_some(Self { k, h, session_id })
+    }
+}
+
+/// One event of an agent's wire log, in the order the agent saw it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WireEvent {
+    /// An identification string (RFC 4253 §4.2), or a line before it.
+    Banner { dir: Dir, line: Vec<u8> },
+    /// A cleartext binary packet (before its direction's first NEWKEYS, which is the last one): its
+    /// sequence number and its payload (the message number first).
+    Plain { dir: Dir, seq: u32, payload: Vec<u8> },
+    /// Bytes after their direction's first NEWKEYS: sealed, decrypted by `crate::wire_crypto`.
+    Sealed { dir: Dir, bytes: Vec<u8> },
+    /// Bytes the tap could not frame before NEWKEYS (a malformed stream): the direction stays
+    /// unframed from there.
+    Unframed { dir: Dir, bytes: Vec<u8> },
+    /// The library derived keys: the index of the record in `WireLog::keys()`.
+    Keys(usize),
+    /// The PUT refused further input: its end of the connection is closed.
+    Closed,
+}
+
+impl WireEvent {
+    pub fn dir(&self) -> Option<Dir> {
+        match self {
+            WireEvent::Banner { dir, .. }
+            | WireEvent::Plain { dir, .. }
+            | WireEvent::Sealed { dir, .. }
+            | WireEvent::Unframed { dir, .. } => Some(*dir),
+            WireEvent::Keys(_) | WireEvent::Closed => None,
+        }
+    }
+
+    /// The message number of a cleartext packet.
+    pub fn msg_type(&self) -> Option<u8> {
+        match self {
+            WireEvent::Plain { payload, .. } => payload.first().copied(),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Identification lines.
+    #[default]
+    Lines,
+    /// Cleartext binary packets.
+    Packets,
+    /// After the direction's first NEWKEYS.
+    Sealed,
+    /// After a malformed prefix.
+    Unframed,
+}
+
+/// The framing state of one direction.
+#[derive(Default)]
+struct DirState {
+    phase: Phase,
+    /// Bytes not yet framed.
+    pending: Vec<u8>,
+    /// The sequence number of the next packet (RFC 4253 §6.4).
+    seq: u32,
+}
+
+impl DirState {
+    fn feed(&mut self, dir: Dir, bytes: &[u8], events: &mut Vec<WireEvent>) {
+        match self.phase {
+            Phase::Sealed => {
+                if !bytes.is_empty() {
+                    events.push(WireEvent::Sealed {
+                        dir,
+                        bytes: bytes.to_vec(),
+                    });
+                }
+                return;
+            }
+            Phase::Unframed => {
+                if !bytes.is_empty() {
+                    events.push(WireEvent::Unframed {
+                        dir,
+                        bytes: bytes.to_vec(),
+                    });
+                }
+                return;
+            }
+            Phase::Lines | Phase::Packets => self.pending.extend_from_slice(bytes),
+        }
+        loop {
+            match self.phase {
+                Phase::Lines => match self.pending.iter().position(|&b| b == b'\n') {
+                    Some(end) => {
+                        let line: Vec<u8> = self.pending.drain(..=end).collect();
+                        if line.starts_with(b"SSH-") {
+                            self.phase = Phase::Packets;
+                        }
+                        events.push(WireEvent::Banner { dir, line });
+                    }
+                    None if self.pending.len() > MAX_LINE => return self.unframe(dir, events),
+                    None => return,
+                },
+                Phase::Packets => {
+                    let Some(len) = self.pending.get(..4) else {
+                        return;
+                    };
+                    let packet_length = u32::from_be_bytes(len.try_into().unwrap()) as usize;
+                    if !(5..=MAX_PACKET).contains(&packet_length) {
+                        return self.unframe(dir, events);
+                    }
+                    if self.pending.len() < 4 + packet_length {
+                        return;
+                    }
+                    let padding = self.pending[4] as usize;
+                    if padding + 1 > packet_length {
+                        return self.unframe(dir, events);
+                    }
+                    let payload = self.pending[5..4 + packet_length - padding].to_vec();
+                    self.pending.drain(..4 + packet_length);
+                    let seq = self.seq;
+                    self.seq = self.seq.wrapping_add(1);
+                    let newkeys = payload.first() == Some(&NEWKEYS);
+                    events.push(WireEvent::Plain { dir, seq, payload });
+                    if newkeys {
+                        self.phase = Phase::Sealed;
+                        let rest = std::mem::take(&mut self.pending);
+                        if !rest.is_empty() {
+                            events.push(WireEvent::Sealed { dir, bytes: rest });
+                        }
+                        return;
+                    }
+                }
+                Phase::Sealed | Phase::Unframed => return,
+            }
+        }
+    }
+
+    fn unframe(&mut self, dir: Dir, events: &mut Vec<WireEvent>) {
+        self.phase = Phase::Unframed;
+        let bytes = std::mem::take(&mut self.pending);
+        events.push(WireEvent::Unframed { dir, bytes });
+    }
+}
+
+/// The wire log of one agent session.
+pub struct WireLog {
+    role: Role,
+    events: Vec<WireEvent>,
+    keys: Vec<KeyRecord>,
+    /// Key-log records the tap could not parse.
+    bad_keys: usize,
+    dir_in: DirState,
+    dir_out: DirState,
+}
+
+impl WireLog {
+    pub fn new(role: Role) -> Self {
+        Self {
+            role,
+            events: Vec::new(),
+            keys: Vec::new(),
+            bad_keys: 0,
+            dir_in: DirState::default(),
+            dir_out: DirState::default(),
+        }
+    }
+
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    pub fn events(&self) -> &[WireEvent] {
+        &self.events
+    }
+
+    /// The library's key derivations, in order.
+    pub fn keys(&self) -> &[KeyRecord] {
+        &self.keys
+    }
+
+    /// Key-log records that did not parse.
+    pub fn bad_keys(&self) -> usize {
+        self.bad_keys
+    }
+
+    /// Bytes the trace delivered to the PUT.
+    pub fn record_inbound(&mut self, bytes: &[u8]) {
+        self.dir_in.feed(Dir::In, bytes, &mut self.events);
+    }
+
+    /// Bytes the PUT emitted.
+    pub fn record_outbound(&mut self, bytes: &[u8]) {
+        self.dir_out.feed(Dir::Out, bytes, &mut self.events);
+    }
+
+    /// A record of the harness's key log.
+    pub fn record_keys(&mut self, record: &[u8]) {
+        match KeyRecord::parse(record) {
+            Some(keys) => {
+                self.events.push(WireEvent::Keys(self.keys.len()));
+                self.keys.push(keys);
+            }
+            None => self.bad_keys += 1,
+        }
+    }
+
+    /// The PUT refused input (once per closure).
+    pub fn record_closed(&mut self) {
+        if self.events.last() != Some(&WireEvent::Closed) {
+            self.events.push(WireEvent::Closed);
+        }
+    }
+}
+
+/// A shared handle on an agent session's wire log: `CAgent` writes it, the claim list carries it.
+#[derive(Clone)]
+pub struct WireTap(Rc<RefCell<WireLog>>);
+
+impl WireTap {
+    pub fn new(role: Role) -> Self {
+        Self(Rc::new(RefCell::new(WireLog::new(role))))
+    }
+
+    pub fn log(&self) -> Ref<'_, WireLog> {
+        self.0.borrow()
+    }
+
+    pub(crate) fn record(&self, f: impl FnOnce(&mut WireLog)) {
+        f(&mut self.0.borrow_mut());
+    }
+}
+
+impl fmt::Debug for WireTap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let log = self.0.borrow();
+        write!(
+            f,
+            "WireTap({:?}, {} events, {} key records)",
+            log.role,
+            log.events.len(),
+            log.keys.len()
+        )
+    }
+}
+
+impl PartialEq for WireTap {
+    fn eq(&self, other: &Self) -> bool {
+        if Rc::ptr_eq(&self.0, &other.0) {
+            return true;
+        }
+        let (a, b) = (self.0.borrow(), other.0.borrow());
+        a.role == b.role && a.events == b.events && a.keys == b.keys
+    }
+}
+
+/// Never compared: the differential leaves wire claims out, and two stacks' wires differ by
+/// construction (their own ephemeral keys).
+impl comparable::Comparable for WireTap {
+    type Desc = ();
+    type Change = ();
+
+    fn describe(&self) -> Self::Desc {}
+
+    fn comparison(&self, _other: &Self) -> comparable::Changed<Self::Change> {
+        comparable::Changed::Unchanged
+    }
+}
+
+dummy_extract_knowledge!(SshProtocolTypes, WireTap);
+dummy_codec!(SshProtocolTypes, WireTap);
+
+/// A cleartext binary packet (RFC 4253 §6) with the given payload and 4 bytes of padding, for tests.
+#[cfg(test)]
+pub(crate) fn test_packet(payload: &[u8]) -> Vec<u8> {
+    let padding = 4usize;
+    let mut out = ((1 + payload.len() + padding) as u32).to_be_bytes().to_vec();
+    out.push(padding as u8);
+    out.extend_from_slice(payload);
+    out.extend(std::iter::repeat(0).take(padding));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn types(log: &WireLog, dir: Dir) -> Vec<u8> {
+        log.events()
+            .iter()
+            .filter(|e| e.dir() == Some(dir))
+            .filter_map(WireEvent::msg_type)
+            .collect()
+    }
+
+    #[test]
+    fn frames_lines_and_packets_split_anywhere() {
+        let mut wire = b"a line first\r\nSSH-2.0-test\r\n".to_vec();
+        wire.extend(test_packet(&[20, 1, 2, 3]));
+        wire.extend(test_packet(&[30, 9]));
+        for cut in 0..wire.len() {
+            let mut log = WireLog::new(Role::Client);
+            log.record_inbound(&wire[..cut]);
+            log.record_inbound(&wire[cut..]);
+            let banners = log
+                .events()
+                .iter()
+                .filter(|e| matches!(e, WireEvent::Banner { dir: Dir::In, .. }))
+                .count();
+            assert_eq!(banners, 2, "cut {cut}");
+            assert_eq!(types(&log, Dir::In), vec![20, 30], "cut {cut}");
+            let seqs: Vec<u32> = log
+                .events()
+                .iter()
+                .filter_map(|e| match e {
+                    WireEvent::Plain { seq, .. } => Some(*seq),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(seqs, vec![0, 1], "cut {cut}");
+        }
+    }
+
+    #[test]
+    fn everything_after_newkeys_is_sealed_and_kept_whole() {
+        let mut wire = b"SSH-2.0-x\r\n".to_vec();
+        wire.extend(test_packet(&[20]));
+        wire.extend(test_packet(&[NEWKEYS]));
+        let sealed = [0xAAu8; 37];
+        wire.extend(sealed);
+        let mut log = WireLog::new(Role::Server);
+        log.record_outbound(&wire[..wire.len() - 5]);
+        log.record_outbound(&wire[wire.len() - 5..]);
+        assert_eq!(types(&log, Dir::Out), vec![20, NEWKEYS]);
+        let bytes: Vec<u8> = log
+            .events()
+            .iter()
+            .filter_map(|e| match e {
+                WireEvent::Sealed { bytes, .. } => Some(bytes.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(bytes, sealed);
+    }
+
+    #[test]
+    fn the_two_directions_are_framed_apart() {
+        let mut log = WireLog::new(Role::Client);
+        let mut out = b"SSH-2.0-x\r\n".to_vec();
+        out.extend(test_packet(&[NEWKEYS]));
+        out.extend(test_packet(&[5, 0, 0, 0, 0]));
+        log.record_outbound(&out);
+        assert!(matches!(
+            log.events().last(),
+            Some(WireEvent::Sealed { dir: Dir::Out, .. })
+        ));
+        let mut inb = b"SSH-2.0-y\r\n".to_vec();
+        inb.extend(test_packet(&[20]));
+        log.record_inbound(&inb);
+        assert_eq!(types(&log, Dir::In), vec![20]);
+    }
+
+    #[test]
+    fn a_malformed_stream_is_kept_raw() {
+        let mut log = WireLog::new(Role::Client);
+        let mut wire = b"SSH-2.0-x\r\n".to_vec();
+        wire.extend([0xFF; 64]); // a packet_length beyond any packet
+        log.record_inbound(&wire);
+        log.record_inbound(&[1, 2, 3]);
+        let unframed = log
+            .events()
+            .iter()
+            .filter(|e| matches!(e, WireEvent::Unframed { dir: Dir::In, .. }))
+            .count();
+        assert_eq!(unframed, 2);
+        // a line that never ends
+        let mut log = WireLog::new(Role::Client);
+        log.record_inbound(&[b'x'; MAX_LINE + 1]);
+        assert!(matches!(log.events()[0], WireEvent::Unframed { .. }));
+    }
+
+    #[test]
+    fn key_records_parse_or_are_counted() {
+        let field = |b: &[u8]| [&(b.len() as u32).to_be_bytes()[..], b].concat();
+        let rec = [field(&[0, 0, 0, 1, 7]), field(&[1; 32]), field(&[2; 32])].concat();
+        let mut log = WireLog::new(Role::Server);
+        log.record_keys(&rec);
+        log.record_keys(&rec[..10]);
+        assert_eq!(log.keys().len(), 1);
+        assert_eq!(log.keys()[0].k, vec![0, 0, 0, 1, 7]);
+        assert_eq!(log.bad_keys(), 1);
+        assert_eq!(log.events(), &[WireEvent::Keys(0)]);
+    }
+
+    #[test]
+    fn closure_is_recorded_once() {
+        let mut log = WireLog::new(Role::Client);
+        log.record_closed();
+        log.record_closed();
+        assert_eq!(log.events(), &[WireEvent::Closed]);
+    }
+}
