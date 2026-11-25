@@ -50,8 +50,8 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
 
 | phase | scope (plan section) | exit criteria | windows | status |
 |---|---|---|---|---|
-| 1 | **Plaintext wire tap** (§4.1, part of §4.4): per-agent log of everything delivered to and emitted by each PUT, framed, cleartext packets decoded up to each direction's NEWKEYS, sealed bytes kept raw, `Closed` events; the log reaches the policy and the tests as a claim of its own type, kept out of the differential. Two first checks on cleartext, as functions only (not yet in the policy): SM1 on the initial KEX (§5.4) and the cleartext half of SEC1 (§5.3) | unit tests; every `with-divergent` seed on every build: the tap frames all cleartext, SM1 and SEC1 stay silent; the dev witnesses' row filled in (which check fires on which build); knowledge and claims unchanged for the existing tests | 2–3 | **in progress** |
-| 2 | **Keys and decryption** (§4.2): keylog instrument (K, H, names at the KDF call) for libssh and wolfSSH; Rust KDF; the tap decrypts both directions with its own sequence numbers | 100 % of honest packets decrypt on all builds; recomputed H = claimed session id; 0 inconclusive on seeds | 3–5 | todo |
+| 1 | **Plaintext wire tap** (§4.1, part of §4.4): per-agent log of everything delivered to and emitted by each PUT, framed, cleartext packets decoded up to each direction's NEWKEYS, sealed bytes kept raw, `Closed` events; the log reaches the policy and the tests as a claim of its own type, kept out of the differential. Two first checks on cleartext, as functions only (not yet in the policy): SM1 on the initial KEX (§5.4) and the cleartext half of SEC1 (§5.3) | unit tests; every `with-divergent` seed on every build: the tap frames all cleartext, SM1 and SEC1 stay silent; the dev witnesses' row filled in (which check fires on which build); knowledge and claims unchanged for the existing tests | 2–3 | **done** (journal 2026-11-25) |
+| 2 | **Keys and decryption** (§4.2): keylog instrument (K, H, names at the KDF call) for libssh and wolfSSH; Rust KDF; the tap decrypts both directions with its own sequence numbers | 100 % of honest packets decrypt on all builds; recomputed H = claimed session id; 0 inconclusive on seeds | 3–5 | **next** |
 | 3 | **Single-agent properties** (§4.3, §5.1–§5.4): drain outbound at `progress` (byte-identical knowledge), output-implied beliefs O1–O5, acceptance inference, HA1, UA0–UA2, SEC1, SM1–SM6; into `SshSecurityViolationPolicy` after approach 1, with distinct strings | 0 violations on seeds × builds (incl. rejected logins); dev witnesses fire; agreement matrix with approach 1 | 4–6 | todo |
 | 4 | **Two-party SM7 and the held-out Tier R** (§5.4, §7.2): Terrapin check; libssh 0.8.3 CTR witness for CVE-2018-10933; wolfSSH 1.4.16 preset and witness for CVE-2024-2873; Terrapin on libssh 0.10.4; message-class sweep (§7.3) | pre-registered predictions checked; first recall table approach 1 vs 2; sweep numbers | 3–5 | todo |
 | 5 | **Identity model** (§3, §5.1 HA2/HA3, §5.2 UA3): withheld mode, new keys D/A′/E, pinning in both harnesses | the plan's Stage-0 and Stage-3 exit criteria | 3–5 | todo |
@@ -70,11 +70,11 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
   `find_claim(agent, TypeShape::of::<WireTap>())` reads it.
 - [x] 1.4 Checks as functions (in `sshpuffin/src/wire_oracle.rs`): `sm1_initial_kex_window` and `sec1_cleartext_credential`, with unit
   tests on synthetic logs.
-- [ ] 1.5 Integration test `sshpuffin/tests/wiretap.rs`: seeds × builds (framing complete, checks
+- [x] 1.5 Integration test `sshpuffin/tests/wiretap.rs`: seeds × builds (framing complete, checks
   silent), dev witnesses (a report, the fixed builds must stay silent).
-- [ ] 1.6 Run the existing tests that touch claims (`--lib`, `traces`, `determinism`, `catalogue`):
+- [x] 1.6 Run the existing tests that touch claims (`--lib`, `traces`, `determinism`, `catalogue`):
   unchanged.
-- [ ] 1.7 Journal entry, commit.
+- [x] 1.7 Journal entry, commit.
 
 ## Journal
 
@@ -94,7 +94,7 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
     `encrypted` switch at the first NEWKEYS.
 - Next: tasks 1.1–1.3.
 
-### 2026-11-25 (cont.), Phase 1 tasks 1.1–1.4 done (commit 6c515c7e2)
+### 2026-11-25 (cont.), Phase 1 tasks 1.1–1.4 done (commit 1dd3018ba)
 
 - **Files:**
   - `sshpuffin/src/wiretap.rs`: `WireLog`, `WireEvent` {Banner, Plain{seq, payload}, Sealed, Unframed,
@@ -121,5 +121,54 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
   `ASAN_OPTIONS=abort_on_error=1:detect_leaks=0`.
 - **Result:** `cargo test -p sshpuffin --lib -- wiretap wire_oracle violation` gives 12/12. The build
   (target `.cache-general`) has no warnings.
-- **Running:** the `wiretap` integration test, then `--lib`, `traces`, `determinism`, `catalogue`.
-- **Next:** read their results into this log (1.5, 1.6), then commit.
+- **Then:** the integration and regression runs, below.
+
+### 2026-11-25 (cont.), Phase 1 done
+
+- **1.5, integration** (`cargo test -p sshpuffin --test wiretap -- --nocapture --test-threads=1`):
+  2/2 pass.
+  - Seeds × builds: 20 `with-divergent` seeds on 11 builds. There are 0 unframed events, and SM1 and
+    SEC1 are silent and never inconclusive.
+  - Per build, 21 agent logs and about 353–362 events (185–194 sealed). The exception is libssh
+    0.8.3: 79 events, 0 sealed, because without AES-GCM its key exchange fails, as known.
+  - Dev witnesses, approach 1 against the wire checks:
+
+    | witness | build | approach 1 | SM1 | SEC1 |
+    |---|---|---|---|---|
+    | CVE-2025-14942 | `wolfssh1421-asan-only-CVE-2025-14942` | Authentication bypass | ok | ok |
+    | CVE-2025-14942 | `wolfssh1420-asan-fix-all`, `-only-CVE-2025-11625` (no 1.4.20 patch for it) | Authentication bypass | ok | ok |
+    | CVE-2025-11625 | `wolfssh1420-asan-only-CVE-2025-11625` | Host authentication bypass | **violation: SERVICE_REQUEST (5) sent in cleartext**, event 6 | ok |
+    | WOLFSSH-F-7628 | `wolfssh150-asan-only-WOLFSSH-F-7628` | Authentication bypass | ok | ok |
+    | all three | the 4 libssh builds, wolfSSH 1.6.0, 1.5.0 fix-all, 1.4.21 fix-all | — | ok | ok |
+
+- **Reading of the row.**
+  - SM1 catches CVE-2025-11625 from the wire alone, with no wolfSSH state. It matches the report:
+    the client "never ran SendNewKeys", so its transport stays unencrypted when it sends.
+  - SEC1 is not reached, because the witness ends before the client's USERAUTH_REQUEST. Its report
+    says the credentials would follow in the clear.
+  - CVE-2025-14942 and F-7628 are not visible on the sender side. The vulnerable client accepts the
+    injected message but emits nothing out of window within the witness. They need Phase 3's
+    receiver-side checks (acceptance inference, SM2/SM5).
+  - So far: wire checks 1/3 of the dev bugs, approach 1 3/3 (it was tuned on them). No wire check
+    fired on a fixed build.
+- **1.6, regression:**
+  - `--lib`: 86 pass, 6 ignored. `determinism`: 2/2. `catalogue`: 23/23.
+  - `traces`: 13/16. The 3 failures are `a_disconnect_after_the_handshake_ends_the_session`,
+    `a_refused_service_ends_the_session` and `harnesses_decide_the_same`, all on the wolfSSH 1.4.21
+    builds ("cannot match key algo with peer"; sessions that do not end).
+  - **They are pre-existing:** the same 3 tests fail the same way on the base commit 3d1f1f17f with the
+    same 11 builds (worktree `wt-base`, target `.cache-general-base`, script
+    `../general-logs/base-traces.sh`). Those tests assume newer wolfSSH behaviour than 1.4.21; they
+    are not caused by the tap.
+- **Exit criteria of Phase 1: met.**
+- **Phase 2, starting notes:**
+  - **libssh:** `int ssh_generate_session_keys(ssh_session)` is in `src/kex.c` (0.10.4, 0.11.4,
+    0.12.2) and `src/dh.c` (0.8.3), with 2 call sites in every version. After it returns,
+    `session->next_crypto` holds the derived keys, the shared secret and `secret_hash` (H).
+  - **wolfSSH:** `static int GenerateKeys(WOLFSSH*, byte hashId, byte doKeyPad)` is in `src/internal.c`
+    (1.4.20 l. 2340, 1.5.0 l. 2618, 1.6.0 l. 3650), with 2 call sites: the client and server KEX
+    paths. It is static, so it needs a source-level instrument (like `instrument_hostkey.cmake`),
+    not a link-time wrap.
+  - Decide first whether to export (K, H) and derive in Rust (fewer internals; it also checks the
+    key schedule) or to export the derived keys (robust if K is freed early). The plan prefers (K, H).
+  - Rebuilding the vendor builds with the new instrument is needed, on cores checked first.
