@@ -231,6 +231,24 @@ pub struct CAgent {
     /// Output drained from the harness at `progress` and not yet taken by the trace: served first by
     /// `take_message_from_outbound`, so the trace gets the same bytes in the same order.
     pending_out: Vec<u8>,
+    /// A failure the drain met reading the harness, replayed to the trace once `pending_out` is
+    /// consumed (a socket error is reported once, and the trace must see it).
+    pending_err: Option<std::io::Error>,
+    /// The drain's read buffer, kept between ticks.
+    scratch: Vec<u8>,
+}
+
+/// Whether `CAgent` records anything into the wire log (the default). Off only to measure the cost
+/// of the tap itself: the wire oracle then sees empty logs.
+static WIRE_TAP: AtomicBool = AtomicBool::new(true);
+
+/// For the evaluation: switch the wire tap (see [`WIRE_TAP`]).
+pub fn set_wire_tap(on: bool) {
+    WIRE_TAP.store(on, Ordering::SeqCst);
+}
+
+fn tap_on() -> bool {
+    WIRE_TAP.load(Ordering::SeqCst)
 }
 
 /// Whether `CAgent` drains the PUT's output into the wire log at every `progress` (the default), so
@@ -336,6 +354,8 @@ impl CAgent {
             tap,
             claims: claims.clone(),
             pending_out: Vec::new(),
+            pending_err: None,
+            scratch: vec![0u8; 16 * 1024],
         })
     }
 }
@@ -354,33 +374,41 @@ impl CAgent {
         let Some(take) = self.put.interface.take_keylog else {
             return;
         };
-        let mut buf = vec![0u8; 4096];
+        let mut buf = [0u8; 4096]; // a record is at most 2304 bytes (instrument_keylog.cmake)
         loop {
             let len = unsafe { take(self.c_agent, buf.as_mut_ptr(), buf.len()) };
             if len == 0 || len > buf.len() {
                 return;
             }
-            self.tap.record(|log| log.record_keys(&buf[..len]));
+            if tap_on() {
+                self.tap.record(|log| log.record_keys(&buf[..len]));
+            }
         }
     }
 
     /// Read what the PUT has emitted so far into the wire log and `pending_out` (see
-    /// [`OUTPUT_DRAIN`]). Stops at the first read that returns nothing or fails: a failure is left
-    /// for `take_message_from_outbound` to meet again, as before.
+    /// [`OUTPUT_DRAIN`]), after a tick marker. Stops at the first read that returns nothing or would
+    /// block; a failure is kept for `take_message_from_outbound` to return, after the bytes read
+    /// before it.
     fn drain_output(&mut self) {
-        if !OUTPUT_DRAIN.load(Ordering::SeqCst) {
+        if !OUTPUT_DRAIN.load(Ordering::SeqCst) || !tap_on() || self.pending_err.is_some() {
             return;
         }
-        let mut buf = vec![0u8; 16 * 1024];
+        self.tap.record(|log| log.record_tick());
         loop {
             let mut reader = CReader {
                 put: &self.put,
                 c_agent: self.c_agent,
                 tap: &self.tap,
             };
-            match reader.read(&mut buf) {
-                Ok(0) | Err(_) => return,
-                Ok(n) => self.pending_out.extend_from_slice(&buf[..n]),
+            match reader.read(&mut self.scratch) {
+                Ok(0) => return,
+                Ok(n) => self.pending_out.extend_from_slice(&self.scratch[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(e) => {
+                    self.pending_err = Some(e);
+                    return;
+                }
             }
         }
     }
@@ -389,25 +417,27 @@ impl CAgent {
 impl Put<SshProtocolBehavior> for CAgent {
     fn progress(&mut self) -> Result<(), Error> {
         let result = r_ccall!(self.put, progress, self.c_agent);
-        // What this tick emitted and the keys it derived, whatever it returned.
-        self.drain_output();
+        // The keys this tick derived, then what it emitted, whatever it returned.
         self.drain_keylog();
+        self.drain_output();
         result?;
         Ok(())
     }
 
     fn reset(&mut self, new_name: puffin::agent::AgentName) -> Result<(), Error> {
+        // The old session's last key records and output go to its own log.
+        self.drain_keylog();
+        self.drain_output();
+        r_ccall!(self.put, reset, self.c_agent, new_name.into(), 0u8)?;
+        // Only once the C side has reset: the new name, and the old session's unread output is
+        // dropped with it, as it was before the drain.
         self.descriptor.name = new_name;
-        // The claims of the new session belong to the new name.
         if let Some(claimer) = &self.claimer {
+            // The claims of the new session belong to the new name.
             unsafe { (*(claimer.context as *mut ClaimerContext)).agent_name = new_name };
         }
-        // The old session's last output and key records go to its own log; its unread output is then
-        // dropped with the session, as it was before the drain.
-        self.drain_output();
-        self.drain_keylog();
         self.pending_out.clear();
-        r_ccall!(self.put, reset, self.c_agent, new_name.into(), 0u8)?;
+        self.pending_err = None;
         // A new session, so a new wire log under the new name.
         self.tap = claim_new_tap(&self.claims, new_name, role_of(&self.descriptor));
         // The C side restarts the session (a fresh handshake, plaintext again), so
@@ -444,7 +474,6 @@ impl Put<SshProtocolBehavior> for CAgent {
 
 impl Stream<SshProtocolBehavior> for CAgent {
     fn add_to_inbound(&mut self, message: &puffin::algebra::ConcreteMessage) {
-        self.tap.record(|log| log.record_inbound(message));
         let mut written = 0usize;
         let result = r_ccall!(
             self.put,
@@ -461,8 +490,19 @@ impl Stream<SshProtocolBehavior> for CAgent {
             // down on malformed input, not a harness error — log at DEBUG so it
             // doesn't flood error.log and mask real failures.
             log::debug!("SSH C PUT add_to_inbound() failed: {}", cerror.reason);
-            // The PUT refuses input: for the wire log, its end of the connection is closed.
-            self.tap.record(|log| log.record_closed());
+            if tap_on() {
+                // what was written before the failure was delivered
+                let delivered = &message[..written.min(message.len())];
+                self.tap.record(|log| log.record_inbound(delivered));
+                // a full socket is not a closed one
+                if !matches!(cerror.kind, puffin::harness::CErrorKind::IOWouldBlock) {
+                    self.tap.record(|log| log.record_closed());
+                }
+            }
+        } else if tap_on() {
+            // only the bytes the PUT got (a short non-blocking write delivers a prefix)
+            let delivered = &message[..written.min(message.len())];
+            self.tap.record(|log| log.record_inbound(delivered));
         }
     }
 
@@ -478,6 +518,7 @@ impl Stream<SshProtocolBehavior> for CAgent {
             } else {
                 let mut reader = OutReader {
                     pending: &mut self.pending_out,
+                    pending_err: &mut self.pending_err,
                     harness: CReader {
                         put: &self.put,
                         c_agent: self.c_agent,
@@ -506,6 +547,9 @@ impl Stream<SshProtocolBehavior> for CAgent {
 
 impl Drop for CAgent {
     fn drop(&mut self) {
+        // Take this session's last key records: the instrument's ring is keyed by the session
+        // pointer, which the allocator may reuse for a later session.
+        self.drain_keylog();
         // Destroy the C agent first so it can no longer invoke the callback,
         // then reclaim the callback's context.
         unsafe {
@@ -543,7 +587,9 @@ impl<'a> Read for CReader<'a> {
 
         match result {
             Ok(_) => {
-                self.tap.record(|log| log.record_outbound(&buf[..readbytes.min(buf.len())]));
+                if tap_on() {
+                    self.tap.record(|log| log.record_outbound(&buf[..readbytes.min(buf.len())]));
+                }
                 Ok(readbytes)
             }
             Err(cerror) => Err(cerror.into()),
@@ -555,12 +601,16 @@ impl<'a> Read for CReader<'a> {
 /// recorded), then the harness itself.
 struct OutReader<'a> {
     pending: &'a mut Vec<u8>,
+    pending_err: &'a mut Option<std::io::Error>,
     harness: CReader<'a>,
 }
 
 impl<'a> Read for OutReader<'a> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.pending.is_empty() {
+            if let Some(e) = self.pending_err.take() {
+                return Err(e);
+            }
             return self.harness.read(buf);
         }
         let n = self.pending.len().min(buf.len());

@@ -30,13 +30,16 @@ set(record "
 /* ===== PUFFIN fuzzing instrumentation: the key log of the wire tap ===== */
 #define PUFFIN_KEYLOG_SLOTS 32
 #define PUFFIN_KEYLOG_MAX 2304
-static struct {
+/* Per thread, as the harness's RNG state: PUTs of different threads never share a record. */
+static __thread struct {
     WOLFSSH* ssh;
-    unsigned int order; /* 0 = empty or taken */
+    unsigned long order; /* 0 = empty or taken */
     word32 len;
     byte rec[PUFFIN_KEYLOG_MAX];
 } puffin_keylog[PUFFIN_KEYLOG_SLOTS];
-static unsigned int puffin_keylog_order;
+static __thread unsigned long puffin_keylog_order;
+
+size_t puffin_wolfssh_keylog_take(WOLFSSH* ssh, unsigned char* buf, size_t cap);
 
 static word32 puffin_keylog_len(byte* out, word32 at, word32 len)
 {
@@ -80,7 +83,10 @@ static void puffin_wolfssh_keylog_record(WOLFSSH* ssh, byte doKeyPad)
     at += ssh->sessionIdSz;
     puffin_keylog[slot].ssh = ssh;
     puffin_keylog[slot].len = at;
-    puffin_keylog[slot].order = ++puffin_keylog_order;
+    if (++puffin_keylog_order == 0) {
+        puffin_keylog_order = 1; /* 0 marks an empty slot */
+    }
+    puffin_keylog[slot].order = puffin_keylog_order;
 }
 
 /* Copy <ssh>'s oldest record not yet taken into <buf> and return its length, or 0 if there is none
@@ -95,7 +101,11 @@ size_t puffin_wolfssh_keylog_take(WOLFSSH* ssh, unsigned char* buf, size_t cap)
             best = i;
         }
     }
-    if (best == PUFFIN_KEYLOG_SLOTS || puffin_keylog[best].len > cap) {
+    if (best == PUFFIN_KEYLOG_SLOTS || buf == NULL) {
+        return 0;
+    }
+    if (puffin_keylog[best].len > cap) {
+        puffin_keylog[best].order = 0; /* dropped, not left to block the later records */
         return 0;
     }
     WMEMCPY(buf, puffin_keylog[best].rec, puffin_keylog[best].len);

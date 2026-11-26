@@ -99,11 +99,25 @@ fn first_match(client: &[String], server: &[String]) -> Option<String> {
     client.iter().find(|c| server.contains(c)).cloned()
 }
 
+/// Names in the KEX list that signal an extension and are never negotiated as a method (RFC 8308
+/// §2.1, OpenSSH `PROTOCOL` §1.9, and the IETF draft names wolfSSH also announces).
+fn pseudo_kex(name: &str) -> bool {
+    matches!(
+        name,
+        "ext-info-c" | "ext-info-s" | "kex-strict-c" | "kex-strict-s"
+    ) || name.starts_with("kex-strict-")
+        || name.starts_with("ext-info-")
+}
+
 /// The negotiation of RFC 4253 §7.1: per list, the first client algorithm the server supports.
 pub fn negotiate(client: &Kexinit, server: &Kexinit) -> Option<Algorithms> {
     let pick = |i: usize, f: fn(&Kexinit) -> &[Vec<String>; 2]| first_match(&f(client)[i], &f(server)[i]);
     Some(Algorithms {
-        kex: first_match(&client.kex, &server.kex)?,
+        kex: client
+            .kex
+            .iter()
+            .find(|c| !pseudo_kex(c) && server.kex.contains(c))
+            .cloned()?,
         enc: [pick(0, |k| &k.enc)?, pick(1, |k| &k.enc)?],
         // An AEAD cipher has no MAC: the MAC list may then have no common entry.
         mac: [
@@ -114,10 +128,17 @@ pub fn negotiate(client: &Kexinit, server: &Kexinit) -> Option<Algorithms> {
     })
 }
 
-/// Strict KEX: both peers announced it in their first KEXINIT.
+/// Strict KEX: both peers announced it in their first KEXINIT, under the OpenSSH name or the IETF
+/// draft one (which wolfSSH 1.6.0 also accepts).
 pub fn strict_kex(client: &Kexinit, server: &Kexinit) -> bool {
-    client.kex.iter().any(|k| k == "kex-strict-c-v00@openssh.com")
-        && server.kex.iter().any(|k| k == "kex-strict-s-v00@openssh.com")
+    client
+        .kex
+        .iter()
+        .any(|k| k == "kex-strict-c-v00@openssh.com" || k == "kex-strict-c")
+        && server
+            .kex
+            .iter()
+            .any(|k| k == "kex-strict-s-v00@openssh.com" || k == "kex-strict-s")
 }
 
 // ── Key derivation (RFC 4253 §7.2) ───────────────────────────────────────────
@@ -558,8 +579,8 @@ pub fn decrypt(log: &WireLog) -> Decrypted {
         for s in state.iter_mut().filter(|s| s.end.is_none() && s.at_newkeys) {
             // the keys and algorithms of the epoch this direction enters
             let epoch = if s.opener.is_none() { 0 } else { s.epoch + 1 };
-            if s.pos == s.stream.bytes.len() && s.opener.is_none() {
-                continue; // nothing sealed yet
+            if s.pos == s.stream.bytes.len() {
+                continue; // nothing sealed (yet) under the epoch it would enter
             }
             let Some([Some(c), Some(sv)]) = kexinits.get(epoch).cloned() else {
                 continue; // the epoch's KEXINITs are not both known yet
@@ -615,7 +636,10 @@ pub fn decrypt(log: &WireLog) -> Decrypted {
                                 if kexinits.len() <= s.epoch + 1 {
                                     kexinits.resize(s.epoch + 2, [None, None]);
                                 }
-                                kexinits[s.epoch + 1][usize::from(!s.c2s)] = Kexinit::parse(&payload);
+                                let slot = &mut kexinits[s.epoch + 1][usize::from(!s.c2s)];
+                                if slot.is_none() {
+                                    *slot = Kexinit::parse(&payload); // the first valid one counts
+                                }
                             }
                             Some(&NEWKEYS) => s.at_newkeys = true,
                             _ => {}
@@ -708,11 +732,23 @@ pub struct KexTranscript {
     pub signature: Vec<u8>,
 }
 
-/// Recompute key exchange `epoch`'s H from the wire. Covers the methods whose init and reply
-/// messages carry one public value each (ECDH, curve25519, the hybrid post-quantum methods, and the
-/// fixed-group DH ones): H = HASH(V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || K), with Q_C, Q_S
-/// and K as their wire fields. Group exchange is not covered.
-pub fn kex_transcript(log: &WireLog, decrypted: &Decrypted, epoch: usize) -> Result<KexTranscript, String> {
+/// The (init, reply) pairs of key exchange `epoch` as the wire shows them, each with its H
+/// recomputed from the wire (with K from the library's record), its host key and its signature.
+/// Only messages of events before `before_event` count (`usize::MAX`: all), so that a reply
+/// delivered after a commitment cannot justify it. Every init and every reply is a candidate: a
+/// guessed init (RFC 4253 §7.1, `first_kex_packet_follows`) or a stray reply is one too, and the
+/// caller picks the pair whose H is the library's.
+///
+/// Covers the methods whose init and reply carry one public value each (ECDH, curve25519, the hybrid
+/// post-quantum methods, the fixed-group DH ones): H = HASH(V_C || V_S || I_C || I_S || K_S || Q_C ||
+/// Q_S || K), with Q_C, Q_S and K as their wire fields. `Err` for group exchange or an unknown
+/// method. `Ok` with `replies_seen` and no pair when the replies did not parse.
+pub fn kex_candidates(
+    log: &WireLog,
+    decrypted: &Decrypted,
+    epoch: usize,
+    before_event: usize,
+) -> Result<KexCandidates, String> {
     let dirs = c2s_s2c(log.role());
     let id_line = |dir: Dir| {
         log.events().iter().find_map(|e| match e {
@@ -727,24 +763,37 @@ pub fn kex_transcript(log: &WireLog, decrypted: &Decrypted, epoch: usize) -> Res
         return Err("no identification strings".into());
     };
     let rec = log.keys().get(epoch).ok_or_else(|| format!("epoch {epoch}: no key record"))?;
-    // The payloads of the epoch, per direction (client first): epoch 0 is cleartext, epoch e+1 is
-    // what was sealed under epoch e's keys.
-    let payloads = |dir: Dir| -> Vec<Vec<u8>> {
+    // The payloads of the epoch, per direction (client first), with their events: epoch 0 is
+    // cleartext, epoch e+1 is what was sealed under epoch e's keys.
+    let payloads = |dir: Dir| -> Vec<(usize, Vec<u8>)> {
         if epoch == 0 {
-            plain(log, dir).map(<[u8]>::to_vec).collect()
+            log.events()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| match e {
+                    WireEvent::Plain { dir: d, payload, .. } if *d == dir => Some((i, payload.clone())),
+                    _ => None,
+                })
+                .collect()
         } else {
             decrypted
                 .packets
                 .iter()
                 .filter(|p| p.dir == dir && p.epoch == epoch - 1)
-                .map(|p| p.payload.clone())
+                .map(|p| (p.event, p.payload.clone()))
                 .collect()
         }
     };
     let c = payloads(dirs[0]);
     let s = payloads(dirs[1]);
-    let find = |ps: &[Vec<u8>], t: u8| ps.iter().find(|p| p.first() == Some(&t)).cloned();
-    let (Some(i_c), Some(i_s)) = (find(&c, KEXINIT), find(&s, KEXINIT)) else {
+    let first = |ps: &[(usize, Vec<u8>)], t: u8| ps.iter().find(|(_, p)| p.first() == Some(&t)).map(|(_, p)| p.clone());
+    let all = |ps: &[(usize, Vec<u8>)], t: u8| -> Vec<Vec<u8>> {
+        ps.iter()
+            .filter(|(e, p)| *e < before_event && p.first() == Some(&t))
+            .map(|(_, p)| p.clone())
+            .collect()
+    };
+    let (Some(i_c), Some(i_s)) = (first(&c, KEXINIT), first(&s, KEXINIT)) else {
         return Err(format!("epoch {epoch}: KEXINITs not seen"));
     };
     let algs = decrypted
@@ -757,34 +806,74 @@ pub fn kex_transcript(log: &WireLog, decrypted: &Decrypted, epoch: usize) -> Res
         return Err(format!("epoch {epoch}: group exchange"));
     }
     let hash = Hash::of_kex(&algs.kex).ok_or_else(|| format!("unknown KEX hash of {}", algs.kex))?;
-    let (Some(init), Some(reply)) = (find(&c, KEX_INIT_30), find(&s, KEX_REPLY_31)) else {
-        return Err(format!("epoch {epoch}: KEX init or reply not seen"));
-    };
-    let mut ri = &init[1..];
-    let mut rr = &reply[1..];
-    let (Some(q_c), Some(k_s), Some(q_s), Some(sig)) = (
-        take_field(&mut ri),
-        take_field(&mut rr),
-        take_field(&mut rr),
-        take_field(&mut rr),
-    ) else {
-        return Err(format!("epoch {epoch}: KEX init or reply did not parse"));
-    };
-    let h = hash.digest(&[
-        &ssh_string(&v_c),
-        &ssh_string(&v_s),
-        &ssh_string(&i_c),
-        &ssh_string(&i_s),
-        k_s,
-        q_c,
-        q_s,
-        &rec.k,
-    ]);
-    Ok(KexTranscript {
-        h,
-        host_key: k_s[4..].to_vec(),
-        signature: sig[4..].to_vec(),
+    let inits = all(&c, KEX_INIT_30);
+    let replies = all(&s, KEX_REPLY_31);
+    let mut pairs = Vec::new();
+    for init in &inits {
+        for reply in &replies {
+            let mut ri = &init[1..];
+            let mut rr = &reply[1..];
+            let (Some(q_c), Some(k_s), Some(q_s), Some(sig)) = (
+                take_field(&mut ri),
+                take_field(&mut rr),
+                take_field(&mut rr),
+                take_field(&mut rr),
+            ) else {
+                continue;
+            };
+            let h = hash.digest(&[
+                &ssh_string(&v_c),
+                &ssh_string(&v_s),
+                &ssh_string(&i_c),
+                &ssh_string(&i_s),
+                k_s,
+                q_c,
+                q_s,
+                &rec.k,
+            ]);
+            pairs.push(KexTranscript {
+                h,
+                host_key: k_s[4..].to_vec(),
+                signature: sig[4..].to_vec(),
+            });
+        }
+    }
+    Ok(KexCandidates {
+        replies_seen: replies.len(),
+        inits_seen: inits.len(),
+        pairs,
+        library_h: rec.h.clone(),
     })
+}
+
+/// What [`kex_candidates`] found for one key exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KexCandidates {
+    pub replies_seen: usize,
+    pub inits_seen: usize,
+    pub pairs: Vec<KexTranscript>,
+    /// The H the library recorded for this key exchange.
+    pub library_h: Vec<u8>,
+}
+
+impl KexCandidates {
+    /// The pair whose recomputed H is the library's.
+    pub fn matching(&self) -> Option<&KexTranscript> {
+        self.pairs.iter().find(|p| p.h == self.library_h)
+    }
+}
+
+/// Key exchange `epoch`'s transcript: the pair of [`kex_candidates`] (all events) whose H is the
+/// library's, else the first pair.
+pub fn kex_transcript(log: &WireLog, decrypted: &Decrypted, epoch: usize) -> Result<KexTranscript, String> {
+    let c = kex_candidates(log, decrypted, epoch, usize::MAX)?;
+    if c.inits_seen == 0 || c.replies_seen == 0 {
+        return Err(format!("epoch {epoch}: KEX init or reply not seen"));
+    }
+    c.matching()
+        .or(c.pairs.first())
+        .cloned()
+        .ok_or_else(|| format!("epoch {epoch}: KEX init or reply did not parse"))
 }
 
 /// Recompute the H of each key exchange the library recorded, from the wire, against its record.

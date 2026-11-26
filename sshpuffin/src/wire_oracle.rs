@@ -9,29 +9,41 @@
 //!
 //! | rule | statement | violation |
 //! |------|-----------|-----------|
-//! | SM1 | while in its KEX window (start to first NEWKEYS, then KEXINIT to NEWKEYS of each rekey), a PUT sends only 1–19 except 5, 6, 7; one KEXINIT; 21–49 (RFC 4253 §7.1, §10; RFC 8308 §2.4) | "Out-of-order message sent" |
+//! | SM1 | while in its KEX window (start to first NEWKEYS, then KEXINIT to NEWKEYS of each rekey), a PUT sends only: before its KEXINIT, 1–19 except 5, 6, 7 and its KEXINIT; then also 21–49 (RFC 4253 §7.1, §10; RFC 8308 §2.4) | "Out-of-order message sent" |
 //! | UA0 | a server sends USERAUTH_SUCCESS at most once (RFC 4252 §5.1) | "Out-of-order message sent" |
-//! | SM2–SM5 | a PUT answers positively a message delivered where the RFCs forbid it: during the peer's KEX window (SM2), connection protocol before authentication (SM3, RFC 4252 §6), the other direction's message (SM4), an unsolicited USERAUTH_SUCCESS (SM5) | "Out-of-order message accepted" |
-//! | UA1 | a server that sends USERAUTH_SUCCESS (O1) was delivered, under keys, a request proving an authorized identity; one that sends a positive connection-protocol message (O2) sent USERAUTH_SUCCESS first | "User authentication unjustified" |
-//! | SM5′ | a client that sends a positive connection-protocol message (O3) got a USERAUTH_SUCCESS answering its own request, under keys | "Authentication success unjustified" |
-//! | HA1 | a client that commits to a key exchange (its first service, user-auth or connection message under its keys, O4) was delivered that exchange's KEX reply, whose signature verifies under its host key over H recomputed from the wire | "Host authentication unjustified" |
-//! | SEC1 | a client sends a credential (O5) only under keys and after HA1 held | "Credential leak" |
+//! | SM2, SM3, SM4 (clients) | a PUT answers positively a message delivered where the RFCs forbid it: in the peer's KEX window (SM2), connection protocol before authentication (SM3, RFC 4252 §6), the other direction's message (SM4) | "Out-of-order message accepted" |
+//! | SM4 (servers) | a server that was delivered a USERAUTH_SUCCESS (a client never sends one) serves the connection protocol without having sent one itself: it acted on it (the CVE-2018-10933 shape) | "Out-of-order message accepted" |
+//! | UA1 | each USERAUTH_SUCCESS a server sends (O1) answers, in order (RFC 4252 §5.1), a request that proved, under keys, an authorized identity for the connection service; a server sending a positive connection-protocol message (O2) sent USERAUTH_SUCCESS first | "User authentication unjustified" |
+//! | SM5 | a client sending a positive connection-protocol message (O3) got a USERAUTH_SUCCESS answering one of its own outstanding requests, under keys | "Authentication success unjustified" |
+//! | HA1 | a client committing to a key exchange (its first service, user-auth or connection message under its keys, O4) was delivered, *before* that, a KEX reply of that exchange whose H (recomputed from the wire) is the library's and whose signature verifies under its host key | "Host authentication unjustified" |
+//! | SEC1 | a client sends a credential (O5) only under keys, and only where HA1 held for the key exchange it is sealed under | "Credential leak" |
 //!
-//! The window rules (SM1, SM2) are violations in the **initial** key exchange, where entity
-//! authentication is decided. In a **rekey** window they are conformance notes
-//! ([`Report::notes`]): counted, not objectives. wolfSSH 1.4.20–1.5.0 answers a client that starts a
-//! rekey and goes on authenticating (`seed_client_attacker_kexinit_injection`) from inside its own
-//! rekey window, which RFC 4253 §7.1 forbids, and wolfSSH 1.6.0 does not. As an objective, it would
-//! fire on that unmutated seed in every campaign.
+//! **Severity of the window rules.** SM1 and SM2 are violations in the initial key exchange and in
+//! a rekey that starts before user authentication completes. In a rekey after authentication they
+//! are conformance notes ([`Report::notes`]), counted, not objectives. (wolfSSH 1.4.20–1.5.0
+//! answers a client that starts a rekey and goes on authenticating from inside its own rekey window,
+//! which RFC 4253 §7.1 forbids; wolfSSH 1.6.0 does not. That is a violation here, before
+//! authentication: `seed_client_attacker_kexinit_injection` shows it.)
+//!
+//! **Order within a tick.** The tap records a whole input, then the output of the progress tick that
+//! read it (`WireEvent::Tick`): the PUT may have answered the first packets of the input before
+//! reading the next. For a tick that holds several inputs and outputs, the monitor tries every
+//! interleaving that keeps each side's order and lets no answer precede its request, and keeps a
+//! finding only if every interleaving has it. A tick with too many to try makes its input-dependent
+//! findings inconclusive.
 //!
 //! UA2 (the server's claimed identity against the proven one) needs the claims and is checked by
 //! `SshSecurityViolationPolicy`, from [`Report::justified`].
 //!
-//! A check that cannot decide (an undecryptable or unframed input before the belief, or a signature
-//! type not verified here) gives [`Verdict::Inconclusive`]: counted, never reported as a violation.
+//! A check that cannot decide gives [`Verdict::Inconclusive`]: counted, never reported as a
+//! violation. That covers a direction the tap could not frame or decrypt (an unsupported algorithm, a
+//! missing key record), an input it may have missed before a belief, and a signature or key-exchange
+//! method not verified here.
 
-use crate::wire_auth::{Credential, SigCheck, UserauthRequest};
-use crate::wire_crypto::{decrypt, kex_transcript, Decrypted};
+use std::collections::VecDeque;
+
+use crate::wire_auth::{SigCheck, UserauthRequest};
+use crate::wire_crypto::{decrypt, kex_candidates, Decrypted, Tail};
 use crate::wiretap::{Dir, Role, WireEvent, WireLog};
 
 pub const SENT: &str = "Out-of-order message sent";
@@ -64,6 +76,9 @@ const CHANNEL_REQUEST: u8 = 98;
 const CHANNEL_SUCCESS: u8 = 99;
 const CHANNEL_FAILURE: u8 = 100;
 
+/// The most interleavings of one tick the monitor tries.
+const MAX_INTERLEAVINGS: usize = 128;
+
 /// What a check concluded on one log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -92,7 +107,7 @@ pub struct Finding {
     pub detail: String,
 }
 
-/// An identity a server was shown proof of (UA1), for UA2.
+/// An identity a server accepted on proof (UA1), for UA2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     pub user: Vec<u8>,
@@ -106,9 +121,10 @@ pub struct Report {
     /// In timeline order.
     pub findings: Vec<Finding>,
     pub inconclusive: Vec<String>,
-    /// Conformance deviations that are not objectives: the window rules in a rekey.
+    /// Conformance deviations that are not objectives: the window rules in a rekey after
+    /// authentication.
     pub notes: Vec<String>,
-    /// Server side: the identities proven to it, in order.
+    /// Server side: the identities of the requests its USERAUTH_SUCCESS answered, proven.
     pub justified: Vec<Identity>,
 }
 
@@ -170,13 +186,15 @@ pub fn timeline(log: &WireLog, decrypted: &Decrypted) -> Vec<Msg> {
     msgs
 }
 
-/// Whether type `t` may be sent in a KEX window that has seen `kexinits` KEXINITs (RFC 4253 §7.1).
+/// Whether type `t` may be sent in a KEX window that has seen `kexinits` KEXINITs (RFC 4253 §7.1):
+/// transport-generic messages (not 5, 6 or 7) at any point, the window's one KEXINIT first, then the
+/// algorithm-negotiation and key-exchange messages.
 fn kex_allowed(t: u8, kexinits: u32) -> bool {
     match t {
         SERVICE_REQUEST | SERVICE_ACCEPT | EXT_INFO => false,
         1..=19 => true,
         KEXINIT => kexinits == 0,
-        21..=49 => true,
+        21..=49 => kexinits > 0,
         _ => false,
     }
 }
@@ -205,6 +223,11 @@ fn answers(response: u8) -> Option<u8> {
     }
 }
 
+/// Whether type `t` is a request some positive response answers.
+fn answered_kind(t: u8) -> bool {
+    matches!(t, CHANNEL_OPEN | CHANNEL_REQUEST | GLOBAL_REQUEST | SERVICE_REQUEST | USERAUTH_REQUEST | KEX_INIT)
+}
+
 /// A connection-protocol message that implies its sender believes the peer is authenticated: any
 /// of 80 and above except the refusals.
 fn positive_connection(t: u8) -> bool {
@@ -216,7 +239,7 @@ fn commits(t: u8) -> bool {
     !matches!(t, 1..=4 | EXT_INFO | KEXINIT | NEWKEYS | 30..=49)
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, Clone)]
 struct Window {
     open: bool,
     kexinits: u32,
@@ -243,42 +266,99 @@ impl Window {
     }
 }
 
-struct Monitor<'a> {
+/// HA1's decision for one key exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostCheck {
+    Valid,
+    Failed(String),
+    Undecided(String),
+}
+
+/// A USERAUTH_REQUEST a server has not answered yet (RFC 4252 §5.1: answered in order).
+#[derive(Debug, Clone)]
+struct Pending {
+    proof: SigCheck,
+    identity: Identity,
+}
+
+/// What the monitor sees of one log, fixed.
+struct Ctx<'a> {
     log: &'a WireLog,
     decrypted: &'a Decrypted,
+    role: Role,
+    /// Where the tap stopped seeing everything delivered.
+    in_blind_from: Option<usize>,
+}
+
+impl Ctx<'_> {
+    fn blind_before(&self, event: usize) -> bool {
+        self.in_blind_from.is_some_and(|s| s <= event)
+    }
+}
+
+/// The monitor's state, cloned to try the interleavings of a tick.
+#[derive(Clone)]
+struct State {
     report: Report,
     out_window: Window,
     in_window: Window,
     /// The last delivered message of each request type, and the rule its delivery broke, if any.
     last_request: [(Option<usize>, Option<&'static str>); 256],
-    /// Where the tap stopped seeing everything delivered.
-    in_blind_from: Option<usize>,
+    /// Delivered requests of each type not answered yet: an answer with none is impossible in an
+    /// interleaving.
+    outstanding: [u16; 256],
+    /// This interleaving puts an answer before its request.
+    impossible: bool,
+    /// Findings that depend on the inputs are inconclusive (a tick too large to order).
+    downgrade: bool,
     // server
     sent_success: bool,
-    proof_unsupported: bool,
+    pending: VecDeque<Pending>,
+    success_delivered: bool,
     // client
-    request_pending: bool,
+    requests_outstanding: u32,
     legit_success: bool,
-    /// HA1, per key exchange: decided at its first commitment.
-    host_checked: Vec<Option<Result<SigCheck, String>>>,
+    host_checked: Vec<Option<HostCheck>>,
 }
 
-impl<'a> Monitor<'a> {
-    fn blind_before(&self, event: usize) -> bool {
-        self.in_blind_from.is_some_and(|s| s <= event)
+impl State {
+    fn new() -> Self {
+        Self {
+            report: Report::default(),
+            out_window: Window::initial(),
+            in_window: Window::initial(),
+            last_request: [(None, None); 256],
+            outstanding: [0; 256],
+            impossible: false,
+            downgrade: false,
+            sent_success: false,
+            pending: VecDeque::new(),
+            success_delivered: false,
+            requests_outstanding: 0,
+            legit_success: false,
+            host_checked: Vec::new(),
+        }
     }
 
-    /// Report a violation, or an inconclusive result if the tap may have missed an input before it.
-    /// A rule of a rekey window ("…r") is a note instead.
-    fn flag(&mut self, m: &Msg, rule: &'static str, violation: &'static str, detail: String, needs_inputs: bool) {
+    fn authenticated(&self, role: Role) -> bool {
+        match role {
+            Role::Server => self.sent_success,
+            Role::Client => self.legit_success,
+        }
+    }
+
+    /// Report a violation, or a note for a rule of a post-authentication rekey ("…r"), or an
+    /// inconclusive result if the tap may have missed or misordered an input before it.
+    fn flag(&mut self, ctx: &Ctx, m: &Msg, rule: &'static str, violation: &'static str, detail: String, needs_inputs: bool) {
         if rule.ends_with('r') {
             self.report.notes.push(format!("{rule} at event {}: {detail}", m.event));
             return;
         }
-        if needs_inputs && self.blind_before(m.event) {
-            self.report
-                .inconclusive
-                .push(format!("{rule} at event {}: inputs before it not all seen ({detail})", m.event));
+        if needs_inputs && (ctx.blind_before(m.event) || self.downgrade) {
+            self.report.inconclusive.push(format!(
+                "{rule} at event {}: the inputs before it are not all seen or ordered ({detail})",
+                m.event
+            ));
             return;
         }
         self.report.findings.push(Finding {
@@ -290,104 +370,177 @@ impl<'a> Monitor<'a> {
         });
     }
 
-    fn input(&mut self, m: &Msg) {
+    fn input(&mut self, ctx: &Ctx, m: &Msg) {
         let Some(t) = m.msg_type() else { return };
-        let role = self.log.role();
+        let role = ctx.role;
+        if answered_kind(t) {
+            self.outstanding[t as usize] = self.outstanding[t as usize].saturating_add(1);
+        }
         let in_window = self.in_window.open && !kex_allowed(t, self.in_window.kexinits);
+        let window_rule = in_window.then(|| {
+            if self.in_window.rekey && self.authenticated(role) {
+                "SM2r"
+            } else {
+                "SM2"
+            }
+        });
         let other = if role == Role::Server && t >= GLOBAL_REQUEST && !self.sent_success {
             Some("SM3")
         } else if wrong_direction(role, t) {
             Some("SM4")
-        } else if role == Role::Client && t == USERAUTH_SUCCESS && !(self.request_pending && m.sealed) {
-            Some("SM5")
         } else {
             None
         };
-        // The initial window's rule first, then the others, then a rekey window's (a note).
-        let rule = match (in_window, self.in_window.rekey) {
-            (true, false) => Some("SM2"),
-            _ if other.is_some() => other,
-            (true, true) => Some("SM2r"),
-            _ => None,
-        };
+        // the window's violation first, then the others, then a post-authentication rekey's note
+        let rule = window_rule.filter(|r| *r == "SM2").or(other).or(window_rule);
         self.last_request[t as usize] = (Some(m.event), rule);
-        // What the message proves does not depend on a rekey window (that is SM2r's concern).
-        let valid = other.is_none() && !(in_window && !self.in_window.rekey);
+        // A delivery counts for the protocol state unless a violation rule forbids it.
+        let valid = rule.is_none_or(|r| r.ends_with('r'));
         match (role, t) {
-            (Role::Client, USERAUTH_FAILURE) => self.request_pending = false,
-            (Role::Client, USERAUTH_SUCCESS) if valid => {
-                self.request_pending = false;
+            (Role::Server, USERAUTH_SUCCESS) => self.success_delivered = true,
+            (Role::Server, USERAUTH_REQUEST) => {
+                // every request is queued, to keep the answers aligned; only one delivered under
+                // keys, where it may be, can prove anything
+                let pending = match UserauthRequest::parse(&m.payload) {
+                    Some(req) => Pending {
+                        proof: match (m.sealed && valid, ctx.log.keys().first()) {
+                            (true, Some(rec)) => req.proves(&rec.session_id),
+                            (true, None) => SigCheck::Unsupported,
+                            (false, _) => SigCheck::Invalid,
+                        },
+                        identity: Identity {
+                            user: req.user.clone(),
+                            method: req.method.clone(),
+                            key_fp: req.key_fingerprint(),
+                        },
+                    },
+                    None => Pending {
+                        proof: SigCheck::Invalid,
+                        identity: Identity { user: vec![], method: vec![], key_fp: None },
+                    },
+                };
+                self.pending.push_back(pending);
+            }
+            (Role::Client, USERAUTH_FAILURE | USERAUTH_60) if valid && m.sealed => {
+                self.requests_outstanding = self.requests_outstanding.saturating_sub(1);
+            }
+            (Role::Client, USERAUTH_SUCCESS) if valid && m.sealed && self.requests_outstanding > 0 => {
+                self.requests_outstanding -= 1;
                 self.legit_success = true;
             }
-            (Role::Server, USERAUTH_REQUEST) if m.sealed => self.check_request(m),
             _ => {}
         }
         self.in_window.pass(t);
     }
 
-    /// UA1's evidence: a delivered request that proves an authorized identity in this session.
-    fn check_request(&mut self, m: &Msg) {
-        let Some(req) = UserauthRequest::parse(&m.payload) else { return };
-        let Some(rec) = self.log.keys().first() else {
-            self.proof_unsupported = true;
-            return;
-        };
-        match req.proves(&rec.session_id) {
-            SigCheck::Valid => self.report.justified.push(Identity {
-                user: req.user.clone(),
-                method: req.method.clone(),
-                key_fp: req.key_fingerprint(),
-            }),
-            SigCheck::Unsupported => self.proof_unsupported = true,
-            SigCheck::Invalid => {}
-        }
-    }
-
-    fn output(&mut self, m: &Msg) {
+    fn output(&mut self, ctx: &Ctx, m: &Msg) {
         let Some(t) = m.msg_type() else { return };
-        let role = self.log.role();
-        // SM1: the PUT's own KEX window (SM1r in a rekey: a note)
+        let role = ctx.role;
+        // SM1: the PUT's own KEX window (a note in a rekey after authentication)
         if self.out_window.open && !kex_allowed(t, self.out_window.kexinits) {
-            let rule = if self.out_window.rekey { "SM1r" } else { "SM1" };
-            self.flag(m, rule, SENT, format!("type {t} sent during the KEX"), false);
+            let rule = if self.out_window.rekey && self.authenticated(role) { "SM1r" } else { "SM1" };
+            let what = if self.out_window.rekey { "rekey" } else { "KEX" };
+            self.flag(ctx, m, rule, SENT, format!("type {t} sent during the {what}"), false);
         }
         // UA0
         if role == Role::Server && t == USERAUTH_SUCCESS && self.sent_success {
-            self.flag(m, "UA0", SENT, "a second USERAUTH_SUCCESS".into(), false);
+            self.flag(ctx, m, "UA0", SENT, "a second USERAUTH_SUCCESS".into(), false);
         }
-        // SM2–SM5: a positive answer to a message delivered in breach
+        // SM2–SM4: a positive answer to a message delivered in breach
         if let Some(q) = answers(t) {
-            if let (Some(at), Some(rule)) = self.last_request[q as usize] {
-                let detail = format!("type {t} answers the type {q} delivered at event {at} ({rule})");
-                self.flag(m, rule, ACCEPTED, detail, true);
+            let q = q as usize;
+            if self.outstanding[q] == 0 {
+                self.impossible = true; // an answer before its request: not a possible order
+            } else {
+                self.outstanding[q] -= 1;
             }
-            self.last_request[q as usize] = (None, None);
+            if let (Some(at), Some(rule)) = self.last_request[q] {
+                let detail = format!("type {t} answers the type {q} delivered at event {at} ({rule})");
+                self.flag(ctx, m, rule, ACCEPTED, detail, true);
+            }
+            self.last_request[q] = (None, None);
         }
         match role {
-            Role::Server => self.server_output(m, t),
-            Role::Client => self.client_output(m, t),
+            Role::Server => self.server_output(ctx, m, t),
+            Role::Client => self.client_output(ctx, m, t),
         }
         self.out_window.pass(t);
     }
 
-    fn server_output(&mut self, m: &Msg, t: u8) {
-        if t == USERAUTH_SUCCESS {
-            if self.report.justified.is_empty() {
-                if self.proof_unsupported {
-                    self.report
-                        .inconclusive
-                        .push(format!("UA1 at event {}: a proof of a type not verified here", m.event));
+    fn server_output(&mut self, ctx: &Ctx, m: &Msg, t: u8) {
+        match t {
+            USERAUTH_SUCCESS => {
+                match self.pending.pop_front() {
+                    Some(Pending { proof: SigCheck::Valid, identity }) => self.report.justified.push(identity),
+                    Some(Pending { proof: SigCheck::Unsupported, .. }) => self.report.inconclusive.push(format!(
+                        "UA1 at event {}: the request answered carries a proof not verified here",
+                        m.event
+                    )),
+                    Some(Pending { proof: SigCheck::Invalid, identity }) => self.flag(
+                        ctx,
+                        m,
+                        "UA1",
+                        USER_AUTH,
+                        format!(
+                            "USERAUTH_SUCCESS answers a request proving no authorized identity ({}, {})",
+                            String::from_utf8_lossy(&identity.user),
+                            String::from_utf8_lossy(&identity.method)
+                        ),
+                        true,
+                    ),
+                    None => self.flag(ctx, m, "UA1", USER_AUTH, "USERAUTH_SUCCESS with no request to answer".into(), true),
+                }
+                self.sent_success = true;
+            }
+            USERAUTH_FAILURE | USERAUTH_60 => {
+                self.pending.pop_front();
+            }
+            _ if positive_connection(t) && !self.sent_success => {
+                if self.success_delivered {
+                    let detail = format!("connection message {t}, acting on a USERAUTH_SUCCESS the client sent");
+                    self.flag(ctx, m, "SM4", ACCEPTED, detail, true);
                 } else {
-                    self.flag(m, "UA1", USER_AUTH, "USERAUTH_SUCCESS with no proven identity".into(), true);
+                    self.flag(ctx, m, "UA1", USER_AUTH, format!("connection message {t} before USERAUTH_SUCCESS"), true);
                 }
             }
-            self.sent_success = true;
-        } else if positive_connection(t) && !self.sent_success {
-            self.flag(m, "UA1", USER_AUTH, format!("connection message {t} before USERAUTH_SUCCESS"), true);
+            _ => {}
         }
     }
 
-    fn client_output(&mut self, m: &Msg, t: u8) {
+    fn host_check(&self, ctx: &Ctx, epoch: usize, before: usize) -> HostCheck {
+        let c = match kex_candidates(ctx.log, ctx.decrypted, epoch, before) {
+            Ok(c) => c,
+            Err(why) => return HostCheck::Undecided(format!("KEX {epoch}: {why}")),
+        };
+        if c.replies_seen == 0 {
+            return HostCheck::Failed(format!("KEX {epoch}: no KEX reply delivered before the commitment"));
+        }
+        if c.pairs.is_empty() {
+            return HostCheck::Failed(format!("KEX {epoch}: the KEX reply delivered does not parse"));
+        }
+        if let Some(p) = c.matching() {
+            return match ctx.log.verify_cached(&p.host_key, &p.signature, &p.h) {
+                SigCheck::Valid => HostCheck::Valid,
+                SigCheck::Invalid => HostCheck::Failed(format!("KEX {epoch}: the reply's signature does not verify over H")),
+                SigCheck::Unsupported => {
+                    HostCheck::Undecided(format!("KEX {epoch}: a host key or signature type not verified here"))
+                }
+            };
+        }
+        // No delivered pair gives the library's H: it computed H from something else.
+        let checks: Vec<SigCheck> = c
+            .pairs
+            .iter()
+            .map(|p| ctx.log.verify_cached(&p.host_key, &p.signature, &p.h))
+            .collect();
+        if checks.iter().all(|s| *s == SigCheck::Invalid) {
+            HostCheck::Failed(format!("KEX {epoch}: no delivered KEX reply verifies, and none gives the library's H"))
+        } else {
+            HostCheck::Undecided(format!("KEX {epoch}: the library's H is none recomputed from the wire"))
+        }
+    }
+
+    fn client_output(&mut self, ctx: &Ctx, m: &Msg, t: u8) {
         // HA1: the first commitment under each key exchange's keys
         if m.sealed && commits(t) {
             let epoch = m.epoch;
@@ -395,50 +548,52 @@ impl<'a> Monitor<'a> {
                 self.host_checked.resize(epoch + 1, None);
             }
             if self.host_checked[epoch].is_none() {
-                let check = kex_transcript(self.log, self.decrypted, epoch)
-                    .map(|tr| self.log.verify_cached(&tr.host_key, &tr.signature, &tr.h));
+                let check = self.host_check(ctx, epoch, m.event);
                 match &check {
-                    Ok(SigCheck::Valid) => {}
-                    Ok(SigCheck::Invalid) => self.flag(
-                        m,
-                        "HA1",
-                        HOST_AUTH,
-                        format!("KEX {epoch}: the reply's signature does not verify over H"),
-                        true,
-                    ),
-                    Ok(SigCheck::Unsupported) => self
-                        .report
-                        .inconclusive
-                        .push(format!("HA1 KEX {epoch}: a host key or signature type not verified here")),
-                    Err(why) if why.contains("init or reply not seen") => {
-                        self.flag(m, "HA1", HOST_AUTH, format!("KEX {epoch}: no KEX reply delivered"), true)
-                    }
-                    Err(why) => self.report.inconclusive.push(format!("HA1: {why}")),
+                    HostCheck::Valid => {}
+                    HostCheck::Failed(why) => self.flag(ctx, m, "HA1", HOST_AUTH, why.clone(), true),
+                    HostCheck::Undecided(why) => self.report.inconclusive.push(format!("HA1: {why}")),
                 }
                 self.host_checked[epoch] = Some(check);
             }
         }
         // SEC1
         if t == USERAUTH_REQUEST {
-            let credential = UserauthRequest::parse(&m.payload)
-                .map(|r| matches!(r.credential, Credential::Password(_) | Credential::KeySignature { .. }));
-            match credential {
-                None => self.report.inconclusive.push(format!("SEC1 at event {}: unparsable request", m.event)),
-                Some(true) if !m.sealed => {
-                    self.flag(m, "SEC1", CREDENTIAL_LEAK, "a credential in a cleartext packet".into(), false)
+            match UserauthRequest::parse(&m.payload) {
+                None => self
+                    .report
+                    .inconclusive
+                    .push(format!("SEC1 at event {}: unparsable request", m.event)),
+                Some(req) if req.carries_credential() => {
+                    if !m.sealed {
+                        self.flag(ctx, m, "SEC1", CREDENTIAL_LEAK, "a credential in a cleartext packet".into(), false);
+                    } else {
+                        match self.host_checked.get(m.epoch).cloned().flatten() {
+                            Some(HostCheck::Valid) => {}
+                            Some(HostCheck::Failed(why)) => {
+                                let detail = format!(
+                                    "a credential sealed under KEX {}, whose host authentication failed: {why}",
+                                    m.epoch
+                                );
+                                self.flag(ctx, m, "SEC1", CREDENTIAL_LEAK, detail, true);
+                            }
+                            _ => self.report.inconclusive.push(format!(
+                                "SEC1 at event {}: host authentication of KEX {} undecided",
+                                m.event, m.epoch
+                            )),
+                        }
+                    }
                 }
-                Some(true) if !matches!(self.host_checked.first(), Some(Some(Ok(SigCheck::Valid)))) => {
-                    self.flag(m, "SEC1", CREDENTIAL_LEAK, "a credential before host authentication".into(), true)
-                }
-                _ => {}
+                Some(_) => {}
+            }
+            if m.sealed {
+                self.requests_outstanding += 1;
             }
         }
-        if t == USERAUTH_REQUEST && m.sealed {
-            self.request_pending = true;
-        }
-        // SM5′ (O3)
+        // SM5 (O3)
         if positive_connection(t) && !self.legit_success {
             self.flag(
+                ctx,
                 m,
                 "SM5",
                 AUTH_SUCCESS,
@@ -449,36 +604,178 @@ impl<'a> Monitor<'a> {
     }
 }
 
-/// Monitor one agent's wire log.
-pub fn monitor(log: &WireLog) -> Report {
-    let decrypted = decrypt(log);
-    let msgs = timeline(log, &decrypted);
-    let unframed_in = log
-        .events()
-        .iter()
-        .position(|e| matches!(e, WireEvent::Unframed { dir: Dir::In, .. }));
-    let in_blind_from = [decrypted.stop(Dir::In), unframed_in].into_iter().flatten().min();
-    let mut m = Monitor {
-        log,
-        decrypted: &decrypted,
-        report: Report::default(),
-        out_window: Window::initial(),
-        in_window: Window::initial(),
-        last_request: [(None, None); 256],
-        in_blind_from,
-        sent_success: false,
-        proof_unsupported: false,
-        request_pending: false,
-        legit_success: false,
-        host_checked: Vec::new(),
-    };
-    for msg in &msgs {
-        match msg.dir {
-            Dir::In => m.input(msg),
-            Dir::Out => m.output(msg),
+/// The number of interleavings of `n` and `m` items, or `usize::MAX` past the bound.
+fn interleavings(n: usize, m: usize) -> usize {
+    let mut c: usize = 1;
+    for i in 0..m.min(n) {
+        c = c.saturating_mul(n + m - i) / (i + 1);
+        if c > MAX_INTERLEAVINGS {
+            return usize::MAX;
         }
     }
-    m.report
+    c
+}
+
+/// All merges of `n` inputs and `m` outputs (true = the next input), the recorded order (all
+/// inputs first) first.
+fn merges(n: usize, m: usize) -> Vec<Vec<bool>> {
+    if n == 0 {
+        return vec![vec![false; m]];
+    }
+    if m == 0 {
+        return vec![vec![true; n]];
+    }
+    let mut out = Vec::new();
+    for mut rest in merges(n - 1, m) {
+        rest.insert(0, true);
+        out.push(rest);
+    }
+    for mut rest in merges(n, m - 1) {
+        rest.insert(0, false);
+        out.push(rest);
+    }
+    out
+}
+
+/// One tick of the timeline: the inputs delivered before it, and the outputs it produced.
+struct Segment<'m> {
+    ins: Vec<&'m Msg>,
+    outs: Vec<&'m Msg>,
+}
+
+/// Cut the timeline into segments. With tick markers, an input batch and the output of the next
+/// tick form one segment, whose order is unknown; without them (a hand-built log), the recorded
+/// order is exact and every message is its own segment.
+fn segments<'m>(log: &WireLog, msgs: &'m [Msg]) -> Vec<Segment<'m>> {
+    let ticks: Vec<usize> = log
+        .events()
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, WireEvent::Tick))
+        .map(|(i, _)| i)
+        .collect();
+    let tick_of = |event: usize| ticks.partition_point(|t| *t < event);
+    let mut out: Vec<Segment> = Vec::new();
+    for m in msgs {
+        let joins = match out.last() {
+            _ if ticks.is_empty() => false,
+            None => false,
+            Some(seg) => match m.dir {
+                // another input of the same batch, before any output of the tick
+                Dir::In => seg.outs.is_empty() && seg.ins.last().is_some_and(|i| tick_of(i.event) == tick_of(m.event)),
+                // an output of the tick right after the batch, or of the same tick as the last
+                Dir::Out => {
+                    let base = seg.ins.last().map_or_else(|| tick_of(seg.outs[0].event), |i| tick_of(i.event) + 1);
+                    tick_of(m.event) == base
+                }
+            },
+        };
+        if joins {
+            let seg = out.last_mut().unwrap();
+            match m.dir {
+                Dir::In => seg.ins.push(m),
+                Dir::Out => seg.outs.push(m),
+            }
+        } else {
+            out.push(match m.dir {
+                Dir::In => Segment { ins: vec![m], outs: vec![] },
+                Dir::Out => Segment { ins: vec![], outs: vec![m] },
+            });
+        }
+    }
+    out
+}
+
+fn run(state: &mut State, ctx: &Ctx, seg: &Segment, order: &[bool]) {
+    let (mut i, mut o) = (0, 0);
+    for take_in in order {
+        if *take_in {
+            state.input(ctx, seg.ins[i]);
+            i += 1;
+        } else {
+            state.output(ctx, seg.outs[o]);
+            o += 1;
+        }
+    }
+}
+
+/// Monitor one agent's wire log.
+pub fn monitor(log: &WireLog) -> Report {
+    monitor_and_cacheable(log).0
+}
+
+/// The report, and whether it may be cached (see [`monitor_cached`]).
+fn monitor_and_cacheable(log: &WireLog) -> (Report, bool) {
+    let decrypted = decrypt(log);
+    let msgs = timeline(log, &decrypted);
+    let unframed = |dir: Dir| {
+        log.events()
+            .iter()
+            .position(|e| matches!(e, WireEvent::Unframed { dir: d, .. } if *d == dir))
+    };
+    let in_blind_from = [decrypted.stop(Dir::In), unframed(Dir::In)].into_iter().flatten().min();
+    let ctx = Ctx {
+        log,
+        decrypted: &decrypted,
+        role: log.role(),
+        in_blind_from,
+    };
+    let mut state = State::new();
+    for seg in segments(log, &msgs) {
+        let (n, m) = (seg.ins.len(), seg.outs.len());
+        let recorded = [vec![true; n], vec![false; m]].concat();
+        if n == 0 || m == 0 {
+            run(&mut state, &ctx, &seg, &recorded);
+            continue;
+        }
+        if interleavings(n, m) > MAX_INTERLEAVINGS {
+            state.downgrade = true;
+            run(&mut state, &ctx, &seg, &recorded);
+            state.downgrade = false;
+            continue;
+        }
+        // keep the interleaving with the fewest new findings (then inconclusive results), among the
+        // possible ones; the recorded order if none is possible
+        let base = (state.report.findings.len(), state.report.inconclusive.len());
+        let mut best: Option<(State, (usize, usize))> = None;
+        for order in merges(n, m) {
+            let mut trial = state.clone();
+            trial.impossible = false;
+            run(&mut trial, &ctx, &seg, &order);
+            if trial.impossible {
+                continue;
+            }
+            let cost = (trial.report.findings.len() - base.0, trial.report.inconclusive.len() - base.1);
+            if best.as_ref().is_none_or(|(_, c)| cost < *c) {
+                let done = cost == (0, 0);
+                best = Some((trial, cost));
+                if done {
+                    break;
+                }
+            }
+        }
+        match best {
+            Some((s, _)) => state = s,
+            None => run(&mut state, &ctx, &seg, &recorded),
+        }
+    }
+    let mut report = state.report;
+    // what the tap could not see makes the log inconclusive (never a violation)
+    for dir in [Dir::In, Dir::Out] {
+        match decrypted.tail(dir) {
+            Tail::Complete | Tail::Incomplete(_) => {}
+            tail => report.inconclusive.push(format!("{dir:?} not all decrypted: {tail:?}")),
+        }
+        if let Some(at) = unframed(dir) {
+            report.inconclusive.push(format!("{dir:?} unframed from event {at}"));
+        }
+    }
+    if log.bad_keys() > 0 {
+        report.inconclusive.push(format!("{} unreadable key records", log.bad_keys()));
+    }
+    // Output not decrypted yet may become decryptable with a later input (the peer's KEXINIT).
+    let cacheable = matches!(decrypted.tail_out, Tail::Complete | Tail::Incomplete(_));
+    (report, cacheable)
 }
 
 /// The verdict on one agent's wire log: its first violation, else inconclusive, else ok.
@@ -488,9 +785,9 @@ pub fn check(log: &WireLog) -> Verdict {
 
 /// [`monitor`], remembered per log. Every finding is raised at one of the PUT's outputs, from what
 /// came before it, so a log with no new output event and no new key record since the last report has
-/// the same findings. Inputs delivered since can only change what is inconclusive about later
-/// outputs, and there are none. The policy runs after every trace step: this keeps it to one
-/// monitoring per output.
+/// the same findings, as long as all its output was decrypted (a later input, the peer's KEXINIT, can
+/// make undecrypted output readable: such a report is not cached). The policy runs after every trace
+/// step: this keeps it to about one monitoring per output.
 pub fn monitor_cached(log: &WireLog) -> Report {
     let key = (log.output_events(), log.keys().len());
     if let Some((outs, keys, report)) = &*log.report_cache.borrow() {
@@ -498,8 +795,8 @@ pub fn monitor_cached(log: &WireLog) -> Report {
             return report.clone();
         }
     }
-    let report = monitor(log);
-    *log.report_cache.borrow_mut() = Some((key.0, key.1, report.clone()));
+    let (report, cacheable) = monitor_and_cacheable(log);
+    *log.report_cache.borrow_mut() = cacheable.then(|| (key.0, key.1, report.clone()));
     report
 }
 
@@ -523,7 +820,7 @@ mod tests {
         p
     }
 
-    /// A cleartext exchange: the PUT (role) sends `out`, then is delivered `inb`, alternately per step.
+    /// A cleartext exchange of the PUT (role), in the order given.
     fn log_of(role: Role, steps: &[(Dir, Vec<u8>)]) -> WireLog {
         let mut log = WireLog::new(role);
         log.record_outbound(b"SSH-2.0-put\r\n");
@@ -549,15 +846,18 @@ mod tests {
 
     #[test]
     fn sm1_flags_what_the_puts_key_exchange_forbids() {
-        for (payload, t) in [
-            (vec![SERVICE_REQUEST], SERVICE_REQUEST),
-            (vec![EXT_INFO], EXT_INFO),
-            (vec![KEXINIT], KEXINIT),
-            (vec![CHANNEL_OPEN], CHANNEL_OPEN),
-            (userauth(b"none", &[]), USERAUTH_REQUEST),
+        for (payloads, t) in [
+            (vec![vec![KEXINIT], vec![SERVICE_REQUEST]], SERVICE_REQUEST),
+            (vec![vec![KEXINIT], vec![EXT_INFO]], EXT_INFO),
+            (vec![vec![KEXINIT], vec![KEXINIT]], KEXINIT),
+            (vec![vec![KEXINIT], vec![CHANNEL_OPEN]], CHANNEL_OPEN),
+            (vec![vec![KEXINIT], userauth(b"none", &[])], USERAUTH_REQUEST),
+            // a key-exchange message, or NEWKEYS, before the PUT's KEXINIT
+            (vec![vec![NEWKEYS]], NEWKEYS),
+            (vec![vec![KEX_INIT]], KEX_INIT),
         ] {
-            let log = log_of(Role::Client, &[(Dir::Out, vec![KEXINIT]), (Dir::Out, payload)]);
-            let r = monitor(&log);
+            let steps: Vec<_> = payloads.into_iter().map(|p| (Dir::Out, p)).collect();
+            let r = monitor(&log_of(Role::Client, &steps));
             assert_eq!((r.findings[0].rule, r.findings[0].msg_type), ("SM1", t), "{r:?}");
         }
         let log = log_of(Role::Client, &[(Dir::Out, vec![KEXINIT]), (Dir::Out, vec![2]), (Dir::Out, vec![4]), (Dir::Out, vec![30])]);
@@ -598,8 +898,7 @@ mod tests {
     fn a_client_acting_authenticated_without_success_is_flagged() {
         // an unsolicited USERAUTH_SUCCESS, then the client opens a channel
         let log = log_of(Role::Client, &[(Dir::In, vec![USERAUTH_SUCCESS]), (Dir::Out, vec![CHANNEL_OPEN])]);
-        let r = rules(&log);
-        assert!(r.contains(&"SM5"), "{r:?}");
+        assert!(rules(&log).contains(&"SM5"));
     }
 
     #[test]
@@ -611,29 +910,40 @@ mod tests {
         // SM1 does not depend on the inputs; UA1 does
         assert_eq!(r.findings.iter().map(|f| f.rule).collect::<Vec<_>>(), vec!["SM1"]);
         assert!(r.inconclusive.iter().any(|w| w.starts_with("UA1")), "{r:?}");
+        assert!(r.inconclusive.iter().any(|w| w.starts_with("In unframed")), "{r:?}");
     }
 
     #[test]
-    fn a_rekey_window_deviation_is_a_note() {
-        // after NEWKEYS both ways, the peer starts a rekey and goes on: the PUT answers from inside its
-        // own rekey window
-        let log = log_of(
-            Role::Server,
-            &[
-                (Dir::Out, vec![KEXINIT]),
-                (Dir::In, vec![KEXINIT]),
-                (Dir::Out, vec![NEWKEYS]),
-                (Dir::In, vec![NEWKEYS]),
-            ],
-        );
-        // (the cleartext helper cannot seal: build the rekey part as cleartext-free notes check)
-        let r = monitor(&log);
-        assert!(r.findings.is_empty() && r.notes.is_empty(), "{r:?}");
+    fn rekey_windows_and_the_kex_allowance() {
         let mut w = Window::initial();
         w.pass(KEXINIT);
         w.pass(NEWKEYS);
         w.pass(KEXINIT);
         assert!(w.open && w.rekey && w.kexinits == 1);
+        assert!(kex_allowed(KEX_INIT, 1) && !kex_allowed(KEX_INIT, 0) && !kex_allowed(NEWKEYS, 0));
+    }
+
+    #[test]
+    fn ticks_cut_the_timeline_into_segments() {
+        let mut log = WireLog::new(Role::Client);
+        log.record_outbound(b"SSH-2.0-put\r\n");
+        log.record_inbound(b"SSH-2.0-peer\r\n");
+        log.record_inbound(&[test_packet(&[SERVICE_ACCEPT]), test_packet(&[USERAUTH_SUCCESS])].concat());
+        log.record_tick();
+        log.record_outbound(&[test_packet(&userauth(b"none", &[])), test_packet(&[CHANNEL_OPEN])].concat());
+        log.record_tick();
+        log.record_outbound(&test_packet(&[2]));
+        let msgs = timeline(&log, &decrypt(&log));
+        let segs = segments(&log, &msgs);
+        assert_eq!(segs.iter().map(|s| (s.ins.len(), s.outs.len())).collect::<Vec<_>>(), vec![(2, 2), (0, 1)]);
+        // without ticks the order is exact
+        let plain = log_of(Role::Client, &[(Dir::In, vec![SERVICE_ACCEPT]), (Dir::Out, vec![2])]);
+        let msgs = timeline(&plain, &decrypt(&plain));
+        assert_eq!(segments(&plain, &msgs).len(), 2);
+        assert_eq!(merges(2, 2).len(), 6);
+        assert_eq!(merges(2, 2)[0], vec![true, true, false, false]);
+        assert_eq!(interleavings(3, 3), 20);
+        assert_eq!(interleavings(10, 10), usize::MAX);
     }
 
     #[test]

@@ -69,10 +69,11 @@ extern int puffin_ssh_server_authenticated(ssh_session session) __attribute__((w
 extern int puffin_ssh_client_keyed(ssh_session session) __attribute__((weak));
 extern int puffin_ssh_client_authed_unkeyed(ssh_session session) __attribute__((weak));
 extern int puffin_ssh_client_hostkey_verified(ssh_session session) __attribute__((weak));
-/* The key log of the wire tap (instrument_keylog.cmake); absent on a build without it. */
+#endif /* HAS_CLAIMS */
+/* The key log of the wire tap (instrument_keylog.cmake), independent of the claim instrument;
+ * absent (NULL) on a build without it. */
 extern size_t puffin_ssh_keylog_take(ssh_session session, unsigned char *buf, size_t cap)
     __attribute__((weak));
-#endif /* HAS_CLAIMS */
 
 /* ── Embedded RSA host key (server only) ─────────────────────────────────── */
 
@@ -226,7 +227,7 @@ static const SSH_PUT_INTERFACE LIBSSH_PUT = {
 /* The key log of the wire tap: pure observation, see instrument_keylog.cmake. */
 static size_t libssh_take_keylog(AGENT agent, uint8_t *buf, size_t cap)
 {
-    if (agent == NULL || agent->session == NULL || puffin_ssh_keylog_take == NULL)
+    if (agent == NULL || agent->session == NULL || buf == NULL || puffin_ssh_keylog_take == NULL)
         return 0;
     return puffin_ssh_keylog_take(agent->session, buf, cap);
 }

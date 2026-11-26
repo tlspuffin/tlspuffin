@@ -40,12 +40,12 @@ static WIRE_ORACLE: AtomicU8 = AtomicU8::new(0);
 
 /// Whether approach 2 runs: on unless `SSHPUFFIN_WIRE_ORACLE=0`, or switched by `set_wire_oracle`.
 pub fn wire_oracle_on() -> bool {
-    match WIRE_ORACLE.load(Ordering::Relaxed) {
+    match WIRE_ORACLE.load(Ordering::SeqCst) {
         1 => true,
         2 => false,
         _ => {
             let on = std::env::var("SSHPUFFIN_WIRE_ORACLE").map_or(true, |v| v != "0");
-            WIRE_ORACLE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            WIRE_ORACLE.store(if on { 1 } else { 2 }, Ordering::SeqCst);
             on
         }
     }
@@ -53,38 +53,60 @@ pub fn wire_oracle_on() -> bool {
 
 /// For tests and the evaluation: switch approach 2 on or off.
 pub fn set_wire_oracle(on: bool) {
-    WIRE_ORACLE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+    WIRE_ORACLE.store(if on { 1 } else { 2 }, Ordering::SeqCst);
 }
 
 /// Approach 2 alone: the wire oracle on every wire claim, then UA2.
+///
+/// UA2: a server's completion claim must name an identity its own session's wire proved, the
+/// session being the agent's latest wire claim before the completion claim (an agent name is reused
+/// by a later session). A publickey claim must name the key's fingerprint. A session whose wire was
+/// inconclusive is not judged.
 pub fn approach2(claims: &[SshClaim]) -> Option<&'static str> {
-    for wire in claims.iter().filter(|c| c.wire_tap().is_some()) {
-        let report = monitor_cached(&wire.wire_tap().unwrap().log());
-        if let Some(f) = report.findings.first() {
-            return Some(f.violation);
+    let reports: Vec<Option<crate::wire_oracle::Report>> = claims
+        .iter()
+        .map(|c| c.wire_tap().map(|tap| monitor_cached(&tap.log())))
+        .collect();
+    if let Some(f) = reports.iter().flatten().find_map(|r| r.findings.first()) {
+        return Some(f.violation);
+    }
+    for (i, claim) in claims.iter().enumerate() {
+        let c = claim.inner_ref();
+        if claim.wire_tap().is_some() || c.auth_method.is_empty() {
+            continue;
         }
+        // the session this completion claim belongs to
+        let Some(w) = (0..i)
+            .rev()
+            .find(|&j| claims[j].wire_tap().is_some() && claims[j].agent_name() == claim.agent_name())
+        else {
+            continue;
+        };
+        let report = reports[w].as_ref().unwrap();
         if !report.inconclusive.is_empty() {
             continue;
         }
-        // UA2: a server's completion claim names an identity its wire proved.
-        let named = claims.iter().filter(|c| {
-            c.wire_tap().is_none() && c.agent_name() == wire.agent_name() && !c.inner_ref().auth_method.is_empty()
-        });
-        for claim in named {
-            let c = claim.inner_ref();
-            let names = |id: &Identity| {
-                id.user == c.auth_user.as_bytes()
-                    && id.method == c.auth_method.as_bytes()
-                    && (c.auth_key_fp.is_empty() || id.key_fp.is_some_and(|fp| fp[..] == c.auth_key_fp[..]))
-            };
-            // The cached report may predate the proof (a claim can come with no new output):
-            // recompute before flagging.
-            if !report.justified.iter().any(names) {
-                let fresh = monitor(&wire.wire_tap().unwrap().log());
-                if fresh.inconclusive.is_empty() && !fresh.justified.iter().any(names) {
-                    return Some(IDENTITY);
+        let names = |id: &Identity| {
+            id.user == c.auth_user.as_bytes()
+                && id.method == c.auth_method.as_bytes()
+                && match c.auth_method.as_str() {
+                    "publickey" => {
+                        !c.auth_key_fp.is_empty() && id.key_fp.is_some_and(|fp| fp[..] == c.auth_key_fp[..])
+                    }
+                    _ => c.auth_key_fp.is_empty(),
                 }
-            }
+        };
+        if report.justified.iter().any(names) {
+            continue;
+        }
+        // The cached report may predate the proof (a claim can come with no new output):
+        // recompute before flagging, and report a finding the recomputation shows first.
+        let fresh = monitor(&claims[w].wire_tap().unwrap().log());
+        if let Some(f) = fresh.findings.first() {
+            return Some(f.violation);
+        }
+        if fresh.inconclusive.is_empty() && !fresh.justified.iter().any(names) {
+            return Some(IDENTITY);
         }
     }
     None
