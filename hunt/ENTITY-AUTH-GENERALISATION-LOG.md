@@ -20,6 +20,11 @@ work.
   is [`ENTITY-AUTH-GENERALISATION-AUDIT-PROMPT.md`](ENTITY-AUTH-GENERALISATION-AUDIT-PROMPT.md)
   (written 2026-11-26 at the user's request, after Phase 3). Act on its findings before Phase 4 if
   one comes back.
+- **Refinement report** of the objective-triage session (2026-11-26):
+  [`WIRE-ORACLE-REFINEMENT-REPORT.md`](WIRE-ORACLE-REFINEMENT-REPORT.md).
+  - The answer and the plan are in [`WIRE-ORACLE-REFINEMENT-RESPONSE.md`](WIRE-ORACLE-REFINEMENT-RESPONSE.md):
+    steps R1–R8 and M1 come before the freeze, then decisions D1–D6 for the user.
+  - Read both before changing the oracle.
 - **Rebased 2026-11-26** onto the amended base adde2f2b6 (the final F-7628 hunt numbers, docs only).
   The commit hashes in the journal entries before that date are the pre-rebase ones.
 - **If 3d1f1f17f was amended** (the final WOLFSSH-F-7628 hunt numbers, due after the campaign ended
@@ -70,7 +75,7 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
 | 1 | **Plaintext wire tap** (§4.1, part of §4.4): per-agent log of everything delivered to and emitted by each PUT, framed, cleartext packets decoded up to each direction's NEWKEYS, sealed bytes kept raw, `Closed` events; the log reaches the policy and the tests as a claim of its own type, kept out of the differential. Two first checks on cleartext, as functions only (not yet in the policy): SM1 on the initial KEX (§5.4) and the cleartext half of SEC1 (§5.3) | unit tests; every `with-divergent` seed on every build: the tap frames all cleartext, SM1 and SEC1 stay silent; the dev witnesses' row filled in (which check fires on which build); knowledge and claims unchanged for the existing tests | 2–3 | **done** (journal 2026-11-25) |
 | 2 | **Keys and decryption** (§4.2): keylog instrument (K, H, names at the KDF call) for libssh and wolfSSH; Rust KDF; the tap decrypts both directions with its own sequence numbers | 100 % of honest packets decrypt on all builds; recomputed H = claimed session id; 0 inconclusive on seeds | 3–5 | **done** (journal 2026-11-25) |
 | 3 | **Single-agent properties** (§4.3, §5.1–§5.4): drain outbound at `progress` (byte-identical knowledge), output-implied beliefs O1–O5, acceptance inference, HA1, UA0–UA2, SEC1, SM1–SM5 (SM6 deferred to Phase 4); into `SshSecurityViolationPolicy` after approach 1, with distinct strings | 0 violations on seeds × builds (incl. rejected logins); dev witnesses fire; agreement matrix with approach 1 | 4–6 | **done** (journal 2026-11-26) |
-| 4 | **Two-party SM7 and the held-out Tier R** (§5.4, §7.2): Terrapin check; libssh 0.8.3 CTR witness for CVE-2018-10933; wolfSSH 1.4.16 preset and witness for CVE-2024-2873; Terrapin on libssh 0.10.4; message-class sweep (§7.3) | pre-registered predictions checked; first recall table approach 1 vs 2; sweep numbers | 3–5 | next (the audit fixes and the order decision are done) |
+| 4 | **Two-party SM7 and the held-out Tier R** (§5.4, §7.2): Terrapin check; libssh 0.8.3 CTR witness for CVE-2018-10933; wolfSSH 1.4.16 preset and witness for CVE-2024-2873; Terrapin on libssh 0.10.4; message-class sweep (§7.3) | pre-registered predictions checked; first recall table approach 1 vs 2; sweep numbers | 3–5 | **in progress**: SM6, SM7 and the held-out builds are done; the refinement steps R1–R8 come before the freeze (`WIRE-ORACLE-REFINEMENT-RESPONSE.md`) |
 | 5 | **Identity model** (§3, §5.1 HA2/HA3, §5.2 UA3): withheld mode, new keys D/A′/E, pinning in both harnesses | the plan's Stage-0 and Stage-3 exit criteria | 3–5 | todo |
 | 6 | **Full evaluation** (§7.3, §7.4): paired library mutants, organic campaigns, precision runs, report | the §7 tables filled in | 4–7 | todo |
 | 7 | optional: fault injection (Tier F), Dropbear (Tier S) | — | 10–19 | not planned |
@@ -625,3 +630,51 @@ Commits 68a436b6e (code), then the regression suite, the docs and this entry. Th
   - the freeze commit;
   - the held-out runs against the registered predictions;
   - the message-class sweep.
+
+### 2026-11-26 (cont.), the triage session's refinement report, answered
+
+- **Input:** `hunt/WIRE-ORACLE-REFINEMENT-REPORT.md`. It comes from the objective-triage session, which ran
+  four 12 h campaigns with the wire oracle on: wolfSSH 1.6.0 and libssh 0.12.2, each with and without
+  `--with-bit`, on cores 8–39. By 17:15 they held 29.5k objectives.
+- **Answer:** `hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md`. Each item was checked against the code, the
+  libssh 0.12.2 source and three decoded objectives.
+- **Main points:**
+  - **A false positive here is also a false negative.** A violation stops the trace at that step
+    (`puffin/src/trace.rs:1230`). The input becomes an objective with no deduplication
+    (`harness.rs:64`, no hash). In LibAFL 0.15.4 an objective never enters the corpus. So the
+    fuzzer cannot explore past a state where any rule fires, and a later real violation in the same
+    trace is masked. The safe-side rule stands, with a duty of precision: use the evidence the log
+    already holds (timing under settling, the library's own H, the RFC fields).
+  - **UA1 (dropped requests):** confirmed by timing in two decoded objectives (libssh went idle after
+    the first request and answered the later one). 1,453 of the 1,875 libssh no-bit objectives (77 %)
+    have this shape. The fix pairs requests and answers by timing in settled logs. The report's fix,
+    "the request that would justify it", is rejected: it clears a bypass hidden behind a pipelined
+    valid request.
+  - **SM6:** libssh's deferred abort is confirmed in its source (`packet.c:1562–1573`,
+    `packet_cb.c:170–178`). All 433 SM6 objectives are its UNIMPLEMENTED answer. New: `strict_allowed`
+    allows any 30–49 whatever the method, so wrong-method KEX messages are a blind spot. This is the
+    plan's pre-registered Bäumer et al. candidate. The fix: a method-aware breach set, with the deadline
+    at the peer's NEWKEYS (decision D1).
+  - **Already done or wrong:** FN-1 (post-quantum KEX: supported and tested since Phase 2) and most of
+    FN-3. What is really blind: DH group exchange (offered by default by both libraries), and HA1
+    being undecided even when no KEX reply arrived at all.
+  - **FN-2 is real:** libssh's and wolfSSH's default host keys include ed25519 and ECDSA, which the
+    attacker can name without signing. The scope rule should become "what the library offers by
+    default" (decision D6). The crates are available offline (`ecdsa`, `p256`/`p384`/`p521`,
+    `curve25519-dalek` for Ed25519).
+  - **Rejected:**
+    - FP-7: RFC 4253 §7.1's in-flight clause covers messages sent before the peer's KEXINIT, which
+      SM2 does not judge. This was also the F-12 decision.
+    - The Part-3 assertion "library also failed": it inverts the oracle.
+  - **Declined:** FN-5's credential-leak seeds (exploit-path construction). SEC1 is masked by HA1 in
+    fuzzing anyway; the bug is reported as HA1.
+- **The triage items of 2026-11-26 are resolved:**
+  - wolfSSH rekey windows: real deviations;
+  - libssh SM6: compliant in effect;
+  - libssh UA1: dropped requests.
+- **Next:**
+  1. The user's decisions D1–D6, where they block a step: D1 for R4, D2 before the held-out organic runs.
+  2. Steps R1–R7 and M1, with before/after counts over the exports.
+  3. R8 (the non-reproducing tail: 824, 98.5 % from the bit arms, 12 no-bit wolfSSH ones in the first
+     two minutes).
+  4. Then the freeze and the held-out runs.

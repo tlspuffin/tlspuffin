@@ -1,0 +1,286 @@
+# Wire oracle refinement: response to the triage report
+
+**To:** `hunt/WIRE-ORACLE-REFINEMENT-REPORT.md` (the objective-triage session, 2026-11-26).
+**Branch:** `cves/entity-auth-general-ddyf` at `197004f62`. Nothing here changes code yet; §4 is the plan.
+
+**Checked for this answer:**
+- The code the report targets: `wire_oracle.rs`, `wire_auth.rs`, `wire_crypto.rs`, `wiretap.rs`.
+- puffin's fuzzing loop, and LibAFL 0.15.4.
+- The libssh 0.12.2 source the report cites.
+- Three exported libssh objectives, decoded with `dump_trace`.
+- The triage session's exports and watcher files.
+- The four running campaigns' object counts at 17:15, about 3 h 45 min in:
+
+  | campaign | objectives | corpus entries |
+  |---|---|---|
+  | wolfSSH 1.6.0 | 21,055 | 8,944 |
+  | wolfSSH 1.6.0, `--with-bit` | 3,018 | 9,103 |
+  | libssh 0.12.2 | 4,678 | 7,429 |
+  | libssh 0.12.2, `--with-bit` | 761 | 8,031 |
+
+**Verdict, in short:**
+- **Accepted:** the false-positive diagnosis for UA1, SM6 and HA1. Each fix is changed so that it rules a bug out with evidence the log already holds, never by choosing the explanation that clears the trace.
+- **Wrong or already done:** two scope gaps. Post-quantum KEX (FN-1) is already supported, and so is most of the cipher list (FN-3).
+- **Real:** FN-2 (key types). Its reason is stronger than the report says: the attacker can name an algorithm without being able to compute it.
+- **Rejected:** FP-7 (RFC reading) and the calibration assertion of Part 3, which inverts the oracle.
+- **Declined:** FN-5's seeds, which would build a credential-theft path.
+- **Missed by the report** (§2): in puffin, a frequent false positive is also a source of false negatives. Separately (§3, FP-3), SM6 is blind to wrong-method key-exchange messages.
+
+---
+
+## 1. Item by item
+
+| item | verdict | reason | plan step (§4) |
+|---|---|---|---|
+| FP-1 UA1 against dropped requests | **accept, changed** | Pair by the observed timing, not by "whichever request would justify the success" | R2 |
+| FP-2 UA1 wrapper strictness | **split** | Trailing bytes after the RFC fields: justify. Outer algorithm name ≠ signature's: its own violation, not UA1 | R3 |
+| FP-3 SM6 vs libssh's deferred abort | **accept, changed, and widen** | Deadline at the peer's NEWKEYS. Also a false negative the report missed: wrong-method KEX messages | R4 |
+| FP-4 HA1 under bit mutations | **accept as a split** | Both outcomes stay violations | R5 |
+| FP-5 UA1/UA2 after an unframed input | **accept, changed** | Report the acceptance of the unframed input itself, then go inconclusive | R6 |
+| FP-6 non-reproducing tail | **root-cause first, no gate** | A gate would hide a bug that can also lose real findings | R8 |
+| FP-7 SM2 in rekeys | **reject** | Misreads RFC 4253 §7.1's in-flight clause; also the F-12 decision | none |
+| FN-1 post-quantum KEX | **already done** | What is really missing: DH group exchange, and deciding "no reply" without method support | R7 |
+| FN-2 only RSA verified | **accept** | The attacker names ed25519/ECDSA without signing; that is where a bypass sits | R7 |
+| FN-3 ciphers | **mostly already done** | Left: CBC, hmac-sha1, zlib; none is in the 1.6.0 / 0.12.2 defaults | low |
+| FN-4 SM7 never reached | **partly true** | Two-agent libssh traces exist; whether they share a keyed session is unmeasured | M1 |
+| FN-5 SEC1 never fires | **cause is different; seeds declined** | HA1 fires first and stops the trace; the bug is reported | none |
+| FN-6 identity across rekeys | **covered / planned** | User side: UA0. Host side: HA2 (plan §5.1, Phase 5) | Phase 5 |
+| FN-7 message-class sweep | **agree** | Already plan §7.3 | Phase 4 |
+| FN-8 mapper vocabulary | **agree, later** | Mapper work. Keyboard-interactive first (also an oracle gap, §3) | Phase 5 |
+| Part 3 calibration assertion | **reject as stated** | A bypass is the library accepting what the wire does not justify | none |
+| Part 3 structured kind on `Finding` | **accept** | Needed to measure §4 and for D2 | R1 |
+| Part 3 bit-level arms | **your call** | Data in §3, FP-6 | D5 |
+
+---
+
+## 2. What the report misses: a false positive here is also a false negative
+
+The report treats false positives as triage cost. In puffin they also hide the state space behind them:
+- **The trace stops at the first violation.** The single-PUT harness runs with violation checks on: `runner.execute`, default `ConfigTrace`. They run after every step (`puffin/src/trace.rs:1230`, `ctx.verify_security_violations()?`).
+- **Every such input is an objective, with no deduplication.** `puffin/src/fuzzer/harness.rs:64` sets no objective hash for `SecurityClaim`, and `ObjectiveFeedback` keeps every objective without a hash.
+- **An objective never enters the corpus.** In LibAFL 0.15.4, `check_results` makes an input a solution *or* a corpus entry (`fuzzer/mod.rs:396–410`). A solution goes to `solutions` only, and its coverage is never evaluated for the corpus.
+
+So, wherever a rule fires on a state:
+1. The fuzzer cannot build on any input that reaches that state.
+2. A real violation later in the same trace is never evaluated. It is masked.
+3. Triage, which sees the first finding, dismisses the trace as "the known false positive".
+
+Example: SM6 cuts every libssh trace at the first UNIMPLEMENTED of the initial strict KEX. So the fuzzer can never test the one thing that matters there: does libssh actually abort at NEWKEYS?
+
+Volume: 29.5k objectives in 3 h 45 min. wolfSSH 1.6.0 alone has 21k, all from three classes already triaged as real (SM1, SM2, SM5). Each is a trace cut short and kept out of the corpus.
+
+**What this means for the safe-side rule** (memory: oracles prefer false positives):
+- The rule stands: what cannot be ruled out is reported.
+- It comes with a duty of precision. When the log holds the evidence that rules a bug out, the oracle must use it. That evidence is:
+  - the timing under settling;
+  - the library's own H and K from the key log;
+  - the RFC field definitions;
+  - the allow-list header.
+- A finding that evidence rules out is not "a bug that cannot be ruled out". Clearing such findings removes false positives *and* the false negatives they cause.
+- Where no such evidence exists, nothing changes: report.
+- Every change in §4 is checked against this. The report's own proposed fixes, as written, sometimes fail it (FP-1, FP-3, FP-5 below).
+
+---
+
+## 3. Evidence per item
+
+### FP-1: pair by timing, not by justification
+
+**Measured.**
+- libssh 0.12.2, no-bit (1,875 exported objectives, first finding of each):
+  - 1,456 are UA1. 1,453 of them (77 % of all) have the shape "first request does not parse or proves nothing; a later request is unanswered and proves an authorized identity".
+  - The other 419 are SM6.
+- libssh 0.12.2, bit arm (369): 352 UA1, at least 333 of that shape (90 %); 14 SM6; 1 HA1.
+- Two decoded objectives:
+  - `20261126-132948302-05f62c7e1f14c710`: a password request missing its boolean and length (event 26), then nothing, then a well-formed one (29), then SUCCESS (31).
+  - `20261126-133003597-da7d0f05c75e156a`: a publickey request delivered *before* the SERVICE_REQUEST (21), then SERVICE_REQUEST/ACCEPT (24/26), then a valid one (29), then SUCCESS (31).
+- In both, the PUT emitted nothing between the first request and the next delivery, and the log is settled. libssh dropped the first request; SUCCESS answers the later one.
+
+**Why the report's fix fails the rule.** "Pop the oldest pending request whose proof is Valid" lets the oracle choose the justification after the fact. Take a parsed request with a wrong password, followed by a valid request and a single SUCCESS. Only two explanations exist:
+- the server dropped a well-formed request, which breaks RFC 4252 §5.1's MUST FAILURE;
+- the server accepted the wrong password and then ignored the next request, which RFC 4252 §5.1 permits after a success.
+
+The second is a bypass, and the report's rule would clear it.
+
+**Proposed fix (R2).**
+- In a settled log, a USERAUTH_REQUEST is dropped if the PUT went idle without answering it: no 51, 52 or 60 before the next delivery. A dropped request leaves the FIFO. Responses then pair FIFO among the requests still pending.
+- The drop is recorded in `Report::notes` (it cannot authenticate anyone), not as a finding.
+- Unsettled logs and multi-message ticks keep strict FIFO, with ORD as today.
+
+**Residual.** The fix relies on the assumption the order rules already rely on (option C): a settled PUT has emitted every reaction to its inputs so far. A PUT that queues an answer and emits it only on a later input would be misjudged. One more case: a server that silently authenticates on a dropped request and says so only on the next one would pass on that trace. It is still caught by UA2, where claims exist. In fuzzing, it is also caught by the neighbouring trace in which the later request is invalid, because that one still fires.
+
+### FP-2: parse to the RFC fields; the wrapper mismatch is its own finding
+
+- **Trailing bytes after the RFC 4252 §7/§8 fields** do not touch the credential those fields carry. Parse the defined fields and judge the proof; no finding for the trailing bytes, since no RFC MUST covers them.
+- **Missing fields stay unparsable.** A server answering SUCCESS right after such a request is UA1, as now.
+- **Outer algorithm name ≠ the signature's algorithm.** This was audit F-10, from RFC 4252 §7 and RFC 8332 §3. If the signature still verifies under an authorized key, the identity is proven and UA1 is wrong. But a server accepting the mismatch skips its own algorithm policy: the name it checks is not the one it verifies with.
+  - Report it as its own violation, e.g. "Credential algorithm mismatch accepted", so it is not lost.
+  - It only shows up in bit-level arms, so its volume is small.
+
+### FP-3: SM6, the deadline and a false negative the report missed
+
+**Confirmed in the libssh 0.12.2 source.**
+- `packet.c:1562–1573`: libssh taints any initial-KEX packet outside KEXINIT, NEWKEYS and 30–34.
+- `packet.c:1589–1592` and `:1758–1764`: unknown or unhandled packets are tainted and answered with UNIMPLEMENTED.
+- `packet_cb.c:170–178`: `ssh_packet_newkeys` aborts fatally if the session is tainted.
+- libssh therefore terminates before any key is used. All 433 libssh objectives whose first finding is SM6 (419 no-bit, 14 bit) are that UNIMPLEMENTED answer (type 3).
+
+**What the report missed.** `strict_allowed` (`wire_oracle.rs:247`) allows *any* 30–49, whatever the method and the direction. Under curve25519, an injected group-exchange message (32–34) or any 35–49 is a breach the oracle does not see.
+
+libssh has the same carve-out: 30–34 never taint (`packet.c:1570`). In 0.12.2, its packet filter denies most of them by handshake state, which is fatal (`packet.c:424` and on), and an unhandled one is tainted through the UNIMPLEMENTED path. The oracle should check this, not assume it.
+
+This is the plan's pre-registered candidate: the strict-KEX DH-GEX issue Bäumer et al. report on libssh 0.11.1. The report's fix (drop the UNIMPLEMENTED signal) would make the oracle silent on exactly that candidate.
+
+**Proposed fix (R4).**
+- **Breaches are method- and direction-aware.** An ECDH-like method allows 30 from the client and 31 from the server. Group exchange (RFC 4419) allows 34 or 30, then 32 from the client, and 31, then 33 from the server. Also allowed: KEXINIT (first), NEWKEYS, DISCONNECT, and the guessed packet of RFC 4253 §7 `first_kex_packet_follows`.
+- **ACCEPTED** fires in two cases, after a breach was delivered:
+  - at the PUT's first output other than DISCONNECT once the peer's NEWKEYS has been delivered;
+  - earlier, at any output that is not part of the handshake. The handshake is: the method's messages, NEWKEYS, EXT_INFO right after its own NEWKEYS, UNIMPLEMENTED answering the breach, and DISCONNECT.
+- **SENT** stays for the PUT's own non-handshake messages, but no longer for an UNIMPLEMENTED that answers a delivered breach.
+- **What this changes.** A trace that ends before the peer's NEWKEYS no longer fires. It stays in the corpus, and the fuzzer can extend it to the deadline. That is better detection than today. The literal OpenSSH text ("terminate … if any unexpected … packet is received") is relaxed to "terminate by the peer's NEWKEYS". That is decision D1.
+
+### FP-4: HA1 split, both halves still violations
+
+When no delivered (init, reply) pair reproduces the library's H (`wire_oracle.rs:632`), also verify each delivered reply's signature over the library's H, taken from the key log:
+- **No signature verifies:** HA1 "Host authentication unjustified", as now. The library committed without a valid signature over its own H; that is the CVE-2025-11625 shape.
+- **One verifies:** a new violation, "Exchange hash not reproducible". The library and the signer agree on an H that the wire does not give. Either the oracle parses the transcript differently from the library, or the library hashes something the wire did not carry, which is a transcript-integrity question.
+
+Both stay objectives. Triage can separate them without decoding.
+
+### FP-5: report the unframed acceptance itself
+
+**What the witness shows.** The UA2 witness (`…l0122_bit…/objective/20261126-153102406-f9c2a97fddd3cfd8.trace`, per the triage dump) has *no* inbound message framed. Yet libssh answered with a KEX reply and NEWKEYS: libssh framed what the tap's RFC 4253 §6 checks refused (`wiretap.rs` unframes on a length outside 5..=256 KiB, or padding < 4 or > length − 2).
+
+**Why the current design is right, and where it goes wrong.** Judging after a malformed frame or an integrity failure is deliberate, and correct on the safe side: a library going on after an input that fails its MAC or framing is either lenient or broken. But the evidence surfaces late and mislabelled, as "no request to answer" or "identity mismatch", and triage then dismisses it as FP-5. A real integrity bug would be dismissed the same way.
+
+**Why the report's fix fails the rule.** "Make UA1/UA2 inconclusive when the inbound message was never framed" silences that integrity case.
+
+**Proposed fix (R6).**
+- A rule of its own, FR1, "Malformed input accepted". It fires at the PUT's first output other than DISCONNECT after an inbound Unframed event or an inbound `Tail::Failed`. The detail names the check that failed: length, padding, MAC or tag.
+- After that point, the beliefs that depend on inputs are inconclusive, as for `Tail::NoKeys`.
+- The safe side is kept: the acceptance is reported, and only the misleading downstream labels go.
+
+### FP-6: find out why before gating
+
+Non-reproducing objectives by 17:16: 824 in total. 494 are libssh bit, 318 wolfSSH bit, 12 wolfSSH no-bit, 0 libssh no-bit.
+
+The 12 no-bit wolfSSH ones all date from the first two minutes of the campaign (13:30:44 and 13:32:09). That points at state carried between executions in the fuzzer process: the C key-log ring, a library global, or the tap claim. That would be a correctness bug in the oracle's inputs. It can also *lose* real findings, and a determinism gate would hide it.
+
+**R8.**
+- Replay each non-reproducing objective right after its parent corpus entry, in one process.
+- Check that the key-log ring is empty at the start of every execution.
+- Only then decide whether a gate, or a fix to the bit-level payloads (puffin core), is the answer.
+
+### FP-7: rejected
+
+RFC 4253 §7.1's "in-flight" clause covers messages the peer sent *before it received our KEXINIT*. Those arrive before the peer's own KEXINIT. SM2 judges only messages delivered *after* the peer's KEXINIT and before its NEWKEYS: `in_window` opens at the delivered KEXINIT (`Window::pass`). Those are exactly the messages the peer MUST NOT send.
+
+The wolfSSH 1.6.0 findings are of that kind. The server confirms a CHANNEL_OPEN (91 answering 90) delivered inside the client's rekey window, and sends that 91 inside its own window (SM1). They are real §7.1 deviations, and it is also your F-12 decision.
+
+### FN-1 and FN-3: mostly already there
+
+- **Post-quantum KEX.** `kex_candidates` covers the hybrid methods: H uses the wire's Q_C and Q_S and the library's K (`wire_crypto.rs:762`). `Hash::of_kex` maps them, and its test lists `mlkem768x25519-sha256` and `sntrup761x25519-sha512@openssh.com`. The Phase-2 log entry records a libssh 0.12.2 two-party session on mlkem768x25519-sha256 with ChaCha20-Poly1305: it decrypts completely and H agrees.
+- **Ciphers.** Supported (`wire_crypto.rs:14`): AES-128/256-GCM, ChaCha20-Poly1305, AES-128/192/256-CTR with HMAC-SHA2-256/512, plain and EtM.
+- **What is really blind.**
+  - **DH group exchange.** `kex_candidates` returns `Err` on it. Both libssh 0.12.2 and wolfSSH 1.6.0 offer `diffie-hellman-group-exchange-sha256` by default, so the attacker can steer to it by name.
+  - **The SHA-1 methods.** They are not in the defaults.
+  - **HA1 says "undecided" for any unsupported method, even when no KEX reply was delivered at all.** That case is decidable without the method. This is a cheap false-negative fix in R7.
+  - The nistp hybrids are supported by name but untested: wolfSSH offers `mlkem768nistp256-sha256` and `mlkem1024nistp384-sha384`, libssh offers the former.
+
+### FN-2: real, and it revises the scope decision
+
+The scope decision of 2026-11-26 was "the oracle covers the mapper's crypto". That is the floor for *honest* sessions. A bypass needs no valid cryptography, though: the attacker names a key type in its KEXINIT and sends any blob and any signature.
+- libssh 0.12.2's default host-key list starts with `ssh-ed25519`, then ECDSA (`kex.c:149`).
+- wolfSSH 1.6.0 offers ECDSA P-256/384/521, `ssh-ed25519`, `ssh-rsa` and `x509v3-*`.
+
+For all of those, `wire_auth` today says `Unsupported`, so HA1 or UA1 is inconclusive. That is exactly where a "garbage signature accepted" bug sits (the class of CVE-2023-2283).
+
+**Revised rule (decision D6):** the oracle covers what an attacker can make the PUT *negotiate or verify*, i.e. the PUT's own default offers.
+
+**The crates are available offline:**
+- `ecdsa` 0.16.9 and `p256`/`p384`/`p521` 0.13.x are in the lockfile and the local registry.
+- Ed25519 can be verified per RFC 8032 on `curve25519-dalek` 4.1.3, also present. `ed25519-dalek` is not in the offline registry.
+- `ssh-rsa` (SHA-1) would need a SHA-1 implementation: not offline, and not in libssh's defaults.
+
+### FN-4: measure first
+
+The libssh campaigns have two-agent traces: 2,200 agent logs for 1,809 objectives. Nobody has measured whether those agents share a keyed session, which is SM7's precondition.
+
+**M1:** count the SM7-applicable pairs in the four corpora; it is a small addition to `order_ambiguity.rs`.
+
+Terrapin is covered by the Phase-4 held-out relay on libssh 0.10.4 either way. The relay cannot turn strict KEX on or off, because KEXINIT is in H: the build decides it (0.10.4 without strict KEX, 0.10.6 and later with it).
+
+### FN-5: SEC1 is masked by HA1; the seeds are declined
+
+HA1 fires at the client's first commitment: its first service, user-auth or connection message under its keys. That comes before any credential, and the trace stops there (§2). So a SEC1 that follows an HA1 failure can never be the reported finding. The bug is reported, as HA1; only the impact label is lost.
+
+Triage replays run the whole trace with the check off (`order_ambiguity.rs`) and show SEC1 whenever the trace goes on.
+
+Seeds that drive a client into releasing its password to a forged server would construct a credential-theft path. That is outside this task's constraints (properties and detection only), so they are not planned.
+
+### FN-6, FN-7, FN-8
+
+- **FN-6.** A second authentication is UA0 (a second USERAUTH_SUCCESS) plus the FIFO. A host key changing across a rekey is HA2 (plan §5.1), in Phase 5.
+- **FN-7.** Planned: plan §7.3, trigger robustness.
+- **FN-8.** Phase 5, mapper work. Keyboard-interactive is also an oracle gap today: the INFO_REQUEST (60) pops the pending request, so a later SUCCESS would be "no request to answer". The oracle's support for the method is missing, so it should be inconclusive. It needs a server that offers the method; the mapper cannot drive it now.
+
+### Part 3
+
+- **"oracle_violation ⟹ library also failed"** turns the library into the ground truth. A bypass is precisely the library accepting what the wire does not justify. The ground truth the oracle has is the allow-list header, the library's own H and K, the RFC field definitions and the timing; §4 uses exactly those. On honest seeds the property already holds and is tested (`tests/wiretap.rs`, Phase 3: no finding on any seed or build).
+- **Structured kind on `Finding`.** Accepted: `class: Security | Conformance` plus a stable kind, used by the triage tools, by R-measurements and by D2.
+- **Bit-level arms.** 98.5 % of the non-reproducing objectives come from them. Their only distinct classes are parser differentials (FP-2, FP-4, FP-5), which are oracle precision issues, not library bugs. Decision D5.
+
+---
+
+## 4. Plan (all before the freeze; dev builds only, so held-out hygiene holds)
+
+Each step comes with a regression test, a negative control, and a before/after count over the exports and the four campaigns' objectives (`corpus_order_ambiguity`).
+
+| step | what | expected effect (to measure) |
+|---|---|---|
+| R1 | `Finding::class` (Security/Conformance) and a stable kind; the triage tools group by it | none; enables measuring |
+| R2 | UA1 by timing in settled logs (§3 FP-1). Tests: the two decoded objectives clear. Negative controls: a SUCCESS in the tick of an invalid request, and an idle-dropped request followed by an *invalid* one then SUCCESS, both still UA1 | 1,453 of 1,875 libssh 0.12.2 objectives (77 %), and at least 333 of the 369 in the bit arm |
+| R3 | UA1 parsing to the RFC fields; the outer-name mismatch becomes its own violation | the bit-arm UA1 rest |
+| R4 | SM6 method- and direction-aware, with the NEWKEYS deadline. Tests: libssh's UNIMPLEMENTED-then-abort is clean; a PUT going on after the peer's NEWKEYS fires; a wrong-method 32–34 under curve25519 is a breach | the other 419 (22 %), and 14 in the bit arm; a new false-negative check. Together with R2: 1,872 of 1,875 libssh no-bit objectives |
+| R5 | HA1 split ("Exchange hash not reproducible") | label only |
+| R6 | FR1 "Malformed input accepted", then inconclusive | clears the UA2 and "no request to answer" mislabels |
+| R7 | Ed25519 and ECDSA verification (host and user); DH group-exchange H; "no reply" decided without method support; a test on the nistp hybrids | fewer inconclusive results, which are false negatives |
+| R8 | Root-cause the non-reproducing tail | decide the gate afterwards |
+| M1 | Count SM7-applicable two-agent sessions in the corpora | decides FN-4 |
+
+After R1–R7:
+1. Re-measure.
+2. Re-check the cost against the 1.17× / 1.06× baseline.
+3. Freeze.
+4. Run the held-out builds against plan §7.2's registered predictions.
+
+The predictions do not change: they name the rules (S1, UA1, SM3, SM4, SM7), and R2–R6 keep every one of them firing on its witness shape. R2's negative controls check exactly that for UA1.
+
+**puffin core changes:** none needed for R1–R8. D3 is the only optional one.
+
+---
+
+## 5. Decisions that are yours
+
+- **D1 — SM6 deadline.** Accept "terminate by the peer's NEWKEYS" instead of the literal "terminate on receipt"? Recommended: yes. Under the literal reading, a design shown to be equivalent (libssh's) is flagged, and the flag stops the fuzzer from testing the deadline itself.
+- **D2 — acknowledged classes.** wolfSSH 1.6.0 produces 21k objectives from three triaged-real classes:
+  - SM1/SM2: type 91 inside rekey windows;
+  - SM5: a connection message without a success answering the client's own request.
+
+  Options:
+  - **(a)** Keep stopping on them, as today.
+  - **(b)** Per campaign, list exact signatures (PUT, rule, type, detail key) that are counted and sampled but do not stop the trace.
+
+  (b) risks a different bug behind the same signature, so the signatures must be narrow. This matters for the held-out organic runs: wolfSSH 1.4.16 will have the F-12 class too, and the noise would hold back the path to CVE-2024-2873. So it must be fixed in the plan *before* those runs.
+- **D3 — puffin core (optional).** Make the policy record a violation and run the trace to its end, or let a solution also be a corpus candidate. It touches every protocol (tlspuffin too), so it needs your go. R2–R6 make it much less pressing.
+- **D5 — bit-level arms.** Keep them at their current share, halve them until R2–R6 land, or stop them for this oracle.
+- **D6 — scope rule.** Change "the mapper's crypto" to "what the PUT offers by default", for KEX methods and key types (§3 FN-2).
+- **Upstream** (no contact without your go):
+  - the wolfSSH 1.6.0 rekey-window deviations (§7.1 MUST NOT, still present in 1.6.0 in the channel-open shape);
+  - libssh's silent drop of malformed USERAUTH_REQUESTs (lenient, not a security issue);
+  - whatever R4 finds on the deadline.
+
+The three triage items open since 2026-11-26 are answered by this:
+- **wolfSSH rekey windows:** real. Keep, then D2.
+- **libssh SM6 UNIMPLEMENTED:** compliant in effect. R4 and D1.
+- **libssh UA1 dropped requests:** confirmed by the timing. R2.
