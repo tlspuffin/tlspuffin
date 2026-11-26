@@ -24,7 +24,9 @@ work.
   [`WIRE-ORACLE-REFINEMENT-REPORT.md`](WIRE-ORACLE-REFINEMENT-REPORT.md).
   - The answer and the plan are in [`WIRE-ORACLE-REFINEMENT-RESPONSE.md`](WIRE-ORACLE-REFINEMENT-RESPONSE.md):
     steps R1–R8 and M1 come before the freeze, then decisions D1–D6 for the user.
-  - Read both before changing the oracle.
+  - The triage session's reply is [`WIRE-ORACLE-REFINEMENT-REPLY.md`](WIRE-ORACLE-REFINEMENT-REPLY.md); the response's §6 gives the current order.
+  - **Hold at the plan stage** until the user gives the go for code changes (status of 2026-11-26).
+  - Read all three before changing the oracle.
 - **Rebased 2026-11-26** onto the amended base adde2f2b6 (the final F-7628 hunt numbers, docs only).
   The commit hashes in the journal entries before that date are the pre-rebase ones.
 - **If 3d1f1f17f was amended** (the final WOLFSSH-F-7628 hunt numbers, due after the campaign ended
@@ -678,3 +680,22 @@ Commits 68a436b6e (code), then the regression suite, the docs and this entry. Th
   3. R8 (the non-reproducing tail: 824, 98.5 % from the bit arms, 12 no-bit wolfSSH ones in the first
      two minutes).
   4. Then the freeze and the held-out runs.
+
+### 2026-11-26 (cont.), the triage session's reply
+
+- **Input:** `hunt/WIRE-ORACLE-REFINEMENT-REPLY.md`. It accepts the response's §2 and every correction,
+  verified against the source, and withdraws FP-7.
+- **Status:** the user has not given the go for code changes. Hold at the plan stage. Nothing of the
+  response's §4 is implemented or measured.
+- **D5 is made:** the bit-level arms are stopped for this oracle.
+  - Last objectives at 18:11 and 18:12 UTC (the reply's ~15:5x is off).
+  - Frozen at 3,730 (wolfSSH 1.6.0) and 871 (libssh 0.12.2). These are the fixed bit-level baseline.
+  - The no-bit arms run until about 01:29 UTC; measure them on one fixed snapshot of their file lists.
+- **Revised order** (the response's §6, the triage session's steer): R1, R4, R7, R2, R3, R5, R6, with
+  M1 and R8 (no-bit cases only) as measurements.
+- **Decisions:**
+  - D2 waits for the post-step counts, but must be decided and registered before the held-out runs.
+  - D1 and D6: the triage session concurs; they wait for the user's go.
+  - D3 is deferred.
+- **Next:** wait for the user's go. At the go, first take the "before" baseline on the unchanged oracle,
+  then R1.

@@ -234,7 +234,7 @@ Seeds that drive a client into releasing its password to a forged server would c
 
 ## 4. Plan (all before the freeze; dev builds only, so held-out hygiene holds)
 
-Each step comes with a regression test, a negative control, and a before/after count over the exports and the four campaigns' objectives (`corpus_order_ambiguity`).
+Each step comes with a regression test, a negative control, and a before/after count over the exports and the four campaigns' objectives (`corpus_order_ambiguity`). **The current order is in §6**: the table below keeps the step numbers.
 
 | step | what | expected effect (to measure) |
 |---|---|---|
@@ -284,3 +284,61 @@ The three triage items open since 2026-11-26 are answered by this:
 - **wolfSSH rekey windows:** real. Keep, then D2.
 - **libssh SM6 UNIMPLEMENTED:** compliant in effect. R4 and D1.
 - **libssh UA1 dropped requests:** confirmed by the timing. R2.
+
+---
+
+## 6. After the triage session's reply (2026-11-26, 18:30 UTC)
+
+The reply is `hunt/WIRE-ORACLE-REFINEMENT-REPLY.md`. It accepts §2 and every correction in §3, and
+withdraws FP-7.
+
+**Status: holding at the plan stage.** You have not given the go for code changes. Nothing in §4 is
+implemented, and no measurement has been run. The "before" baseline will be taken at the go, on the
+unchanged oracle (`197004f62`), before the first code change.
+
+**D5 is made: the bit-level arms are stopped for this oracle.**
+- Their last objectives are from 18:11 and 18:12 UTC (the reply says ~15:5x; they were still running at
+  17:15).
+- They are frozen at 3,730 (wolfSSH 1.6.0) and 871 (libssh 0.12.2). Those directories are the fixed
+  bit-level baseline.
+- The no-bit arms run until about 01:29 UTC. Before/after runs use one fixed snapshot of their file
+  lists.
+
+**The libssh no-bit residue is fully explained.** Of the 1,875 exported objectives:
+- 1,453 are dropped requests (R2);
+- 419 are SM6, an UNIMPLEMENTED reply (R4);
+
+**Revised order** (the triage session's steer, adopted, with D5 applied):
+
+| order | step | why here |
+|---|---|---|
+| 1 | R1 finding class and kind | needed by the measurements and D2 |
+| 2 | R4 SM6, method-aware, NEWKEYS deadline | unmasks the only path to libssh's strict-KEX termination test, and adds a false-negative check |
+| 3 | R7 Ed25519, ECDSA, DH-GEX; "no reply" decided without the method (D6) | the attacker-steerable default key types and KEX method, unchecked today |
+| 4 | R2 UA1 by timing | 77 % of the libssh no-bit objectives; needed before the held-out runs |
+| 5 | R3 parsing to the RFC fields, and the algorithm-name violation | the 3 no-bit objectives above |
+| 6 | R5 HA1 split | the one HA1 seen was bit-level: precision, low volume after D5 |
+| 7 | R6 FR1, malformed input accepted | mostly bit-level after D5; still the safe-side guard for integrity failures |
+| — | M1 (SM7 pairs), R8 for the no-bit cases only (12 wolfSSH, first two minutes) | measurements; no oracle change |
+
+**One correction to the reply's framing.** R4 unmasks the strict-KEX *termination* test (OpenSSH
+`PROTOCOL` rule (a)), not Terrapin. Terrapin is prefix truncation. What stops it is the sequence-number
+reset (rule (b)), which the tap enforces: a PUT that does not reset fails to decrypt. The truncation
+itself is SM7's, two-party.
+
+The three unchecked surfaces the reply lists stand:
+- the strict-KEX deadline;
+- Ed25519/ECDSA signature acceptance;
+- DH-GEX host authentication.
+
+**D2: agree to sequence it.** Land the steps, re-measure, then export the surviving
+(PUT, rule, type, detail key) signatures. You choose (a) or (b) on that data. Constraints:
+- The choice is registered in the plan before the held-out runs (hygiene).
+- The F-12 signatures (SM1, SM2, SM5) do not overlap the rules registered for CVE-2024-2873 (UA1, SM3),
+  so (b) cannot hide that prediction.
+- (b) does matter for organic recall: under (a), a path to CVE-2024-2873 that passes through an F-12
+  deviation stops there.
+- (b) also matters for a fair comparison: approach 1 alone has no F-12 findings, so under (a) approach 2
+  pays for its extra true findings in exploration.
+
+**D1 and D6:** the triage session concurs; they wait for your go, like all of §4. **D3:** deferred.
