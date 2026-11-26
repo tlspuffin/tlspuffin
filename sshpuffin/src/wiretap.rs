@@ -1,8 +1,9 @@
 //! The wire tap: what each PUT agent was delivered and what it emitted, in its own order.
 //!
-//! See `hunt/ENTITY-AUTH-GENERALISATION-PLAN.md` (§4.1–§4.2). `CAgent` records every byte the trace
-//! delivers to its PUT (`add_to_inbound`) and every byte the PUT emits (read from the harness in
-//! `take_message_from_outbound`) into one `WireLog` per agent session. The log is the PUT's own view
+//! See `hunt/ENTITY-AUTH-GENERALISATION-PLAN.md` (§4.1–§4.2). `CAgent` records every byte delivered
+//! to its PUT (`add_to_inbound`, only what the harness accepted) and every byte the PUT emits (read
+//! from the harness at the end of each `progress`, after a `WireEvent::Tick`, or when the trace takes
+//! it) into one `WireLog` per agent session. The log is the PUT's own view
 //! of the wire, independent of the library, and is read by the wire oracle (`crate::wire_oracle`) and
 //! the tests. It also records the library's key derivations (`CAgent` takes them from the harness's
 //! key log after every progress), so that `crate::wire_crypto` can decrypt the sealed traffic.
@@ -18,6 +19,7 @@
 //! (`differential_fuzzing_claims_blacklist`).
 
 use std::cell::{Ref, RefCell};
+use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
@@ -27,6 +29,7 @@ use puffin::trace::{Knowledge, Source};
 use puffin::{codec, dummy_codec, dummy_extract_knowledge};
 
 use crate::protocol::SshProtocolTypes;
+use crate::wire_auth::{verify, SigCheck};
 
 /// SSH_MSG_NEWKEYS (RFC 4253 §12).
 const NEWKEYS: u8 = 21;
@@ -100,6 +103,10 @@ pub enum WireEvent {
     Unframed { dir: Dir, bytes: Vec<u8> },
     /// The library derived keys: the index of the record in `WireLog::keys()`.
     Keys(usize),
+    /// A progress tick of the PUT ended: what follows (until the next input) is the output of that
+    /// tick, which may have answered any of the inputs delivered since the previous tick, in any
+    /// order (`crate::wire_oracle` orders them).
+    Tick,
     /// The PUT refused further input: its end of the connection is closed.
     Closed,
 }
@@ -111,7 +118,7 @@ impl WireEvent {
             | WireEvent::Plain { dir, .. }
             | WireEvent::Sealed { dir, .. }
             | WireEvent::Unframed { dir, .. } => Some(*dir),
-            WireEvent::Keys(_) | WireEvent::Closed => None,
+            WireEvent::Keys(_) | WireEvent::Tick | WireEvent::Closed => None,
         }
     }
 
@@ -173,6 +180,7 @@ impl DirState {
         loop {
             match self.phase {
                 Phase::Lines => match self.pending.iter().position(|&b| b == b'\n') {
+                    Some(end) if end >= MAX_LINE => return self.unframe(dir, events),
                     Some(end) => {
                         let line: Vec<u8> = self.pending.drain(..=end).collect();
                         if line.starts_with(b"SSH-") {
@@ -195,7 +203,8 @@ impl DirState {
                         return;
                     }
                     let padding = self.pending[4] as usize;
-                    if padding + 1 > packet_length {
+                    // RFC 4253 §6: at least four bytes of padding, and a payload (its message number)
+                    if padding < 4 || padding + 2 > packet_length {
                         return self.unframe(dir, events);
                     }
                     let payload = self.pending[5..4 + packet_length - padding].to_vec();
@@ -234,6 +243,20 @@ pub struct WireLog {
     bad_keys: usize,
     dir_in: DirState,
     dir_out: DirState,
+    /// Events of the PUT's output so far.
+    out_events: usize,
+    closed: bool,
+    /// The PUT was settled before each delivery (`crate::put::CAgent::settle`): it was waiting for
+    /// the input, so it emitted a tick's output after reading the first message of the tick's input.
+    settled: bool,
+    /// The session was delivered in exact order (`crate::put::set_exact_order`): one byte at a time,
+    /// settled before each, so each tick's output follows the tick's input.
+    exact_order: bool,
+    /// Signature verifications already done on this log, keyed by the length-prefixed (key,
+    /// signature, data): the oracle runs after every trace step.
+    sig_cache: RefCell<HashMap<Vec<u8>, SigCheck>>,
+    /// The wire oracle's last report, with the output-event and key-record counts it saw.
+    pub(crate) report_cache: RefCell<Option<(usize, usize, crate::wire_oracle::Report)>>,
 }
 
 impl WireLog {
@@ -245,11 +268,61 @@ impl WireLog {
             bad_keys: 0,
             dir_in: DirState::default(),
             dir_out: DirState::default(),
+            out_events: 0,
+            closed: false,
+            settled: false,
+            exact_order: false,
+            sig_cache: RefCell::new(HashMap::new()),
+            report_cache: RefCell::new(None),
         }
+    }
+
+    /// How many events of the PUT's output the log holds.
+    pub fn output_events(&self) -> usize {
+        self.out_events
+    }
+
+    /// `crate::wire_auth::verify`, remembered per log.
+    pub fn verify_cached(&self, key_blob: &[u8], signature: &[u8], data: &[u8]) -> SigCheck {
+        let mut key = Vec::with_capacity(12 + key_blob.len() + signature.len() + data.len());
+        for part in [key_blob, signature, data] {
+            key.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            key.extend_from_slice(part);
+        }
+        if let Some(check) = self.sig_cache.borrow().get(&key) {
+            return *check;
+        }
+        let check = verify(key_blob, signature, data);
+        self.sig_cache.borrow_mut().insert(key, check);
+        check
     }
 
     pub fn role(&self) -> Role {
         self.role
+    }
+
+    /// Whether the PUT was settled before each delivery (see the field).
+    pub fn settled(&self) -> bool {
+        self.settled
+    }
+
+    /// Whether the session was delivered in exact order (`crate::put::set_exact_order`).
+    pub fn exact_order(&self) -> bool {
+        self.exact_order
+    }
+
+    /// Mark the session as settled before each delivery, and in exact order if `exact`, before
+    /// anything is recorded.
+    pub fn mark_settled(&mut self, exact: bool) {
+        debug_assert!(self.events.is_empty());
+        self.settled = true;
+        self.exact_order = exact;
+    }
+
+    /// The PUT did not settle before a delivery: from then on, neither mark holds.
+    pub(crate) fn unsettle(&mut self) {
+        self.settled = false;
+        self.exact_order = false;
     }
 
     pub fn events(&self) -> &[WireEvent] {
@@ -273,7 +346,9 @@ impl WireLog {
 
     /// Bytes the PUT emitted.
     pub fn record_outbound(&mut self, bytes: &[u8]) {
+        let before = self.events.len();
         self.dir_out.feed(Dir::Out, bytes, &mut self.events);
+        self.out_events += self.events.len() - before;
     }
 
     /// A record of the harness's key log.
@@ -287,9 +362,15 @@ impl WireLog {
         }
     }
 
-    /// The PUT refused input (once per closure).
+    /// A progress tick ended; its output follows.
+    pub fn record_tick(&mut self) {
+        self.events.push(WireEvent::Tick);
+    }
+
+    /// The PUT refused input (recorded once).
     pub fn record_closed(&mut self) {
-        if self.events.last() != Some(&WireEvent::Closed) {
+        if !self.closed {
+            self.closed = true;
             self.events.push(WireEvent::Closed);
         }
     }
@@ -332,7 +413,12 @@ impl PartialEq for WireTap {
             return true;
         }
         let (a, b) = (self.0.borrow(), other.0.borrow());
-        a.role == b.role && a.events == b.events && a.keys == b.keys
+        a.role == b.role
+            && a.settled == b.settled
+            && a.exact_order == b.exact_order
+            && a.events == b.events
+            && a.keys == b.keys
+            && a.bad_keys == b.bad_keys
     }
 }
 

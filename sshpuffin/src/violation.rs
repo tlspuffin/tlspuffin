@@ -1,6 +1,9 @@
-use puffin::claims::SecurityViolationPolicy;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use puffin::claims::{Claim, SecurityViolationPolicy};
 
 use crate::claim::SshClaim;
+use crate::wire_oracle::{monitor, monitor_cached, Identity, IDENTITY};
 
 /// Single-PUT security oracle of sshpuffin: the entity-authentication invariants.
 ///
@@ -17,12 +20,101 @@ use crate::claim::SshClaim;
 /// | S1 | server | client authenticated ⟹ the harness approved a credential | "User authentication bypass" |
 ///
 /// The first claim raising a flag decides; within a claim, C2, C1, then S1.
+///
+/// When no flag fired, approach 2 runs: the wire oracle (`crate::wire_oracle`) on each agent
+/// session's wire log, then UA2 (the identity a server's completion claim names must be one proven
+/// on its wire). Its violation strings are distinct from approach 1's. `SSHPUFFIN_WIRE_ORACLE=0`
+/// switches it off.
 pub struct SshSecurityViolationPolicy;
 
 impl SecurityViolationPolicy for SshSecurityViolationPolicy {
     type C = SshClaim;
 
     fn check_violation(claims: &[SshClaim]) -> Option<&'static str> {
+        approach1(claims).or_else(|| if wire_oracle_on() { approach2(claims) } else { None })
+    }
+}
+
+/// 0: not read yet, 1: on, 2: off.
+static WIRE_ORACLE: AtomicU8 = AtomicU8::new(0);
+
+/// Whether approach 2 runs: on unless `SSHPUFFIN_WIRE_ORACLE=0`, or switched by `set_wire_oracle`.
+pub fn wire_oracle_on() -> bool {
+    match WIRE_ORACLE.load(Ordering::SeqCst) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var("SSHPUFFIN_WIRE_ORACLE").map_or(true, |v| v != "0");
+            WIRE_ORACLE.store(if on { 1 } else { 2 }, Ordering::SeqCst);
+            on
+        }
+    }
+}
+
+/// For tests and the evaluation: switch approach 2 on or off.
+pub fn set_wire_oracle(on: bool) {
+    WIRE_ORACLE.store(if on { 1 } else { 2 }, Ordering::SeqCst);
+}
+
+/// Approach 2 alone: the wire oracle on every wire claim, then UA2.
+///
+/// UA2: a server's completion claim must name an identity its own session's wire proved, the
+/// session being the agent's latest wire claim before the completion claim (an agent name is reused
+/// by a later session). A publickey claim must name the key's fingerprint. A session is not judged
+/// only when the oracle is blind to its proofs: its inputs undecryptable for lack of keys or support,
+/// or the accepted proof of a type not verified here.
+pub fn approach2(claims: &[SshClaim]) -> Option<&'static str> {
+    let reports: Vec<Option<crate::wire_oracle::Report>> = claims
+        .iter()
+        .map(|c| c.wire_tap().map(|tap| monitor_cached(&tap.log())))
+        .collect();
+    if let Some(f) = reports.iter().flatten().find_map(|r| r.findings.first()) {
+        return Some(f.violation);
+    }
+    for (i, claim) in claims.iter().enumerate() {
+        let c = claim.inner_ref();
+        if claim.wire_tap().is_some() || c.auth_method.is_empty() {
+            continue;
+        }
+        // the session this completion claim belongs to
+        let Some(w) = (0..i)
+            .rev()
+            .find(|&j| claims[j].wire_tap().is_some() && claims[j].agent_name() == claim.agent_name())
+        else {
+            continue;
+        };
+        let report = reports[w].as_ref().unwrap();
+        if report.in_blind || report.unsupported_proof {
+            continue;
+        }
+        let names = |id: &Identity| {
+            id.user == c.auth_user.as_bytes()
+                && id.method == c.auth_method.as_bytes()
+                && match c.auth_method.as_str() {
+                    "publickey" => {
+                        !c.auth_key_fp.is_empty() && id.key_fp.is_some_and(|fp| fp[..] == c.auth_key_fp[..])
+                    }
+                    _ => c.auth_key_fp.is_empty(),
+                }
+        };
+        if report.justified.iter().any(names) {
+            continue;
+        }
+        // The cached report may predate the proof (a claim can come with no new output):
+        // recompute before flagging, and report a finding the recomputation shows first.
+        let fresh = monitor(&claims[w].wire_tap().unwrap().log());
+        if let Some(f) = fresh.findings.first() {
+            return Some(f.violation);
+        }
+        if !(fresh.in_blind || fresh.unsupported_proof) && !fresh.justified.iter().any(names) {
+            return Some(IDENTITY);
+        }
+    }
+    None
+}
+
+/// Approach 1 alone: the claim flags.
+pub fn approach1(claims: &[SshClaim]) -> Option<&'static str> {
         for claim in claims {
             let c = claim.inner_ref();
             // C2: the client accepted user-authentication success during its initial key exchange
@@ -45,7 +137,6 @@ impl SecurityViolationPolicy for SshSecurityViolationPolicy {
             }
         }
         None
-    }
 }
 
 #[cfg(test)]

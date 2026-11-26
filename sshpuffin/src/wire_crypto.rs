@@ -16,6 +16,13 @@
 //! a missing key record or a packet that does not authenticate ends that direction with a status
 //! saying why: never a guess.
 //!
+//! **Scope: the mapper's cryptography** (decision of 2026-11-26). This module must read at least
+//! what sshpuffin's mapper can write (`crate::ssh::fn_impl::fn_crypto`, whose module docs list it):
+//! curve25519-sha256, ChaCha20-Poly1305, AES-256-GCM, AES-256-CTR with HMAC-SHA2-256. A session
+//! negotiating something else is inconclusive for the oracle, by design. **Extending the mapper
+//! requires extending this module (and `wire_auth` for signatures) accordingly**; the guard is
+//! `tests::the_oracle_opens_everything_the_mapper_seals`.
+//!
 //! [`exchange_hashes`] recomputes each key exchange's H from the wire (§8, and RFC 5656 §4 / RFC
 //! 8731 §3.1, whose fields have the same wire layout) and compares it with the library's record.
 
@@ -99,11 +106,25 @@ fn first_match(client: &[String], server: &[String]) -> Option<String> {
     client.iter().find(|c| server.contains(c)).cloned()
 }
 
+/// Names in the KEX list that signal an extension and are never negotiated as a method (RFC 8308
+/// §2.1, OpenSSH `PROTOCOL` §1.9, and the IETF draft names wolfSSH also announces).
+fn pseudo_kex(name: &str) -> bool {
+    matches!(
+        name,
+        "ext-info-c" | "ext-info-s" | "kex-strict-c" | "kex-strict-s"
+    ) || name.starts_with("kex-strict-")
+        || name.starts_with("ext-info-")
+}
+
 /// The negotiation of RFC 4253 §7.1: per list, the first client algorithm the server supports.
 pub fn negotiate(client: &Kexinit, server: &Kexinit) -> Option<Algorithms> {
     let pick = |i: usize, f: fn(&Kexinit) -> &[Vec<String>; 2]| first_match(&f(client)[i], &f(server)[i]);
     Some(Algorithms {
-        kex: first_match(&client.kex, &server.kex)?,
+        kex: client
+            .kex
+            .iter()
+            .find(|c| !pseudo_kex(c) && server.kex.contains(c))
+            .cloned()?,
         enc: [pick(0, |k| &k.enc)?, pick(1, |k| &k.enc)?],
         // An AEAD cipher has no MAC: the MAC list may then have no common entry.
         mac: [
@@ -114,10 +135,17 @@ pub fn negotiate(client: &Kexinit, server: &Kexinit) -> Option<Algorithms> {
     })
 }
 
-/// Strict KEX: both peers announced it in their first KEXINIT.
+/// Strict KEX: both peers announced it in their first KEXINIT, under the OpenSSH name or the IETF
+/// draft one (which wolfSSH 1.6.0 also accepts).
 pub fn strict_kex(client: &Kexinit, server: &Kexinit) -> bool {
-    client.kex.iter().any(|k| k == "kex-strict-c-v00@openssh.com")
-        && server.kex.iter().any(|k| k == "kex-strict-s-v00@openssh.com")
+    client
+        .kex
+        .iter()
+        .any(|k| k == "kex-strict-c-v00@openssh.com" || k == "kex-strict-c")
+        && server
+            .kex
+            .iter()
+            .any(|k| k == "kex-strict-s-v00@openssh.com" || k == "kex-strict-s")
 }
 
 // ── Key derivation (RFC 4253 §7.2) ───────────────────────────────────────────
@@ -438,6 +466,10 @@ pub struct Decrypted {
     pub packets: Vec<Opened>,
     pub tail_in: Tail,
     pub tail_out: Tail,
+    /// Where a direction stopped being decryptable (`Failed` or `NoKeys`): the index of the event
+    /// holding its first unopened byte. What the PUT got or sent from there is unknown to the tap.
+    pub stop_in: Option<usize>,
+    pub stop_out: Option<usize>,
     /// The algorithms of each key exchange, as negotiated on the wire.
     pub algorithms: Vec<Algorithms>,
     pub strict: bool,
@@ -448,6 +480,13 @@ impl Decrypted {
         match dir {
             Dir::In => &self.tail_in,
             Dir::Out => &self.tail_out,
+        }
+    }
+
+    pub fn stop(&self, dir: Dir) -> Option<usize> {
+        match dir {
+            Dir::In => self.stop_in,
+            Dir::Out => self.stop_out,
         }
     }
 }
@@ -547,8 +586,8 @@ pub fn decrypt(log: &WireLog) -> Decrypted {
         for s in state.iter_mut().filter(|s| s.end.is_none() && s.at_newkeys) {
             // the keys and algorithms of the epoch this direction enters
             let epoch = if s.opener.is_none() { 0 } else { s.epoch + 1 };
-            if s.pos == s.stream.bytes.len() && s.opener.is_none() {
-                continue; // nothing sealed yet
+            if s.pos == s.stream.bytes.len() {
+                continue; // nothing sealed (yet) under the epoch it would enter
             }
             let Some([Some(c), Some(sv)]) = kexinits.get(epoch).cloned() else {
                 continue; // the epoch's KEXINITs are not both known yet
@@ -604,7 +643,10 @@ pub fn decrypt(log: &WireLog) -> Decrypted {
                                 if kexinits.len() <= s.epoch + 1 {
                                     kexinits.resize(s.epoch + 2, [None, None]);
                                 }
-                                kexinits[s.epoch + 1][usize::from(!s.c2s)] = Kexinit::parse(&payload);
+                                let slot = &mut kexinits[s.epoch + 1][usize::from(!s.c2s)];
+                                if slot.is_none() {
+                                    *slot = Kexinit::parse(&payload); // the first valid one counts
+                                }
                             }
                             Some(&NEWKEYS) => s.at_newkeys = true,
                             _ => {}
@@ -651,15 +693,19 @@ pub fn decrypt(log: &WireLog) -> Decrypted {
             },
             None => Tail::Incomplete(left),
         };
-        (s.dir, tail)
+        let stop = matches!(tail, Tail::Failed { .. } | Tail::NoKeys { .. })
+            .then(|| s.stream.event_at(s.pos));
+        (s.dir, tail, stop)
     });
     let (a, b) = (tails.next().unwrap(), tails.next().unwrap());
-    let (tail_in, tail_out) = if a.0 == Dir::In { (a.1, b.1) } else { (b.1, a.1) };
+    let ((_, tail_in, stop_in), (_, tail_out, stop_out)) = if a.0 == Dir::In { (a, b) } else { (b, a) };
     packets.sort_by_key(|p| p.event);
     Decrypted {
         packets,
         tail_in,
         tail_out,
+        stop_in,
+        stop_out,
         algorithms,
         strict,
     }
@@ -682,11 +728,34 @@ fn ssh_string(bytes: &[u8]) -> Vec<u8> {
     [&(bytes.len() as u32).to_be_bytes()[..], bytes].concat()
 }
 
-/// Recompute the H of each key exchange the library recorded, from the wire. Covers the methods
-/// whose init and reply messages carry one public value each (ECDH, curve25519, the hybrid
-/// post-quantum methods, and the fixed-group DH ones): H = HASH(V_C || V_S || I_C || I_S || K_S ||
-/// Q_C || Q_S || K), with Q_C, Q_S and K as their wire fields. Group exchange is unchecked.
-pub fn exchange_hashes(log: &WireLog, decrypted: &Decrypted) -> Vec<HashCheck> {
+/// One key exchange as the wire shows it: its H recomputed from the wire (with K from the library's
+/// record), and the server's host key and signature from its reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KexTranscript {
+    pub h: Vec<u8>,
+    /// K_S: the host key blob (RFC 4253 §6.6).
+    pub host_key: Vec<u8>,
+    /// The signature blob over H.
+    pub signature: Vec<u8>,
+}
+
+/// The (init, reply) pairs of key exchange `epoch` as the wire shows them, each with its H
+/// recomputed from the wire (with K from the library's record), its host key and its signature.
+/// Only messages of events before `before_event` count (`usize::MAX`: all), so that a reply
+/// delivered after a commitment cannot justify it. Every init and every reply is a candidate: a
+/// guessed init (RFC 4253 §7.1, `first_kex_packet_follows`) or a stray reply is one too, and the
+/// caller picks the pair whose H is the library's.
+///
+/// Covers the methods whose init and reply carry one public value each (ECDH, curve25519, the hybrid
+/// post-quantum methods, the fixed-group DH ones): H = HASH(V_C || V_S || I_C || I_S || K_S || Q_C ||
+/// Q_S || K), with Q_C, Q_S and K as their wire fields. `Err` for group exchange or an unknown
+/// method. `Ok` with `replies_seen` and no pair when the replies did not parse.
+pub fn kex_candidates(
+    log: &WireLog,
+    decrypted: &Decrypted,
+    epoch: usize,
+    before_event: usize,
+) -> Result<KexCandidates, String> {
     let dirs = c2s_s2c(log.role());
     let id_line = |dir: Dir| {
         log.events().iter().find_map(|e| match e {
@@ -698,73 +767,158 @@ pub fn exchange_hashes(log: &WireLog, decrypted: &Decrypted) -> Vec<HashCheck> {
         })
     };
     let (Some(v_c), Some(v_s)) = (id_line(dirs[0]), id_line(dirs[1])) else {
-        return log
-            .keys()
-            .iter()
-            .map(|_| HashCheck::Unchecked("no identification strings".into()))
-            .collect();
+        return Err("no identification strings".into());
     };
-    // The payloads of each epoch, per direction (client first): epoch 0 is cleartext, epoch e+1 is
-    // what was sealed under epoch e's keys.
-    let payloads = |epoch: usize, dir: Dir| -> Vec<Vec<u8>> {
+    let rec = log.keys().get(epoch).ok_or_else(|| format!("epoch {epoch}: no key record"))?;
+    // The payloads of the epoch, per direction (client first), with their events: epoch 0 is
+    // cleartext, epoch e+1 is what was sealed under epoch e's keys.
+    let payloads = |dir: Dir| -> Vec<(usize, Vec<u8>)> {
         if epoch == 0 {
-            plain(log, dir).map(<[u8]>::to_vec).collect()
+            log.events()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| match e {
+                    WireEvent::Plain { dir: d, payload, .. } if *d == dir => Some((i, payload.clone())),
+                    _ => None,
+                })
+                .collect()
         } else {
             decrypted
                 .packets
                 .iter()
                 .filter(|p| p.dir == dir && p.epoch == epoch - 1)
-                .map(|p| p.payload.clone())
+                .map(|p| (p.event, p.payload.clone()))
                 .collect()
         }
     };
-    log.keys()
-        .iter()
-        .enumerate()
-        .map(|(epoch, rec)| {
-            let c = payloads(epoch, dirs[0]);
-            let s = payloads(epoch, dirs[1]);
-            let find = |ps: &[Vec<u8>], t: u8| ps.iter().find(|p| p.first() == Some(&t)).cloned();
-            let (Some(i_c), Some(i_s)) = (find(&c, KEXINIT), find(&s, KEXINIT)) else {
-                return HashCheck::Unchecked(format!("epoch {epoch}: KEXINITs not seen"));
-            };
-            let Some(algs) = decrypted.algorithms.get(epoch) else {
-                return HashCheck::Unchecked(format!("epoch {epoch}: not negotiated"));
-            };
-            if algs.kex.contains("group-exchange") {
-                return HashCheck::Unchecked(format!("epoch {epoch}: group exchange"));
-            }
-            let Some(hash) = Hash::of_kex(&algs.kex) else {
-                return HashCheck::Unchecked(format!("unknown KEX hash of {}", algs.kex));
-            };
-            let (Some(init), Some(reply)) = (find(&c, KEX_INIT_30), find(&s, KEX_REPLY_31)) else {
-                return HashCheck::Unchecked(format!("epoch {epoch}: KEX init or reply not seen"));
-            };
+    let c = payloads(dirs[0]);
+    let s = payloads(dirs[1]);
+    let first = |ps: &[(usize, Vec<u8>)], t: u8| ps.iter().find(|(_, p)| p.first() == Some(&t)).map(|(_, p)| p.clone());
+    let all = |ps: &[(usize, Vec<u8>)], t: u8| -> Vec<Vec<u8>> {
+        ps.iter()
+            .filter(|(e, p)| *e < before_event && p.first() == Some(&t))
+            .map(|(_, p)| p.clone())
+            .collect()
+    };
+    let (Some(i_c), Some(i_s)) = (first(&c, KEXINIT), first(&s, KEXINIT)) else {
+        return Err(format!("epoch {epoch}: KEXINITs not seen"));
+    };
+    let algs = decrypted
+        .algorithms
+        .get(epoch)
+        .cloned()
+        .or_else(|| negotiate(&Kexinit::parse(&i_c)?, &Kexinit::parse(&i_s)?))
+        .ok_or_else(|| format!("epoch {epoch}: not negotiated"))?;
+    if algs.kex.contains("group-exchange") {
+        return Err(format!("epoch {epoch}: group exchange"));
+    }
+    let hash = Hash::of_kex(&algs.kex).ok_or_else(|| format!("unknown KEX hash of {}", algs.kex))?;
+    let inits = all(&c, KEX_INIT_30);
+    let replies = all(&s, KEX_REPLY_31);
+    let mut pairs = Vec::new();
+    for init in &inits {
+        for reply in &replies {
             let mut ri = &init[1..];
             let mut rr = &reply[1..];
-            let (Some(q_c), Some(k_s), Some(q_s)) =
-                (take_field(&mut ri), take_field(&mut rr), take_field(&mut rr))
-            else {
-                return HashCheck::Unchecked(format!("epoch {epoch}: KEX init or reply did not parse"));
+            let (Some(q_c), Some(k_s), Some(q_s), Some(sig)) = (
+                take_field(&mut ri),
+                take_field(&mut rr),
+                take_field(&mut rr),
+                take_field(&mut rr),
+            ) else {
+                continue;
             };
-            let wire = hash.digest(&[
-                &ssh_string(&v_c),
-                &ssh_string(&v_s),
-                &ssh_string(&i_c),
-                &ssh_string(&i_s),
-                k_s,
-                q_c,
-                q_s,
-                &rec.k,
-            ]);
-            if wire == rec.h {
-                HashCheck::Agrees
-            } else {
-                HashCheck::Differs {
-                    wire,
-                    library: rec.h.clone(),
+            // the public values as on the wire, and for the fixed-group DH methods (whose e and f
+            // are mpints) also re-encoded canonically
+            let mut publics = vec![(q_c.to_vec(), q_s.to_vec())];
+            if algs.kex.starts_with("diffie-hellman-group") && !algs.kex.contains("group-exchange") {
+                let canonical = (canonical_mpint_field(q_c), canonical_mpint_field(q_s));
+                if canonical != publics[0] {
+                    publics.push(canonical);
                 }
             }
+            for (q_c, q_s) in publics {
+                let h = hash.digest(&[
+                    &ssh_string(&v_c),
+                    &ssh_string(&v_s),
+                    &ssh_string(&i_c),
+                    &ssh_string(&i_s),
+                    k_s,
+                    &q_c,
+                    &q_s,
+                    &rec.k,
+                ]);
+                pairs.push(KexTranscript {
+                    h,
+                    host_key: k_s[4..].to_vec(),
+                    signature: sig[4..].to_vec(),
+                });
+            }
+        }
+    }
+    Ok(KexCandidates {
+        replies_seen: replies.len(),
+        inits_seen: inits.len(),
+        pairs,
+        library_h: rec.h.clone(),
+    })
+}
+
+/// The canonical encoding (RFC 4251 §5) of an mpint field (length and bytes): no superfluous leading
+/// zero, for a non-negative value. A library hashes the value it parsed, re-encoded: a wire field
+/// with extra leading zeros hashes differently.
+fn canonical_mpint_field(field: &[u8]) -> Vec<u8> {
+    let v = &field[4..];
+    let mut start = 0;
+    while start + 1 < v.len() && v[start] == 0 && v[start + 1] & 0x80 == 0 {
+        start += 1;
+    }
+    if v.len() == 1 && v[0] == 0 {
+        start = 1; // zero is the empty mpint
+    }
+    ssh_string(&v[start..])
+}
+
+/// What [`kex_candidates`] found for one key exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KexCandidates {
+    pub replies_seen: usize,
+    pub inits_seen: usize,
+    pub pairs: Vec<KexTranscript>,
+    /// The H the library recorded for this key exchange.
+    pub library_h: Vec<u8>,
+}
+
+impl KexCandidates {
+    /// The pair whose recomputed H is the library's.
+    pub fn matching(&self) -> Option<&KexTranscript> {
+        self.pairs.iter().find(|p| p.h == self.library_h)
+    }
+}
+
+/// Key exchange `epoch`'s transcript: the pair of [`kex_candidates`] (all events) whose H is the
+/// library's, else the first pair.
+pub fn kex_transcript(log: &WireLog, decrypted: &Decrypted, epoch: usize) -> Result<KexTranscript, String> {
+    let c = kex_candidates(log, decrypted, epoch, usize::MAX)?;
+    if c.inits_seen == 0 || c.replies_seen == 0 {
+        return Err(format!("epoch {epoch}: KEX init or reply not seen"));
+    }
+    c.matching()
+        .or(c.pairs.first())
+        .cloned()
+        .ok_or_else(|| format!("epoch {epoch}: KEX init or reply did not parse"))
+}
+
+/// Recompute the H of each key exchange the library recorded, from the wire, against its record.
+pub fn exchange_hashes(log: &WireLog, decrypted: &Decrypted) -> Vec<HashCheck> {
+    (0..log.keys().len())
+        .map(|epoch| match kex_transcript(log, decrypted, epoch) {
+            Ok(t) if t.h == log.keys()[epoch].h => HashCheck::Agrees,
+            Ok(t) => HashCheck::Differs {
+                wire: t.h,
+                library: log.keys()[epoch].h.clone(),
+            },
+            Err(why) => HashCheck::Unchecked(why),
         })
         .collect()
 }
@@ -827,51 +981,91 @@ mod tests {
         }
     }
 
-    /// The tap's AES-GCM opener against sshpuffin's own AES-256-GCM sealing (`fn_encrypt_packet_aesgcm`,
-    /// which the seeds use against real PUTs), with keys from the same K, H and session id.
+    /// The guard of the oracle's scope: every packet protection the mapper (`fn_crypto`) can seal,
+    /// the oracle opens, with keys derived from the same K, H and session id. Extend this test with
+    /// every cipher added to the mapper (and the oracle with it).
     #[test]
-    fn opens_what_the_seed_crypto_seals() {
+    fn the_oracle_opens_everything_the_mapper_seals() {
         use crate::ssh::fn_impl::fn_crypto::{
-            fn_derive_aes_key_s2c, fn_derive_iv_s2c, fn_encrypt_packet_aesgcm,
+            fn_derive_aes_key_s2c, fn_derive_ctr_iv_s2c, fn_derive_ctr_key_s2c, fn_derive_enc_key_s2c,
+            fn_derive_iv_s2c, fn_derive_mac_key_s2c, fn_encrypt_packet, fn_encrypt_packet_aesgcm,
+            fn_encrypt_packet_ctr,
         };
         use crate::ssh::message::{ExchangeHash, SessionId, SharedSecret, SshMessage};
         use puffin::codec::{Codec, Reader};
 
         let shared = vec![0x42u8; 32];
         let h = vec![0x11u8; 32];
-        let k = shared.clone();
-        let key = fn_derive_aes_key_s2c(
-            &SharedSecret::new(k.clone()),
-            &ExchangeHash::new(h.clone()),
-            &SessionId::new(h.clone()),
-        )
-        .unwrap();
-        let iv = fn_derive_iv_s2c(
-            &SharedSecret::new(k.clone()),
-            &ExchangeHash::new(h.clone()),
-            &SessionId::new(h.clone()),
-        )
-        .unwrap();
-        // SERVICE_ACCEPT "ssh-userauth"
-        let payload = [vec![6u8], ssh_string(b"ssh-userauth")].concat();
-        let msg = SshMessage::read(&mut Reader::init(&payload)).unwrap();
-        let mut wire = Vec::new();
-        for counter in 0..2u32 {
-            let sealed = fn_encrypt_packet_aesgcm(&msg, &key, &iv, &counter).unwrap();
-            sealed.encode(&mut wire);
-        }
-        // The seed code hashes K as an mpint of the shared secret: the record holds that encoding.
+        let (k, eh, sid) = (
+            SharedSecret::new(shared.clone()),
+            ExchangeHash::new(h.clone()),
+            SessionId::new(h.clone()),
+        );
+        // The mapper hashes K as an mpint of the shared secret: the key record holds that encoding.
         let mut mpint = shared.clone();
         if mpint[0] & 0x80 != 0 {
             mpint.insert(0, 0);
         }
-        let rec = KeyRecord { k: ssh_string(&mpint), h: h.clone(), session_id: h };
-        let mut opener = Opener::new("aes256-gcm@openssh.com", "", Hash::Sha256, &rec, false).unwrap();
-        let (n, first) = opener.open(&wire, 3).unwrap().unwrap();
-        assert_eq!(first, payload);
-        let (_, second) = opener.open(&wire[n..], 4).unwrap().unwrap();
-        assert_eq!(second, payload);
-        assert_eq!(opener.open(&wire[n..n + 10], 4), Ok(None));
+        let rec = KeyRecord { k: ssh_string(&mpint), h: h.clone(), session_id: h.clone() };
+        // SERVICE_ACCEPT "ssh-userauth"
+        let payload = [vec![6u8], ssh_string(b"ssh-userauth")].concat();
+        let msg = SshMessage::read(&mut Reader::init(&payload)).unwrap();
+        let seq0 = 3u32; // the first sealed packet after banner, KEXINIT, reply and NEWKEYS
+
+        let check = |name: &str, mac: &str, wire: Vec<u8>, first_len: usize| {
+            let mut opener = Opener::new(name, mac, Hash::Sha256, &rec, false).unwrap();
+            let (n, first) = opener.open(&wire, seq0).unwrap().unwrap_or_else(|| panic!("{name}: incomplete"));
+            assert_eq!((n, first), (first_len, payload.clone()), "{name}: first packet");
+            let (_, second) = opener.open(&wire[n..], seq0 + 1).unwrap().unwrap();
+            assert_eq!(second, payload, "{name}: second packet");
+            assert_eq!(opener.open(&wire[n..n + 10], seq0 + 1), Ok(None), "{name}: partial");
+        };
+
+        // aes256-gcm@openssh.com
+        let key = fn_derive_aes_key_s2c(&k, &eh, &sid).unwrap();
+        let iv = fn_derive_iv_s2c(&k, &eh, &sid).unwrap();
+        let mut wire = Vec::new();
+        let mut first_len = 0;
+        for counter in 0..2u32 {
+            fn_encrypt_packet_aesgcm(&msg, &key, &iv, &counter).unwrap().encode(&mut wire);
+            if counter == 0 {
+                first_len = wire.len();
+            }
+        }
+        check("aes256-gcm@openssh.com", "", wire, first_len);
+
+        // chacha20-poly1305@openssh.com
+        let key = fn_derive_enc_key_s2c(&k, &eh, &sid).unwrap();
+        let mut wire = Vec::new();
+        for seq in [seq0, seq0 + 1] {
+            fn_encrypt_packet(&msg, &key, &seq).unwrap().encode(&mut wire);
+            if seq == seq0 {
+                first_len = wire.len();
+            }
+        }
+        check("chacha20-poly1305@openssh.com", "", wire, first_len);
+
+        // aes256-ctr with hmac-sha2-256 (the keystream runs on across packets)
+        let (key, iv, mac) = (
+            fn_derive_ctr_key_s2c(&k, &eh, &sid).unwrap(),
+            fn_derive_ctr_iv_s2c(&k, &eh, &sid).unwrap(),
+            fn_derive_mac_key_s2c(&k, &eh, &sid).unwrap(),
+        );
+        let mut wire = Vec::new();
+        fn_encrypt_packet_ctr(&msg, &key, &iv, &mac, &0, &seq0).unwrap().encode(&mut wire);
+        first_len = wire.len();
+        let blocks = ((first_len - 32) / 16) as u32;
+        fn_encrypt_packet_ctr(&msg, &key, &iv, &mac, &blocks, &(seq0 + 1)).unwrap().encode(&mut wire);
+        check("aes256-ctr", "hmac-sha2-256", wire, first_len);
+    }
+
+    #[test]
+    fn mpints_are_canonicalised() {
+        assert_eq!(canonical_mpint_field(&ssh_string(&[0, 0, 0x12])), ssh_string(&[0x12]));
+        assert_eq!(canonical_mpint_field(&ssh_string(&[0, 0x80])), ssh_string(&[0, 0x80]));
+        assert_eq!(canonical_mpint_field(&ssh_string(&[0, 0, 0x80])), ssh_string(&[0, 0x80]));
+        assert_eq!(canonical_mpint_field(&ssh_string(&[0])), ssh_string(&[]));
+        assert_eq!(canonical_mpint_field(&ssh_string(&[0x7f, 0])), ssh_string(&[0x7f, 0]));
     }
 
     #[test]

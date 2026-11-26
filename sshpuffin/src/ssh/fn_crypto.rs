@@ -4,6 +4,21 @@
 //! ChaCha20-Poly1305@openssh.com packet encryption using pure Rust crates.
 //! All values are returned as DY terms the fuzzer can extract, mutate and
 //! compose.
+//!
+//! **The wire oracle reads what this mapper writes, and only that.** The wire oracle
+//! (`crate::wire_crypto`, `crate::wire_auth`; plan `hunt/ENTITY-AUTH-GENERALISATION-PLAN.md`)
+//! decrypts and verifies, on its own, the cryptography this mapper produces:
+//! - the key exchange: curve25519-sha256, with the RFC 4253 §7.2 KDF over SHA-256;
+//! - packet protection: chacha20-poly1305@openssh.com (`fn_encrypt_packet`),
+//!   aes256-gcm@openssh.com (`fn_encrypt_packet_aesgcm`), and aes256-ctr with hmac-sha2-256
+//!   (`fn_encrypt_packet_ctr`);
+//! - signatures: rsa-sha2-256, by the RSA keys A (`SERVER_KEY`), B and C.
+//!
+//! A session using anything else is inconclusive for the oracle (it cannot see it), by design
+//! (decision of 2026-11-26). **Extending this mapper requires extending the oracle accordingly:** a
+//! new cipher or MAC goes into `wire_crypto::Opener`, a new KEX method into `wire_crypto::Hash` and
+//! `kex_candidates`, a new signature or key type into `wire_auth::verify`. Then add a case to
+//! `wire_crypto::tests::the_oracle_opens_everything_the_mapper_seals`.
 
 #![allow(clippy::ptr_arg)]
 
