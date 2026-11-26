@@ -1,6 +1,9 @@
-use puffin::claims::SecurityViolationPolicy;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use puffin::claims::{Claim, SecurityViolationPolicy};
 
 use crate::claim::SshClaim;
+use crate::wire_oracle::{monitor, monitor_cached, Identity, IDENTITY};
 
 /// Single-PUT security oracle of sshpuffin: the entity-authentication invariants.
 ///
@@ -17,12 +20,78 @@ use crate::claim::SshClaim;
 /// | S1 | server | client authenticated ⟹ the harness approved a credential | "User authentication bypass" |
 ///
 /// The first claim raising a flag decides; within a claim, C2, C1, then S1.
+///
+/// When no flag fired, approach 2 runs: the wire oracle (`crate::wire_oracle`) on each agent
+/// session's wire log, then UA2 (the identity a server's completion claim names must be one proven
+/// on its wire). Its violation strings are distinct from approach 1's. `SSHPUFFIN_WIRE_ORACLE=0`
+/// switches it off.
 pub struct SshSecurityViolationPolicy;
 
 impl SecurityViolationPolicy for SshSecurityViolationPolicy {
     type C = SshClaim;
 
     fn check_violation(claims: &[SshClaim]) -> Option<&'static str> {
+        approach1(claims).or_else(|| if wire_oracle_on() { approach2(claims) } else { None })
+    }
+}
+
+/// 0: not read yet, 1: on, 2: off.
+static WIRE_ORACLE: AtomicU8 = AtomicU8::new(0);
+
+/// Whether approach 2 runs: on unless `SSHPUFFIN_WIRE_ORACLE=0`, or switched by `set_wire_oracle`.
+pub fn wire_oracle_on() -> bool {
+    match WIRE_ORACLE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var("SSHPUFFIN_WIRE_ORACLE").map_or(true, |v| v != "0");
+            WIRE_ORACLE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// For tests and the evaluation: switch approach 2 on or off.
+pub fn set_wire_oracle(on: bool) {
+    WIRE_ORACLE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+}
+
+/// Approach 2 alone: the wire oracle on every wire claim, then UA2.
+pub fn approach2(claims: &[SshClaim]) -> Option<&'static str> {
+    for wire in claims.iter().filter(|c| c.wire_tap().is_some()) {
+        let report = monitor_cached(&wire.wire_tap().unwrap().log());
+        if let Some(f) = report.findings.first() {
+            return Some(f.violation);
+        }
+        if !report.inconclusive.is_empty() {
+            continue;
+        }
+        // UA2: a server's completion claim names an identity its wire proved.
+        let named = claims.iter().filter(|c| {
+            c.wire_tap().is_none() && c.agent_name() == wire.agent_name() && !c.inner_ref().auth_method.is_empty()
+        });
+        for claim in named {
+            let c = claim.inner_ref();
+            let names = |id: &Identity| {
+                id.user == c.auth_user.as_bytes()
+                    && id.method == c.auth_method.as_bytes()
+                    && (c.auth_key_fp.is_empty() || id.key_fp.is_some_and(|fp| fp[..] == c.auth_key_fp[..]))
+            };
+            // The cached report may predate the proof (a claim can come with no new output):
+            // recompute before flagging.
+            if !report.justified.iter().any(names) {
+                let fresh = monitor(&wire.wire_tap().unwrap().log());
+                if fresh.inconclusive.is_empty() && !fresh.justified.iter().any(names) {
+                    return Some(IDENTITY);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Approach 1 alone: the claim flags.
+pub fn approach1(claims: &[SshClaim]) -> Option<&'static str> {
         for claim in claims {
             let c = claim.inner_ref();
             // C2: the client accepted user-authentication success during its initial key exchange
@@ -45,7 +114,6 @@ impl SecurityViolationPolicy for SshSecurityViolationPolicy {
             }
         }
         None
-    }
 }
 
 #[cfg(test)]

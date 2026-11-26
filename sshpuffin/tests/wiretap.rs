@@ -1,31 +1,37 @@
-//! The wire tap and the Phase-1 wire checks on real PUTs (`hunt/ENTITY-AUTH-GENERALISATION-LOG.md`).
+//! The wire tap and the wire oracle on real PUTs (`hunt/ENTITY-AUTH-GENERALISATION-LOG.md`).
 //!
-//! - Every `with-divergent` seed on every PUT of the binary: the tap frames each agent's cleartext
-//!   completely, and the cleartext checks (SM1, SEC1) stay silent.
-//! - The three wolfSSH witnesses (CVE-2025-14942, CVE-2025-11625, WOLFSSH-F-7628): the row of each
-//!   build, approach 1 against the wire checks, printed for the log. On the builds where all three
-//!   are fixed, the wire checks must stay silent.
-//!
+//! - Phase 3: every `with-divergent` seed on every PUT of the binary passes the wire oracle (no
+//!   finding, nothing inconclusive); the dev witnesses, as they are and continued, give their row of
+//!   approach 1 against approach 2 (fixed builds must stay silent); draining the PUT's output into
+//!   the tap changes nothing the trace sees; the cost of the oracle.
 //! - Phase 2: every seed's sealed traffic decrypts completely, in both directions, and the exchange
 //!   hash recomputed from the wire equals the library's record and the claimed session id.
 //!
-//! Run with `--nocapture` to see the per-PUT summary and the witness rows.
+//! Run with `--nocapture --test-threads=1` to see the summaries and the rows.
 
 #![cfg(any(has_libssh, has_wolfssh))]
+
+use std::time::Instant;
 
 use puffin::agent::AgentName;
 use puffin::algebra::dynamic_function::TypeShape;
 use puffin::put::{PutDescriptor, PutOptions};
-use puffin::trace::{Spawner, Trace, TraceContext};
+use puffin::term;
+use puffin::trace::{InputAction, Spawner, Trace, TraceContext};
+use sshpuffin::claim::SshClaimInner;
 use sshpuffin::protocol::{SshProtocolBehavior, SshProtocolTypes};
+use sshpuffin::put::set_output_drain;
 use sshpuffin::put_registry::{put_names, ssh_registry};
-use sshpuffin::ssh::seeds::{create_with_divergent_corpus, seed_client_attacker_full_ctr};
+use sshpuffin::ssh::fn_impl::*;
+use sshpuffin::ssh::seeds::{
+    create_with_divergent_corpus, seed_client_attacker_full_ctr, seed_server_attacker_session_aesgcm,
+};
 use sshpuffin::ssh::vulnerabilities::{
     witness_cve_2025_11625, witness_cve_2025_14942, witness_wolfssh_f_7628,
 };
-use sshpuffin::claim::SshClaimInner;
+use sshpuffin::violation::set_wire_oracle;
 use sshpuffin::wire_crypto::{decrypt, exchange_hashes, HashCheck, Kexinit, Tail};
-use sshpuffin::wire_oracle::{check_all, Verdict};
+use sshpuffin::wire_oracle::{monitor, Finding};
 use sshpuffin::wiretap::{Dir, WireEvent, WireTap};
 
 static PUT_EXEC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -38,7 +44,16 @@ fn puts() -> Vec<String> {
     [put_names("libssh"), put_names("wolfssh")].concat()
 }
 
-/// Executes `trace` with every agent on `put`; the result, the approach-1 verdict, and the context.
+fn run(put: &str, agents: &[AgentName], trace: &Trace<SshProtocolTypes>, check: bool) -> (Result<(), puffin::error::Error>, TraceContext<SshProtocolBehavior>) {
+    let desc = PutDescriptor::new(put, PutOptions::default());
+    let mapping: Vec<_> = agents.iter().map(|a| (*a, desc.clone())).collect();
+    let mut ctx = TraceContext::new(Spawner::new(ssh_registry()).with_mapping(&mapping));
+    let res = trace.execute(&mut ctx, &mut 0, check);
+    (res, ctx)
+}
+
+/// Executes `trace` with every agent on `put`: the result, approach 1's verdict on the final claims,
+/// and the context. (Callers hold `put_exec_lock`, which also guards `set_wire_oracle`.)
 fn execute_on(
     put: &str,
     agents: &[AgentName],
@@ -48,14 +63,13 @@ fn execute_on(
     Option<&'static str>,
     TraceContext<SshProtocolBehavior>,
 ) {
-    let desc = PutDescriptor::new(put, PutOptions::default());
-    let mapping: Vec<_> = agents.iter().map(|a| (*a, desc.clone())).collect();
-    let mut ctx = TraceContext::new(Spawner::new(ssh_registry()).with_mapping(&mapping));
-    let res = trace.execute(&mut ctx, &mut 0, false);
+    let (res, ctx) = run(put, agents, trace, false);
+    set_wire_oracle(false);
     let approach1 = match ctx.verify_security_violations() {
         Err(puffin::error::Error::SecurityClaim(msg)) => Some(msg),
         _ => None,
     };
+    set_wire_oracle(true);
     (res, approach1, ctx)
 }
 
@@ -65,20 +79,24 @@ fn tap_of(ctx: &TraceContext<SshProtocolBehavior>, agent: AgentName) -> Option<W
     (*inner).as_any().downcast_ref::<WireTap>().cloned()
 }
 
-fn verdicts(tap: &WireTap) -> String {
-    check_all(&tap.log())
-        .into_iter()
-        .map(|(rule, v)| match v {
-            Verdict::Ok => format!("{rule}:ok"),
-            Verdict::Violation(f) => format!("{rule}:VIOLATION(type {} at event {})", f.msg_type, f.event),
-            Verdict::Inconclusive(why) => format!("{rule}:inconclusive({why})"),
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+/// Approach 2's wire part on every agent: the first finding, and what was inconclusive.
+fn approach2(ctx: &TraceContext<SshProtocolBehavior>, agents: &[AgentName]) -> (Option<Finding>, Vec<String>) {
+    let mut first = None;
+    let mut inconclusive = Vec::new();
+    for agent in agents {
+        if let Some(tap) = tap_of(ctx, *agent) {
+            let r = monitor(&tap.log());
+            if first.is_none() {
+                first = r.findings.first().cloned();
+            }
+            inconclusive.extend(r.inconclusive);
+        }
+    }
+    (first, inconclusive)
 }
 
 #[test]
-fn seeds_frame_cleanly_and_pass_the_cleartext_checks() {
+fn seeds_pass_the_wire_oracle() {
     let client = AgentName::first();
     let server = client.next();
     let registry = ssh_registry();
@@ -87,21 +105,20 @@ fn seeds_frame_cleanly_and_pass_the_cleartext_checks() {
     let _exec = put_exec_lock();
     let mut failures = Vec::new();
     for put in puts() {
-        let (mut taps, mut events, mut sealed) = (0usize, 0usize, 0usize);
+        let (mut logs, mut events, mut proven) = (0usize, 0usize, 0usize);
+        let mut notes = std::collections::BTreeMap::<String, usize>::new();
         for (trace, name) in &seeds {
-            let (_res, _a1, ctx) = execute_on(&put, &[client, server], trace);
+            let (_res, approach1, ctx) = execute_on(&put, &[client, server], trace);
+            if let Some(v) = approach1 {
+                failures.push(format!("{put} {name}: approach 1 fired: {v}"));
+            }
             for agent in [client, server] {
                 let Some(tap) = tap_of(&ctx, agent) else {
                     continue;
                 };
-                taps += 1;
+                logs += 1;
                 let log = tap.log();
                 events += log.events().len();
-                sealed += log
-                    .events()
-                    .iter()
-                    .filter(|e| matches!(e, WireEvent::Sealed { .. }))
-                    .count();
                 if let Some(e) = log
                     .events()
                     .iter()
@@ -109,23 +126,37 @@ fn seeds_frame_cleanly_and_pass_the_cleartext_checks() {
                 {
                     failures.push(format!("{put} {name} agent {agent}: unframed {e:?}"));
                 }
-                for (rule, v) in check_all(&log) {
-                    if v != Verdict::Ok {
-                        failures.push(format!("{put} {name} agent {agent}: {rule} {v:?}"));
-                    }
+                let r = monitor(&log);
+                proven += r.justified.len();
+                for n in &r.notes {
+                    let rule = n.split(' ').next().unwrap_or("").to_string();
+                    *notes.entry(format!("{name}/{rule}")).or_default() += 1;
                 }
+                for f in &r.findings {
+                    failures.push(format!("{put} {name} agent {agent}: {} {} ({})", f.rule, f.violation, f.detail));
+                }
+                for why in &r.inconclusive {
+                    failures.push(format!("{put} {name} agent {agent}: inconclusive: {why}"));
+                }
+            }
+            // and the whole policy, approach 2 included, on the final claims
+            if let Err(e) = ctx.verify_security_violations() {
+                failures.push(format!("{put} {name}: the policy reports {e:?}"));
             }
         }
         eprintln!(
-            "{put}: {} seeds, {taps} agent logs, {events} events ({sealed} sealed)",
+            "{put}: {} seeds, {logs} agent logs, {events} events, {proven} identities proven to servers; notes {notes:?}",
             seeds.len()
         );
     }
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// The dev witnesses as they are, and continued: the honest server-attacker session seed with the
+/// same message injected at the same point (after the client's KEX_ECDH_INIT, step 5), so the trace
+/// goes on and the client's behaviour can show what it accepted.
 #[test]
-fn dev_witnesses_row() {
+fn dev_witnesses_rows() {
     let client = AgentName::first();
     // The builds where the three witnessed bugs are all fixed (CVE-2025-14942 has no 1.4.20 patch,
     // so 1.4.20 fix-all still has it); the libssh clients reject the three witnesses.
@@ -135,31 +166,109 @@ fn dev_witnesses_row() {
             || put == "wolfssh150-asan-fix-all"
             || put == "wolfssh1421-asan-fix-all"
     };
-    let witnesses: [(&str, fn(AgentName) -> Trace<SshProtocolTypes>); 3] = [
-        ("CVE-2025-14942", witness_cve_2025_14942),
-        ("CVE-2025-11625", witness_cve_2025_11625),
-        ("WOLFSSH-F-7628", witness_wolfssh_f_7628),
+    let continued = |injected: puffin::algebra::Term<SshProtocolTypes>| {
+        let mut t = seed_server_attacker_session_aesgcm(client);
+        t.steps.insert(5, InputAction::new_step(client, injected));
+        t
+    };
+    let cases: Vec<(&str, &str, Trace<SshProtocolTypes>)> = vec![
+        ("CVE-2025-14942", "witness", witness_cve_2025_14942(client)),
+        ("CVE-2025-14942", "continued", continued(term! { fn_packet((fn_user_auth_success)) })),
+        ("CVE-2025-11625", "witness", witness_cve_2025_11625(client)),
+        ("CVE-2025-11625", "continued", continued(term! { fn_packet((fn_new_keys)) })),
+        ("WOLFSSH-F-7628", "witness", witness_wolfssh_f_7628(client)),
+        (
+            "WOLFSSH-F-7628",
+            "continued",
+            continued(term! { fn_packet((fn_channel_success((fn_channel_id_0)))) }),
+        ),
     ];
     let _exec = put_exec_lock();
     let mut failures = Vec::new();
-    for (id, witness) in witnesses {
+    for (id, variant, trace) in &cases {
         for put in puts() {
-            let (_res, approach1, ctx) = execute_on(&put, &[client], &witness(client));
-            let Some(tap) = tap_of(&ctx, client) else {
-                failures.push(format!("{id} {put}: no wire log"));
-                continue;
+            let (_res, approach1, ctx) = execute_on(&put, &[client], trace);
+            let (finding, inconclusive) = approach2(&ctx, &[client]);
+            let a2 = match &finding {
+                Some(f) => format!("{} [{}] ({})", f.violation, f.rule, f.detail),
+                None if !inconclusive.is_empty() => format!("inconclusive: {}", inconclusive[0]),
+                None => "-".into(),
             };
-            let row = verdicts(&tap);
-            eprintln!(
-                "ROW {id:15} {put:38} approach1={:30} {row}",
-                approach1.unwrap_or("-")
-            );
-            if fixed(&put) && row.contains("VIOLATION") {
-                failures.push(format!("{id} {put}: a wire check fired on a fixed build: {row}"));
+            eprintln!("ROW {id:15} {variant:9} {put:38} approach1={:28} approach2={a2}", approach1.unwrap_or("-"));
+            if fixed(&put) && finding.is_some() {
+                failures.push(format!("{id} {variant} {put}: approach 2 fired on a fixed build: {a2}"));
             }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Draining the PUT's output into the tap at every progress changes nothing the trace sees: the
+/// knowledge of every seed is the same with the drain on and off.
+#[test]
+fn the_output_drain_changes_nothing_the_trace_sees() {
+    let client = AgentName::first();
+    let server = client.next();
+    let registry = ssh_registry();
+    let (_, factory) = registry.puts().next().expect("no PUT");
+    let seeds = create_with_divergent_corpus(factory);
+    let _exec = put_exec_lock();
+    let mut failures = Vec::new();
+    let mut nondeterministic = 0;
+    for put in puts() {
+        for (trace, name) in &seeds {
+            set_output_drain(true);
+            let (ra, a) = run(&put, &[client, server], trace, false);
+            let (_, b) = run(&put, &[client, server], trace, false);
+            set_output_drain(false);
+            let (rc, c) = run(&put, &[client, server], trace, false);
+            set_output_drain(true);
+            if a.knowledge_store.compare(&b.knowledge_store).is_err() {
+                nondeterministic += 1; // the seed itself differs run to run: no comparison possible
+                continue;
+            }
+            if let Err(d) = a.knowledge_store.compare(&c.knowledge_store) {
+                failures.push(format!("{put} {name}: {} knowledge differences, e.g. {}", d.len(), d[0]));
+            }
+            if ra.is_ok() != rc.is_ok() {
+                failures.push(format!("{put} {name}: {ra:?} with the drain, {rc:?} without"));
+            }
+        }
+    }
+    eprintln!("drain identity: {nondeterministic} seed runs not deterministic, skipped");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The policy's cost: all seeds with the security check after every step, approach 2 off and on.
+#[test]
+fn the_cost_of_the_wire_oracle() {
+    let client = AgentName::first();
+    let server = client.next();
+    let registry = ssh_registry();
+    let (_, factory) = registry.puts().next().expect("no PUT");
+    let seeds = create_with_divergent_corpus(factory);
+    let _exec = put_exec_lock();
+    for put in puts().into_iter().filter(|p| p == "libssh0122-asan" || p == "wolfssh160-asan") {
+        let time = |on: bool| {
+            set_wire_oracle(on);
+            let start = Instant::now();
+            for _ in 0..3 {
+                for (trace, _) in &seeds {
+                    let _ = run(&put, &[client, server], trace, true);
+                }
+            }
+            start.elapsed()
+        };
+        let (off, on) = (time(false), time(true));
+        set_wire_oracle(true);
+        eprintln!(
+            "COST {put}: {} executions, approach 2 off {:?}, on {:?} ({:.2}x)",
+            3 * seeds.len(),
+            off,
+            on,
+            on.as_secs_f64() / off.as_secs_f64()
+        );
+    }
 }
 
 /// The session id the PUT's last claim carries (empty if none).

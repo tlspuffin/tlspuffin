@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::ffi::{c_char, c_void};
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use puffin::agent::{AgentDescriptor, AgentName};
 use puffin::claims::GlobalClaimList;
@@ -227,6 +228,19 @@ pub struct CAgent {
     tap: WireTap,
     /// The trace's claim list, where each session's wire claim goes.
     claims: GlobalClaimList<SshClaim>,
+    /// Output drained from the harness at `progress` and not yet taken by the trace: served first by
+    /// `take_message_from_outbound`, so the trace gets the same bytes in the same order.
+    pending_out: Vec<u8>,
+}
+
+/// Whether `CAgent` drains the PUT's output into the wire log at every `progress` (the default), so
+/// that the log orders each output after the input that caused it and before the next one, whenever
+/// the trace reads it. Off only to check that draining changes nothing the trace sees.
+static OUTPUT_DRAIN: AtomicBool = AtomicBool::new(true);
+
+/// For tests: switch the output drain (see [`OUTPUT_DRAIN`]).
+pub fn set_output_drain(on: bool) {
+    OUTPUT_DRAIN.store(on, Ordering::SeqCst);
 }
 
 /// Start a session's wire log and claim it for `agent_name`.
@@ -321,6 +335,7 @@ impl CAgent {
                 .collect(),
             tap,
             claims: claims.clone(),
+            pending_out: Vec::new(),
         })
     }
 }
@@ -348,12 +363,34 @@ impl CAgent {
             self.tap.record(|log| log.record_keys(&buf[..len]));
         }
     }
+
+    /// Read what the PUT has emitted so far into the wire log and `pending_out` (see
+    /// [`OUTPUT_DRAIN`]). Stops at the first read that returns nothing or fails: a failure is left
+    /// for `take_message_from_outbound` to meet again, as before.
+    fn drain_output(&mut self) {
+        if !OUTPUT_DRAIN.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let mut reader = CReader {
+                put: &self.put,
+                c_agent: self.c_agent,
+                tap: &self.tap,
+            };
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => self.pending_out.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
 }
 
 impl Put<SshProtocolBehavior> for CAgent {
     fn progress(&mut self) -> Result<(), Error> {
         let result = r_ccall!(self.put, progress, self.c_agent);
-        // Keys derived during this tick, whatever the tick returned.
+        // What this tick emitted and the keys it derived, whatever it returned.
+        self.drain_output();
         self.drain_keylog();
         result?;
         Ok(())
@@ -365,7 +402,11 @@ impl Put<SshProtocolBehavior> for CAgent {
         if let Some(claimer) = &self.claimer {
             unsafe { (*(claimer.context as *mut ClaimerContext)).agent_name = new_name };
         }
-        self.drain_keylog(); // the old session's last records go to its own log
+        // The old session's last output and key records go to its own log; its unread output is then
+        // dropped with the session, as it was before the drain.
+        self.drain_output();
+        self.drain_keylog();
+        self.pending_out.clear();
         r_ccall!(self.put, reset, self.c_agent, new_name.into(), 0u8)?;
         // A new session, so a new wire log under the new name.
         self.tap = claim_new_tap(&self.claims, new_name, role_of(&self.descriptor));
@@ -435,10 +476,13 @@ impl Stream<SshProtocolBehavior> for CAgent {
             if let Some(msg) = self.deframer.pop_frame() {
                 flight.push(msg);
             } else {
-                let mut reader = CReader {
-                    put: &self.put,
-                    c_agent: self.c_agent,
-                    tap: &self.tap,
+                let mut reader = OutReader {
+                    pending: &mut self.pending_out,
+                    harness: CReader {
+                        put: &self.put,
+                        c_agent: self.c_agent,
+                        tap: &self.tap,
+                    },
                 };
 
                 match self.deframer.read(&mut reader) {
@@ -504,5 +548,24 @@ impl<'a> Read for CReader<'a> {
             }
             Err(cerror) => Err(cerror.into()),
         }
+    }
+}
+
+/// The PUT's output for the deframer: first what `drain_output` already took from the harness (and
+/// recorded), then the harness itself.
+struct OutReader<'a> {
+    pending: &'a mut Vec<u8>,
+    harness: CReader<'a>,
+}
+
+impl<'a> Read for OutReader<'a> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pending.is_empty() {
+            return self.harness.read(buf);
+        }
+        let n = self.pending.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.pending[..n]);
+        self.pending.drain(..n);
+        Ok(n)
     }
 }

@@ -27,6 +27,7 @@ use puffin::trace::{Knowledge, Source};
 use puffin::{codec, dummy_codec, dummy_extract_knowledge};
 
 use crate::protocol::SshProtocolTypes;
+use crate::wire_auth::{verify, SigCheck};
 
 /// SSH_MSG_NEWKEYS (RFC 4253 §12).
 const NEWKEYS: u8 = 21;
@@ -234,6 +235,10 @@ pub struct WireLog {
     bad_keys: usize,
     dir_in: DirState,
     dir_out: DirState,
+    /// Signature verifications already done on this log: the oracle runs after every trace step.
+    sig_cache: RefCell<Vec<(Vec<u8>, SigCheck)>>,
+    /// The wire oracle's last report, with the output-event and key-record counts it saw.
+    pub(crate) report_cache: RefCell<Option<(usize, usize, crate::wire_oracle::Report)>>,
 }
 
 impl WireLog {
@@ -245,7 +250,25 @@ impl WireLog {
             bad_keys: 0,
             dir_in: DirState::default(),
             dir_out: DirState::default(),
+            sig_cache: RefCell::new(Vec::new()),
+            report_cache: RefCell::new(None),
         }
+    }
+
+    /// How many events of the PUT's output the log holds.
+    pub fn output_events(&self) -> usize {
+        self.events.iter().filter(|e| e.dir() == Some(Dir::Out)).count()
+    }
+
+    /// `crate::wire_auth::verify`, remembered per log.
+    pub fn verify_cached(&self, key_blob: &[u8], signature: &[u8], data: &[u8]) -> SigCheck {
+        let key = [key_blob, signature, data].concat();
+        if let Some((_, check)) = self.sig_cache.borrow().iter().find(|(k, _)| *k == key) {
+            return *check;
+        }
+        let check = verify(key_blob, signature, data);
+        self.sig_cache.borrow_mut().push((key, check));
+        check
     }
 
     pub fn role(&self) -> Role {

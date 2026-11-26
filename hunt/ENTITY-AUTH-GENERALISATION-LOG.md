@@ -58,8 +58,8 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
 |---|---|---|---|---|
 | 1 | **Plaintext wire tap** (§4.1, part of §4.4): per-agent log of everything delivered to and emitted by each PUT, framed, cleartext packets decoded up to each direction's NEWKEYS, sealed bytes kept raw, `Closed` events; the log reaches the policy and the tests as a claim of its own type, kept out of the differential. Two first checks on cleartext, as functions only (not yet in the policy): SM1 on the initial KEX (§5.4) and the cleartext half of SEC1 (§5.3) | unit tests; every `with-divergent` seed on every build: the tap frames all cleartext, SM1 and SEC1 stay silent; the dev witnesses' row filled in (which check fires on which build); knowledge and claims unchanged for the existing tests | 2–3 | **done** (journal 2026-11-25) |
 | 2 | **Keys and decryption** (§4.2): keylog instrument (K, H, names at the KDF call) for libssh and wolfSSH; Rust KDF; the tap decrypts both directions with its own sequence numbers | 100 % of honest packets decrypt on all builds; recomputed H = claimed session id; 0 inconclusive on seeds | 3–5 | **done** (journal 2026-11-25) |
-| 3 | **Single-agent properties** (§4.3, §5.1–§5.4): drain outbound at `progress` (byte-identical knowledge), output-implied beliefs O1–O5, acceptance inference, HA1, UA0–UA2, SEC1, SM1–SM6; into `SshSecurityViolationPolicy` after approach 1, with distinct strings | 0 violations on seeds × builds (incl. rejected logins); dev witnesses fire; agreement matrix with approach 1 | 4–6 | **in progress** |
-| 4 | **Two-party SM7 and the held-out Tier R** (§5.4, §7.2): Terrapin check; libssh 0.8.3 CTR witness for CVE-2018-10933; wolfSSH 1.4.16 preset and witness for CVE-2024-2873; Terrapin on libssh 0.10.4; message-class sweep (§7.3) | pre-registered predictions checked; first recall table approach 1 vs 2; sweep numbers | 3–5 | todo |
+| 3 | **Single-agent properties** (§4.3, §5.1–§5.4): drain outbound at `progress` (byte-identical knowledge), output-implied beliefs O1–O5, acceptance inference, HA1, UA0–UA2, SEC1, SM1–SM6; into `SshSecurityViolationPolicy` after approach 1, with distinct strings | 0 violations on seeds × builds (incl. rejected logins); dev witnesses fire; agreement matrix with approach 1 | 4–6 | **done** (journal 2026-11-26) |
+| 4 | **Two-party SM7 and the held-out Tier R** (§5.4, §7.2): Terrapin check; libssh 0.8.3 CTR witness for CVE-2018-10933; wolfSSH 1.4.16 preset and witness for CVE-2024-2873; Terrapin on libssh 0.10.4; message-class sweep (§7.3) | pre-registered predictions checked; first recall table approach 1 vs 2; sweep numbers | 3–5 | **next** |
 | 5 | **Identity model** (§3, §5.1 HA2/HA3, §5.2 UA3): withheld mode, new keys D/A′/E, pinning in both harnesses | the plan's Stage-0 and Stage-3 exit criteria | 3–5 | todo |
 | 6 | **Full evaluation** (§7.3, §7.4): paired library mutants, organic campaigns, precision runs, report | the §7 tables filled in | 4–7 | todo |
 | 7 | optional: fault injection (Tier F), Dropbear (Tier S) | — | 10–19 | not planned |
@@ -255,3 +255,81 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
      step that lets the client act. Decide which, and log why.
   6. In the policy, approach 1 is checked first. The wire checks get distinct strings, and run only
      when no approach-1 flag fired.
+
+### 2026-11-26, Phase 3: the single-agent properties, in the policy
+
+- **Output drain** (`put.rs`):
+  - After every `progress`, and before `reset`, `CAgent` reads the PUT's output into the tap and into
+    `pending_out`. `take_message_from_outbound` serves `pending_out` first (`OutReader`).
+  - So the log orders each output right after the input that caused it. A trace reading late could
+    otherwise put a response before its request.
+  - `set_output_drain(false)` switches it off for the identity test.
+- **`wire_auth.rs`** (new):
+  - The allow-list is parsed at run time from `sshpuffin/include/puffin/ssh_authorized_creds.h`
+    (comments stripped first; one source of truth).
+  - RSA verification with rsa-sha2-256/512. Other types are `Unsupported`, which makes a check
+    inconclusive.
+  - `UserauthRequest::parse` and `proves(session_id)` cover a password, or a signature over the
+    RFC 4252 §7 data by an authorized key.
+- **`wire_crypto.rs`:** `stop_in` and `stop_out` (where a direction stopped being decryptable), and
+  `kex_transcript(log, d, epoch)` (H recomputed from the wire, the host key, the signature).
+  `exchange_hashes` uses it.
+- **`wire_oracle.rs`** (rewritten): `monitor(log) -> Report {findings, inconclusive, notes,
+  justified}` over the ordered timeline of cleartext and decrypted messages.
+  - The rules are SM1, UA0, SM2–SM5 (positive answer to a message delivered in breach), UA1, SM5′
+    (client O3), HA1 and SEC1, with the strings and RFC sections in the module table.
+  - **Severity:** the window rules are violations in the initial KEX and notes in a rekey (SM1r,
+    SM2r).
+  - A belief after a blind spot (an undecryptable or unframed input) is inconclusive.
+  - `monitor_cached` keys the report on (output events, key records): every finding is raised at an
+    output, from what came before it.
+  - `WireLog::verify_cached` caches signature verifications.
+- **Policy** (`violation.rs`): `check_violation` = `approach1(claims)`, else `approach2(claims)` if
+  `wire_oracle_on()`.
+  - Approach 2 is the monitor's first finding per wire claim, then UA2 ("User identity mismatch":
+    the server's completion claim must name an identity its wire proved; recomputed uncached before
+    flagging).
+  - `SSHPUFFIN_WIRE_ORACLE=0` or `set_wire_oracle(false)` switches it off.
+- **Results** (`tests/wiretap.rs`, `--test-threads=1`, 6/6):
+  - **Seeds × builds:** 20 `with-divergent` seeds on 11 builds give 0 findings and 0 inconclusive,
+    and the whole policy stays silent.
+    - 15 identities are proven to servers per build (16 on wolfSSH ≤ 1.5.0, see the next point), so
+      UA1 ran on real logins, rejected ones included. Every client commitment had a KEX reply whose
+      signature verified (HA1 found nothing and was never inconclusive).
+    - **Notes** on the 6 wolfSSH 1.4.20–1.5.0 builds only: `seed_client_attacker_kexinit_injection`
+      gives SM1r 4 and SM2r 4. Those servers answer a client that starts a rekey and goes on
+      authenticating from inside their own rekey window (RFC 4253 §7.1). wolfSSH 1.6.0 and libssh do
+      not. As initial-window violations these first fired 10 findings per build. They are now notes,
+      by design (module docs).
+  - **Dev witnesses, approach 1 against approach 2:**
+
+    | witness | variant | builds where it fires (approach 1) | approach 2 |
+    |---|---|---|---|
+    | CVE-2025-14942 | witness | 1421-only-14942, 1420 ×2 | — (no observable behaviour: the trace stops after the injection) |
+    | CVE-2025-14942 | continued | same | **Authentication success unjustified [SM5]**: CHANNEL_OPEN without a USERAUTH_SUCCESS answering its request, same builds |
+    | CVE-2025-11625 | witness | 1420-only-11625 | **Out-of-order message sent [SM1]**: cleartext SERVICE_REQUEST |
+    | CVE-2025-11625 | continued | same | SM1, same |
+    | WOLFSSH-F-7628 | witness | 150-only-F-7628 | — (same reason) |
+    | WOLFSSH-F-7628 | continued | same | **Authentication success unjustified [SM5]**, same build |
+
+    "Continued" means `seed_server_attacker_session_aesgcm` with the same message injected at step 5
+    (after the client's KEX_ECDH_INIT): the shape of the organic finds. On the continued variants
+    approach 2 fires exactly where approach 1 does. Nothing fires on any fixed build.
+  - **Drain identity:** with the drain on and off, the knowledge of every seed on every build is
+    identical (0 non-deterministic runs skipped).
+  - **Cost** (60 seed executions, the check after every step):
+    - debug build: 1.22× on libssh 0.12.2 and 1.11× on wolfSSH 1.6.0, against 1.45× and 1.24× before
+      the report cache;
+    - **release** (`cargo test --release`): **1.15×** on libssh and **1.06×** on wolfSSH. libssh is
+      above the plan's 10 % target. The next optimisation is incremental decryption: today each new
+      output re-decrypts the log.
+- **Regression:** `--lib` 98 pass (6 ignored), `catalogue` 23/23 (approach 2 is live and silent on
+  every fixed build), `determinism` 2/2, `traces` 13/16 (the same 3 pre-existing failures).
+- **Exit criteria of Phase 3: met.** The cost is recorded, slightly above target on libssh.
+- **Deferred:**
+  - SM6 (strict KEX) to Phase 4, with Terrapin.
+  - The "not disconnected" notes (evidence (c)) are not implemented.
+  - HA2, HA3 and UA3 to Phase 5 (identity model).
+  - Incremental decryption (cost).
+  - Not supported: AES-192-GCM, CBC, hmac-sha1, non-RSA host or user keys (inconclusive).
+- **Next:** the pending request, an auditor prompt (below), then Phase 4.

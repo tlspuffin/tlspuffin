@@ -438,6 +438,10 @@ pub struct Decrypted {
     pub packets: Vec<Opened>,
     pub tail_in: Tail,
     pub tail_out: Tail,
+    /// Where a direction stopped being decryptable (`Failed` or `NoKeys`): the index of the event
+    /// holding its first unopened byte. What the PUT got or sent from there is unknown to the tap.
+    pub stop_in: Option<usize>,
+    pub stop_out: Option<usize>,
     /// The algorithms of each key exchange, as negotiated on the wire.
     pub algorithms: Vec<Algorithms>,
     pub strict: bool,
@@ -448,6 +452,13 @@ impl Decrypted {
         match dir {
             Dir::In => &self.tail_in,
             Dir::Out => &self.tail_out,
+        }
+    }
+
+    pub fn stop(&self, dir: Dir) -> Option<usize> {
+        match dir {
+            Dir::In => self.stop_in,
+            Dir::Out => self.stop_out,
         }
     }
 }
@@ -651,15 +662,19 @@ pub fn decrypt(log: &WireLog) -> Decrypted {
             },
             None => Tail::Incomplete(left),
         };
-        (s.dir, tail)
+        let stop = matches!(tail, Tail::Failed { .. } | Tail::NoKeys { .. })
+            .then(|| s.stream.event_at(s.pos));
+        (s.dir, tail, stop)
     });
     let (a, b) = (tails.next().unwrap(), tails.next().unwrap());
-    let (tail_in, tail_out) = if a.0 == Dir::In { (a.1, b.1) } else { (b.1, a.1) };
+    let ((_, tail_in, stop_in), (_, tail_out, stop_out)) = if a.0 == Dir::In { (a, b) } else { (b, a) };
     packets.sort_by_key(|p| p.event);
     Decrypted {
         packets,
         tail_in,
         tail_out,
+        stop_in,
+        stop_out,
         algorithms,
         strict,
     }
@@ -682,11 +697,22 @@ fn ssh_string(bytes: &[u8]) -> Vec<u8> {
     [&(bytes.len() as u32).to_be_bytes()[..], bytes].concat()
 }
 
-/// Recompute the H of each key exchange the library recorded, from the wire. Covers the methods
-/// whose init and reply messages carry one public value each (ECDH, curve25519, the hybrid
-/// post-quantum methods, and the fixed-group DH ones): H = HASH(V_C || V_S || I_C || I_S || K_S ||
-/// Q_C || Q_S || K), with Q_C, Q_S and K as their wire fields. Group exchange is unchecked.
-pub fn exchange_hashes(log: &WireLog, decrypted: &Decrypted) -> Vec<HashCheck> {
+/// One key exchange as the wire shows it: its H recomputed from the wire (with K from the library's
+/// record), and the server's host key and signature from its reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KexTranscript {
+    pub h: Vec<u8>,
+    /// K_S: the host key blob (RFC 4253 §6.6).
+    pub host_key: Vec<u8>,
+    /// The signature blob over H.
+    pub signature: Vec<u8>,
+}
+
+/// Recompute key exchange `epoch`'s H from the wire. Covers the methods whose init and reply
+/// messages carry one public value each (ECDH, curve25519, the hybrid post-quantum methods, and the
+/// fixed-group DH ones): H = HASH(V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || K), with Q_C, Q_S
+/// and K as their wire fields. Group exchange is not covered.
+pub fn kex_transcript(log: &WireLog, decrypted: &Decrypted, epoch: usize) -> Result<KexTranscript, String> {
     let dirs = c2s_s2c(log.role());
     let id_line = |dir: Dir| {
         log.events().iter().find_map(|e| match e {
@@ -698,15 +724,12 @@ pub fn exchange_hashes(log: &WireLog, decrypted: &Decrypted) -> Vec<HashCheck> {
         })
     };
     let (Some(v_c), Some(v_s)) = (id_line(dirs[0]), id_line(dirs[1])) else {
-        return log
-            .keys()
-            .iter()
-            .map(|_| HashCheck::Unchecked("no identification strings".into()))
-            .collect();
+        return Err("no identification strings".into());
     };
-    // The payloads of each epoch, per direction (client first): epoch 0 is cleartext, epoch e+1 is
+    let rec = log.keys().get(epoch).ok_or_else(|| format!("epoch {epoch}: no key record"))?;
+    // The payloads of the epoch, per direction (client first): epoch 0 is cleartext, epoch e+1 is
     // what was sealed under epoch e's keys.
-    let payloads = |epoch: usize, dir: Dir| -> Vec<Vec<u8>> {
+    let payloads = |dir: Dir| -> Vec<Vec<u8>> {
         if epoch == 0 {
             plain(log, dir).map(<[u8]>::to_vec).collect()
         } else {
@@ -718,53 +741,62 @@ pub fn exchange_hashes(log: &WireLog, decrypted: &Decrypted) -> Vec<HashCheck> {
                 .collect()
         }
     };
-    log.keys()
-        .iter()
-        .enumerate()
-        .map(|(epoch, rec)| {
-            let c = payloads(epoch, dirs[0]);
-            let s = payloads(epoch, dirs[1]);
-            let find = |ps: &[Vec<u8>], t: u8| ps.iter().find(|p| p.first() == Some(&t)).cloned();
-            let (Some(i_c), Some(i_s)) = (find(&c, KEXINIT), find(&s, KEXINIT)) else {
-                return HashCheck::Unchecked(format!("epoch {epoch}: KEXINITs not seen"));
-            };
-            let Some(algs) = decrypted.algorithms.get(epoch) else {
-                return HashCheck::Unchecked(format!("epoch {epoch}: not negotiated"));
-            };
-            if algs.kex.contains("group-exchange") {
-                return HashCheck::Unchecked(format!("epoch {epoch}: group exchange"));
-            }
-            let Some(hash) = Hash::of_kex(&algs.kex) else {
-                return HashCheck::Unchecked(format!("unknown KEX hash of {}", algs.kex));
-            };
-            let (Some(init), Some(reply)) = (find(&c, KEX_INIT_30), find(&s, KEX_REPLY_31)) else {
-                return HashCheck::Unchecked(format!("epoch {epoch}: KEX init or reply not seen"));
-            };
-            let mut ri = &init[1..];
-            let mut rr = &reply[1..];
-            let (Some(q_c), Some(k_s), Some(q_s)) =
-                (take_field(&mut ri), take_field(&mut rr), take_field(&mut rr))
-            else {
-                return HashCheck::Unchecked(format!("epoch {epoch}: KEX init or reply did not parse"));
-            };
-            let wire = hash.digest(&[
-                &ssh_string(&v_c),
-                &ssh_string(&v_s),
-                &ssh_string(&i_c),
-                &ssh_string(&i_s),
-                k_s,
-                q_c,
-                q_s,
-                &rec.k,
-            ]);
-            if wire == rec.h {
-                HashCheck::Agrees
-            } else {
-                HashCheck::Differs {
-                    wire,
-                    library: rec.h.clone(),
-                }
-            }
+    let c = payloads(dirs[0]);
+    let s = payloads(dirs[1]);
+    let find = |ps: &[Vec<u8>], t: u8| ps.iter().find(|p| p.first() == Some(&t)).cloned();
+    let (Some(i_c), Some(i_s)) = (find(&c, KEXINIT), find(&s, KEXINIT)) else {
+        return Err(format!("epoch {epoch}: KEXINITs not seen"));
+    };
+    let algs = decrypted
+        .algorithms
+        .get(epoch)
+        .cloned()
+        .or_else(|| negotiate(&Kexinit::parse(&i_c)?, &Kexinit::parse(&i_s)?))
+        .ok_or_else(|| format!("epoch {epoch}: not negotiated"))?;
+    if algs.kex.contains("group-exchange") {
+        return Err(format!("epoch {epoch}: group exchange"));
+    }
+    let hash = Hash::of_kex(&algs.kex).ok_or_else(|| format!("unknown KEX hash of {}", algs.kex))?;
+    let (Some(init), Some(reply)) = (find(&c, KEX_INIT_30), find(&s, KEX_REPLY_31)) else {
+        return Err(format!("epoch {epoch}: KEX init or reply not seen"));
+    };
+    let mut ri = &init[1..];
+    let mut rr = &reply[1..];
+    let (Some(q_c), Some(k_s), Some(q_s), Some(sig)) = (
+        take_field(&mut ri),
+        take_field(&mut rr),
+        take_field(&mut rr),
+        take_field(&mut rr),
+    ) else {
+        return Err(format!("epoch {epoch}: KEX init or reply did not parse"));
+    };
+    let h = hash.digest(&[
+        &ssh_string(&v_c),
+        &ssh_string(&v_s),
+        &ssh_string(&i_c),
+        &ssh_string(&i_s),
+        k_s,
+        q_c,
+        q_s,
+        &rec.k,
+    ]);
+    Ok(KexTranscript {
+        h,
+        host_key: k_s[4..].to_vec(),
+        signature: sig[4..].to_vec(),
+    })
+}
+
+/// Recompute the H of each key exchange the library recorded, from the wire, against its record.
+pub fn exchange_hashes(log: &WireLog, decrypted: &Decrypted) -> Vec<HashCheck> {
+    (0..log.keys().len())
+        .map(|epoch| match kex_transcript(log, decrypted, epoch) {
+            Ok(t) if t.h == log.keys()[epoch].h => HashCheck::Agrees,
+            Ok(t) => HashCheck::Differs {
+                wire: t.h,
+                library: log.keys()[epoch].h.clone(),
+            },
+            Err(why) => HashCheck::Unchecked(why),
         })
         .collect()
 }
