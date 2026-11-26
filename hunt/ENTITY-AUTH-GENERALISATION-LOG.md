@@ -63,7 +63,7 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
 | 1 | **Plaintext wire tap** (§4.1, part of §4.4): per-agent log of everything delivered to and emitted by each PUT, framed, cleartext packets decoded up to each direction's NEWKEYS, sealed bytes kept raw, `Closed` events; the log reaches the policy and the tests as a claim of its own type, kept out of the differential. Two first checks on cleartext, as functions only (not yet in the policy): SM1 on the initial KEX (§5.4) and the cleartext half of SEC1 (§5.3) | unit tests; every `with-divergent` seed on every build: the tap frames all cleartext, SM1 and SEC1 stay silent; the dev witnesses' row filled in (which check fires on which build); knowledge and claims unchanged for the existing tests | 2–3 | **done** (journal 2026-11-25) |
 | 2 | **Keys and decryption** (§4.2): keylog instrument (K, H, names at the KDF call) for libssh and wolfSSH; Rust KDF; the tap decrypts both directions with its own sequence numbers | 100 % of honest packets decrypt on all builds; recomputed H = claimed session id; 0 inconclusive on seeds | 3–5 | **done** (journal 2026-11-25) |
 | 3 | **Single-agent properties** (§4.3, §5.1–§5.4): drain outbound at `progress` (byte-identical knowledge), output-implied beliefs O1–O5, acceptance inference, HA1, UA0–UA2, SEC1, SM1–SM5 (SM6 deferred to Phase 4); into `SshSecurityViolationPolicy` after approach 1, with distinct strings | 0 violations on seeds × builds (incl. rejected logins); dev witnesses fire; agreement matrix with approach 1 | 4–6 | **done** (journal 2026-11-26) |
-| 4 | **Two-party SM7 and the held-out Tier R** (§5.4, §7.2): Terrapin check; libssh 0.8.3 CTR witness for CVE-2018-10933; wolfSSH 1.4.16 preset and witness for CVE-2024-2873; Terrapin on libssh 0.10.4; message-class sweep (§7.3) | pre-registered predictions checked; first recall table approach 1 vs 2; sweep numbers | 3–5 | after the audit fixes |
+| 4 | **Two-party SM7 and the held-out Tier R** (§5.4, §7.2): Terrapin check; libssh 0.8.3 CTR witness for CVE-2018-10933; wolfSSH 1.4.16 preset and witness for CVE-2024-2873; Terrapin on libssh 0.10.4; message-class sweep (§7.3) | pre-registered predictions checked; first recall table approach 1 vs 2; sweep numbers | 3–5 | next (the audit fixes and the order decision are done) |
 | 5 | **Identity model** (§3, §5.1 HA2/HA3, §5.2 UA3): withheld mode, new keys D/A′/E, pinning in both harnesses | the plan's Stage-0 and Stage-3 exit criteria | 3–5 | todo |
 | 6 | **Full evaluation** (§7.3, §7.4): paired library mutants, organic campaigns, precision runs, report | the §7 tables filled in | 4–7 | todo |
 | 7 | optional: fault injection (Tier F), Dropbear (Tier S) | — | 10–19 | not planned |
@@ -491,3 +491,84 @@ Commits 68a436b6e (code), then the regression suite, the docs and this entry. Th
   interleaving is kept.
 - `--lib` 104 (the guard replaces the AES-GCM-only cross-check), `wire_oracle_audit` 19/19, `wiretap`
   seeds and dev rows pass.
+
+### 2026-11-26 (cont.), the order within a tick: option C, settling, the corpus measurement
+
+- **The user's decision: option C.** Options put to the user:
+  - A: keep the most favourable interleaving;
+  - B: always deliver one message per library step;
+  - C: report a tick whose order decides as a finding of its own, settled by an exact-order replay.
+
+  The user chose C: "flag it with a specific security violation message that asks for triaging…
+  In case this never happens we don't pay the cost of B but we don't lose potential attacks from A".
+- **What C needed beyond the first idea** (all found by measuring, not by reasoning):
+  1. **Settling.** The first version (every tick with inputs and outputs searched, ORD when some
+     order breaks a rule and another does not) flagged 22 of 104 wolfSSH 1.6.0 corpus traces. All
+     were one-message ticks: the order putting the PUT's answer before the message it answers (a
+     CHANNEL_OPEN before the USERAUTH_SUCCESS, a SUCCESS before the request) broke SM5 or UA1. The
+     fix is in the delivery:
+     - `CAgent::settle` progresses the PUT until a tick emits nothing, before every delivery.
+     - The PUT is then waiting for the input, so the tick's output follows the input's first message
+       (`WireLog::settled`). A one-message tick is in exact order and is judged as recorded.
+     - Orders starting with an output are pruned.
+     - A PUT still emitting after `MAX_SETTLE` = 16 ticks loses the mark (full search, safe side).
+  2. **Divergence.** Within a multi-message tick, two orders that both explain the tick can leave
+     different states. The monitor kept the first such order and judged later ticks on it, which can
+     hide a later violation (or invent one). Such a tick is also ORD ("leaves another protocol state
+     than the order kept"). `State` now derives `PartialEq` for this.
+  3. A tick with more than 512 interleavings is ORD in any case. Its recorded-order findings become
+     ORD, with the original rule and violation kept in the detail.
+- **The exact-order mode** (`put::set_exact_order`, `SSHPUFFIN_EXACT_ORDER=1`, read once):
+  - It delivers one byte at a time, the PUT settled before each, so every tick is in exact order
+    (`WireLog::exact_order`). The monitor then judges every tick as recorded.
+  - It is a triage mode: about 2× the time on wolfSSH and about 13× on libssh in the corpus replays.
+    The PUT also never reads two messages at once, so the library's multi-packet buffering is not
+    exercised in it.
+  - The mark is set per session at `claim_new_tap`, and needs the tap and the drain.
+- **Corpus measurement** (`tests/order_ambiguity.rs`, ignored test `corpus_order_ambiguity`; script
+  `../general-logs/corpus_run.sh`; output in `../general-logs/general-logs-corpus-*.txt`). Every
+  second trace of three campaign corpora, release:
+
+  | corpus | traces | deliveries completing messages | of them 2 or more | ORD | ms/trace normal | exact replays agreeing |
+  |---|---|---|---|---|---|---|
+  | wolfSSH 1.6.0 (hunt2, 2026-11-19) | 1069 (2771 files unreadable: an older signature, plus libafl's dot files) | 5650 | 0 | 0 | 3.77 | 161/161 |
+  | wolfSSH 1.4.21 fix-all (ea_hunt, 2026-11-25) | 3722 | 27657 | 0 | 0 | 9.14 | 485/485 |
+  | libssh 0.12.2 (asan_latest, 2026-11-24) | 2564 | 24217 | 0 | 0 | 8.14 | 258/258 |
+
+  - No delivery in 57,524 completes two messages, so ORD costs nothing on these corpora.
+  - The exact-order replay gives the same findings as the normal run on every trace replayed: those
+    with findings, and every tenth.
+  - `fn_concat_raw_flights` can build such deliveries. The fuzzer did not, in these campaigns.
+- **Cost** (release, `the_cost_of_the_wire_oracle`): tap and settle 1.01× on libssh and 1.00× on
+  wolfSSH; tap and oracle 1.17× and 1.06×, as before. Settling is free: an idle progress is cheap.
+- **The audit's pipelining tests, under C** (`wire_oracle_audit.rs`): a pipelined honest tick is now
+  ORD, and the exact replay settles it with no finding:
+  - [USERAUTH_REQUEST ‖ CHANNEL_OPEN] to a server: ORD (an order breaks SM3) on libssh 0.12.2 and
+    wolfSSH 1.6.0; exact: no finding.
+  - [SERVICE_ACCEPT ‖ USERAUTH_SUCCESS] to a client: ORD on both (wolfSSH: an order breaks SM5;
+    libssh: divergence); exact: no finding.
+- **Triage items the corpus run surfaced** (not order artefacts: the exact replay keeps them):
+  1. **wolfSSH rekey windows.** SM1 / SM2 / SM5, the F-12 class:
+     - wolfSSH 1.6.0: 63 of 1069 traces;
+     - wolfSSH 1.4.21: most of its 122 flagged traces in the replay sample.
+
+     Example: a client sending USERAUTH_REQUEST or CHANNEL_OPEN, a server CHANNEL_SUCCESS, "during
+     the rekey". The seeds showed it on ≤ 1.5.0 only; the corpus shows wolfSSH 1.6.0 doing it too
+     after mutations. To triage (RFC 4253 §7.1 deviations, or a window-model bug) before Phase 4
+     counts anything.
+  2. **libssh 0.12.2, UA1, one trace** (`…/corpus/20261124-160601909-8affec1d14b13a31.trace`; another
+     copy has the same hash). libssh drops six truncated `userc`/password USERAUTH_REQUESTs without
+     answering them. It answers SUCCESS to a valid password change by `userb` (old password `testb`).
+     Pairing answers with requests in order (RFC 4252 §5.1) gives that SUCCESS to the first dropped
+     request: a false positive of the pairing.
+     - On the safe side the finding stays.
+     - Its detail now names the request at fault and the later request that would justify the
+       success.
+     - Regression test: `a_success_after_a_dropped_request_names_the_request_that_would_justify_it`
+       (a seed with one truncated request inserted). libssh gives that UA1; wolfSSH 1.6.0 closes the
+       connection instead.
+- **Tests:** `--lib` 105 (new: `an_order_that_decides_is_ambiguous_and_exact_order_settles_it`),
+  `wire_oracle_audit` 20/20, `wiretap` 5/5 (the byte-for-byte knowledge test included: settling
+  changes nothing the trace sees), `catalogue` 23/23, `determinism` 2/2, `traces` 13/16 (the same 3
+  pre-existing failures on wolfSSH 1.4.21).
+- **Next:** the user's call on the two triage items, then Phase 4.

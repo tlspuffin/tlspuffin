@@ -246,6 +246,12 @@ pub struct WireLog {
     /// Events of the PUT's output so far.
     out_events: usize,
     closed: bool,
+    /// The PUT was settled before each delivery (`crate::put::CAgent::settle`): it was waiting for
+    /// the input, so it emitted a tick's output after reading the first message of the tick's input.
+    settled: bool,
+    /// The session was delivered in exact order (`crate::put::set_exact_order`): one byte at a time,
+    /// settled before each, so each tick's output follows the tick's input.
+    exact_order: bool,
     /// Signature verifications already done on this log, keyed by the length-prefixed (key,
     /// signature, data): the oracle runs after every trace step.
     sig_cache: RefCell<HashMap<Vec<u8>, SigCheck>>,
@@ -264,6 +270,8 @@ impl WireLog {
             dir_out: DirState::default(),
             out_events: 0,
             closed: false,
+            settled: false,
+            exact_order: false,
             sig_cache: RefCell::new(HashMap::new()),
             report_cache: RefCell::new(None),
         }
@@ -291,6 +299,30 @@ impl WireLog {
 
     pub fn role(&self) -> Role {
         self.role
+    }
+
+    /// Whether the PUT was settled before each delivery (see the field).
+    pub fn settled(&self) -> bool {
+        self.settled
+    }
+
+    /// Whether the session was delivered in exact order (`crate::put::set_exact_order`).
+    pub fn exact_order(&self) -> bool {
+        self.exact_order
+    }
+
+    /// Mark the session as settled before each delivery, and in exact order if `exact`, before
+    /// anything is recorded.
+    pub fn mark_settled(&mut self, exact: bool) {
+        debug_assert!(self.events.is_empty());
+        self.settled = true;
+        self.exact_order = exact;
+    }
+
+    /// The PUT did not settle before a delivery: from then on, neither mark holds.
+    pub(crate) fn unsettle(&mut self) {
+        self.settled = false;
+        self.exact_order = false;
     }
 
     pub fn events(&self) -> &[WireEvent] {
@@ -381,7 +413,12 @@ impl PartialEq for WireTap {
             return true;
         }
         let (a, b) = (self.0.borrow(), other.0.borrow());
-        a.role == b.role && a.events == b.events && a.keys == b.keys && a.bad_keys == b.bad_keys
+        a.role == b.role
+            && a.settled == b.settled
+            && a.exact_order == b.exact_order
+            && a.events == b.events
+            && a.keys == b.keys
+            && a.bad_keys == b.bad_keys
     }
 }
 

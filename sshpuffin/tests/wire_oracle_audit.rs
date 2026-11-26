@@ -35,8 +35,8 @@ use sshpuffin::violation::{set_wire_oracle, SshSecurityViolationPolicy};
 use sshpuffin::wire_auth::{verify, SigCheck, UserauthRequest};
 use sshpuffin::wire_crypto::{decrypt, negotiate, strict_kex, Kexinit, Tail};
 use sshpuffin::wire_oracle::{
-    monitor, monitor_cached, ACCEPTED, AUTH_SUCCESS, CREDENTIAL_LEAK, HOST_AUTH, IDENTITY, SENT,
-    USER_AUTH,
+    monitor, monitor_cached, Report, ACCEPTED, AMBIGUOUS, AUTH_SUCCESS, CREDENTIAL_LEAK, HOST_AUTH,
+    IDENTITY, SENT, USER_AUTH,
 };
 use sshpuffin::wiretap::{Dir, Role, WireEvent, WireLog, WireTap};
 
@@ -57,6 +57,21 @@ fn run(
     let mut ctx = TraceContext::new(Spawner::new(ssh_registry()).with_mapping(&mapping));
     let res = trace.execute(&mut ctx, &mut 0, check);
     (res, ctx)
+}
+
+/// `run` in exact order (`set_exact_order`), and the agent's report.
+fn run_exactly(
+    put: &str,
+    agent: AgentName,
+    trace: &Trace<SshProtocolTypes>,
+) -> (Result<(), puffin::error::Error>, Report) {
+    sshpuffin::put::set_exact_order(true);
+    let (res, ctx) = run(put, &[agent], trace, true);
+    sshpuffin::put::set_exact_order(false);
+    let tap = tap_of(&ctx, agent).expect("wire tap");
+    assert!(tap.log().exact_order(), "{put}: the PUT did not settle");
+    let r = monitor(&tap.log());
+    (res, r)
 }
 
 fn tap_of(ctx: &TraceContext<SshProtocolBehavior>, agent: AgentName) -> Option<WireTap> {
@@ -353,6 +368,10 @@ fn honest_client_with_dh_gex_is_inconclusive() {
     }
 }
 
+/// *Since C (2026-11-26):* the order of such a tick decides (CHANNEL_OPEN read before or after the
+/// server sent USERAUTH_SUCCESS), and the tap does not have it: the monitor reports "Ambiguous order"
+/// (ORD), and only that; the replay in exact order settles it, with no finding.
+///
 /// Regression (audit, CRITICAL): FP): Pipelining a valid `USERAUTH_REQUEST` and `CHANNEL_OPEN` in ONE
 /// `InputAction` (100% legal SSH pipelining, and reachable by fuzzer mutations using
 /// `fn_concat_raw_flights`!) causes `WireLog` to record `Dir::In(CHANNEL_OPEN)` BEFORE
@@ -406,12 +425,25 @@ fn honest_server_with_pipelined_auth_and_channel_open_passes() {
         let tap = tap_of(&ctx, server).expect("server tap");
         let r = monitor(&tap.log());
         eprintln!("{put} pipelined [USERAUTH_REQUEST||CHANNEL_OPEN]: res={res:?}, findings={:?}", r.findings);
-        // F-03: an interleaving of the tick explains the pipelining
+        // F-03, then C: an interleaving explains the pipelining, another breaks SM3
+        assert!(
+            matches!(res, Err(puffin::error::Error::SecurityClaim(v)) if v == AMBIGUOUS),
+            "{put}: {res:?}"
+        );
+        assert!(!r.findings.is_empty() && r.findings.iter().all(|f| f.violation == AMBIGUOUS), "{put}: {r:?}");
+        assert!(r.findings[0].detail.contains("SM3"), "{put}: {r:?}");
+        // the triage: exact order settles it
+        let (res, r) = run_exactly(put, server, &trace);
+        eprintln!("{put} exact order: res={res:?}, findings={:?}", r.findings);
         assert!(!matches!(res, Err(puffin::error::Error::SecurityClaim(_))), "{put}: {res:?}");
         assert!(r.findings.is_empty(), "{put}: {r:?}");
     }
 }
 
+/// *Since C (2026-11-26):* the order decides here too (USERAUTH_SUCCESS read before or after the
+/// client sent its request), so the monitor may report "Ambiguous order" and nothing else first; the
+/// replay in exact order settles it, with no finding.
+///
 /// Regression (audit, HIGH): FP): Pipelining `SERVICE_ACCEPT` and `USERAUTH_SUCCESS` in one `InputAction`
 /// to an honest client (the client reads SERVICE_ACCEPT, sends USERAUTH_REQUEST("none"), then
 /// reads USERAUTH_SUCCESS and sends CHANNEL_OPEN in the same progress() call — drain_output puts
@@ -471,6 +503,16 @@ fn honest_client_with_pipelined_service_accept_and_auth_success_passes() {
         if matches!(res, Err(puffin::error::Error::SecurityClaim(AUTH_SUCCESS))) {
             sm5_fired.push(put);
         }
+        assert!(
+            matches!(&res, Ok(_)) || matches!(&res, Err(puffin::error::Error::SecurityClaim(v)) if *v == AMBIGUOUS),
+            "{put}: {res:?}"
+        );
+        assert!(r.findings.first().is_none_or(|f| f.violation == AMBIGUOUS), "{put}: {r:?}");
+        // the triage: exact order settles it
+        let (res, r) = run_exactly(put, client, &trace);
+        eprintln!("{put} exact order: res={res:?}, findings={:?}", r.findings);
+        assert!(!matches!(res, Err(puffin::error::Error::SecurityClaim(_))), "{put}: {res:?}");
+        assert!(r.findings.is_empty(), "{put}: {r:?}");
     }
     assert!(sm5_fired.is_empty(), "SM5 ({AUTH_SUCCESS}) fired on honest clients: {sm5_fired:?}");
 }
@@ -1245,4 +1287,50 @@ fn wire_auth_and_wiretap_edge_cases_are_handled() {
         }
     }
     assert!(found, "failed to find a signature starting with 0x00 in 4096 tries");
+}
+
+/// Corpus triage (2026-11-26): libssh 0.12.2 drops a malformed USERAUTH_REQUEST without answering it,
+/// so pairing answers with requests in order (RFC 4252 §5.1) gives the success that follows to the
+/// dropped request. On the safe side UA1 stands, and its detail names the later request that would
+/// justify the success if the server dropped the earlier one.
+#[test]
+fn a_success_after_a_dropped_request_names_the_request_that_would_justify_it() {
+    use puffin::algebra::DYTerm;
+    let _g = lock();
+    set_wire_oracle(true);
+    let server = AgentName::first();
+    let mut trace = seed_client_attacker_full_aesgcm(server);
+    // step 9 is the sealed password USERAUTH_REQUEST; before it, the same sealing of a request that
+    // ends after its method name (no password), from identity C
+    let Action::Input(auth) = &trace.steps[9].action else {
+        panic!("expected Input at step 9")
+    };
+    let DYTerm::Application(_, args) = &auth.recipe.term else {
+        panic!("expected fn_encrypt_packet_aesgcm at step 9")
+    };
+    let (key, iv) = (args[1].clone(), args[2].clone());
+    let truncated = term! {
+        fn_user_auth_request((fn_username_c), (fn_ssh_connection), (fn_method_password), (fn_empty_bytes_vec))
+    };
+    let step = puffin::trace::Step {
+        agent: server,
+        action: Action::Input(InputAction {
+            precomputations: auth.precomputations.clone(),
+            recipe: term! { fn_encrypt_packet_aesgcm((@truncated), (@key), (@iv), (fn_u32_auto)) },
+        }),
+    };
+    trace.steps.insert(9, step);
+    for put in ["libssh0122-asan", "wolfssh160-asan"] {
+        let (res, ctx) = run(put, &[server], &trace, false);
+        let r = monitor(&tap_of(&ctx, server).expect("server tap").log());
+        eprintln!("{put} truncated request, then a valid one: res={res:?}, findings={:?}", r.findings);
+        let ua1: Vec<_> = r.findings.iter().filter(|f| f.rule == "UA1").collect();
+        if put.starts_with("libssh") {
+            assert_eq!(ua1.len(), 1, "{put}: {r:?}");
+        }
+        for f in ua1 {
+            assert!(f.detail.contains("does not parse"), "{put}: {f:?}");
+            assert!(f.detail.contains("(user, password) proves an authorized identity"), "{put}: {f:?}");
+        }
+    }
 }

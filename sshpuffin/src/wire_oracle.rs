@@ -17,6 +17,7 @@
 //! | SM5 | a client sending a positive connection-protocol message (O3) got a USERAUTH_SUCCESS answering one of its own outstanding requests, under keys | "Authentication success unjustified" |
 //! | HA1 | a client committing to a key exchange (its first service, user-auth or connection message under its keys, O4) was delivered, *before* that, a KEX reply of that exchange whose H (recomputed from the wire) is the library's and whose signature verifies under its host key | "Host authentication unjustified" |
 //! | SEC1 | a client sends a credential (O5) only under keys, and only where HA1 held for the key exchange it is sealed under | "Credential leak" |
+//! | ORD | the order of a tick is not known and decides: one possible order breaks a rule and another explains the tick, or two that explain it leave different states (see "Order within a tick") | "Ambiguous order" |
 //!
 //! **The safe side.** When the monitor cannot rule a violation out, it reports it: a possible false
 //! positive is preferred to a false negative. The one exception is the oracle's own blindness (an
@@ -30,11 +31,27 @@
 //! its own rekey window; wolfSSH 1.6.0 does not. `seed_client_attacker_kexinit_injection` shows it.)
 //!
 //! **Order within a tick.** The tap records a whole input, then the output of the progress tick that
-//! read it (`WireEvent::Tick`): the PUT may have answered the first packets of the input before
-//! reading the next. For a tick that holds several inputs and outputs, the monitor tries every
-//! interleaving that keeps each side's order and lets no answer precede its request, and keeps a
-//! finding only if every interleaving has it (an interleaving that explains the observation is a
-//! certain honest run). A tick with too many to try is judged in its recorded order, the worst case.
+//! read it (`WireEvent::Tick`). The PUT is settled before each delivery (`WireLog::settled`): it was
+//! waiting for the input, so the tick's output follows the input's first message, and a tick whose
+//! input completes one message is in exact order. When an input completes several messages, the PUT
+//! may have answered the first before reading the next: the monitor tries every interleaving that
+//! keeps each side's order, starts with an input and lets no answer precede its request.
+//! - Every interleaving breaks a rule: the finding stands (the one with the fewest findings is kept).
+//! - Some interleaving explains the tick and another breaks a rule, or two that explain it leave
+//!   different protocol states (a later tick could break a rule after one of them only): the order
+//!   decides, and the tap does not have it. That is a finding of its own, ORD, "Ambiguous order": a
+//!   possible bug is reported, not dropped. The monitor goes on from an interleaving that explains
+//!   the tick.
+//! - A tick with more interleavings than the monitor tries is judged in its recorded order (all
+//!   inputs first), and is ORD in any case.
+//!
+//! ORD is settled by replaying the trace in exact order (`SSHPUFFIN_EXACT_ORDER=1`,
+//! `crate::put::set_exact_order`): one byte per delivery, the PUT settled before each, so that every
+//! tick is in exact order and the replay gives the ordinary findings, or none. Neither the corpus
+//! seeds nor the fuzzing corpora measured (2026-11-26, see the work log) have an input completing two
+//! messages: ORD costs nothing there. A log whose PUT did not settle (still emitting after
+//! `crate::put::MAX_SETTLE` ticks) loses the mark, and every tick of it with inputs and outputs is
+//! searched, starting with an output or not.
 //!
 //! **Inputs the tap did not see.** After an input direction becomes undecryptable for lack of keys or
 //! of support for its algorithms, beliefs that depend on the inputs are inconclusive. An input that
@@ -62,6 +79,11 @@ pub const AUTH_SUCCESS: &str = "Authentication success unjustified";
 pub const HOST_AUTH: &str = "Host authentication unjustified";
 pub const CREDENTIAL_LEAK: &str = "Credential leak";
 pub const IDENTITY: &str = "User identity mismatch";
+/// Some order the tap cannot rule out breaks a rule, and another explains the observation: replay in
+/// exact order (`crate::put::set_exact_order`) to settle.
+pub const AMBIGUOUS: &str = "Ambiguous order";
+/// The environment variable that replays in exact order (`crate::put::set_exact_order`).
+pub const EXACT_ORDER_ENV: &str = "SSHPUFFIN_EXACT_ORDER";
 
 const SERVICE_REQUEST: u8 = 5;
 const SERVICE_ACCEPT: u8 = 6;
@@ -254,7 +276,7 @@ fn commits(t: u8) -> bool {
     !matches!(t, 1..=4 | EXT_INFO | KEXINIT | NEWKEYS | 30..=49)
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Window {
     open: bool,
     kexinits: u32,
@@ -290,10 +312,13 @@ enum HostCheck {
 }
 
 /// A USERAUTH_REQUEST a server has not answered yet (RFC 4252 §5.1: answered in order).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Pending {
     proof: SigCheck,
     identity: Identity,
+    /// The request's event, and whether it parsed.
+    event: usize,
+    parsed: bool,
 }
 
 /// What the monitor sees of one log, fixed.
@@ -312,7 +337,7 @@ impl Ctx<'_> {
 }
 
 /// The monitor's state, cloned to try the interleavings of a tick.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct State {
     report: Report,
     out_window: Window,
@@ -407,10 +432,14 @@ impl State {
                             method: req.method.clone(),
                             key_fp: req.key_fingerprint(),
                         },
+                        event: m.event,
+                        parsed: true,
                     },
                     None => Pending {
                         proof: SigCheck::Invalid,
                         identity: Identity { user: vec![], method: vec![], key_fp: None },
+                        event: m.event,
+                        parsed: false,
                     },
                 };
                 self.pending.push_back(pending);
@@ -464,7 +493,7 @@ impl State {
         match t {
             USERAUTH_SUCCESS => {
                 match self.pending.pop_front() {
-                    Some(Pending { proof: SigCheck::Valid, identity }) => self.report.justified.push(identity),
+                    Some(Pending { proof: SigCheck::Valid, identity, .. }) => self.report.justified.push(identity),
                     Some(Pending { proof: SigCheck::Unsupported, .. }) => {
                         self.report.unsupported_proof = true;
                         self.report.inconclusive.push(format!(
@@ -472,18 +501,36 @@ impl State {
                             m.event
                         ))
                     }
-                    Some(Pending { proof: SigCheck::Invalid, identity }) => self.flag(
-                        ctx,
-                        m,
-                        "UA1",
-                        USER_AUTH,
-                        format!(
-                            "USERAUTH_SUCCESS answers a request proving no authorized identity ({}, {})",
-                            String::from_utf8_lossy(&identity.user),
-                            String::from_utf8_lossy(&identity.method)
-                        ),
-                        true,
-                    ),
+                    Some(Pending { proof: SigCheck::Invalid, identity, event, parsed }) => {
+                        let request = if parsed {
+                            format!(
+                                "the request at event {event}, which proves no authorized identity ({}, {})",
+                                String::from_utf8_lossy(&identity.user),
+                                String::from_utf8_lossy(&identity.method)
+                            )
+                        } else {
+                            format!("the request at event {event}, which does not parse")
+                        };
+                        // A server that drops a request unanswered (some drop malformed ones) shifts
+                        // the order: say which later request would justify the success, for triage.
+                        let later = match self.pending.iter().find(|p| p.proof == SigCheck::Valid) {
+                            Some(p) => format!(
+                                "; {} unanswered, and the one at event {} ({}, {}) proves an authorized \
+                                 identity: the success is justified only if the server dropped the requests \
+                                 before it unanswered",
+                                match self.pending.len() {
+                                    1 => "1 later request is".to_string(),
+                                    n => format!("{n} later requests are"),
+                                },
+                                p.event,
+                                String::from_utf8_lossy(&p.identity.user),
+                                String::from_utf8_lossy(&p.identity.method)
+                            ),
+                            None => String::new(),
+                        };
+                        let detail = format!("USERAUTH_SUCCESS answers, in order (RFC 4252 §5.1), {request}{later}");
+                        self.flag(ctx, m, "UA1", USER_AUTH, detail, true)
+                    }
                     None => self.flag(ctx, m, "UA1", USER_AUTH, "USERAUTH_SUCCESS with no request to answer".into(), true),
                 }
                 self.sent_success = true;
@@ -724,19 +771,51 @@ fn monitor_and_cacheable(log: &WireLog) -> (Report, bool) {
     for seg in segments(log, &msgs) {
         let (n, m) = (seg.ins.len(), seg.outs.len());
         let recorded = [vec![true; n], vec![false; m]].concat();
-        if n == 0 || m == 0 {
+        // Settled (`WireLog::settled`), the PUT read the first input before it emitted the output;
+        // in exact order (`WireLog::exact_order`), all the inputs.
+        let settled = log.settled();
+        if n == 0 || m == 0 || log.exact_order() || (settled && n == 1) {
             run(&mut state, &ctx, &seg, &recorded);
             continue;
         }
         if interleavings(n, m) > MAX_INTERLEAVINGS {
-            run(&mut state, &ctx, &seg, &recorded); // the worst case: all inputs first
+            // Too many to try: the recorded order is judged, and the others cannot be ruled out.
+            let before = state.report.findings.len();
+            run(&mut state, &ctx, &seg, &recorded);
+            let detail = format!(
+                "{n} inputs and {m} outputs in one tick (events {}-{}), more orders than the monitor tries; \
+                 replay with {EXACT_ORDER_ENV}=1 to settle",
+                seg.ins[0].event,
+                seg.outs[m - 1].event
+            );
+            for f in &mut state.report.findings[before..] {
+                f.detail = format!("{} {}: {} (in the recorded order of {detail})", f.rule, f.violation, f.detail);
+                f.violation = AMBIGUOUS;
+                f.rule = "ORD";
+            }
+            if state.report.findings.len() == before {
+                state.report.findings.push(Finding {
+                    rule: "ORD",
+                    violation: AMBIGUOUS,
+                    event: seg.outs[0].event,
+                    msg_type: seg.outs[0].msg_type().unwrap_or(0),
+                    detail,
+                });
+            }
             continue;
         }
-        // keep the interleaving with the fewest new findings (then inconclusive results), among the
-        // possible ones; the recorded order if none is possible
+        // Keep the interleaving with the fewest new findings (then inconclusive results), among the
+        // possible ones; the recorded order if none is possible. If one possible order explains the
+        // tick and another breaks a rule, or two that explain it leave different states (a later
+        // tick could break a rule after one only), the order decides: ORD.
         let base = (state.report.findings.len(), state.report.inconclusive.len());
         let mut best: Option<(State, (usize, usize))> = None;
+        let mut breaking: Option<Finding> = None;
+        let mut diverging = false;
         for order in merges(n, m) {
+            if settled && !order[0] {
+                continue; // the PUT was waiting for the input
+            }
             let mut trial = state.clone();
             trial.impossible = false;
             run(&mut trial, &ctx, &seg, &order);
@@ -744,16 +823,43 @@ fn monitor_and_cacheable(log: &WireLog) -> (Report, bool) {
                 continue;
             }
             let cost = (trial.report.findings.len() - base.0, trial.report.inconclusive.len() - base.1);
-            if best.as_ref().is_none_or(|(_, c)| cost < *c) {
-                let done = cost == (0, 0);
-                best = Some((trial, cost));
-                if done {
-                    break;
+            if cost.0 > 0 && breaking.is_none() {
+                breaking = Some(trial.report.findings[base.0].clone());
+            }
+            if let Some((b, c)) = &best {
+                if c.0 == 0 && cost.0 == 0 && *b != trial {
+                    diverging = true;
                 }
+            }
+            if best.as_ref().is_none_or(|(_, c)| cost < *c) {
+                best = Some((trial, cost));
+            }
+            if best.as_ref().is_some_and(|(_, c)| c.0 == 0) && (breaking.is_some() || diverging) {
+                break; // ambiguous either way
             }
         }
         match best {
-            Some((s, _)) => state = s,
+            Some((s, cost)) => {
+                state = s;
+                let why = match (cost.0, breaking) {
+                    (0, Some(f)) => Some((format!("breaks {} ({}: {})", f.rule, f.violation, f.detail), f.event, f.msg_type)),
+                    (0, None) if diverging => Some((
+                        "leaves another protocol state than the order kept, which later ticks are judged on".to_string(),
+                        seg.outs[0].event,
+                        seg.outs[0].msg_type().unwrap_or(0),
+                    )),
+                    _ => None,
+                };
+                if let Some((what, event, msg_type)) = why {
+                    let detail = format!(
+                        "{n} inputs and {m} outputs in one tick (events {}-{}); an order the tap cannot rule out \
+                         {what}; replay with {EXACT_ORDER_ENV}=1 to settle",
+                        seg.ins[0].event,
+                        seg.outs[m - 1].event
+                    );
+                    state.report.findings.push(Finding { rule: "ORD", violation: AMBIGUOUS, event, msg_type, detail });
+                }
+            }
             None => run(&mut state, &ctx, &seg, &recorded),
         }
     }
@@ -964,6 +1070,48 @@ mod tests {
         assert_eq!(merges(2, 2)[0], vec![true, true, false, false]);
         assert_eq!(interleavings(3, 3), 20);
         assert_eq!(interleavings(10, 10), usize::MAX);
+    }
+
+    /// A server delivered, in one input, a KEX_INIT before the client's KEXINIT (SM2), the KEXINIT,
+    /// and a KEX_INIT after it; its KEX_REPLY answers the first (a finding) or the second (none),
+    /// depending on where among them it was sent.
+    fn kex_init_twice(settled: bool, exact: bool) -> WireLog {
+        let mut log = WireLog::new(Role::Server);
+        if settled {
+            log.mark_settled(exact);
+        }
+        log.record_outbound(b"SSH-2.0-put\r\n");
+        log.record_inbound(b"SSH-2.0-peer\r\n");
+        log.record_tick();
+        log.record_outbound(&test_packet(&[KEXINIT]));
+        log.record_inbound(&[test_packet(&[KEX_INIT]), test_packet(&[KEXINIT]), test_packet(&[KEX_INIT])].concat());
+        log.record_tick();
+        log.record_outbound(&test_packet(&[KEX_REPLY]));
+        log
+    }
+
+    #[test]
+    fn an_order_that_decides_is_ambiguous_and_exact_order_settles_it() {
+        for settled in [true, false] {
+            let r = monitor(&kex_init_twice(settled, false));
+            assert_eq!(r.findings.len(), 1, "{r:?}");
+            let f = &r.findings[0];
+            assert_eq!((f.rule, f.violation, f.msg_type), ("ORD", AMBIGUOUS, KEX_REPLY), "{r:?}");
+            assert!(f.detail.contains("SM2") && f.detail.contains(EXACT_ORDER_ENV), "{r:?}");
+        }
+        // in exact order the recorded order is the PUT's: the reply answers the second KEX_INIT
+        assert_eq!(monitor(&kex_init_twice(true, true)), Report::default());
+        // and a reply sent before the KEXINIT, the only order, is a finding of its own
+        let mut log = WireLog::new(Role::Server);
+        log.mark_settled(false);
+        log.record_outbound(b"SSH-2.0-put\r\n");
+        log.record_inbound(b"SSH-2.0-peer\r\n");
+        log.record_tick();
+        log.record_outbound(&test_packet(&[KEXINIT]));
+        log.record_inbound(&test_packet(&[KEX_INIT]));
+        log.record_tick();
+        log.record_outbound(&test_packet(&[KEX_REPLY]));
+        assert_eq!(rules(&log), vec!["SM2"]);
     }
 
     #[test]

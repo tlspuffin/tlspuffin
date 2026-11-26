@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::ffi::{c_char, c_void};
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use puffin::agent::{AgentDescriptor, AgentName};
 use puffin::claims::GlobalClaimList;
@@ -261,9 +261,49 @@ pub fn set_output_drain(on: bool) {
     OUTPUT_DRAIN.store(on, Ordering::SeqCst);
 }
 
+/// Whether new sessions are delivered in exact order, to settle the wire oracle's "Ambiguous order"
+/// (`crate::wire_oracle::AMBIGUOUS`). 0: not read yet, 1: on, 2: off.
+///
+/// By default an input is delivered at once, the PUT settled before it (`CAgent::settle`): the tick's
+/// output follows the input's first message, but the PUT may read several messages of one input in
+/// one tick, and the tap does not see where among them it emitted its output. In exact order,
+/// `add_to_inbound` delivers one byte at a time and lets the PUT settle (progress until it emits
+/// nothing) before each byte. The PUT was then waiting for each byte it is given, so what it emits
+/// after the byte completing a message, it emitted after reading that message: the wire log's order
+/// is the PUT's. It costs a library step per byte, and the PUT never reads two messages at once: a
+/// mode to replay a trace in, not to fuzz in.
+static EXACT_ORDER: AtomicU8 = AtomicU8::new(0);
+
+/// The most progress calls `CAgent::settle` makes before one byte.
+pub const MAX_SETTLE: usize = 16;
+
+/// Whether new sessions are delivered in exact order (see [`EXACT_ORDER`]): off unless
+/// `SSHPUFFIN_EXACT_ORDER=1`, or switched by `set_exact_order`.
+pub fn exact_order_on() -> bool {
+    match EXACT_ORDER.load(Ordering::SeqCst) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var(crate::wire_oracle::EXACT_ORDER_ENV).is_ok_and(|v| v == "1");
+            EXACT_ORDER.store(if on { 1 } else { 2 }, Ordering::SeqCst);
+            on
+        }
+    }
+}
+
+/// For tests and triage: deliver new sessions in exact order or not (see [`EXACT_ORDER`]).
+pub fn set_exact_order(on: bool) {
+    EXACT_ORDER.store(if on { 1 } else { 2 }, Ordering::SeqCst);
+}
+
 /// Start a session's wire log and claim it for `agent_name`.
 fn claim_new_tap(claims: &GlobalClaimList<SshClaim>, agent_name: AgentName, role: Role) -> WireTap {
     let tap = WireTap::new(role);
+    // settling needs the output drained at every tick
+    if tap_on() && OUTPUT_DRAIN.load(Ordering::SeqCst) {
+        let exact = exact_order_on();
+        tap.record(|log| log.mark_settled(exact));
+    }
     claims
         .deref_borrow_mut()
         .claim_sized(SshClaim::wire(agent_name, tap.clone()));
@@ -472,17 +512,20 @@ impl Put<SshProtocolBehavior> for CAgent {
     }
 }
 
-impl Stream<SshProtocolBehavior> for CAgent {
-    fn add_to_inbound(&mut self, message: &puffin::algebra::ConcreteMessage) {
+impl CAgent {
+    /// Write `bytes` to the harness and record what it took. Whether it took them all.
+    fn deliver(&mut self, bytes: &[u8]) -> bool {
         let mut written = 0usize;
         let result = r_ccall!(
             self.put,
             add_inbound,
             self.c_agent,
-            message.as_ptr(),
-            message.len(),
+            bytes.as_ptr(),
+            bytes.len(),
             &mut written as *mut usize
         );
+        // only the bytes the PUT got (a short non-blocking write delivers a prefix)
+        let delivered = &bytes[..written.min(bytes.len())];
         if let Err(cerror) = result {
             // Benign and expected during fuzzing: when a mutated trace drives the
             // PUT to reject input and close the connection, the next inbound write
@@ -492,17 +535,66 @@ impl Stream<SshProtocolBehavior> for CAgent {
             log::debug!("SSH C PUT add_to_inbound() failed: {}", cerror.reason);
             if tap_on() {
                 // what was written before the failure was delivered
-                let delivered = &message[..written.min(message.len())];
                 self.tap.record(|log| log.record_inbound(delivered));
                 // a full socket is not a closed one
                 if !matches!(cerror.kind, puffin::harness::CErrorKind::IOWouldBlock) {
                     self.tap.record(|log| log.record_closed());
                 }
             }
-        } else if tap_on() {
-            // only the bytes the PUT got (a short non-blocking write delivers a prefix)
-            let delivered = &message[..written.min(message.len())];
+            return false;
+        }
+        if tap_on() {
             self.tap.record(|log| log.record_inbound(delivered));
+        }
+        delivered.len() == bytes.len()
+    }
+
+    /// Progress until a tick emits nothing, so that the PUT is waiting for input when it is given
+    /// some (`WireLog::settled`). False if a tick failed. A PUT still emitting after [`MAX_SETTLE`]
+    /// ticks is not settled: its log loses the mark.
+    fn settle(&mut self) -> bool {
+        for _ in 0..MAX_SETTLE {
+            let before = self.tap.log().output_events();
+            if self.progress().is_err() {
+                return false;
+            }
+            if self.tap.log().output_events() == before {
+                return true;
+            }
+        }
+        self.tap.record(|log| log.unsettle());
+        true
+    }
+
+    /// Exact order (see [`EXACT_ORDER`]): one byte at a time, the PUT settled before each. A failed
+    /// tick or write ends it, the rest going at once as it would have.
+    fn deliver_exactly(&mut self, message: &[u8]) {
+        for i in 0..message.len() {
+            if !self.settle() {
+                self.deliver(&message[i..]);
+                return;
+            }
+            if !self.deliver(&message[i..=i]) {
+                return;
+            }
+        }
+    }
+}
+
+impl Stream<SshProtocolBehavior> for CAgent {
+    fn add_to_inbound(&mut self, message: &puffin::algebra::ConcreteMessage) {
+        let (settled, exact) = {
+            let log = self.tap.log();
+            (log.settled(), log.exact_order())
+        };
+        if exact {
+            self.deliver_exactly(message);
+        } else {
+            // A failed tick leaves the PUT as it is; the input goes to it as it would have.
+            if settled {
+                self.settle();
+            }
+            self.deliver(message);
         }
     }
 

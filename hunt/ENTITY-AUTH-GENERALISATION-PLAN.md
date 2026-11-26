@@ -498,6 +498,12 @@ Approach 1 runs first, so the catalogue entries keep their strings.
 - **Keylog timing.** K may be gone by the time a progress tick runs, so it is captured at the KDF
   call.
 - **Draining outbound** must not change what the trace extracts. Byte identity is an exit criterion.
+- **Order within a tick** *(added 2026-11-26)*. A library reads several delivered messages at once,
+  so the tap cannot see where among them it emitted its output. The PUT is settled before each
+  delivery, which makes a one-message delivery exact. For a delivery of several messages whose order
+  decides, the oracle reports "Ambiguous order" (ORD), and a replay in exact order
+  (`SSHPUFFIN_EXACT_ORDER=1`, one byte per step) settles it. The decision and the measurements are in
+  the work log.
 - **Withheld mode** removes honest MITM completions. Coverage campaigns stay in owned mode.
 - **Deterministic reseeding** repeats ephemeral keys across executions, so injectivity is checked
   within a trace.
