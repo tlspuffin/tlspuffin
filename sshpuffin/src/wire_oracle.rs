@@ -21,7 +21,9 @@
 //! **The safe side.** When the monitor cannot rule a violation out, it reports it: a possible false
 //! positive is preferred to a false negative. The one exception is the oracle's own blindness (an
 //! algorithm, key type or KEX method it does not support), which would otherwise fire on every honest
-//! session using it: that alone is inconclusive.
+//! session using it: that alone is inconclusive. The oracle supports at least the cryptography of
+//! sshpuffin's mapper (`crate::ssh::fn_impl::fn_crypto`), by design: **extending the mapper requires
+//! extending the oracle accordingly** (see `crate::wire_crypto`).
 //!
 //! **The window rules** (SM1, SM2) apply to every key exchange, rekeys included (RFC 4253 §7.1).
 //! (wolfSSH 1.4.20–1.5.0 answers a client that starts a rekey and goes on authenticating from inside

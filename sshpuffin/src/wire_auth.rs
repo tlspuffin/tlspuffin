@@ -9,6 +9,9 @@
 //!   §8) or the user-authentication data (RFC 4252 §7). Other real SSH key or signature types are
 //!   `Unsupported` (the check that needs them is inconclusive). A malformed blob or a name that is no
 //!   SSH algorithm is `Invalid`.
+//! - **Scope: the mapper's signatures.** The mapper (`crate::ssh::fn_impl::fn_crypto`) signs with
+//!   rsa-sha2-256 only, by RSA keys. Extending the mapper to another signature or key type requires
+//!   extending `verify` accordingly.
 
 use once_cell::sync::Lazy;
 use rsa::signature::Verifier;

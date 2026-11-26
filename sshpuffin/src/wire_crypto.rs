@@ -16,6 +16,13 @@
 //! a missing key record or a packet that does not authenticate ends that direction with a status
 //! saying why: never a guess.
 //!
+//! **Scope: the mapper's cryptography** (decision of 2026-11-26). This module must read at least
+//! what sshpuffin's mapper can write (`crate::ssh::fn_impl::fn_crypto`, whose module docs list it):
+//! curve25519-sha256, ChaCha20-Poly1305, AES-256-GCM, AES-256-CTR with HMAC-SHA2-256. A session
+//! negotiating something else is inconclusive for the oracle, by design. **Extending the mapper
+//! requires extending this module (and `wire_auth` for signatures) accordingly**; the guard is
+//! `tests::the_oracle_opens_everything_the_mapper_seals`.
+//!
 //! [`exchange_hashes`] recomputes each key exchange's H from the wire (§8, and RFC 5656 §4 / RFC
 //! 8731 §3.1, whose fields have the same wire layout) and compares it with the library's record.
 
@@ -974,51 +981,82 @@ mod tests {
         }
     }
 
-    /// The tap's AES-GCM opener against sshpuffin's own AES-256-GCM sealing (`fn_encrypt_packet_aesgcm`,
-    /// which the seeds use against real PUTs), with keys from the same K, H and session id.
+    /// The guard of the oracle's scope: every packet protection the mapper (`fn_crypto`) can seal,
+    /// the oracle opens, with keys derived from the same K, H and session id. Extend this test with
+    /// every cipher added to the mapper (and the oracle with it).
     #[test]
-    fn opens_what_the_seed_crypto_seals() {
+    fn the_oracle_opens_everything_the_mapper_seals() {
         use crate::ssh::fn_impl::fn_crypto::{
-            fn_derive_aes_key_s2c, fn_derive_iv_s2c, fn_encrypt_packet_aesgcm,
+            fn_derive_aes_key_s2c, fn_derive_ctr_iv_s2c, fn_derive_ctr_key_s2c, fn_derive_enc_key_s2c,
+            fn_derive_iv_s2c, fn_derive_mac_key_s2c, fn_encrypt_packet, fn_encrypt_packet_aesgcm,
+            fn_encrypt_packet_ctr,
         };
         use crate::ssh::message::{ExchangeHash, SessionId, SharedSecret, SshMessage};
         use puffin::codec::{Codec, Reader};
 
         let shared = vec![0x42u8; 32];
         let h = vec![0x11u8; 32];
-        let k = shared.clone();
-        let key = fn_derive_aes_key_s2c(
-            &SharedSecret::new(k.clone()),
-            &ExchangeHash::new(h.clone()),
-            &SessionId::new(h.clone()),
-        )
-        .unwrap();
-        let iv = fn_derive_iv_s2c(
-            &SharedSecret::new(k.clone()),
-            &ExchangeHash::new(h.clone()),
-            &SessionId::new(h.clone()),
-        )
-        .unwrap();
-        // SERVICE_ACCEPT "ssh-userauth"
-        let payload = [vec![6u8], ssh_string(b"ssh-userauth")].concat();
-        let msg = SshMessage::read(&mut Reader::init(&payload)).unwrap();
-        let mut wire = Vec::new();
-        for counter in 0..2u32 {
-            let sealed = fn_encrypt_packet_aesgcm(&msg, &key, &iv, &counter).unwrap();
-            sealed.encode(&mut wire);
-        }
-        // The seed code hashes K as an mpint of the shared secret: the record holds that encoding.
+        let (k, eh, sid) = (
+            SharedSecret::new(shared.clone()),
+            ExchangeHash::new(h.clone()),
+            SessionId::new(h.clone()),
+        );
+        // The mapper hashes K as an mpint of the shared secret: the key record holds that encoding.
         let mut mpint = shared.clone();
         if mpint[0] & 0x80 != 0 {
             mpint.insert(0, 0);
         }
-        let rec = KeyRecord { k: ssh_string(&mpint), h: h.clone(), session_id: h };
-        let mut opener = Opener::new("aes256-gcm@openssh.com", "", Hash::Sha256, &rec, false).unwrap();
-        let (n, first) = opener.open(&wire, 3).unwrap().unwrap();
-        assert_eq!(first, payload);
-        let (_, second) = opener.open(&wire[n..], 4).unwrap().unwrap();
-        assert_eq!(second, payload);
-        assert_eq!(opener.open(&wire[n..n + 10], 4), Ok(None));
+        let rec = KeyRecord { k: ssh_string(&mpint), h: h.clone(), session_id: h.clone() };
+        // SERVICE_ACCEPT "ssh-userauth"
+        let payload = [vec![6u8], ssh_string(b"ssh-userauth")].concat();
+        let msg = SshMessage::read(&mut Reader::init(&payload)).unwrap();
+        let seq0 = 3u32; // the first sealed packet after banner, KEXINIT, reply and NEWKEYS
+
+        let check = |name: &str, mac: &str, wire: Vec<u8>, first_len: usize| {
+            let mut opener = Opener::new(name, mac, Hash::Sha256, &rec, false).unwrap();
+            let (n, first) = opener.open(&wire, seq0).unwrap().unwrap_or_else(|| panic!("{name}: incomplete"));
+            assert_eq!((n, first), (first_len, payload.clone()), "{name}: first packet");
+            let (_, second) = opener.open(&wire[n..], seq0 + 1).unwrap().unwrap();
+            assert_eq!(second, payload, "{name}: second packet");
+            assert_eq!(opener.open(&wire[n..n + 10], seq0 + 1), Ok(None), "{name}: partial");
+        };
+
+        // aes256-gcm@openssh.com
+        let key = fn_derive_aes_key_s2c(&k, &eh, &sid).unwrap();
+        let iv = fn_derive_iv_s2c(&k, &eh, &sid).unwrap();
+        let mut wire = Vec::new();
+        let mut first_len = 0;
+        for counter in 0..2u32 {
+            fn_encrypt_packet_aesgcm(&msg, &key, &iv, &counter).unwrap().encode(&mut wire);
+            if counter == 0 {
+                first_len = wire.len();
+            }
+        }
+        check("aes256-gcm@openssh.com", "", wire, first_len);
+
+        // chacha20-poly1305@openssh.com
+        let key = fn_derive_enc_key_s2c(&k, &eh, &sid).unwrap();
+        let mut wire = Vec::new();
+        for seq in [seq0, seq0 + 1] {
+            fn_encrypt_packet(&msg, &key, &seq).unwrap().encode(&mut wire);
+            if seq == seq0 {
+                first_len = wire.len();
+            }
+        }
+        check("chacha20-poly1305@openssh.com", "", wire, first_len);
+
+        // aes256-ctr with hmac-sha2-256 (the keystream runs on across packets)
+        let (key, iv, mac) = (
+            fn_derive_ctr_key_s2c(&k, &eh, &sid).unwrap(),
+            fn_derive_ctr_iv_s2c(&k, &eh, &sid).unwrap(),
+            fn_derive_mac_key_s2c(&k, &eh, &sid).unwrap(),
+        );
+        let mut wire = Vec::new();
+        fn_encrypt_packet_ctr(&msg, &key, &iv, &mac, &0, &seq0).unwrap().encode(&mut wire);
+        first_len = wire.len();
+        let blocks = ((first_len - 32) / 16) as u32;
+        fn_encrypt_packet_ctr(&msg, &key, &iv, &mac, &blocks, &(seq0 + 1)).unwrap().encode(&mut wire);
+        check("aes256-ctr", "hmac-sha2-256", wire, first_len);
     }
 
     #[test]

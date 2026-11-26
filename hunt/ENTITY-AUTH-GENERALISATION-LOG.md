@@ -470,3 +470,24 @@ Commits 68a436b6e (code), then the regression suite, the docs and this entry. Th
 - **Results:** `--lib` 104 pass (the blind-spot unit test is replaced by two: an unframed input hides
   nothing; inputs without keys blind), `wire_oracle_audit` 19/19, `wiretap` seeds and dev rows
   pass, `catalogue` 23/23. The stricter rekey rule adds no finding on any honest seed.
+
+### 2026-11-26 (cont.), the user's decisions on the two exceptions
+
+- **The oracle's scope is the mapper's cryptography.** It is fine for the oracle to read only what
+  the mapper can write: curve25519-sha256; ChaCha20-Poly1305, AES-256-GCM, AES-256-CTR with
+  HMAC-SHA2-256; rsa-sha2-256 by RSA keys. (The oracle reads somewhat more.) A session negotiating
+  something else stays inconclusive, by design.
+  - The note "extending the mapper requires extending the oracle accordingly" is in the module docs
+    of `fn_crypto.rs` (the mapper, with the list), `wire_crypto.rs`, `wire_auth.rs` and
+    `wire_oracle.rs`.
+  - The guard is `wire_crypto::tests::the_oracle_opens_everything_the_mapper_seals`: it seals two
+    packets with each of the mapper's three ciphers and opens them with the oracle (ChaCha and CTR
+    were not cross-checked before).
+- **The order within a tick:** explained to the user. Our buffers keep each direction's order;
+  what is lost is the order between the directions inside one library step, because the library
+  reads several delivered messages at once into its own buffer. Even syscall interception would
+  show `recv(both)`, `send`, `send`. The exact order is only available by delivering one message per
+  library step (a mode, offered). Awaiting the user's choice; until then the most favourable
+  interleaving is kept.
+- `--lib` 104 (the guard replaces the AES-GCM-only cross-check), `wire_oracle_audit` 19/19, `wiretap`
+  seeds and dev rows pass.
