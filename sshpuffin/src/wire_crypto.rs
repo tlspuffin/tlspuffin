@@ -16,12 +16,15 @@
 //! a missing key record or a packet that does not authenticate ends that direction with a status
 //! saying why: never a guess.
 //!
-//! **Scope: the mapper's cryptography** (decision of 2026-11-26). This module must read at least
-//! what sshpuffin's mapper can write (`crate::ssh::fn_impl::fn_crypto`, whose module docs list it):
-//! curve25519-sha256, ChaCha20-Poly1305, AES-256-GCM, AES-256-CTR with HMAC-SHA2-256. A session
-//! negotiating something else is inconclusive for the oracle, by design. **Extending the mapper
-//! requires extending this module (and `wire_auth` for signatures) accordingly**; the guard is
-//! `tests::the_oracle_opens_everything_the_mapper_seals`.
+//! **Scope** (decisions of 2026-11-26). This module must read at least what sshpuffin's mapper can
+//! write (`crate::ssh::fn_impl::fn_crypto`, whose module docs list it): curve25519-sha256,
+//! ChaCha20-Poly1305, AES-256-GCM, AES-256-CTR with HMAC-SHA2-256. **Extending the mapper requires
+//! extending this module (and `wire_auth` for signatures) accordingly**; the guard is
+//! `tests::the_oracle_opens_everything_the_mapper_seals`. Beyond that, it covers what an attacker
+//! can make a PUT negotiate by naming it, i.e. the PUTs' default offers (user decision D6): the
+//! one-round methods (ECDH, curve25519, the hybrid post-quantum ones, fixed-group DH) and DH group
+//! exchange (RFC 4419, offered by default by libssh 0.12.2 and wolfSSH 1.6.0). A method it does not
+//! know is inconclusive for the checks that need its transcript.
 //!
 //! [`exchange_hashes`] recomputes each key exchange's H from the wire (§8, and RFC 5656 §4 / RFC
 //! 8731 §3.1, whose fields have the same wire layout) and compares it with the library's record.
@@ -49,6 +52,49 @@ pub struct Kexinit {
     pub enc: [Vec<String>; 2],
     pub mac: [Vec<String>; 2],
     pub comp: [Vec<String>; 2],
+    /// `first_kex_packet_follows` (RFC 4253 §7.1): a guessed key-exchange packet follows. False if the
+    /// fields after the name-lists are missing.
+    pub first_kex_follows: bool,
+}
+
+/// The message layout of a key-exchange method (RFC 4253 §8, RFC 4419, RFC 5656, RFC 8731; the hybrid
+/// post-quantum methods have RFC 5656's one-round layout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KexFamily {
+    /// One init from the client (30), one reply from the server (31).
+    OneRound,
+    /// RFC 4419: the request (34, or 30 for the old one) and the init (32) from the client, the group
+    /// (31) and the reply (33) from the server.
+    GroupExchange,
+    /// No method in common: none of 30–49 is expected.
+    NoMethod,
+    /// A method not known here (GSS-API, RFC 4462, or another): any of 30–49 may belong to it.
+    Unknown,
+}
+
+impl KexFamily {
+    /// The layout of the negotiated method `method` (`None`: no method in common).
+    pub fn of(method: Option<&str>) -> Self {
+        const ONE_ROUND: [&str; 6] = ["curve25519-", "curve448-", "ecdh-sha2-", "diffie-hellman-group", "mlkem", "sntrup"];
+        match method {
+            None => KexFamily::NoMethod,
+            Some(m) if m.contains("group-exchange") => KexFamily::GroupExchange,
+            Some(m) if ONE_ROUND.iter().any(|p| m.starts_with(p)) => KexFamily::OneRound,
+            Some(_) => KexFamily::Unknown,
+        }
+    }
+
+    /// Whether a party of `role` sends type `t` in this method.
+    pub fn sends(self, role: Role, t: u8) -> bool {
+        match (self, role) {
+            (KexFamily::OneRound, Role::Client) => t == KEX_INIT_30,
+            (KexFamily::OneRound, Role::Server) => t == KEX_REPLY_31,
+            (KexFamily::GroupExchange, Role::Client) => matches!(t, 30 | 32 | 34),
+            (KexFamily::GroupExchange, Role::Server) => matches!(t, 31 | 33),
+            (KexFamily::NoMethod, _) => false,
+            (KexFamily::Unknown, _) => (30..=49).contains(&t),
+        }
+    }
 }
 
 /// Read an SSH `string` (RFC 4251 §5) off the front of `r`.
@@ -83,12 +129,22 @@ impl Kexinit {
                     .collect(),
             )
         };
+        let (kex, host_key) = (list()?, list()?);
+        let (enc, mac, comp) = ([list()?, list()?], [list()?, list()?], [list()?, list()?]);
+        // the two language lists, then the boolean
+        let first_kex_follows = (|| {
+            take_string(&mut r)?;
+            take_string(&mut r)?;
+            r.first().map(|b| *b != 0)
+        })()
+        .unwrap_or(false);
         Some(Self {
-            kex: list()?,
-            host_key: list()?,
-            enc: [list()?, list()?],
-            mac: [list()?, list()?],
-            comp: [list()?, list()?],
+            kex,
+            host_key,
+            enc,
+            mac,
+            comp,
+            first_kex_follows,
         })
     }
 }
@@ -116,15 +172,17 @@ fn pseudo_kex(name: &str) -> bool {
         || name.starts_with("ext-info-")
 }
 
+/// The key-exchange method RFC 4253 §7.1 negotiates: the first client method the server supports,
+/// pseudo-algorithms left out.
+pub fn negotiate_kex(client: &Kexinit, server: &Kexinit) -> Option<String> {
+    client.kex.iter().find(|c| !pseudo_kex(c) && server.kex.contains(c)).cloned()
+}
+
 /// The negotiation of RFC 4253 §7.1: per list, the first client algorithm the server supports.
 pub fn negotiate(client: &Kexinit, server: &Kexinit) -> Option<Algorithms> {
     let pick = |i: usize, f: fn(&Kexinit) -> &[Vec<String>; 2]| first_match(&f(client)[i], &f(server)[i]);
     Some(Algorithms {
-        kex: client
-            .kex
-            .iter()
-            .find(|c| !pseudo_kex(c) && server.kex.contains(c))
-            .cloned()?,
+        kex: negotiate_kex(client, server)?,
         enc: [pick(0, |k| &k.enc)?, pick(1, |k| &k.enc)?],
         // An AEAD cipher has no MAC: the MAC list may then have no common entry.
         mac: [
@@ -759,10 +817,16 @@ pub struct KexTranscript {
 /// guessed init (RFC 4253 §7.1, `first_kex_packet_follows`) or a stray reply is one too, and the
 /// caller picks the pair whose H is the library's.
 ///
-/// Covers the methods whose init and reply carry one public value each (ECDH, curve25519, the hybrid
-/// post-quantum methods, the fixed-group DH ones): H = HASH(V_C || V_S || I_C || I_S || K_S || Q_C ||
-/// Q_S || K), with Q_C, Q_S and K as their wire fields. `Err` for group exchange or an unknown
-/// method. `Ok` with `replies_seen` and no pair when the replies did not parse.
+/// Covers:
+/// - the methods whose init and reply carry one public value each (ECDH, curve25519, the hybrid
+///   post-quantum methods, the fixed-group DH ones): H = HASH(V_C || V_S || I_C || I_S || K_S || Q_C ||
+///   Q_S || K), with Q_C, Q_S and K as their wire fields;
+/// - DH group exchange (RFC 4419 §3): H = HASH(V_C || V_S || I_C || I_S || K_S || min || n || max || p
+///   || g || e || f || K), with only n for the old request (message 30); the init is the client's 32,
+///   the reply the server's 33 (K_S, f, signature).
+///
+/// `Err` for a method not known here. `Ok` with `replies_seen` and no pair when the replies did not
+/// parse.
 pub fn kex_candidates(
     log: &WireLog,
     decrypted: &Decrypted,
@@ -822,14 +886,73 @@ pub fn kex_candidates(
         .cloned()
         .or_else(|| negotiate(&Kexinit::parse(&i_c)?, &Kexinit::parse(&i_s)?))
         .ok_or_else(|| format!("epoch {epoch}: not negotiated"))?;
-    if algs.kex.contains("group-exchange") {
-        return Err(format!("epoch {epoch}: group exchange"));
+    let family = KexFamily::of(Some(&algs.kex));
+    if !matches!(family, KexFamily::OneRound | KexFamily::GroupExchange) {
+        return Err(format!("epoch {epoch}: {} is not a method known here", algs.kex));
     }
     let hash = Hash::of_kex(&algs.kex).ok_or_else(|| format!("unknown KEX hash of {}", algs.kex))?;
-    let inits = all(&c, KEX_INIT_30);
-    let replies = all(&s, KEX_REPLY_31);
+    let gex = family == KexFamily::GroupExchange;
+    let (inits, replies) = if gex { (all(&c, 32), all(&s, 33)) } else { (all(&c, KEX_INIT_30), all(&s, KEX_REPLY_31)) };
     let mut pairs = Vec::new();
-    for init in &inits {
+    if gex {
+        // at most four of each, against fuzzed floods: an honest exchange has one
+        let requests: Vec<Vec<u8>> = all(&c, 34).into_iter().chain(all(&c, KEX_INIT_30)).take(4).collect();
+        let groups: Vec<Vec<u8>> = all(&s, KEX_REPLY_31).into_iter().take(4).collect();
+        for request in &requests {
+            // min || n || max (34), or n alone (30): uint32s, hashed as they are
+            let sizes = match (request[0], request.len()) {
+                (34, l) if l >= 13 => &request[1..13],
+                (KEX_INIT_30, l) if l >= 5 => &request[1..5],
+                _ => continue,
+            };
+            for group in &groups {
+                let mut rg = &group[1..];
+                let (Some(p), Some(g)) = (take_field(&mut rg), take_field(&mut rg)) else {
+                    continue;
+                };
+                for init in inits.iter().take(4) {
+                    let mut ri = &init[1..];
+                    let Some(e) = take_field(&mut ri) else {
+                        continue;
+                    };
+                    for reply in replies.iter().take(4) {
+                        let mut rr = &reply[1..];
+                        let (Some(k_s), Some(f), Some(sig)) = (take_field(&mut rr), take_field(&mut rr), take_field(&mut rr)) else {
+                            continue;
+                        };
+                        // the mpints as on the wire, and re-encoded canonically
+                        let wire = [p, g, e, f].map(|x| x.to_vec());
+                        let canonical = [p, g, e, f].map(canonical_mpint_field);
+                        let mut variants = vec![wire];
+                        if canonical != variants[0] {
+                            variants.push(canonical);
+                        }
+                        for [p, g, e, f] in variants {
+                            let h = hash.digest(&[
+                                &ssh_string(&v_c),
+                                &ssh_string(&v_s),
+                                &ssh_string(&i_c),
+                                &ssh_string(&i_s),
+                                k_s,
+                                sizes,
+                                &p,
+                                &g,
+                                &e,
+                                &f,
+                                &rec.k,
+                            ]);
+                            pairs.push(KexTranscript {
+                                h,
+                                host_key: k_s[4..].to_vec(),
+                                signature: sig[4..].to_vec(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for init in inits.iter().filter(|_| !gex) {
         for reply in &replies {
             let mut ri = &init[1..];
             let mut rr = &reply[1..];
@@ -988,6 +1111,9 @@ mod tests {
             ("diffie-hellman-group16-sha512", Some(Hash::Sha512)),
             ("sntrup761x25519-sha512@openssh.com", Some(Hash::Sha512)),
             ("mlkem768x25519-sha256", Some(Hash::Sha256)),
+            ("mlkem768nistp256-sha256", Some(Hash::Sha256)),
+            ("mlkem1024nistp384-sha384", Some(Hash::Sha384)),
+            ("diffie-hellman-group-exchange-sha256", Some(Hash::Sha256)),
             ("diffie-hellman-group14-sha1", None),
         ] {
             assert_eq!(Hash::of_kex(kex), h, "{kex}");

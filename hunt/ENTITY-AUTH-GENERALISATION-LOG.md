@@ -25,7 +25,9 @@ work.
   - The answer and the plan are in [`WIRE-ORACLE-REFINEMENT-RESPONSE.md`](WIRE-ORACLE-REFINEMENT-RESPONSE.md):
     steps R1–R8 and M1 come before the freeze, then decisions D1–D6 for the user.
   - The triage session's reply is [`WIRE-ORACLE-REFINEMENT-REPLY.md`](WIRE-ORACLE-REFINEMENT-REPLY.md); the response's §6 gives the current order.
-  - **Hold at the plan stage** until the user gives the go for code changes (status of 2026-11-26).
+  - R1–R7 are implemented: the user's go of 2026-11-26, with D1 and D6 taken as yes. The results are
+    in the response's §7 and `experiments/wire-oracle-refinement-2026-11-26/`. Next: the user's D2,
+    then the freeze.
   - Read all three before changing the oracle.
 - **Rebased 2026-11-26** onto the amended base adde2f2b6 (the final F-7628 hunt numbers, docs only).
   The commit hashes in the journal entries before that date are the pre-rebase ones.
@@ -77,7 +79,7 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
 | 1 | **Plaintext wire tap** (§4.1, part of §4.4): per-agent log of everything delivered to and emitted by each PUT, framed, cleartext packets decoded up to each direction's NEWKEYS, sealed bytes kept raw, `Closed` events; the log reaches the policy and the tests as a claim of its own type, kept out of the differential. Two first checks on cleartext, as functions only (not yet in the policy): SM1 on the initial KEX (§5.4) and the cleartext half of SEC1 (§5.3) | unit tests; every `with-divergent` seed on every build: the tap frames all cleartext, SM1 and SEC1 stay silent; the dev witnesses' row filled in (which check fires on which build); knowledge and claims unchanged for the existing tests | 2–3 | **done** (journal 2026-11-25) |
 | 2 | **Keys and decryption** (§4.2): keylog instrument (K, H, names at the KDF call) for libssh and wolfSSH; Rust KDF; the tap decrypts both directions with its own sequence numbers | 100 % of honest packets decrypt on all builds; recomputed H = claimed session id; 0 inconclusive on seeds | 3–5 | **done** (journal 2026-11-25) |
 | 3 | **Single-agent properties** (§4.3, §5.1–§5.4): drain outbound at `progress` (byte-identical knowledge), output-implied beliefs O1–O5, acceptance inference, HA1, UA0–UA2, SEC1, SM1–SM5 (SM6 deferred to Phase 4); into `SshSecurityViolationPolicy` after approach 1, with distinct strings | 0 violations on seeds × builds (incl. rejected logins); dev witnesses fire; agreement matrix with approach 1 | 4–6 | **done** (journal 2026-11-26) |
-| 4 | **Two-party SM7 and the held-out Tier R** (§5.4, §7.2): Terrapin check; libssh 0.8.3 CTR witness for CVE-2018-10933; wolfSSH 1.4.16 preset and witness for CVE-2024-2873; Terrapin on libssh 0.10.4; message-class sweep (§7.3) | pre-registered predictions checked; first recall table approach 1 vs 2; sweep numbers | 3–5 | **in progress**: SM6, SM7 and the held-out builds are done; the refinement steps R1–R8 come before the freeze (`WIRE-ORACLE-REFINEMENT-RESPONSE.md`) |
+| 4 | **Two-party SM7 and the held-out Tier R** (§5.4, §7.2): Terrapin check; libssh 0.8.3 CTR witness for CVE-2018-10933; wolfSSH 1.4.16 preset and witness for CVE-2024-2873; Terrapin on libssh 0.10.4; message-class sweep (§7.3) | pre-registered predictions checked; first recall table approach 1 vs 2; sweep numbers | 3–5 | **in progress**: SM6, SM7, the held-out builds and the refinement R1–R7 are done (`WIRE-ORACLE-REFINEMENT-RESPONSE.md` §7); next: D2, then the freeze and the held-out runs |
 | 5 | **Identity model** (§3, §5.1 HA2/HA3, §5.2 UA3): withheld mode, new keys D/A′/E, pinning in both harnesses | the plan's Stage-0 and Stage-3 exit criteria | 3–5 | todo |
 | 6 | **Full evaluation** (§7.3, §7.4): paired library mutants, organic campaigns, precision runs, report | the §7 tables filled in | 4–7 | todo |
 | 7 | optional: fault injection (Tier F), Dropbear (Tier S) | — | 10–19 | not planned |
@@ -699,3 +701,41 @@ Commits 68a436b6e (code), then the regression suite, the docs and this entry. Th
   - D3 is deferred.
 - **Next:** wait for the user's go. At the go, first take the "before" baseline on the unchanged oracle,
   then R1.
+
+### 2026-11-26 (cont.), the refinement R1–R7, implemented and measured
+
+- **The user's go.** No questions asked first: D1 (the SM6 deadline) and D6 (scope = the PUTs'
+  default offers) were taken as yes, as recommended.
+- **Baseline first.** The unchanged oracle was run over a fixed copy of the four campaigns' objectives
+  (37,939 traces; the campaigns rewrite files in place, so they were copied). The corpus tool gained
+  `SSHPUFFIN_CORPUS_SHARD`, `SSHPUFFIN_CORPUS_INDEX` (a per-trace index with the policy verdict, M1 and
+  the classes) and a USERAUTH_REQUEST reading in `dump_trace`.
+- **The steps** (details and tests in the response's §7):
+  - R1: `Finding::class`.
+  - R4: SM6 is method- and direction-aware, through `KexFamily` (now in `wire_crypto`, shared) and the
+    guessed packet, with the deadline at the peer's NEWKEYS.
+  - R7: Ed25519 and ECDSA verification; the DH-GEX transcript (the real two-party DH-GEX relays on libssh
+    0.12.2 and wolfSSH 1.6.0 agree with both libraries' H); an unknown method is inconclusive; "no
+    key-exchange message" is decided without the method. The crates were already in the lockfile;
+    `--offline` builds.
+  - R2: UA1 pairs by timing in settled logs.
+  - R3: parsing to the RFC fields (including a change request whose new password is cut short), and the
+    new UA4.
+  - R5: HA1's "Exchange hash not reproducible".
+  - R6: the tap frames a padding below four, which caused both UA2 witnesses (padding 1, libssh accepts
+    it, and the tap lost the whole inbound stream). FR1 covers what stays unreadable, ignoring an
+    UNIMPLEMENTED that names an earlier input of the same delivery (a correction found by measuring).
+  - The plan's §5.4 is updated.
+- **Results** (clean after, out of the objectives):
+  - wolfSSH: unchanged, its triaged real classes: SM1 in its own rekey window across ~15 message types,
+    SM5, SM2.
+  - M1: 210 libssh no-bit traces hold a keyed two-party session; SM7 is silent on all of them.
+  - Cost: 1.18× and 1.07×.
+- **Tests:** `--lib` 111, `wire_oracle_audit` 26, `wiretap` 6/6, `determinism` 2/2, `catalogue`
+  23/23, `traces` 13/16 (the 3 pre-existing failures).
+- **Next:**
+  1. The user's D2, on these numbers, registered in the plan before any held-out run.
+  2. The freeze commit.
+  3. The held-out runs. The Terrapin witness may already exist: the plan's SM7 row names
+     `seed_terrapin_s2c`.
+  4. R8 (13 non-reproducing wolfSSH no-bit objectives) when there is room.

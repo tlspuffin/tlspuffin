@@ -203,8 +203,11 @@ impl DirState {
                         return;
                     }
                     let padding = self.pending[4] as usize;
-                    // RFC 4253 §6: at least four bytes of padding, and a payload (its message number)
-                    if padding < 4 || padding + 2 > packet_length {
+                    // a payload (its message number) is needed. A padding below RFC 4253 §6's minimum
+                    // of four leaves the frame unambiguous: it is framed, as the sealed path does
+                    // (`wire_crypto`), since libssh accepts it and refusing it lost the whole direction
+                    // (R6 of `hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md`)
+                    if padding + 2 > packet_length {
                         return self.unframe(dir, events);
                     }
                     let payload = self.pending[5..4 + packet_length - padding].to_vec();

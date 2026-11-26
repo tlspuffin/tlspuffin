@@ -342,3 +342,86 @@ The three unchecked surfaces the reply lists stand:
   pays for its extra true findings in exploration.
 
 **D1 and D6:** the triage session concurs; they wait for your go, like all of §4. **D3:** deferred.
+
+---
+
+## 7. Implemented (2026-11-26, after your go; D1 and D6 taken as yes)
+
+**Baseline first:** the unchanged oracle was run (`197004f62`, plus test tooling) over a fixed snapshot
+of the four campaigns. The objectives were copied to `scratchpad/snap/`, because the campaigns rewrite
+files in place. That is 37,939 traces:
+
+| corpus | traces |
+|---|---|
+| wolfSSH 1.6.0 no-bit | 27,394 |
+| libssh 0.12.2 no-bit | 5,944 |
+| wolfSSH 1.6.0 bit (frozen) | 3,730 |
+| libssh 0.12.2 bit (frozen) | 871 |
+
+Each trace was indexed with `corpus_order_ambiguity`: the monitor's findings, the whole policy verdict,
+and M1.
+
+| step | what changed | tests |
+|---|---|---|
+| R1 | `Finding::class()`: Security or Conformance. The window rules, UA0, UA4, the PUT's own strict-KEX messages and FR1-malformed are Conformance; the rest, ORD included, are Security | in every new test |
+| R4 | SM6 judges against the negotiated method and direction: `KexFamily` (one-round, group exchange, no method, unknown) and the guessed packet (`Kexinit::first_kex_follows`). It counts a breach for every unexpected message, those SM2 judges included. An UNIMPLEMENTED answering a breach is not SENT. After a breach, the session must end by the peer's NEWKEYS, with nothing beyond the KEX before (D1) | unit test (10 cases: libssh's way, the deadline, beyond the KEX, wrong method and direction, guessed packet, KEXINIT not first, the PUT's own messages); sealed `sm6_after_a_breach_the_session_ends_by_the_peers_newkeys` |
+| R7 | Ed25519 (RFC 8032 as ref10: S canonical, encoding check) and ECDSA P-256/384/521 (RFC 5656) in `wire_auth::verify`, for host keys and user keys. DH group exchange (RFC 4419, including the old request) in `kex_candidates`. An unknown method is `Err` (inconclusive) instead of being read as one-round. HA1 decides "no key-exchange message from the server" without the method. The new crates (p256, p384, p521, curve25519-dalek) were already in the lockfile; the build is `--offline` | the RFC 8032 vectors 1–3, reproduced byte for byte by a test signer, plus forgeries (bits, S + L, lengths, names); ECDSA on three curves (r = 0, a negative mpint, curve and name mismatches); the real DH-GEX relays on libssh 0.12.2 and wolfSSH 1.6.0, where H agrees with both libraries' records; `ha1_decides_a_missing_reply_without_the_method` |
+| R2 | UA1 in settled logs: at each new delivery, requests still unanswered were dropped (a note), and take no answer | `ua1_pairs_by_timing_in_settled_logs` (the positive case, three controls, and unsettled FIFO); the real-libssh regression, renamed `a_request_dropped_while_the_put_is_idle_takes_no_answer` |
+| R3 | `UserauthRequest::parse` stops at the RFC fields (`trailing` counted). A signature under a mismatched outer name proves the identity, and the server's acceptance is **UA4** "Credential algorithm mismatch accepted" (Conformance) | `ua4_a_success_to_a_mismatched_algorithm_is_a_conformance_finding`; parser and `wire_auth` units |
+| R5 | HA1's transcript variant, "Exchange hash not reproducible" | `ha1_tells_an_unreproducible_transcript_from_an_unsigned_one` |
+| R6 | **What the two UA2 witnesses showed:** the attacker's packet had padding length 1, below RFC 4253 §6's four, but an unambiguous frame. libssh accepted it; the tap refused it and lost the whole inbound direction, though the next packet was a valid KEXINIT. The tap now frames it (as the sealed path already did). What remains unreadable (a frame that cannot be cut, a MAC or tag that does not verify) is **FR1** at the PUT's first output after it, and the beliefs after it are inconclusive | `a_short_padding_is_framed`; `an_input_the_tap_cannot_frame_is_reported_and_hides_what_follows`; sealed `fr1_a_put_going_on_after_an_unauthenticated_input` |
+| M1 | Two-party sessions in the index | — |
+| R8 | Started. 13 non-reproducing wolfSSH no-bit objectives: 5 in a 3 ms burst at 13:30:44, after one "Out-of-order message sent" warning, then scattered. Cause not found yet | — |
+
+**A correction found while measuring (R6).** The first after-run turned 419 libssh SM6 traces into
+FR1s. The relay had delivered one chunk: an unknown type, then bytes with an 87 MB length. libssh's
+UNIMPLEMENTED answered the unknown type, not the garbage, and it carries that packet's sequence number.
+FR1 now ignores an UNIMPLEMENTED naming an input of the same delivery before the unreadable one
+(`fr1_ignores_an_unimplemented_that_answers_an_earlier_input`). R3 was also extended: a password-change
+request whose new password is cut short still carries the old one, which proves the identity (26 libssh
+bit-level objectives).
+
+### Results
+
+Same snapshot; the data is in `experiments/wire-oracle-refinement-2026-11-26/` (README, the before and
+after indexes, `compare_final.txt`).
+
+| corpus | objectives | clean after (before) | what remains |
+|---|---|---|---|
+| wolfSSH 1.6.0 no-bit | 27,394 | 13 (13) | SM1 15,212 (its own rekey window, ~15 message types: 51, 96, 92, 6, 98, 91, 52, 50, 82, 99, …), SM5 12,145 (client: connection without a success answering its own request), SM2 24. The triaged real classes: D2 |
+| wolfSSH 1.6.0 bit | 3,730 | 23 (10) | the same real classes; its 13 UA1 cleared |
+
+**M1:**
+- libssh no-bit: 210 traces hold a keyed two-party session (the same session id), and SM7 judged all of
+  them without a finding.
+- libssh bit: 13. wolfSSH no-bit: 1.
+
+So FN-4's "SM7 never reached" does not hold for libssh.
+
+**Cost** (`the_cost_of_the_wire_oracle`, release): 1.18× libssh and 1.07× wolfSSH, against 1.17× and
+1.06× before.
+
+**Tests:**
+- `--lib` 111 (107 before);
+- `wire_oracle_audit` 26 (20);
+- `wiretap` 6/6;
+- `determinism` 2/2;
+- `catalogue` 23/23;
+- `traces` 13/16, the same 3 pre-existing wolfSSH 1.4.21 failures.
+
+**The registered held-out predictions** (plan §7.2: UA1/SM4 for CVE-2018-10933, UA1/SM3 for
+CVE-2024-2873, SM7 for Terrapin) are untouched by R1–R7:
+- none of their witness shapes involves a dropped request, an outer-name mismatch or an unreadable
+  input;
+- R4 does not apply to libssh 0.10.4, which has no strict KEX.
+
+**Before the freeze:**
+1. **D2.** Two root causes are left on wolfSSH 1.6.0: its sending inside its own rekey window (SM1,
+   ~15 message types, which a per-type list would have to name) and its client's unsolicited-success
+   leniency (SM5). Choose (a) keep stopping, or (b) acknowledge those signatures per campaign, and
+   register it in the plan.
+2. **R8** (13 wolfSSH no-bit objectives that do not reproduce): optional for the freeze, since it is not
+   a rule of the oracle.
+3. Your call on reporting upstream:
+   - the `packet_length` 4 acceptance;
+   - the wolfSSH rekey-window sending.

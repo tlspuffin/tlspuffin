@@ -13,20 +13,30 @@
 //! | UA0 | a server sends USERAUTH_SUCCESS at most once (RFC 4252 §5.1) | "Out-of-order message sent" |
 //! | SM2, SM3, SM4 (clients) | a PUT answers positively a message delivered where the RFCs forbid it: in the peer's KEX window (SM2), connection protocol before authentication (SM3, RFC 4252 §6), the other direction's message (SM4) | "Out-of-order message accepted" |
 //! | SM4 (servers) | a server that was delivered a USERAUTH_SUCCESS (a client never sends one) serves the connection protocol without having sent one itself: it acted on it (the CVE-2018-10933 shape) | "Out-of-order message accepted" |
-//! | UA1 | each USERAUTH_SUCCESS a server sends (O1) answers, in order (RFC 4252 §5.1), a request that proved, under keys, an authorized identity for the connection service; a server sending a positive connection-protocol message (O2) sent USERAUTH_SUCCESS first | "User authentication unjustified" |
+//! | UA1 | each USERAUTH_SUCCESS a server sends (O1) answers, in order (RFC 4252 §5.1), a request that proved, under keys, an authorized identity for the connection service; a server sending a positive connection-protocol message (O2) sent USERAUTH_SUCCESS first. In a settled log, a request the PUT left unanswered until the next delivery was dropped (it was idle with it) and takes no answer (R2) | "User authentication unjustified" |
+//! | UA4 | a server answering USERAUTH_SUCCESS to a publickey request whose algorithm name is not its signature's accepted an algorithm it does not support (RFC 4252 §7: it must reject the request). The signature, over the name as sent, still proves the identity (R3) | "Credential algorithm mismatch accepted" |
 //! | SM5 | a client sending a positive connection-protocol message (O3) got a USERAUTH_SUCCESS answering one of its own outstanding requests, under keys | "Authentication success unjustified" |
 //! | HA1 | a client committing to a key exchange (its first service, user-auth or connection message under its keys, O4) was delivered, *before* that, a KEX reply of that exchange whose H (recomputed from the wire) is the library's and whose signature verifies under its host key | "Host authentication unjustified" |
+//! | HA1 (transcript) | where no delivered reply gives the library's H but one's signature verifies over the library's H itself, the library and the signer agree on an H the wire does not give: the library hashed something the wire did not carry, or reads the transcript otherwise than the oracle (R5) | "Exchange hash not reproducible" |
+//! | FR1 | a PUT going on (any output but DISCONNECT) after an input the tap could not read for what it is: a frame it cannot cut, a sealed packet whose MAC or AEAD tag does not verify, or one that decrypts to a malformed frame. The inputs after it are unknown: the beliefs that depend on them are inconclusive (R6) | "Unauthenticated input accepted" / "Malformed input accepted" |
 //! | SEC1 | a client sends a credential (O5) only under keys, and only where HA1 held for the key exchange it is sealed under | "Credential leak" |
-//! | SM6 | under strict KEX (both first KEXINITs announce it; OpenSSH `PROTOCOL`), the initial KEX carries only its KEXINIT (first), the method's messages and NEWKEYS: a PUT sending another message (one SM1 allows), or sending anything but DISCONNECT after one was delivered, breaks it. (The sequence-number reset is the tap's: a PUT that does not reset fails to decrypt.) | "Out-of-order message sent" / "Out-of-order message accepted" |
+//! | SM6 | under strict KEX (both first KEXINITs announce it; OpenSSH `PROTOCOL`), the initial KEX carries only each side's KEXINIT (first), the negotiated method's messages of that side (and the guessed packet a KEXINIT announces, RFC 4253 §7.1), and NEWKEYS. A PUT sending another message (one SM1 allows) breaks it, except an UNIMPLEMENTED answering a breach. After a breach is delivered, the PUT must end the session by the peer's NEWKEYS, and must not go beyond the key exchange before that (user decision D1, 2026-11-26: libssh ends it at NEWKEYS, which is as safe). (The sequence-number reset is the tap's: a PUT that does not reset fails to decrypt.) | "Out-of-order message sent" / "Out-of-order message accepted" |
 //! | SM7 | two-party: for two PUTs of one session (the same session id), the packets each accepted under a key exchange's keys are, in order, a prefix of those its peer sent under them (RFC 4253 §6.4; the Terrapin prefix truncation breaks it) | "Transport integrity violation" |
 //! | ORD | the order of a tick is not known and decides: one possible order breaks a rule and another explains the tick, or two that explain it leave different states (see "Order within a tick") | "Ambiguous order" |
+//!
+//! **Classes.** [`Finding::class`] tells a security property (entity authentication, secrecy,
+//! integrity: what an attacker could gain from) from a conformance rule (an RFC MUST whose breach
+//! grants nothing by itself: the window rules, UA0, the PUT's own strict-KEX messages). Both are
+//! violations; the class is for triage and measurement.
 //!
 //! **The safe side.** When the monitor cannot rule a violation out, it reports it: a possible false
 //! positive is preferred to a false negative. The one exception is the oracle's own blindness (an
 //! algorithm, key type or KEX method it does not support), which would otherwise fire on every honest
 //! session using it: that alone is inconclusive. The oracle supports at least the cryptography of
 //! sshpuffin's mapper (`crate::ssh::fn_impl::fn_crypto`), by design: **extending the mapper requires
-//! extending the oracle accordingly** (see `crate::wire_crypto`).
+//! extending the oracle accordingly** (see `crate::wire_crypto`). Beyond that, it covers what an
+//! attacker can make a PUT negotiate or verify by naming it, the PUTs' default offers (user decision
+//! D6, 2026-11-26): DH group exchange, Ed25519 and ECDSA among them.
 //!
 //! **The window rules** (SM1, SM2) apply to every key exchange, rekeys included (RFC 4253 §7.1).
 //! (wolfSSH 1.4.20–1.5.0 answers a client that starts a rekey and goes on authenticating from inside
@@ -57,8 +67,11 @@
 //!
 //! **Inputs the tap did not see.** After an input direction becomes undecryptable for lack of keys or
 //! of support for its algorithms, beliefs that depend on the inputs are inconclusive. An input that
-//! fails its integrity check, or a malformed frame, does not hide anything: a PUT going on after it is
-//! judged on what the tap saw.
+//! fails its integrity check, or a frame the tap cannot cut, is reported when the PUT goes on after it
+//! (FR1), and the beliefs after it are inconclusive too: what followed is unknown. (Until R6 the
+//! monitor judged on what the tap saw after such an input; the failure then surfaced later, as a
+//! misleading UA1 or UA2.) A padding below RFC 4253 §6's minimum of four leaves the frame unambiguous
+//! and is framed (`crate::wiretap`), as the sealed path does.
 //!
 //! UA2 (the server's claimed identity against the proven one) needs the claims and is checked by
 //! `SshSecurityViolationPolicy`, from [`Report::justified`].
@@ -71,7 +84,7 @@
 use std::collections::VecDeque;
 
 use crate::wire_auth::{SigCheck, UserauthRequest};
-use crate::wire_crypto::{decrypt_cached, kex_candidates, Decrypted, Opened, Tail};
+use crate::wire_crypto::{decrypt_cached, kex_candidates, negotiate_kex, Decrypted, KexFamily, Kexinit, Opened, Tail};
 use crate::wiretap::{Dir, Role, WireEvent, WireLog};
 
 pub const SENT: &str = "Out-of-order message sent";
@@ -81,15 +94,24 @@ pub const AUTH_SUCCESS: &str = "Authentication success unjustified";
 pub const HOST_AUTH: &str = "Host authentication unjustified";
 pub const CREDENTIAL_LEAK: &str = "Credential leak";
 pub const IDENTITY: &str = "User identity mismatch";
+/// A server accepted a publickey request naming another algorithm than its signature's (UA4).
+pub const ALGORITHM_MISMATCH: &str = "Credential algorithm mismatch accepted";
 /// Some order the tap cannot rule out breaks a rule, and another explains the observation: replay in
 /// exact order (`crate::put::set_exact_order`) to settle.
 pub const AMBIGUOUS: &str = "Ambiguous order";
 /// Two PUTs of one session: one accepted a packet its peer did not send there (SM7).
 pub const TRANSPORT: &str = "Transport integrity violation";
+/// HA1, R5: the library and the signer agree on an H the wire does not give.
+pub const TRANSCRIPT: &str = "Exchange hash not reproducible";
+/// FR1, R6: the PUT went on after a sealed input whose MAC or AEAD tag does not verify.
+pub const UNAUTHENTIC: &str = "Unauthenticated input accepted";
+/// FR1, R6: the PUT went on after an input the tap cannot frame.
+pub const MALFORMED: &str = "Malformed input accepted";
 /// The environment variable that replays in exact order (`crate::put::set_exact_order`).
 pub const EXACT_ORDER_ENV: &str = "SSHPUFFIN_EXACT_ORDER";
 
 const DISCONNECT: u8 = 1;
+const UNIMPLEMENTED: u8 = 3;
 const SERVICE_REQUEST: u8 = 5;
 const SERVICE_ACCEPT: u8 = 6;
 const EXT_INFO: u8 = 7;
@@ -143,6 +165,26 @@ pub struct Finding {
     pub detail: String,
 }
 
+/// What a finding breaks: a security property or a conformance rule (see "Classes" above).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Class {
+    /// Entity authentication, secrecy or integrity.
+    Security,
+    /// An RFC rule whose breach grants the attacker nothing by itself.
+    Conformance,
+}
+
+impl Finding {
+    /// The class of the rule broken. ORD is a security finding: the rule an order would break is not
+    /// known for sure.
+    pub fn class(&self) -> Class {
+        match (self.rule, self.violation) {
+            ("SM1" | "SM2" | "UA0" | "UA4", _) | ("SM6", SENT) | ("FR1", MALFORMED) => Class::Conformance,
+            _ => Class::Security,
+        }
+    }
+}
+
 /// An identity a server accepted on proof (UA1), for UA2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
@@ -157,8 +199,7 @@ pub struct Report {
     /// In timeline order.
     pub findings: Vec<Finding>,
     pub inconclusive: Vec<String>,
-    /// Observations that are not objectives (none at present: the window rules are violations in
-    /// every key exchange).
+    /// Observations that are not objectives: the requests a settled PUT dropped unanswered (R2).
     pub notes: Vec<String>,
     /// Server side: the identities of the requests its USERAUTH_SUCCESS answered, proven.
     pub justified: Vec<Identity>,
@@ -241,15 +282,77 @@ fn kex_allowed(t: u8, kexinits: u32) -> bool {
     }
 }
 
-/// Whether type `t` is one the initial key exchange requires, under strict KEX (OpenSSH `PROTOCOL`,
-/// "strict key exchange"): its one KEXINIT, as the first message, then the method's messages and
-/// NEWKEYS. A DISCONNECT ends the session and is never the breach.
-fn strict_allowed(t: u8, kexinits: u32, first: bool) -> bool {
-    match t {
-        DISCONNECT => true,
-        KEXINIT => first && kexinits == 0,
-        NEWKEYS | 30..=49 => kexinits > 0,
-        _ => false,
+/// Strict KEX (SM6): the initial key exchange's method, and which side announced a guessed packet.
+#[derive(Debug, Clone)]
+struct StrictKex {
+    method: Option<String>,
+    family: KexFamily,
+    own_guess: bool,
+    peer_guess: bool,
+}
+
+impl StrictKex {
+    /// From the first cleartext KEXINIT of each direction. An unreadable one makes the method unknown.
+    fn of(log: &WireLog) -> Self {
+        let first = |dir: Dir| {
+            log.events().iter().find_map(|e| match e {
+                WireEvent::Plain { dir: d, payload, .. } if *d == dir && payload.first() == Some(&KEXINIT) => {
+                    Some(Kexinit::parse(payload))
+                }
+                _ => None,
+            })
+        };
+        let (own, peer) = (first(Dir::Out).flatten(), first(Dir::In).flatten());
+        let (client, server) = match log.role() {
+            Role::Client => (&own, &peer),
+            Role::Server => (&peer, &own),
+        };
+        let (method, family) = match (client, server) {
+            (Some(c), Some(s)) => {
+                let m = negotiate_kex(c, s);
+                let f = KexFamily::of(m.as_deref());
+                (m, f)
+            }
+            _ => (None, KexFamily::Unknown),
+        };
+        let guess = |k: &Option<Kexinit>| k.as_ref().is_some_and(|k| k.first_kex_follows);
+        Self { method, family, own_guess: guess(&own), peer_guess: guess(&peer) }
+    }
+}
+
+/// The key-exchange messages (30–49) a client PUT was delivered for key exchange `epoch` before event
+/// `before`: cleartext for the first, sealed under the previous keys for a rekey.
+fn server_kex_messages(ctx: &Ctx, epoch: usize, before: usize) -> usize {
+    let kex = |p: &[u8]| p.first().is_some_and(|t| (30..=49).contains(t));
+    if epoch == 0 {
+        ctx.log
+            .events()
+            .iter()
+            .take(before)
+            .filter(|e| matches!(e, WireEvent::Plain { dir: Dir::In, payload, .. } if kex(payload)))
+            .count()
+    } else {
+        ctx.decrypted
+            .packets
+            .iter()
+            .filter(|p| p.dir == Dir::In && p.epoch == epoch - 1 && p.event < before && kex(&p.payload))
+            .count()
+    }
+}
+
+fn method_name(sk: &StrictKex) -> String {
+    match (&sk.method, sk.family) {
+        (Some(m), KexFamily::Unknown) => format!("{m}, a method not known here"),
+        (Some(m), _) => m.clone(),
+        (None, KexFamily::NoMethod) => "no method in common".into(),
+        (None, _) => "method unknown".into(),
+    }
+}
+
+fn peer_of(role: Role) -> Role {
+    match role {
+        Role::Client => Role::Server,
+        Role::Server => Role::Client,
     }
 }
 
@@ -325,6 +428,8 @@ impl Window {
 enum HostCheck {
     Valid,
     Failed(String),
+    /// R5: a reply's signature verifies over the library's H, which the wire does not give.
+    NotReproducible(String),
     Undecided(String),
 }
 
@@ -336,6 +441,8 @@ struct Pending {
     /// The request's event, and whether it parsed.
     event: usize,
     parsed: bool,
+    /// A publickey request naming another algorithm than its signature's: (named, signature's).
+    mismatch: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 /// What the monitor sees of one log, fixed.
@@ -345,6 +452,77 @@ struct Ctx<'a> {
     role: Role,
     /// Where the input direction became undecryptable for lack of keys or of support.
     in_blind_from: Option<usize>,
+    /// Under strict KEX, the initial key exchange's method (SM6).
+    strict: Option<StrictKex>,
+    /// Where the input stopped being readable because of the input itself (FR1).
+    in_failure: Option<InputFailure>,
+}
+
+/// An input the tap could not read for what it is (R6): its event, why, and whether a MAC or AEAD tag
+/// failed.
+struct InputFailure {
+    event: usize,
+    why: String,
+    integrity: bool,
+    /// The sequence numbers of the inputs delivered with it, before it: an UNIMPLEMENTED naming one
+    /// answers that input, not the unreadable one (libssh answers an unknown type so, then fails on
+    /// the bytes after it: the 419 FR1 of the first measurement, 2026-11-26).
+    earlier: Vec<u32>,
+}
+
+impl InputFailure {
+    fn of(log: &WireLog, decrypted: &Decrypted) -> Option<Self> {
+        let unframed = log.events().iter().enumerate().find_map(|(i, e)| match e {
+            WireEvent::Unframed { dir: Dir::In, bytes } => Some((i, bytes)),
+            _ => None,
+        });
+        if let Some((event, bytes)) = unframed {
+            let packets = log.events()[..event]
+                .iter()
+                .any(|e| matches!(e, WireEvent::Banner { dir: Dir::In, line } if line.starts_with(b"SSH-")));
+            let why = match (bytes.get(..4), bytes.get(4)) {
+                _ if !packets => "an identification line the tap cannot read (over 1024 bytes)".to_string(),
+                (Some(h), padding) => format!(
+                    "a binary packet the tap cannot frame: packet_length {}{}",
+                    u32::from_be_bytes(h.try_into().unwrap()),
+                    padding.map(|p| format!(", padding_length {p}")).unwrap_or_default()
+                ),
+                (None, _) => "a binary packet the tap cannot frame".to_string(),
+            };
+            return Some(Self { event, why, integrity: false, earlier: Self::earlier(log, decrypted, event) });
+        }
+        match (decrypted.tail(Dir::In), decrypted.stop(Dir::In)) {
+            (Tail::Failed { why, .. }, Some(event)) => Some(Self {
+                event,
+                why: why.clone(),
+                integrity: why.contains("does not verify"),
+                earlier: Self::earlier(log, decrypted, event),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The inputs of the delivery of event `event`, before it (all the earlier ones without ticks).
+    fn earlier(log: &WireLog, decrypted: &Decrypted, event: usize) -> Vec<u32> {
+        let from = log.events()[..event].iter().rposition(|e| matches!(e, WireEvent::Tick)).map_or(0, |i| i + 1);
+        let mut seqs: Vec<u32> = log.events()[from..event]
+            .iter()
+            .filter_map(|e| match e {
+                WireEvent::Plain { dir: Dir::In, seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .collect();
+        seqs.extend(decrypted.packets.iter().filter(|p| p.dir == Dir::In && p.event >= from && p.event <= event).map(|p| p.seq));
+        seqs
+    }
+
+    /// Whether output `m` answers an input delivered with the unreadable one, before it.
+    fn explains(&self, m: &Msg) -> bool {
+        match m.payload.as_slice() {
+            [UNIMPLEMENTED, a, b, c, d, ..] => self.earlier.contains(&u32::from_be_bytes([*a, *b, *c, *d])),
+            _ => false,
+        }
+    }
 }
 
 impl Ctx<'_> {
@@ -374,12 +552,19 @@ struct State {
     requests_outstanding: u32,
     legit_success: bool,
     host_checked: Vec<Option<HostCheck>>,
+    /// FR1 fired.
+    fr1_done: bool,
     // strict KEX (SM6)
     inputs_seen: usize,
     outputs_seen: usize,
-    /// A message the initial strict KEX forbids was delivered (its event and type), and the PUT has
-    /// sent nothing since.
+    /// A message the initial strict KEX does not expect was delivered (its event and type), and SM6 has
+    /// not fired on it yet.
     strict_breach: Option<(usize, u8)>,
+    /// The peer's NEWKEYS was delivered after the breach (its event): the session must end by then.
+    strict_deadline: Option<usize>,
+    /// The next input, and the next output, may be the guessed packet a KEXINIT announced.
+    peer_guess_pending: bool,
+    own_guess_pending: bool,
 }
 
 impl State {
@@ -397,9 +582,13 @@ impl State {
             requests_outstanding: 0,
             legit_success: false,
             host_checked: Vec::new(),
+            fr1_done: false,
             inputs_seen: 0,
             outputs_seen: 0,
             strict_breach: None,
+            strict_deadline: None,
+            peer_guess_pending: false,
+            own_guess_pending: false,
         }
     }
 
@@ -438,10 +627,27 @@ impl State {
         };
         let rule = if in_window { Some("SM2") } else { other };
         self.last_request[t as usize] = (Some(m.event), rule);
-        // SM6: in the initial strict KEX, a message it does not require (one SM2 does not cover)
-        let initial = self.in_window.open && !self.in_window.rekey;
-        if ctx.decrypted.strict && initial && !in_window && !strict_allowed(t, self.in_window.kexinits, self.inputs_seen == 0) {
-            self.strict_breach.get_or_insert((m.event, t));
+        // SM6: in the initial strict KEX, a message the method does not expect from the peer (those SM2
+        // judges included: strict KEX must end the session on them too), and the peer's NEWKEYS after
+        // one, the deadline
+        if let Some(sk) = &ctx.strict {
+            if self.in_window.open && !self.in_window.rekey {
+                let guess = std::mem::take(&mut self.peer_guess_pending) && (30..=49).contains(&t);
+                let expected = match t {
+                    DISCONNECT => true,
+                    KEXINIT => self.inputs_seen == 0 && self.in_window.kexinits == 0,
+                    NEWKEYS => self.in_window.kexinits > 0,
+                    _ => self.in_window.kexinits > 0 && (guess || sk.family.sends(peer_of(role), t)),
+                };
+                if !expected {
+                    self.strict_breach.get_or_insert((m.event, t));
+                } else if t == NEWKEYS && self.strict_breach.is_some() {
+                    self.strict_deadline.get_or_insert(m.event);
+                }
+                if t == KEXINIT && sk.peer_guess {
+                    self.peer_guess_pending = true;
+                }
+            }
         }
         self.inputs_seen += 1;
         // A delivery counts for the protocol state unless a rule forbids it.
@@ -466,12 +672,14 @@ impl State {
                         },
                         event: m.event,
                         parsed: true,
+                        mismatch: req.algorithm_mismatch(),
                     },
                     None => Pending {
                         proof: SigCheck::Invalid,
                         identity: Identity { user: vec![], method: vec![], key_fp: None },
                         event: m.event,
                         parsed: false,
+                        mismatch: None,
                     },
                 };
                 self.pending.push_back(pending);
@@ -491,26 +699,64 @@ impl State {
     fn output(&mut self, ctx: &Ctx, m: &Msg) {
         let Some(t) = m.msg_type() else { return };
         let role = ctx.role;
+        // FR1: the PUT goes on after an input the tap could not read for what it is
+        if let Some(f) = &ctx.in_failure {
+            if !self.fr1_done && m.event > f.event && t != DISCONNECT && !f.explains(m) {
+                self.fr1_done = true;
+                let (violation, what) = if f.integrity { (UNAUTHENTIC, "does not authenticate") } else { (MALFORMED, "cannot be framed") };
+                let detail = format!(
+                    "type {t} sent after the input at event {}, which {what} ({}); the inputs after it are not known",
+                    f.event, f.why
+                );
+                self.flag(ctx, m, "FR1", violation, detail, false);
+            }
+        }
         // SM1: the PUT's own KEX window, initial or rekey
         if self.out_window.open && !kex_allowed(t, self.out_window.kexinits) {
             let what = if self.out_window.rekey { "rekey" } else { "KEX" };
             self.flag(ctx, m, "SM1", SENT, format!("type {t} sent during the {what}"), false);
         }
-        // SM6: the PUT's own initial strict KEX (what SM1 does not cover), and going on after a breach
-        if ctx.decrypted.strict && self.out_window.open && !self.out_window.rekey
-            && kex_allowed(t, self.out_window.kexinits)
-            && !strict_allowed(t, self.out_window.kexinits, self.outputs_seen == 0)
-        {
-            self.flag(ctx, m, "SM6", SENT, format!("type {t} sent during the initial strict KEX"), false);
+        // SM6: the PUT's own initial strict KEX (what SM1 does not cover): its KEXINIT first, then its
+        // side of the method; an UNIMPLEMENTED answering a breach is the PUT handling it
+        if let Some(sk) = &ctx.strict {
+            let guess = std::mem::take(&mut self.own_guess_pending) && (30..=49).contains(&t);
+            if self.out_window.open && !self.out_window.rekey && kex_allowed(t, self.out_window.kexinits) {
+                let expected = match t {
+                    DISCONNECT => true,
+                    KEXINIT => self.outputs_seen == 0,
+                    NEWKEYS => self.out_window.kexinits > 0,
+                    UNIMPLEMENTED => self.strict_breach.is_some(),
+                    _ => self.out_window.kexinits > 0 && (guess || sk.family.sends(role, t)),
+                };
+                if !expected {
+                    let detail = format!("type {t} sent during the initial strict KEX ({})", method_name(sk));
+                    self.flag(ctx, m, "SM6", SENT, detail, false);
+                }
+            }
+            if t == KEXINIT && self.outputs_seen == 0 && sk.own_guess {
+                self.own_guess_pending = true;
+            }
         }
         self.outputs_seen += 1;
-        if let Some((at, q)) = self.strict_breach {
-            if t != DISCONNECT {
+        // SM6: after a breach, the session ends by the peer's NEWKEYS, and goes no further than the key
+        // exchange before that
+        if let (Some((at, q)), Some(sk)) = (self.strict_breach, &ctx.strict) {
+            let why = match self.strict_deadline {
+                Some(nk) if t != DISCONNECT => Some(format!(
+                    "type {t} sent after the peer's NEWKEYS (event {nk}), which follows the type {q} delivered \
+                     at event {at} during the initial strict KEX ({}): the session must end by then",
+                    method_name(sk)
+                )),
+                None if !matches!(t, 1..=4 | EXT_INFO | KEXINIT | NEWKEYS | 30..=49) => Some(format!(
+                    "type {t} sent after the type {q} delivered at event {at} during the initial strict KEX ({}): \
+                     the PUT goes beyond the key exchange instead of ending the session",
+                    method_name(sk)
+                )),
+                _ => None,
+            };
+            if let Some(detail) = why {
                 self.strict_breach = None;
-                let detail = format!(
-                    "type {t} sent after the type {q} delivered at event {at} during the initial strict KEX, \
-                     which must end the session"
-                );
+                self.strict_deadline = None;
                 self.flag(ctx, m, "SM6", ACCEPTED, detail, true);
             }
         }
@@ -543,7 +789,19 @@ impl State {
         match t {
             USERAUTH_SUCCESS => {
                 match self.pending.pop_front() {
-                    Some(Pending { proof: SigCheck::Valid, identity, .. }) => self.report.justified.push(identity),
+                    Some(Pending { proof: SigCheck::Valid, identity, mismatch, event, .. }) => {
+                        if let Some((named, signed)) = mismatch {
+                            let detail = format!(
+                                "USERAUTH_SUCCESS answers the request at event {event}, whose public-key algorithm \
+                                 ({}) is not its signature's ({}); RFC 4252 §7 requires rejecting an algorithm the \
+                                 server does not support (the signature, over the name as sent, proves the identity)",
+                                String::from_utf8_lossy(&named),
+                                String::from_utf8_lossy(&signed)
+                            );
+                            self.flag(ctx, m, "UA4", ALGORITHM_MISMATCH, detail, true);
+                        }
+                        self.report.justified.push(identity)
+                    }
                     Some(Pending { proof: SigCheck::Unsupported, .. }) => {
                         self.report.unsupported_proof = true;
                         self.report.inconclusive.push(format!(
@@ -551,7 +809,7 @@ impl State {
                             m.event
                         ))
                     }
-                    Some(Pending { proof: SigCheck::Invalid, identity, event, parsed }) => {
+                    Some(Pending { proof: SigCheck::Invalid, identity, event, parsed, .. }) => {
                         let request = if parsed {
                             format!(
                                 "the request at event {event}, which proves no authorized identity ({}, {})",
@@ -603,6 +861,12 @@ impl State {
     fn host_check(&self, ctx: &Ctx, epoch: usize, before: usize) -> HostCheck {
         let c = match kex_candidates(ctx.log, ctx.decrypted, epoch, before) {
             Ok(c) => c,
+            // decided without the method's transcript: no key-exchange message came from the server
+            Err(why) if server_kex_messages(ctx, epoch, before) == 0 => {
+                return HostCheck::Failed(format!(
+                    "KEX {epoch}: no key-exchange message (30-49) from the server before the commitment ({why})"
+                ))
+            }
             Err(why) => return HostCheck::Undecided(format!("KEX {epoch}: {why}")),
         };
         if c.replies_seen == 0 {
@@ -620,8 +884,16 @@ impl State {
                 }
             };
         }
-        // No delivered pair gives the library's H: it computed H from something the wire did not
-        // carry. Undecided only if a signature is of a type not verified here.
+        // No delivered pair gives the library's H. If a delivered reply's signature verifies over the
+        // library's H itself, the library and the signer agree on an H the wire does not give (R5).
+        if c.pairs.iter().any(|p| ctx.log.verify_cached(&p.host_key, &p.signature, &c.library_h) == SigCheck::Valid) {
+            return HostCheck::NotReproducible(format!(
+                "KEX {epoch}: a delivered reply's signature verifies over the library's H, which no delivered init \
+                 and reply give: the library hashed something the wire did not carry, or reads it otherwise"
+            ));
+        }
+        // Otherwise the library computed H from something the wire did not carry, unsigned. Undecided
+        // only if a signature is of a type not verified here.
         let unsupported = c
             .pairs
             .iter()
@@ -645,6 +917,7 @@ impl State {
                 match &check {
                     HostCheck::Valid => {}
                     HostCheck::Failed(why) => self.flag(ctx, m, "HA1", HOST_AUTH, why.clone(), true),
+                    HostCheck::NotReproducible(why) => self.flag(ctx, m, "HA1", TRANSCRIPT, why.clone(), true),
                     HostCheck::Undecided(why) => self.report.inconclusive.push(format!("HA1: {why}")),
                 }
                 self.host_checked[epoch] = Some(check);
@@ -670,6 +943,10 @@ impl State {
                                 );
                                 self.flag(ctx, m, "SEC1", CREDENTIAL_LEAK, detail, true);
                             }
+                            Some(HostCheck::NotReproducible(_)) => self.report.inconclusive.push(format!(
+                                "SEC1 at event {}: the transcript of KEX {} is not reproducible (HA1)",
+                                m.event, m.epoch
+                            )),
                             _ => self.report.inconclusive.push(format!(
                                 "SEC1 at event {}: host authentication of KEX {} undecided",
                                 m.event, m.epoch
@@ -806,20 +1083,38 @@ fn monitor_and_cacheable(log: &WireLog) -> (Report, bool) {
             .iter()
             .position(|e| matches!(e, WireEvent::Unframed { dir: d, .. } if *d == dir))
     };
-    // only a lack of keys or of support blinds the monitor; an integrity failure does not
-    let in_blind_from = match decrypted.tail(Dir::In) {
+    // a lack of keys or of support blinds the monitor, and so does an input it could not read for what
+    // it is (reported as FR1 when the PUT goes on after it)
+    let in_failure = InputFailure::of(log, &decrypted);
+    let no_keys_from = match decrypted.tail(Dir::In) {
         Tail::NoKeys { .. } => decrypted.stop(Dir::In),
         _ => None,
+    };
+    let in_blind_from = match (no_keys_from, in_failure.as_ref().map(|f| f.event)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     };
     let ctx = Ctx {
         log,
         decrypted: &decrypted,
         role: log.role(),
         in_blind_from,
+        strict: decrypted.strict.then(|| StrictKex::of(log)),
+        in_failure,
     };
     let mut state = State::new();
     for seg in segments(log, &msgs) {
         let (n, m) = (seg.ins.len(), seg.outs.len());
+        // R2: a settled PUT emitted everything it had to say before this delivery: a request still
+        // unanswered was dropped, and a later answer is not its
+        if log.settled() && n > 0 && !state.pending.is_empty() {
+            for p in std::mem::take(&mut state.pending) {
+                state.report.notes.push(format!(
+                    "UA1: the request at event {} had no answer before the next delivery (dropped)",
+                    p.event
+                ));
+            }
+        }
         let recorded = [vec![true; n], vec![false; m]].concat();
         // Settled (`WireLog::settled`), the PUT read the first input before it emitted the output;
         // in exact order (`WireLog::exact_order`), all the inputs.
@@ -1118,16 +1413,61 @@ mod tests {
         assert!(rules(&log).contains(&"SM5"));
     }
 
-    /// A malformed input hides nothing: a PUT going on after it is judged on what the tap saw.
+    /// R6: a PUT going on after an input the tap cannot frame is FR1, and what follows is unknown: the
+    /// beliefs after it are inconclusive (the success here is UA1's no more).
     #[test]
-    fn an_unframed_input_hides_nothing() {
+    fn an_input_the_tap_cannot_frame_is_reported_and_hides_what_follows() {
         let mut log = log_of(Role::Server, &[]);
-        log.record_inbound(&[0xFF; 40]); // unframed
+        log.record_inbound(&[0xFF; 40]); // a packet_length beyond any packet
         log.record_outbound(&test_packet(&[USERAUTH_SUCCESS]));
         let r = monitor(&log);
-        assert_eq!(r.findings.iter().map(|f| f.rule).collect::<Vec<_>>(), vec!["SM1", "UA1"]);
-        assert!(r.inconclusive.iter().any(|w| w.starts_with("In unframed")), "{r:?}");
-        assert!(!r.in_blind);
+        let f: Vec<_> = r.findings.iter().map(|f| (f.rule, f.violation, f.class())).collect();
+        assert_eq!(f, vec![("FR1", MALFORMED, Class::Conformance), ("SM1", SENT, Class::Conformance)], "{r:?}");
+        assert!(r.findings[0].detail.contains("packet_length 4294967295"), "{r:?}");
+        assert!(r.inconclusive.iter().any(|w| w.starts_with("UA1")), "{r:?}");
+        assert!(r.in_blind);
+        // a DISCONNECT after it is no going on
+        let mut log = log_of(Role::Server, &[]);
+        log.record_inbound(&[0xFF; 40]);
+        log.record_outbound(&test_packet(&[DISCONNECT, 0, 0, 0, 2]));
+        assert_eq!(monitor(&log).findings, vec![]);
+    }
+
+    /// R6: an UNIMPLEMENTED naming an input delivered with the unreadable one, before it, answers that
+    /// input: no FR1 on it (libssh's way with an unknown type followed by an oversized length).
+    #[test]
+    fn fr1_ignores_an_unimplemented_that_answers_an_earlier_input() {
+        let run = |answer: Vec<u8>, then: Option<Vec<u8>>| {
+            let mut log = log_of(Role::Server, &[]);
+            let mut chunk = test_packet(&[191, 1, 2, 3]); // an unknown type, sequence number 0
+            chunk.extend([0x05, 0x33, 0xea, 0x72, 0xe2, 0xa1, 0xd0, 0x5b]); // an 87 MB packet_length
+            log.record_inbound(&chunk);
+            log.record_outbound(&test_packet(&answer));
+            if let Some(t) = then {
+                log.record_outbound(&test_packet(&t));
+            }
+            monitor(&log).findings.iter().filter(|f| f.rule == "FR1").count()
+        };
+        assert_eq!(run(vec![UNIMPLEMENTED, 0, 0, 0, 0], None), 0, "it answers the unknown type");
+        assert_eq!(run(vec![UNIMPLEMENTED, 0, 0, 0, 1], None), 1, "it answers the unreadable input");
+        assert_eq!(run(vec![UNIMPLEMENTED, 0, 0, 0, 0], Some(vec![KEXINIT])), 1, "and then goes on");
+        assert_eq!(run(vec![UNIMPLEMENTED, 0, 0, 0, 0], Some(vec![DISCONNECT, 0, 0, 0, 2])), 0);
+    }
+
+    /// R6: a padding below four (RFC 4253 §6) leaves the frame unambiguous: it is framed, and the
+    /// rest of the direction with it (the UA2 objectives of 2026-11-26 lost everything after one).
+    #[test]
+    fn a_short_padding_is_framed() {
+        let mut log = log_of(Role::Server, &[]);
+        let mut short = vec![0, 0, 0, 7, 1, 2, 0, 0, 0, 0, 0]; // IGNORE (empty data), padding 1
+        short.extend(test_packet(&[KEXINIT]));
+        log.record_inbound(&short);
+        let plain: Vec<_> = log.events().iter().filter_map(|e| match e {
+            WireEvent::Plain { dir: Dir::In, payload, .. } => Some(payload[0]),
+            _ => None,
+        }).collect();
+        assert_eq!(plain, vec![2, KEXINIT]);
+        assert!(!log.events().iter().any(|e| matches!(e, WireEvent::Unframed { .. })));
     }
 
     /// Inputs sealed under keys the tap does not have blind the beliefs that depend on them.
@@ -1242,43 +1582,59 @@ mod tests {
         p
     }
 
+    /// The SM6 findings of a `role` PUT whose KEXINITs (strict or not, curve25519-sha256) come first.
+    fn sm6(role: Role, strict: bool, peer_guess: bool, steps: &[(Dir, Vec<u8>)]) -> Vec<(&'static str, &'static str, Class)> {
+        let mut peer = strict_kexinit(peer_of(role), strict);
+        if peer_guess {
+            let n = peer.len();
+            peer[n - 5] = 1; // first_kex_packet_follows
+        }
+        let mut all = vec![(Dir::Out, strict_kexinit(role, strict)), (Dir::In, peer)];
+        all.extend(steps.iter().cloned());
+        monitor(&log_of(role, &all)).findings.iter().map(|f| (f.rule, f.violation, f.class())).collect()
+    }
+
+    /// SM6 on cleartext logs: what follows a NEWKEYS is sealed, so "after the deadline" is a NEWKEYS the
+    /// PUT sends after the peer's (`tests/wire_oracle_audit.rs` has the sealed cases).
     #[test]
-    fn sm6_flags_a_put_going_on_after_a_message_the_initial_strict_kex_forbids() {
-        // a client PUT, delivered an IGNORE after the server's KEXINIT, sends its KEX_INIT
-        let run = |strict: bool, then: u8| {
-            let log = log_of(
-                Role::Client,
-                &[
-                    (Dir::Out, strict_kexinit(Role::Client, strict)),
-                    (Dir::In, strict_kexinit(Role::Server, strict)),
-                    (Dir::In, vec![2, 0, 0, 0, 0]),
-                    (Dir::Out, vec![then]),
-                ],
-            );
-            monitor(&log).findings
-        };
-        let f = run(true, KEX_INIT);
-        assert_eq!(f.iter().map(|f| (f.rule, f.violation)).collect::<Vec<_>>(), vec![("SM6", ACCEPTED)], "{f:?}");
-        // a DISCONNECT is what strict KEX requires; without strict KEX an IGNORE is fine
-        assert!(run(true, DISCONNECT).is_empty());
-        assert!(run(false, KEX_INIT).is_empty());
-        // the PUT's own: an IGNORE it sends during its initial strict KEX
-        let log = log_of(
-            Role::Client,
-            &[(Dir::Out, strict_kexinit(Role::Client, true)), (Dir::In, strict_kexinit(Role::Server, true)), (Dir::Out, vec![2, 0, 0, 0, 0])],
-        );
-        assert_eq!(rules(&log), vec!["SM6"]);
-        // and a KEXINIT that is not the first message
-        let log = log_of(
-            Role::Server,
-            &[
-                (Dir::Out, strict_kexinit(Role::Server, true)),
-                (Dir::In, vec![2, 0, 0, 0, 0]),
-                (Dir::In, strict_kexinit(Role::Client, true)),
-                (Dir::Out, vec![KEX_REPLY]),
-            ],
-        );
-        assert_eq!(rules(&log), vec!["SM6"]);
+    fn sm6_wants_the_session_ended_by_the_peers_newkeys_after_a_breach() {
+        let (i, o) = (Dir::In, Dir::Out);
+        let ignore = || vec![2, 0, 0, 0, 0];
+        let accepted = vec![("SM6", ACCEPTED, Class::Security)];
+        // libssh's way: an unknown type answered with UNIMPLEMENTED, the KEX goes on, the session ends
+        // at the server's NEWKEYS
+        let libssh = [(i, vec![0]), (o, vec![UNIMPLEMENTED, 0, 0, 0, 0]), (o, vec![KEX_INIT]), (i, vec![KEX_REPLY]), (o, vec![NEWKEYS]), (i, vec![NEWKEYS])];
+        assert_eq!(sm6(Role::Client, true, false, &libssh), vec![]);
+        // going on after the deadline: its own NEWKEYS after the server's
+        let late_newkeys = |first: Vec<u8>| [(i, first), (o, vec![KEX_INIT]), (i, vec![KEX_REPLY]), (i, vec![NEWKEYS]), (o, vec![NEWKEYS])];
+        assert_eq!(sm6(Role::Client, true, false, &late_newkeys(ignore())), accepted);
+        assert_eq!(sm6(Role::Client, true, false, &[&late_newkeys(ignore())[..4], &[(o, vec![DISCONNECT])]].concat()), vec![]);
+        assert_eq!(sm6(Role::Client, false, false, &late_newkeys(ignore())), vec![]);
+        // beyond the key exchange before the deadline (SM1 also forbids it in the PUT's window)
+        let beyond = [(i, ignore()), (o, vec![SERVICE_REQUEST])];
+        let f: Vec<_> = sm6(Role::Client, true, false, &beyond).iter().map(|f| (f.0, f.1)).collect();
+        assert_eq!(f, vec![("SM1", SENT), ("SM6", ACCEPTED)]);
+        // a message of another method is a breach (group-exchange messages under curve25519), and so is
+        // the other side's own (a client is never sent a KEX_INIT); the method's reply is not
+        for unexpected in [33, 32, 34, KEX_INIT, 49] {
+            assert_eq!(sm6(Role::Client, true, false, &late_newkeys(vec![unexpected])), accepted, "type {unexpected}");
+        }
+        let honest = [(o, vec![KEX_INIT]), (i, vec![KEX_REPLY]), (i, vec![NEWKEYS]), (o, vec![NEWKEYS])];
+        assert_eq!(sm6(Role::Client, true, false, &honest), vec![]);
+        // a guessed packet its KEXINIT announced (RFC 4253 §7.1) is expected, even of another method
+        let guessed = [(i, vec![34]), (i, vec![KEX_INIT]), (o, vec![KEX_REPLY]), (i, vec![NEWKEYS]), (o, vec![NEWKEYS])];
+        assert_eq!(sm6(Role::Server, true, true, &guessed), vec![]);
+        assert_eq!(sm6(Role::Server, true, false, &guessed), accepted);
+        // the peer's KEXINIT must be the first message: a server delivered an IGNORE before it
+        let mut steps = vec![(o, strict_kexinit(Role::Server, true)), (i, ignore()), (i, strict_kexinit(Role::Client, true))];
+        steps.extend([(i, vec![KEX_INIT]), (o, vec![KEX_REPLY]), (i, vec![NEWKEYS]), (o, vec![NEWKEYS])]);
+        let f: Vec<_> = monitor(&log_of(Role::Server, &steps)).findings.iter().map(|f| (f.rule, f.violation)).collect();
+        assert_eq!(f, vec![("SM6", ACCEPTED)]);
+        // the PUT's own: an IGNORE, a message of another method, an UNIMPLEMENTED answering nothing
+        let sent = vec![("SM6", SENT, Class::Conformance)];
+        assert_eq!(sm6(Role::Client, true, false, &[(o, ignore())]), sent);
+        assert_eq!(sm6(Role::Server, true, false, &[(i, vec![KEX_INIT]), (o, vec![33])]), sent);
+        assert_eq!(sm6(Role::Client, true, false, &[(o, vec![UNIMPLEMENTED, 0, 0, 0, 0])]), sent);
     }
 
     #[test]

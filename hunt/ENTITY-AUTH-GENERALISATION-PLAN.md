@@ -330,8 +330,24 @@ acceptance.
 | SM3 | a server receives ≥ 80 before authentication completes, which RFC 4252 §6 says MUST be answered by disconnecting | (a)/(b) → violation; (c) → note | both | CVE-2024-2873, Paramiko CVE-2018-7750, Erlang CVE-2025-32433 |
 | SM4 | a message defined for the other direction is accepted: 51–53 and 60 are server→client; 50 is client→server; 5/6; 30/31 | (a)/(b) | violation | CVE-2018-10933, Paramiko CVE-2018-1000805 |
 | SM5 | a client takes USERAUTH_SUCCESS with no outstanding USERAUTH_REQUEST of its own. This is derived from §5.1's request/response structure, not a verbatim MUST | (a) and O3 | violation | the CVE-2025-14942 family |
-| SM6 | strict KEX (OpenSSH `PROTOCOL`, `kex-strict-*-v00@openssh.com`): during the initial KEX, any message the KEX does not require, then sequence numbers reset at each NEWKEYS | (a)/(b) → violation; (c) → note | both | the strict-KEX violations of Bäumer et al. (CCS 2025) |
+| SM6 | strict KEX (OpenSSH `PROTOCOL`, `kex-strict-*-v00@openssh.com`): during the initial KEX, any message the negotiated method does not expect from that side (method- and direction-aware since R4); after one, the session ends by the peer's NEWKEYS and goes no further than the KEX before (user decision D1: libssh's deferred abort is as safe); sequence numbers reset at each NEWKEYS | X's own messages → violation; after a breach, (a)/(b) → violation | both | the strict-KEX violations of Bäumer et al. (CCS 2025) |
 | SM7 | transport integrity (two-party): after NEWKEYS, each receiver's accepted packets are a gap-free prefix of what its peer sent (RFC 4253 §6.4) | taps of both agents | violation | Terrapin CVE-2023-48795 (`seed_terrapin_s2c`), AsyncSSH CVE-2023-46445 (a manipulated EXT_INFO) |
+
+**Refinements of 2026-11-26** (`WIRE-ORACLE-REFINEMENT-RESPONSE.md`, steps R1–R7, after the triage
+session's report):
+- Every finding has a class, Security or Conformance (R1).
+- UA1 pairs answers by timing in settled logs: a request left unanswered until the next delivery was
+  dropped (R2).
+- UA4, "Credential algorithm mismatch accepted": a publickey request naming another algorithm than its
+  signature's proves the identity (the name is signed), but RFC 4252 §7 requires a server to reject an
+  algorithm it does not support (R3).
+- HA1's transcript variant, "Exchange hash not reproducible": a reply's signature verifies over the
+  library's H, which the wire does not give (R5).
+- FR1, "Unauthenticated input accepted" / "Malformed input accepted": the PUT goes on after an input the
+  tap cannot read for what it is; the beliefs after it are inconclusive (R6).
+- Scope (user decision D6): the oracle covers what an attacker can make a PUT negotiate or verify by
+  naming it, the PUTs' default offers: Ed25519, ECDSA P-256/384/521 and DH group exchange were added
+  (R7).
 
 SM1, SM2, HA1 and SEC1 apply to every KEX, which covers rekeys. Legitimately unordered messages are
 whitelisted in the rule tables: 1–4 outside strict KEX, USERAUTH_BANNER (53) before authentication,
