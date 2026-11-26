@@ -236,6 +236,8 @@ pub struct CAgent {
     pending_err: Option<std::io::Error>,
     /// The drain's read buffer, kept between ticks.
     scratch: Vec<u8>,
+    /// Bytes of the current session delivered one at a time (exact order, [`MAX_EXACT_BYTES`]).
+    exact_bytes: usize,
 }
 
 /// Whether `CAgent` records anything into the wire log (the default). Off only to measure the cost
@@ -276,6 +278,12 @@ static EXACT_ORDER: AtomicU8 = AtomicU8::new(0);
 
 /// The most progress calls `CAgent::settle` makes before one byte.
 pub const MAX_SETTLE: usize = 16;
+
+/// The most bytes of one session delivered one at a time in exact order: past it, the rest goes as
+/// usual (settled before each delivery) and the log loses the exact mark, so the wire oracle searches
+/// its ticks again. A fuzzed trace can carry megabytes, and each byte costs a library step and two
+/// log events.
+pub const MAX_EXACT_BYTES: usize = 256 * 1024;
 
 /// Whether new sessions are delivered in exact order (see [`EXACT_ORDER`]): off unless
 /// `SSHPUFFIN_EXACT_ORDER=1`, or switched by `set_exact_order`.
@@ -396,6 +404,7 @@ impl CAgent {
             pending_out: Vec::new(),
             pending_err: None,
             scratch: vec![0u8; 16 * 1024],
+            exact_bytes: 0,
         })
     }
 }
@@ -478,6 +487,7 @@ impl Put<SshProtocolBehavior> for CAgent {
         }
         self.pending_out.clear();
         self.pending_err = None;
+        self.exact_bytes = 0;
         // A new session, so a new wire log under the new name.
         self.tap = claim_new_tap(&self.claims, new_name, role_of(&self.descriptor));
         // The C side restarts the session (a fresh handshake, plaintext again), so
@@ -567,8 +577,16 @@ impl CAgent {
     }
 
     /// Exact order (see [`EXACT_ORDER`]): one byte at a time, the PUT settled before each. A failed
-    /// tick or write ends it, the rest going at once as it would have.
+    /// tick or write ends it, the rest going at once as it would have. Past [`MAX_EXACT_BYTES`] in
+    /// the session, the rest goes as usual and the log is no longer exact.
     fn deliver_exactly(&mut self, message: &[u8]) {
+        if self.exact_bytes + message.len() > MAX_EXACT_BYTES {
+            self.tap.record(|log| log.lose_exact_order());
+            self.settle();
+            self.deliver(message);
+            return;
+        }
+        self.exact_bytes += message.len();
         for i in 0..message.len() {
             if !self.settle() {
                 self.deliver(&message[i..]);

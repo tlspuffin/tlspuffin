@@ -31,7 +31,7 @@ use sshpuffin::ssh::vulnerabilities::{
 };
 use sshpuffin::violation::set_wire_oracle;
 use sshpuffin::wire_crypto::{decrypt, exchange_hashes, HashCheck, Kexinit, Tail};
-use sshpuffin::wire_oracle::{monitor, Finding};
+use sshpuffin::wire_oracle::{monitor, transport_integrity, Finding};
 use sshpuffin::wiretap::{Dir, WireEvent, WireTap};
 
 static PUT_EXEC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -384,4 +384,59 @@ fn the_ctr_seed_decrypts_on_every_put() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// SM7 on the honest two-party relays (the Terrapin substrate, in no corpus): the two logs are
+/// recognised as one session (same session id, packets opened both ways), the accepted packets are
+/// prefixes of the sent ones, and the whole policy stays silent.
+#[test]
+fn two_party_relays_keep_transport_integrity() {
+    use sshpuffin::ssh::seeds::{seed_handshake_two_party, seed_handshake_two_party_packet_complete};
+    let client = AgentName::first();
+    let server = client.next();
+    let _exec = put_exec_lock();
+    let mut failures = Vec::new();
+    for put in puts() {
+        for (trace, name) in [
+            (seed_handshake_two_party(client, server), "two_party"),
+            (seed_handshake_two_party_packet_complete(client, server), "two_party_packet_complete"),
+        ] {
+            let (res, approach1, ctx) = execute_on(&put, &[client, server], &trace);
+            // The relay seeds address the peers' flights by number, and libssh 0.8.3 batches its first
+            // flights differently: the trace stops at the client's flight 1 (a seed limit, not one of
+            // the oracle), with no key exchange to compare.
+            if put.starts_with("libssh083") {
+                eprintln!("{put} {name}: skipped, the relay does not apply: {res:?}");
+                continue;
+            }
+            let (Some(c), Some(s)) = (tap_of(&ctx, client), tap_of(&ctx, server)) else {
+                failures.push(format!("{put} {name}: no wire tap"));
+                continue;
+            };
+            let (cl, sl) = (c.log(), s.log());
+            let same = cl.keys().first().zip(sl.keys().first()).is_some_and(|(a, b)| a.session_id == b.session_id);
+            let opened = |log: &sshpuffin::wiretap::WireLog| decrypt(log).packets.iter().filter(|p| p.dir == Dir::In).count();
+            let (oc, os) = (opened(&cl), opened(&sl));
+            eprintln!("{put} {name}: one session {same}, packets accepted: client {oc}, server {os}");
+            if !same || oc == 0 || os == 0 {
+                failures.push(format!("{put} {name}: not one keyed session (same id {same}, {oc}/{os} packets)"));
+            }
+            if let Some(f) = transport_integrity(&cl, &sl) {
+                failures.push(format!("{put} {name}: {} ({})", f.violation, f.detail));
+            }
+            for (agent, log) in [(client, &cl), (server, &sl)] {
+                for f in monitor(log).findings {
+                    failures.push(format!("{put} {name} agent {agent}: {} {} ({})", f.rule, f.violation, f.detail));
+                }
+            }
+            if let Some(v) = approach1 {
+                failures.push(format!("{put} {name}: approach 1 fired: {v}"));
+            }
+            drop((cl, sl));
+            if let Err(e) = ctx.verify_security_violations() {
+                failures.push(format!("{put} {name}: the policy reports {e:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }

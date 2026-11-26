@@ -53,6 +53,8 @@ list(APPEND PATCH_COMMANDS COMMAND ${CMAKE_COMMAND} -DFILE=<SOURCE_DIR>/src/inte
 # not BUILD_EXAMPLES); that example can't link against the harness RNG shim and
 # would break `make install`. Suppress it so only the library is built.
 list(APPEND PATCH_COMMANDS COMMAND ${CMAKE_COMMAND} -DFILE=<SOURCE_DIR>/examples/portfwd/include.am -P "${CMAKE_CURRENT_LIST_DIR}/suppress_portfwd.cmake")
+# Up to 1.4.17 `make` also links the test programs, which cannot link against the harness RNG shim.
+list(APPEND PATCH_COMMANDS COMMAND ${CMAKE_COMMAND} -DFILE=<SOURCE_DIR>/tests/include.am -P "${CMAKE_CURRENT_LIST_DIR}/suppress_tests.cmake")
 
 set(WOLFSSL_PREFIX "${CMAKE_BINARY_DIR}/wolfssl_install")
 

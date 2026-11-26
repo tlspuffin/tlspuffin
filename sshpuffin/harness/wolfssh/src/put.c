@@ -529,13 +529,33 @@ static void drain_extended_data(AGENT agent, word32 channel_id)
 
 /* ── claim emission ──────────────────────────────────────────────────────── */
 
+/* wolfSSH_GetText, the negotiated algorithm names, exists from 1.4.18 on. Before it (the held-out
+   1.4.16 and 1.4.17 builds), the claims carry no algorithm names, and the post-KEX claim waits for
+   the session id only. The wire oracle needs neither: it reads the negotiation off the wire. */
+#if defined(LIBWOLFSSH_VERSION_HEX) && LIBWOLFSSH_VERSION_HEX < 0x01004018
+#define PUFFIN_NO_GETTEXT 1
+typedef enum
+{
+    WOLFSSH_TEXT_KEX_ALGO,
+    WOLFSSH_TEXT_CRYPTO_IN_CIPHER,
+    WOLFSSH_TEXT_CRYPTO_OUT_CIPHER,
+    WOLFSSH_TEXT_CRYPTO_IN_MAC,
+    WOLFSSH_TEXT_CRYPTO_OUT_MAC
+} WS_Text;
+#endif
+
 /* Write the negotiated text value identified by <id> into a fixed claim buffer. */
 static void claim_get_text(AGENT agent, WS_Text id, char *dst)
 {
     dst[0] = '\0';
+#ifndef PUFFIN_NO_GETTEXT
     /* wolfSSH_GetText returns the number of chars that would be written; it may
        exceed the buffer (truncation) but never overruns it. */
     (void)wolfSSH_GetText(agent->ssh, id, dst, SSH_CLAIM_STR_LEN);
+#else
+    (void)agent;
+    (void)id;
+#endif
 }
 
 /*
@@ -602,10 +622,12 @@ static void emit_kex_claim(AGENT agent)
     /* wolfSSH holds H from the moment it computes it, before the peer's NEWKEYS;
        libssh only exposes it after. The inbound cipher is named once that NEWKEYS
        is processed, so waiting for it puts the claim at the same protocol point. */
+#ifndef PUFFIN_NO_GETTEXT
     char cipher_in[SSH_CLAIM_STR_LEN];
     claim_get_text(agent, WOLFSSH_TEXT_CRYPTO_IN_CIPHER, cipher_in);
     if (cipher_in[0] == '\0')
         return;
+#endif
     if (puffin_wolfssh_get_session_id != NULL)
     {
         const unsigned char *sid = NULL;
