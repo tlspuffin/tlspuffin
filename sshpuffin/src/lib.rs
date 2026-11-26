@@ -9,6 +9,7 @@ pub mod put_registry;
 pub mod query;
 pub mod ssh;
 pub mod violation;
+pub mod wire_auth;
 pub mod wire_crypto;
 pub mod wire_oracle;
 pub mod wiretap;

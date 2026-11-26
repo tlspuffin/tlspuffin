@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::ffi::{c_char, c_void};
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use puffin::agent::{AgentDescriptor, AgentName};
 use puffin::claims::GlobalClaimList;
@@ -227,11 +228,82 @@ pub struct CAgent {
     tap: WireTap,
     /// The trace's claim list, where each session's wire claim goes.
     claims: GlobalClaimList<SshClaim>,
+    /// Output drained from the harness at `progress` and not yet taken by the trace: served first by
+    /// `take_message_from_outbound`, so the trace gets the same bytes in the same order.
+    pending_out: Vec<u8>,
+    /// A failure the drain met reading the harness, replayed to the trace once `pending_out` is
+    /// consumed (a socket error is reported once, and the trace must see it).
+    pending_err: Option<std::io::Error>,
+    /// The drain's read buffer, kept between ticks.
+    scratch: Vec<u8>,
+}
+
+/// Whether `CAgent` records anything into the wire log (the default). Off only to measure the cost
+/// of the tap itself: the wire oracle then sees empty logs.
+static WIRE_TAP: AtomicBool = AtomicBool::new(true);
+
+/// For the evaluation: switch the wire tap (see [`WIRE_TAP`]).
+pub fn set_wire_tap(on: bool) {
+    WIRE_TAP.store(on, Ordering::SeqCst);
+}
+
+fn tap_on() -> bool {
+    WIRE_TAP.load(Ordering::SeqCst)
+}
+
+/// Whether `CAgent` drains the PUT's output into the wire log at every `progress` (the default), so
+/// that the log orders each output after the input that caused it and before the next one, whenever
+/// the trace reads it. Off only to check that draining changes nothing the trace sees.
+static OUTPUT_DRAIN: AtomicBool = AtomicBool::new(true);
+
+/// For tests: switch the output drain (see [`OUTPUT_DRAIN`]).
+pub fn set_output_drain(on: bool) {
+    OUTPUT_DRAIN.store(on, Ordering::SeqCst);
+}
+
+/// Whether new sessions are delivered in exact order, to settle the wire oracle's "Ambiguous order"
+/// (`crate::wire_oracle::AMBIGUOUS`). 0: not read yet, 1: on, 2: off.
+///
+/// By default an input is delivered at once, the PUT settled before it (`CAgent::settle`): the tick's
+/// output follows the input's first message, but the PUT may read several messages of one input in
+/// one tick, and the tap does not see where among them it emitted its output. In exact order,
+/// `add_to_inbound` delivers one byte at a time and lets the PUT settle (progress until it emits
+/// nothing) before each byte. The PUT was then waiting for each byte it is given, so what it emits
+/// after the byte completing a message, it emitted after reading that message: the wire log's order
+/// is the PUT's. It costs a library step per byte, and the PUT never reads two messages at once: a
+/// mode to replay a trace in, not to fuzz in.
+static EXACT_ORDER: AtomicU8 = AtomicU8::new(0);
+
+/// The most progress calls `CAgent::settle` makes before one byte.
+pub const MAX_SETTLE: usize = 16;
+
+/// Whether new sessions are delivered in exact order (see [`EXACT_ORDER`]): off unless
+/// `SSHPUFFIN_EXACT_ORDER=1`, or switched by `set_exact_order`.
+pub fn exact_order_on() -> bool {
+    match EXACT_ORDER.load(Ordering::SeqCst) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var(crate::wire_oracle::EXACT_ORDER_ENV).is_ok_and(|v| v == "1");
+            EXACT_ORDER.store(if on { 1 } else { 2 }, Ordering::SeqCst);
+            on
+        }
+    }
+}
+
+/// For tests and triage: deliver new sessions in exact order or not (see [`EXACT_ORDER`]).
+pub fn set_exact_order(on: bool) {
+    EXACT_ORDER.store(if on { 1 } else { 2 }, Ordering::SeqCst);
 }
 
 /// Start a session's wire log and claim it for `agent_name`.
 fn claim_new_tap(claims: &GlobalClaimList<SshClaim>, agent_name: AgentName, role: Role) -> WireTap {
     let tap = WireTap::new(role);
+    // settling needs the output drained at every tick
+    if tap_on() && OUTPUT_DRAIN.load(Ordering::SeqCst) {
+        let exact = exact_order_on();
+        tap.record(|log| log.mark_settled(exact));
+    }
     claims
         .deref_borrow_mut()
         .claim_sized(SshClaim::wire(agent_name, tap.clone()));
@@ -321,6 +393,9 @@ impl CAgent {
                 .collect(),
             tap,
             claims: claims.clone(),
+            pending_out: Vec::new(),
+            pending_err: None,
+            scratch: vec![0u8; 16 * 1024],
         })
     }
 }
@@ -339,13 +414,42 @@ impl CAgent {
         let Some(take) = self.put.interface.take_keylog else {
             return;
         };
-        let mut buf = vec![0u8; 4096];
+        let mut buf = [0u8; 4096]; // a record is at most 2304 bytes (instrument_keylog.cmake)
         loop {
             let len = unsafe { take(self.c_agent, buf.as_mut_ptr(), buf.len()) };
             if len == 0 || len > buf.len() {
                 return;
             }
-            self.tap.record(|log| log.record_keys(&buf[..len]));
+            if tap_on() {
+                self.tap.record(|log| log.record_keys(&buf[..len]));
+            }
+        }
+    }
+
+    /// Read what the PUT has emitted so far into the wire log and `pending_out` (see
+    /// [`OUTPUT_DRAIN`]), after a tick marker. Stops at the first read that returns nothing or would
+    /// block; a failure is kept for `take_message_from_outbound` to return, after the bytes read
+    /// before it.
+    fn drain_output(&mut self) {
+        if !OUTPUT_DRAIN.load(Ordering::SeqCst) || !tap_on() || self.pending_err.is_some() {
+            return;
+        }
+        self.tap.record(|log| log.record_tick());
+        loop {
+            let mut reader = CReader {
+                put: &self.put,
+                c_agent: self.c_agent,
+                tap: &self.tap,
+            };
+            match reader.read(&mut self.scratch) {
+                Ok(0) => return,
+                Ok(n) => self.pending_out.extend_from_slice(&self.scratch[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(e) => {
+                    self.pending_err = Some(e);
+                    return;
+                }
+            }
         }
     }
 }
@@ -353,20 +457,27 @@ impl CAgent {
 impl Put<SshProtocolBehavior> for CAgent {
     fn progress(&mut self) -> Result<(), Error> {
         let result = r_ccall!(self.put, progress, self.c_agent);
-        // Keys derived during this tick, whatever the tick returned.
+        // The keys this tick derived, then what it emitted, whatever it returned.
         self.drain_keylog();
+        self.drain_output();
         result?;
         Ok(())
     }
 
     fn reset(&mut self, new_name: puffin::agent::AgentName) -> Result<(), Error> {
+        // The old session's last key records and output go to its own log.
+        self.drain_keylog();
+        self.drain_output();
+        r_ccall!(self.put, reset, self.c_agent, new_name.into(), 0u8)?;
+        // Only once the C side has reset: the new name, and the old session's unread output is
+        // dropped with it, as it was before the drain.
         self.descriptor.name = new_name;
-        // The claims of the new session belong to the new name.
         if let Some(claimer) = &self.claimer {
+            // The claims of the new session belong to the new name.
             unsafe { (*(claimer.context as *mut ClaimerContext)).agent_name = new_name };
         }
-        self.drain_keylog(); // the old session's last records go to its own log
-        r_ccall!(self.put, reset, self.c_agent, new_name.into(), 0u8)?;
+        self.pending_out.clear();
+        self.pending_err = None;
         // A new session, so a new wire log under the new name.
         self.tap = claim_new_tap(&self.claims, new_name, role_of(&self.descriptor));
         // The C side restarts the session (a fresh handshake, plaintext again), so
@@ -401,18 +512,20 @@ impl Put<SshProtocolBehavior> for CAgent {
     }
 }
 
-impl Stream<SshProtocolBehavior> for CAgent {
-    fn add_to_inbound(&mut self, message: &puffin::algebra::ConcreteMessage) {
-        self.tap.record(|log| log.record_inbound(message));
+impl CAgent {
+    /// Write `bytes` to the harness and record what it took. Whether it took them all.
+    fn deliver(&mut self, bytes: &[u8]) -> bool {
         let mut written = 0usize;
         let result = r_ccall!(
             self.put,
             add_inbound,
             self.c_agent,
-            message.as_ptr(),
-            message.len(),
+            bytes.as_ptr(),
+            bytes.len(),
             &mut written as *mut usize
         );
+        // only the bytes the PUT got (a short non-blocking write delivers a prefix)
+        let delivered = &bytes[..written.min(bytes.len())];
         if let Err(cerror) = result {
             // Benign and expected during fuzzing: when a mutated trace drives the
             // PUT to reject input and close the connection, the next inbound write
@@ -420,8 +533,68 @@ impl Stream<SshProtocolBehavior> for CAgent {
             // down on malformed input, not a harness error — log at DEBUG so it
             // doesn't flood error.log and mask real failures.
             log::debug!("SSH C PUT add_to_inbound() failed: {}", cerror.reason);
-            // The PUT refuses input: for the wire log, its end of the connection is closed.
-            self.tap.record(|log| log.record_closed());
+            if tap_on() {
+                // what was written before the failure was delivered
+                self.tap.record(|log| log.record_inbound(delivered));
+                // a full socket is not a closed one
+                if !matches!(cerror.kind, puffin::harness::CErrorKind::IOWouldBlock) {
+                    self.tap.record(|log| log.record_closed());
+                }
+            }
+            return false;
+        }
+        if tap_on() {
+            self.tap.record(|log| log.record_inbound(delivered));
+        }
+        delivered.len() == bytes.len()
+    }
+
+    /// Progress until a tick emits nothing, so that the PUT is waiting for input when it is given
+    /// some (`WireLog::settled`). False if a tick failed. A PUT still emitting after [`MAX_SETTLE`]
+    /// ticks is not settled: its log loses the mark.
+    fn settle(&mut self) -> bool {
+        for _ in 0..MAX_SETTLE {
+            let before = self.tap.log().output_events();
+            if self.progress().is_err() {
+                return false;
+            }
+            if self.tap.log().output_events() == before {
+                return true;
+            }
+        }
+        self.tap.record(|log| log.unsettle());
+        true
+    }
+
+    /// Exact order (see [`EXACT_ORDER`]): one byte at a time, the PUT settled before each. A failed
+    /// tick or write ends it, the rest going at once as it would have.
+    fn deliver_exactly(&mut self, message: &[u8]) {
+        for i in 0..message.len() {
+            if !self.settle() {
+                self.deliver(&message[i..]);
+                return;
+            }
+            if !self.deliver(&message[i..=i]) {
+                return;
+            }
+        }
+    }
+}
+
+impl Stream<SshProtocolBehavior> for CAgent {
+    fn add_to_inbound(&mut self, message: &puffin::algebra::ConcreteMessage) {
+        let (settled, exact) = {
+            let log = self.tap.log();
+            (log.settled(), log.exact_order())
+        };
+        if exact {
+            self.deliver_exactly(message);
+        } else {
+            // A failed tick leaves the PUT as it is; the input goes to it as it would have.
+            if settled {
+                self.settle();
+            }
+            self.deliver(message);
         }
     }
 
@@ -435,10 +608,14 @@ impl Stream<SshProtocolBehavior> for CAgent {
             if let Some(msg) = self.deframer.pop_frame() {
                 flight.push(msg);
             } else {
-                let mut reader = CReader {
-                    put: &self.put,
-                    c_agent: self.c_agent,
-                    tap: &self.tap,
+                let mut reader = OutReader {
+                    pending: &mut self.pending_out,
+                    pending_err: &mut self.pending_err,
+                    harness: CReader {
+                        put: &self.put,
+                        c_agent: self.c_agent,
+                        tap: &self.tap,
+                    },
                 };
 
                 match self.deframer.read(&mut reader) {
@@ -462,6 +639,9 @@ impl Stream<SshProtocolBehavior> for CAgent {
 
 impl Drop for CAgent {
     fn drop(&mut self) {
+        // Take this session's last key records: the instrument's ring is keyed by the session
+        // pointer, which the allocator may reuse for a later session.
+        self.drain_keylog();
         // Destroy the C agent first so it can no longer invoke the callback,
         // then reclaim the callback's context.
         unsafe {
@@ -499,10 +679,35 @@ impl<'a> Read for CReader<'a> {
 
         match result {
             Ok(_) => {
-                self.tap.record(|log| log.record_outbound(&buf[..readbytes.min(buf.len())]));
+                if tap_on() {
+                    self.tap.record(|log| log.record_outbound(&buf[..readbytes.min(buf.len())]));
+                }
                 Ok(readbytes)
             }
             Err(cerror) => Err(cerror.into()),
         }
+    }
+}
+
+/// The PUT's output for the deframer: first what `drain_output` already took from the harness (and
+/// recorded), then the harness itself.
+struct OutReader<'a> {
+    pending: &'a mut Vec<u8>,
+    pending_err: &'a mut Option<std::io::Error>,
+    harness: CReader<'a>,
+}
+
+impl<'a> Read for OutReader<'a> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pending.is_empty() {
+            if let Some(e) = self.pending_err.take() {
+                return Err(e);
+            }
+            return self.harness.read(buf);
+        }
+        let n = self.pending.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.pending[..n]);
+        self.pending.drain(..n);
+        Ok(n)
     }
 }
