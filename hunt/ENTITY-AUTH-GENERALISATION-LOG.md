@@ -7,7 +7,8 @@ work.
 
 ## Resume
 
-- **Branch:** `cves/entity-auth-general-ddyf`, on `cves/WOLFSSH-F-7628-ddyf` (3d1f1f17f), in the
+- **Branch:** `cves/entity-auth-general-ddyf`, on `cves/WOLFSSH-F-7628-ddyf` (adde2f2b6 since the
+  rebase of 2026-11-26; 3d1f1f17f before), in the
   repository `/home/lhirschi/ssh-CVE-hunt`. The main checkout there is on another branch: do not switch
   it. Work in a worktree.
   - **Worktree** of the session that started this:
@@ -15,6 +16,10 @@ work.
   - If it is gone (scratchpads can be wiped), make a new one:
     `git -C /home/lhirschi/ssh-CVE-hunt worktree add <dir> cves/entity-auth-general-ddyf`.
   - Commits are the source of truth, not the worktree.
+- **Pending user request (2026-11-26):** when Phase 3 is done, write a prompt for an external auditor to
+  audit the correctness and quality of all the code of this branch since 84d84b32d (the plan commit).
+- **Rebased 2026-11-26** onto the amended base adde2f2b6 (the final F-7628 hunt numbers, docs only).
+  The commit hashes in the journal entries before that date are the pre-rebase ones.
 - **If 3d1f1f17f was amended** (the final WOLFSSH-F-7628 hunt numbers, due after the campaign ended
   ~22:33 UTC on 2026-11-25), rebase onto the amended `cves/WOLFSSH-F-7628-ddyf`. `hunt/INDEX.md` may
   conflict trivially.
@@ -53,7 +58,7 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
 |---|---|---|---|---|
 | 1 | **Plaintext wire tap** (§4.1, part of §4.4): per-agent log of everything delivered to and emitted by each PUT, framed, cleartext packets decoded up to each direction's NEWKEYS, sealed bytes kept raw, `Closed` events; the log reaches the policy and the tests as a claim of its own type, kept out of the differential. Two first checks on cleartext, as functions only (not yet in the policy): SM1 on the initial KEX (§5.4) and the cleartext half of SEC1 (§5.3) | unit tests; every `with-divergent` seed on every build: the tap frames all cleartext, SM1 and SEC1 stay silent; the dev witnesses' row filled in (which check fires on which build); knowledge and claims unchanged for the existing tests | 2–3 | **done** (journal 2026-11-25) |
 | 2 | **Keys and decryption** (§4.2): keylog instrument (K, H, names at the KDF call) for libssh and wolfSSH; Rust KDF; the tap decrypts both directions with its own sequence numbers | 100 % of honest packets decrypt on all builds; recomputed H = claimed session id; 0 inconclusive on seeds | 3–5 | **done** (journal 2026-11-25) |
-| 3 | **Single-agent properties** (§4.3, §5.1–§5.4): drain outbound at `progress` (byte-identical knowledge), output-implied beliefs O1–O5, acceptance inference, HA1, UA0–UA2, SEC1, SM1–SM6; into `SshSecurityViolationPolicy` after approach 1, with distinct strings | 0 violations on seeds × builds (incl. rejected logins); dev witnesses fire; agreement matrix with approach 1 | 4–6 | **next** |
+| 3 | **Single-agent properties** (§4.3, §5.1–§5.4): drain outbound at `progress` (byte-identical knowledge), output-implied beliefs O1–O5, acceptance inference, HA1, UA0–UA2, SEC1, SM1–SM6; into `SshSecurityViolationPolicy` after approach 1, with distinct strings | 0 violations on seeds × builds (incl. rejected logins); dev witnesses fire; agreement matrix with approach 1 | 4–6 | **in progress** |
 | 4 | **Two-party SM7 and the held-out Tier R** (§5.4, §7.2): Terrapin check; libssh 0.8.3 CTR witness for CVE-2018-10933; wolfSSH 1.4.16 preset and witness for CVE-2024-2873; Terrapin on libssh 0.10.4; message-class sweep (§7.3) | pre-registered predictions checked; first recall table approach 1 vs 2; sweep numbers | 3–5 | todo |
 | 5 | **Identity model** (§3, §5.1 HA2/HA3, §5.2 UA3): withheld mode, new keys D/A′/E, pinning in both harnesses | the plan's Stage-0 and Stage-3 exit criteria | 3–5 | todo |
 | 6 | **Full evaluation** (§7.3, §7.4): paired library mutants, organic campaigns, precision runs, report | the §7 tables filled in | 4–7 | todo |
