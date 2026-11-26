@@ -16,8 +16,10 @@ work.
   - If it is gone (scratchpads can be wiped), make a new one:
     `git -C /home/lhirschi/ssh-CVE-hunt worktree add <dir> cves/entity-auth-general-ddyf`.
   - Commits are the source of truth, not the worktree.
-- **Pending user request (2026-11-26):** when Phase 3 is done, write a prompt for an external auditor to
-  audit the correctness and quality of all the code of this branch since 84d84b32d (the plan commit).
+- **External audit:** the prompt for an independent auditor of everything on this branch since the base
+  is [`ENTITY-AUTH-GENERALISATION-AUDIT-PROMPT.md`](ENTITY-AUTH-GENERALISATION-AUDIT-PROMPT.md)
+  (written 2026-11-26 at the user's request, after Phase 3). Act on its findings before Phase 4 if
+  one comes back.
 - **Rebased 2026-11-26** onto the amended base adde2f2b6 (the final F-7628 hunt numbers, docs only).
   The commit hashes in the journal entries before that date are the pre-rebase ones.
 - **If 3d1f1f17f was amended** (the final WOLFSSH-F-7628 hunt numbers, due after the campaign ended
@@ -332,4 +334,5 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
   - HA2, HA3 and UA3 to Phase 5 (identity model).
   - Incremental decryption (cost).
   - Not supported: AES-192-GCM, CBC, hmac-sha1, non-RSA host or user keys (inconclusive).
-- **Next:** the pending request, an auditor prompt (below), then Phase 4.
+- **Next:** the auditor prompt is written (`ENTITY-AUTH-GENERALISATION-AUDIT-PROMPT.md`). Then Phase 4, or the
+  audit's findings first.
