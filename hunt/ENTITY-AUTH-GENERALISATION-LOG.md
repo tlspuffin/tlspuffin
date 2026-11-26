@@ -739,3 +739,30 @@ Commits 68a436b6e (code), then the regression suite, the docs and this entry. Th
   3. The held-out runs. The Terrapin witness may already exist: the plan's SM7 row names
      `seed_terrapin_s2c`.
   4. R8 (13 non-reproducing wolfSSH no-bit objectives) when there is room.
+
+### 2026-11-26 (cont.), R8 looked into; the held-out witnesses inventoried
+
+- **R8** (13 wolfSSH 1.6.0 no-bit objectives that replay clean; their list is in
+  `experiments/wire-oracle-refinement-2026-11-26/after/w160.tsv`, the policy verdict "-"):
+  - The fuzzer reseeds every PUT factory before each execution (`ConfigTrace::with_reseed` defaults
+    to true), so it is not the libraries' randomness.
+  - Not reproduced alone, nor in one process right after the 40 objectives before each, with or
+    without reseeding (`SSHPUFFIN_CORPUS_RESEED`, new in the corpus tool).
+  - Five were written within 3 ms (13:30:44.134–.137), faster than one execution of such a trace
+    (~15 ms): they did not come from five harness runs of those inputs. The introspection stage
+    (`libafl_setup.rs`) only counts; it saves nothing.
+  - LibAFL's metadata of these objectives is empty (`executions: 0`).
+  - **Next, if wanted:** a puffin core change (needs the user's go). The harness would log, per
+    objective, the violation and a hash of the executed input, during a short campaign, to see whether
+    the file saved is the input executed. 13 of 27,394; not an oracle rule, so it does not block the
+    freeze.
+- **Held-out witnesses** (plan §7.2):
+  - **Terrapin, CVE-2023-48795:** `seed_terrapin_s2c` exists. Its locked outcome
+    (`traces::two_party_seeds_reach_their_verdict`): the attack succeeds on libssh 0.10.4, and strict
+    KEX rejects it from 0.10.6. Ready for the run after the freeze.
+  - **CVE-2018-10933:** `seed_client_attacker_auth_bypass` exists, on AES-GCM. libssh 0.8.x has no GCM,
+    so the 0.8.3 / 0.8.4 witness is that seed on the CTR handshake of `seed_client_attacker_full_ctr`:
+    to build, with the user's go.
+  - **CVE-2024-2873:** no seed. The witness is a client that completes the KEX and opens a channel
+    without authenticating, from existing building blocks: to build, with the user's go.
+- **Waiting on the user:** D2, and the go for the two witnesses. Then the freeze and the held-out runs.

@@ -22,6 +22,7 @@
 //!   verdict on them ("-", "pair", or "pair+finding"); the classes of the monitor's findings
 //!   (`Finding::class`: "Security", "Conformance", both, or "-").
 //! - `SSHPUFFIN_CORPUS_NO_EXACT=1`: no exact-order replays.
+//! - `SSHPUFFIN_CORPUS_RESEED=1`: reseed every PUT factory before each execution, as the fuzzer does.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -37,6 +38,10 @@ use sshpuffin::wire_oracle::{monitor, timeline, transport_integrity, Report, AMB
 use sshpuffin::wiretap::{Dir, WireEvent, WireLog, WireTap};
 
 fn run(put: &str, trace: &Trace<SshProtocolTypes>) -> TraceContext<SshProtocolBehavior> {
+    // as the fuzzer does before every execution (`ConfigTrace::with_reseed`), if asked
+    if std::env::var("SSHPUFFIN_CORPUS_RESEED").is_ok() {
+        ssh_registry().determinism_reseed_all_factories();
+    }
     let desc = PutDescriptor::new(put, PutOptions::default());
     let mapping: Vec<_> = trace.descriptors.iter().map(|d| (d.name, desc.clone())).collect();
     let mut ctx = TraceContext::new(Spawner::new(ssh_registry()).with_mapping(&mapping));
