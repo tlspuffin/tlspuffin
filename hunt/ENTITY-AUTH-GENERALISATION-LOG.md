@@ -412,7 +412,7 @@ Commits 68a436b6e (code), then the regression suite, the docs and this entry. Th
 | F-09 stale cache | fixed | no caching while output is not all decrypted |
 | F-10 UA1 and UA2 gaps | fixed | requests form a FIFO answered by 51, 52 or 60 (RFC 4252 §5.1). Also: service ssh-connection, password change parsed, outer algorithm equal to the signature's, unknown signature names Invalid, a publickey claim must name its fingerprint |
 | F-11 SEC1 epoch, late or truncated reply | fixed | per-epoch SEC1; only replies before the commitment count; an unparsable reply fails HA1 |
-| F-12 rekey windows as notes | **changed, flagged to the user** | the window rules are violations until user authentication completes, notes after. The kexinit-injection seed on wolfSSH 1.4.20–1.5.0 is now an *expected* finding of the seeds test (a real RFC 4253 §7.1 deviation, absent from 1.6.0). Campaigns from `with-divergent` on those builds will report it |
+| F-12 rekey windows as notes | fixed (user's decision) | the window rules are violations in every key exchange, rekeys included (see the next entry). The kexinit-injection seed on wolfSSH 1.4.20–1.5.0 is an *expected* finding of the seeds test (a real RFC 4253 §7.1 deviation, absent from 1.6.0). Campaigns from `with-divergent` on those builds will report it |
 | F-13 pseudo-algorithms, strict-KEX names | fixed | `pseudo_kex` filter; `kex-strict-c`/`-s` accepted |
 | F-14 undelivered bytes, EAGAIN, swallowed errors | fixed | only `written` bytes are recorded; `Closed` only on non-would-block failures; the drain keeps a read failure for the trace |
 | F-15 C ring | mostly fixed | `__thread` ring, `unsigned long` order skipping 0, NULL check, oversized record dropped, drain on drop. Not done: a per-session sequence number (a dropped record still shifts the epochs; it cannot happen with the supported KEX sizes, and would show as a failed decryption, i.e. inconclusive) |
@@ -440,4 +440,33 @@ Commits 68a436b6e (code), then the regression suite, the docs and this entry. Th
   | tap only | 1.00× | 1.00× |
   | tap and oracle | 1.17× | 1.06× |
 
-- **Next:** the user's decision on F-12, then Phase 4.
+- **Next:** the user decided F-12 (next entry), then Phase 4.
+
+### 2026-11-26 (cont.), the user's rule: stay on the safe side
+
+- **The rule** (the user, deciding F-12): "always stay on the safe side: accept potentially false
+  positives to never end up with" a false negative. It is applied to the whole oracle, not only to
+  F-12. Project memory: `oracle-prefer-false-positives`.
+- **What changed** (`wire_oracle.rs`, `violation.rs`):
+  - SM1 and SM2 are violations in every key exchange. No notes remain (`Report::notes` stays, empty).
+  - Only the oracle's own blindness makes a check inconclusive: an input direction undecryptable for
+    lack of keys or of support (`Tail::NoKeys`, `Report::in_blind`), or a proof of a type not
+    verified here (`Report::unsupported_proof`). An integrity failure (`Tail::Failed`) or an
+    unframed input no longer hides what the PUT does after it: going on after it is judged.
+  - A tick with more interleavings than the bound (now 512) is judged in its recorded order (the
+    worst case) instead of being made inconclusive.
+  - HA1: a library H that no delivered reply reproduces, under a supported method, is a failure
+    (it was undecided).
+  - UA2 is skipped only on `in_blind` or `unsupported_proof` (it was skipped on any inconclusive
+    entry).
+- **What stays inconclusive** (a report would fire on every honest session using it; to be reduced by
+  adding support):
+  - ciphers and MACs not opened (AES-192-GCM, CBC, hmac-sha1, compression);
+  - KEX methods whose H is not recomputed (group exchange);
+  - host and user keys not verified (non-RSA, ssh-rsa SHA-1).
+- **The choice of the most favourable interleaving within a tick is kept.** An interleaving that
+  explains what the tap saw is a possible honest run, and the recorded order alone fired on honest
+  pipelining (the audit's F-03).
+- **Results:** `--lib` 104 pass (the blind-spot unit test is replaced by two: an unframed input hides
+  nothing; inputs without keys blind), `wire_oracle_audit` 19/19, `wiretap` seeds and dev rows
+  pass, `catalogue` 23/23. The stricter rekey rule adds no finding on any honest seed.

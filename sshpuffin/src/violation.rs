@@ -60,8 +60,9 @@ pub fn set_wire_oracle(on: bool) {
 ///
 /// UA2: a server's completion claim must name an identity its own session's wire proved, the
 /// session being the agent's latest wire claim before the completion claim (an agent name is reused
-/// by a later session). A publickey claim must name the key's fingerprint. A session whose wire was
-/// inconclusive is not judged.
+/// by a later session). A publickey claim must name the key's fingerprint. A session is not judged
+/// only when the oracle is blind to its proofs: its inputs undecryptable for lack of keys or support,
+/// or the accepted proof of a type not verified here.
 pub fn approach2(claims: &[SshClaim]) -> Option<&'static str> {
     let reports: Vec<Option<crate::wire_oracle::Report>> = claims
         .iter()
@@ -83,7 +84,7 @@ pub fn approach2(claims: &[SshClaim]) -> Option<&'static str> {
             continue;
         };
         let report = reports[w].as_ref().unwrap();
-        if !report.inconclusive.is_empty() {
+        if report.in_blind || report.unsupported_proof {
             continue;
         }
         let names = |id: &Identity| {
@@ -105,7 +106,7 @@ pub fn approach2(claims: &[SshClaim]) -> Option<&'static str> {
         if let Some(f) = fresh.findings.first() {
             return Some(f.violation);
         }
-        if fresh.inconclusive.is_empty() && !fresh.justified.iter().any(names) {
+        if !(fresh.in_blind || fresh.unsupported_proof) && !fresh.justified.iter().any(names) {
             return Some(IDENTITY);
         }
     }
