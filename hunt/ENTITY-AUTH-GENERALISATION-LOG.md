@@ -33,7 +33,9 @@ work.
   - On 2026-11-25, 21–26 were tlspuffin experiments and 42–48 the wolfSSH 1.6.0 hunt.
   - This work uses `taskset -c 60-79`.
   - The user's long evaluations sit on high cores: never take them without checking.
-- **Vendor builds.** From Phase 2 on, use `VENDOR_DIR=<worktree>/vendor`: the 11 builds rebuilt with
+- **Vendor builds.** Since the audit fixes, use `VENDOR_DIR=<worktree>/vendor2`: the 11 builds with
+  the hardened key-log instrument (script `../general-logs/vendor2.sh`). `<worktree>/vendor` has
+  the Phase 2 instrument (same ABI): the 11 builds rebuilt with
   the key-log instrument (the journal of Phase 2 has the `mk_vendor` calls; script
   `../general-logs/vendor-all.sh`). Phase 1 used a directory of symlinks to the older builds, `VENDOR_DIR=<worktree>/.vendor-general`, made by `tools/general/link_vendors.sh` (Phase
   1; the exact call is in the journal). Its targets were built by the earlier sessions:
@@ -60,7 +62,7 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
 |---|---|---|---|---|
 | 1 | **Plaintext wire tap** (§4.1, part of §4.4): per-agent log of everything delivered to and emitted by each PUT, framed, cleartext packets decoded up to each direction's NEWKEYS, sealed bytes kept raw, `Closed` events; the log reaches the policy and the tests as a claim of its own type, kept out of the differential. Two first checks on cleartext, as functions only (not yet in the policy): SM1 on the initial KEX (§5.4) and the cleartext half of SEC1 (§5.3) | unit tests; every `with-divergent` seed on every build: the tap frames all cleartext, SM1 and SEC1 stay silent; the dev witnesses' row filled in (which check fires on which build); knowledge and claims unchanged for the existing tests | 2–3 | **done** (journal 2026-11-25) |
 | 2 | **Keys and decryption** (§4.2): keylog instrument (K, H, names at the KDF call) for libssh and wolfSSH; Rust KDF; the tap decrypts both directions with its own sequence numbers | 100 % of honest packets decrypt on all builds; recomputed H = claimed session id; 0 inconclusive on seeds | 3–5 | **done** (journal 2026-11-25) |
-| 3 | **Single-agent properties** (§4.3, §5.1–§5.4): drain outbound at `progress` (byte-identical knowledge), output-implied beliefs O1–O5, acceptance inference, HA1, UA0–UA2, SEC1, SM1–SM6; into `SshSecurityViolationPolicy` after approach 1, with distinct strings | 0 violations on seeds × builds (incl. rejected logins); dev witnesses fire; agreement matrix with approach 1 | 4–6 | **done** (journal 2026-11-26) |
+| 3 | **Single-agent properties** (§4.3, §5.1–§5.4): drain outbound at `progress` (byte-identical knowledge), output-implied beliefs O1–O5, acceptance inference, HA1, UA0–UA2, SEC1, SM1–SM5 (SM6 deferred to Phase 4); into `SshSecurityViolationPolicy` after approach 1, with distinct strings | 0 violations on seeds × builds (incl. rejected logins); dev witnesses fire; agreement matrix with approach 1 | 4–6 | **done** (journal 2026-11-26) |
 | 4 | **Two-party SM7 and the held-out Tier R** (§5.4, §7.2): Terrapin check; libssh 0.8.3 CTR witness for CVE-2018-10933; wolfSSH 1.4.16 preset and witness for CVE-2024-2873; Terrapin on libssh 0.10.4; message-class sweep (§7.3) | pre-registered predictions checked; first recall table approach 1 vs 2; sweep numbers | 3–5 | after the audit fixes |
 | 5 | **Identity model** (§3, §5.1 HA2/HA3, §5.2 UA3): withheld mode, new keys D/A′/E, pinning in both harnesses | the plan's Stage-0 and Stage-3 exit criteria | 3–5 | todo |
 | 6 | **Full evaluation** (§7.3, §7.4): paired library mutants, organic campaigns, precision runs, report | the §7 tables filled in | 4–7 | todo |
@@ -162,8 +164,9 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
 - **1.6, regression:**
   - `--lib`: 86 pass, 6 ignored. `determinism`: 2/2. `catalogue`: 23/23.
   - `traces`: 13/16. The 3 failures are `a_disconnect_after_the_handshake_ends_the_session`,
-    `a_refused_service_ends_the_session` and `harnesses_decide_the_same`, all on the wolfSSH 1.4.21
-    builds ("cannot match key algo with peer"; sessions that do not end).
+    `a_refused_service_ends_the_session` and `harnesses_decide_the_same`, on the wolfSSH 1.4.21
+    builds, and the last on 1.4.20 too *(corrected after the audit)* ("cannot match key algo with
+    peer"; sessions that do not end).
   - **They are pre-existing:** the same 3 tests fail the same way on the base commit 3d1f1f17f with the
     same 11 builds (worktree `wt-base`, target `.cache-general-base`, script
     `../general-logs/base-traces.sh`). Those tests assume newer wolfSSH behaviour than 1.4.21; they
@@ -171,7 +174,8 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
 - **Exit criteria of Phase 1: met.**
 - **Phase 2, starting notes:**
   - **libssh:** `int ssh_generate_session_keys(ssh_session)` is in `src/kex.c` (0.10.4, 0.11.4,
-    0.12.2) and `src/dh.c` (0.8.3), with 2 call sites in every version. After it returns,
+    0.12.2) and `src/dh.c` (0.8.3). *(Corrected after the audit: 2 call sites in 0.8.3, `server.c` and
+    `packet_cb.c`; 1 from 0.10 on, in `packet.c`.)* After it returns,
     `session->next_crypto` holds the derived keys, the shared secret and `secret_hash` (H).
   - **wolfSSH:** `static int GenerateKeys(WOLFSSH*, byte hashId, byte doKeyPad)` is in `src/internal.c`
     (1.4.20 l. 2340, 1.5.0 l. 2618, 1.6.0 l. 3650), with 2 call sites: the client and server KEX
@@ -237,7 +241,7 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
   for the H check.
 - **Regression:**
   - `--lib`: 91 pass, 6 ignored. `determinism`: 2/2. `catalogue`: 23/23.
-  - `traces`: 13/16, with the same 3 pre-existing failures on the wolfSSH 1.4.21 builds as on the
+  - `traces`: 13/16, with the same 3 pre-existing failures on the wolfSSH 1.4.20 and 1.4.21 builds *(1.4.20 too: corrected after the audit)* as on the
     base commit.
 - **Exit criteria of Phase 2: met.** 100 % of honest packets decrypt, and recomputed H equals the
   claimed session id. There are 0 inconclusive tails on the seeds.
@@ -317,7 +321,11 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
     "Continued" means `seed_server_attacker_session_aesgcm` with the same message injected at step 5
     (after the client's KEX_ECDH_INIT): the shape of the organic finds. On the continued variants
     approach 2 fires exactly where approach 1 does. Nothing fires on any fixed build.
-  - **Drain identity:** with the drain on and off, the knowledge of every seed on every build is
+  - **Drain identity** *(corrected after the audit, F-05: this test was vacuous, because
+    `KnowledgeStore::compare` keeps only the differential's whitelisted types. The real check,
+    comparing every knowledge encoding with every factory reseeded, is now
+    `tests/wire_oracle_audit.rs::the_output_drain_changes_no_knowledge_byte`)*: with the drain on and
+    off, the knowledge of every seed on every build is
     identical (0 non-deterministic runs skipped).
   - **Cost** (60 seed executions, the check after every step):
     - debug build: 1.22× on libssh 0.12.2 and 1.11× on wolfSSH 1.6.0, against 1.45× and 1.24× before
@@ -386,3 +394,50 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
     - F-20: framing and window edge cases.
     - F-21: the docs.
   - **Low:** F-22 (prototypes), F-23 (allocations), F-24 (minor).
+
+### 2026-11-26 (cont.), the audit's findings fixed
+
+Commits 68a436b6e (code), then the regression suite, the docs and this entry. The status per finding:
+
+| finding | status | how |
+|---|---|---|
+| F-01 UA2 false positive when undecryptable | fixed | a direction not decrypted or not framed, or an unreadable key record, makes the report inconclusive; UA2 skips such sessions |
+| F-02 SEC1 false positive when HA1 is undecided | fixed | SEC1 flags only a definite HA1 failure of the KEX the credential is sealed under; otherwise inconclusive |
+| F-03 pipelining false positives (SM3, SM5) | fixed | `WireEvent::Tick` at each drain. The monitor tries the interleavings of a tick's inputs and outputs (at most 128, none with an answer before its request) and keeps the one with the fewest findings. A tick too large to order makes its input-dependent findings inconclusive |
+| F-04 harnesses need HAS_CLAIMS | fixed | the weak key-log declarations sit outside the `#ifdef`; `buf == NULL` checked |
+| F-05 vacuous drain test | fixed | replaced by `wire_oracle_audit::the_output_drain_changes_no_knowledge_byte` (every encoding, factories reseeded, 0 non-deterministic) |
+| F-06 dead SM4 and SM5 paths | fixed | servers: SM4 by consequence (a USERAUTH_SUCCESS delivered, then connection protocol served). The dead `last_request` paths are removed. Clients: SM4 stays live through answers, and an unsolicited success through SM5 (O3) |
+| F-07 pipelined requests (boolean) | fixed | `requests_outstanding` counter |
+| F-08 first reply or init picked | fixed | `kex_candidates`: every (init, reply) pair delivered before the commitment; the one whose H is the library's is verified |
+| F-09 stale cache | fixed | no caching while output is not all decrypted |
+| F-10 UA1 and UA2 gaps | fixed | requests form a FIFO answered by 51, 52 or 60 (RFC 4252 §5.1). Also: service ssh-connection, password change parsed, outer algorithm equal to the signature's, unknown signature names Invalid, a publickey claim must name its fingerprint |
+| F-11 SEC1 epoch, late or truncated reply | fixed | per-epoch SEC1; only replies before the commitment count; an unparsable reply fails HA1 |
+| F-12 rekey windows as notes | **changed, flagged to the user** | the window rules are violations until user authentication completes, notes after. The kexinit-injection seed on wolfSSH 1.4.20–1.5.0 is now an *expected* finding of the seeds test (a real RFC 4253 §7.1 deviation, absent from 1.6.0). Campaigns from `with-divergent` on those builds will report it |
+| F-13 pseudo-algorithms, strict-KEX names | fixed | `pseudo_kex` filter; `kex-strict-c`/`-s` accepted |
+| F-14 undelivered bytes, EAGAIN, swallowed errors | fixed | only `written` bytes are recorded; `Closed` only on non-would-block failures; the drain keeps a read failure for the trace |
+| F-15 C ring | mostly fixed | `__thread` ring, `unsigned long` order skipping 0, NULL check, oversized record dropped, drain on drop. Not done: a per-session sequence number (a dropped record still shifts the epochs; it cannot happen with the supported KEX sizes, and would show as a failed decryption, i.e. inconclusive) |
+| F-16 cross-session UA2, reset order | fixed | each completion claim is paired with its agent's latest wire claim before it; `reset` calls C first |
+| F-17 RSA short signatures, trailing bytes, cache key | fixed | left-pad (RFC 8332 §3); trailing bytes and negative mpints Invalid; length-prefixed cache keys (HashMap) |
+| F-18 header parser | fixed | a C tokenizer (comments, strings, braces, numbers); an unreadable header makes proofs Unsupported |
+| F-19 tests | fixed | the 19 audit tests ported with the corrected expectations (`tests/wire_oracle_audit.rs`); the dev rows assert the expected positives; the cost test has a warm-up, reseeding and a no-tap baseline (`set_wire_tap`) |
+| F-20 edge cases | fixed | MAX_LINE in both arms; padding ≥ 4 and a payload; the first valid rekey KEXINIT; 0-byte rekey tails complete; no KEX message before a KEXINIT; canonical mpint candidates for DH |
+| F-21 docs | fixed | the plan (status, references, strings) and the log (corrections marked *corrected after the audit*) |
+| F-22 prototypes | fixed for the key log | the remaining `-Wmissing-prototypes` warnings are the base's claim accessors, out of scope |
+| F-23 hot-path allocations | fixed | reusable buffers, an output-event counter, a HashMap cache |
+| F-24 minor | fixed except one | SeqCst; keys drained before output; has-signature normalised; PartialEq on bad_keys; Closed once. Not done: RAII guards for the test switches |
+
+- **Results with `vendor2`:**
+  - `--lib`: 103 pass (6 ignored). `wire_oracle_audit`: 19/19. `wiretap`: 5/5.
+    - Seeds: 0 findings and 0 inconclusive, except the expected wolfSSH ≤ 1.5.0 rekey finding.
+    - Dev rows: exactly the expected positives.
+    - Decryption complete on all builds, 25/25 H agree.
+  - `catalogue` 23/23, `determinism` 2/2, `traces` 13/16 (the same 3 pre-existing failures).
+- **Cost** (release, 60 executions, the check after every step):
+
+  | | libssh 0.12.2 | wolfSSH 1.6.0 |
+  |---|---|---|
+  | no tap | 344 ms | 739 ms |
+  | tap only | 1.00× | 1.00× |
+  | tap and oracle | 1.17× | 1.06× |
+
+- **Next:** the user's decision on F-12, then Phase 4.

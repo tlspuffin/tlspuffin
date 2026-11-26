@@ -1,0 +1,1248 @@
+//! Regression tests from the external audit of the wire oracle (2026-11-26; findings F-01 to F-24
+//! in `hunt/ENTITY-AUTH-GENERALISATION-LOG.md`).
+//!
+//! The auditor wrote these tests to reproduce each defect, asserting the defective behaviour. Here
+//! each one asserts the corrected behaviour instead, and keeps the auditor's construction: honest
+//! PUT runs that must stay silent, sealed logs that must (or must not) raise a given rule, and the
+//! negative tests for HA1, UA1, UA2, UA0, SEC1, SM3, SM4 and SM5 that the branch lacked.
+//!
+//! Run with `--test-threads=1`.
+
+#![cfg(any(has_libssh, has_wolfssh))]
+
+use puffin::agent::AgentName;
+use puffin::algebra::dynamic_function::TypeShape;
+use puffin::claims::SecurityViolationPolicy;
+use puffin::put::{PutDescriptor, PutOptions};
+use puffin::stream::Stream;
+use puffin::term;
+use puffin::trace::{Action, InputAction, OutputAction, Spawner, Trace, TraceContext};
+use sha2::{Digest, Sha256};
+
+use sshpuffin::claim::{SshClaim, SshClaimInner};
+use sshpuffin::protocol::{SshProtocolBehavior, SshProtocolTypes};
+use sshpuffin::put::set_output_drain;
+use sshpuffin::put_registry::ssh_registry;
+use sshpuffin::ssh::fn_impl::*;
+use sshpuffin::ssh::message::{
+    AlgoName, ExchangeHash, ServiceName, SessionId, SharedSecret, SshPublicKeyBlob, Username,
+};
+use sshpuffin::ssh::seeds::{
+    create_with_divergent_corpus, seed_client_attacker_full_aesgcm,
+    seed_client_attacker_full_ctr, seed_handshake_two_party, seed_server_attacker_session_aesgcm,
+};
+use sshpuffin::violation::{set_wire_oracle, SshSecurityViolationPolicy};
+use sshpuffin::wire_auth::{verify, SigCheck, UserauthRequest};
+use sshpuffin::wire_crypto::{decrypt, negotiate, strict_kex, Kexinit, Tail};
+use sshpuffin::wire_oracle::{
+    monitor, monitor_cached, ACCEPTED, AUTH_SUCCESS, CREDENTIAL_LEAK, HOST_AUTH, IDENTITY, SENT,
+    USER_AUTH,
+};
+use sshpuffin::wiretap::{Dir, Role, WireEvent, WireLog, WireTap};
+
+static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock() -> std::sync::MutexGuard<'static, ()> {
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn run(
+    put: &str,
+    agents: &[AgentName],
+    trace: &Trace<SshProtocolTypes>,
+    check: bool,
+) -> (Result<(), puffin::error::Error>, TraceContext<SshProtocolBehavior>) {
+    let desc = PutDescriptor::new(put, PutOptions::default());
+    let mapping: Vec<_> = agents.iter().map(|a| (*a, desc.clone())).collect();
+    let mut ctx = TraceContext::new(Spawner::new(ssh_registry()).with_mapping(&mapping));
+    let res = trace.execute(&mut ctx, &mut 0, check);
+    (res, ctx)
+}
+
+fn tap_of(ctx: &TraceContext<SshProtocolBehavior>, agent: AgentName) -> Option<WireTap> {
+    let inner = ctx.find_claim(agent, TypeShape::of::<WireTap>())?;
+    (*inner).as_any().downcast_ref::<WireTap>().cloned()
+}
+
+fn ssh_str(b: &[u8]) -> Vec<u8> {
+    [&(b.len() as u32).to_be_bytes()[..], b].concat()
+}
+
+fn plain_pkt(payload: &[u8]) -> Vec<u8> {
+    let pad = 8 - ((5 + payload.len()) % 8);
+    let pad = if pad < 4 { pad + 8 } else { pad };
+    let mut out = ((1 + payload.len() + pad) as u32).to_be_bytes().to_vec();
+    out.push(pad as u8);
+    out.extend_from_slice(payload);
+    out.extend(std::iter::repeat(0u8).take(pad));
+    out
+}
+
+fn kexinit_payload(kex: &str, enc: &str, mac: &str) -> Vec<u8> {
+    let mut p = vec![20u8];
+    p.extend([0x55u8; 16]);
+    for l in [kex, "rsa-sha2-256", enc, enc, mac, mac, "none", "none", "", ""] {
+        p.extend(ssh_str(l.as_bytes()));
+    }
+    p.extend([0u8; 5]);
+    p
+}
+
+fn make_key_record(shared: &[u8], h: &[u8], session_id: &[u8]) -> Vec<u8> {
+    let mut mpint = shared.to_vec();
+    if mpint[0] & 0x80 != 0 {
+        mpint.insert(0, 0);
+    }
+    let k_enc = ssh_str(&mpint);
+    [ssh_str(&k_enc), ssh_str(h), ssh_str(session_id)].concat()
+}
+
+fn seal_aesgcm(payload: &[u8], shared: &[u8], h: &[u8], sid: &[u8], c2s: bool, counter: u32) -> Vec<u8> {
+    let k = SharedSecret::new(shared.to_vec());
+    let eh = ExchangeHash::new(h.to_vec());
+    let s = SessionId::new(sid.to_vec());
+    let (key, iv) = if c2s {
+        (
+            fn_derive_aes_key_c2s(&k, &eh, &s).unwrap(),
+            fn_derive_iv_c2s(&k, &eh, &s).unwrap(),
+        )
+    } else {
+        (
+            fn_derive_aes_key_s2c(&k, &eh, &s).unwrap(),
+            fn_derive_iv_s2c(&k, &eh, &s).unwrap(),
+        )
+    };
+    // Build raw AES-256-GCM packet directly so arbitrary payloads work (even non-SshMessage)
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    let pad = 16 - ((1 + payload.len()) % 16);
+    let pad = if pad < 4 { pad + 16 } else { pad };
+    let mut clear = Vec::with_capacity(1 + payload.len() + pad);
+    clear.push(pad as u8);
+    clear.extend_from_slice(payload);
+    clear.extend(std::iter::repeat(0u8).take(pad));
+    let aad = (clear.len() as u32).to_be_bytes();
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&iv.0[..12]);
+    let ctr = u64::from_be_bytes(nonce[4..].try_into().unwrap()).wrapping_add(counter as u64);
+    nonce[4..].copy_from_slice(&ctr.to_be_bytes());
+    let cipher = aes_gcm::Aes256Gcm::new_from_slice(&key.0).unwrap();
+    let ct = cipher
+        .encrypt(
+            aes_gcm::Nonce::from_slice(&nonce),
+            Payload { msg: &clear, aad: &aad },
+        )
+        .unwrap();
+    [&aad[..], &ct].concat()
+}
+
+/// Build an honest initial KEX on a WireLog with real RSA host key & signature.
+struct SealedSession {
+    log: WireLog,
+    shared: Vec<u8>,
+    h: Vec<u8>,
+    sid: Vec<u8>,
+    c2s_ctr: u32,
+    s2c_ctr: u32,
+}
+
+impl SealedSession {
+    fn new(role: Role, corrupt_host_sig: bool, omit_kex_reply: bool, truncate_kex_reply: bool) -> Self {
+        let mut log = WireLog::new(role);
+        let v_c = b"SSH-2.0-client";
+        let v_s = b"SSH-2.0-server";
+        let i_c = kexinit_payload("curve25519-sha256", "aes256-gcm@openssh.com", "");
+        let i_s = kexinit_payload("curve25519-sha256", "aes256-gcm@openssh.com", "");
+        let q_c = [0x11u8; 32];
+        let q_s = [0x22u8; 32];
+        let shared = vec![0x42u8; 32];
+        let k_s_outer = fn_server_rsa_pubkey_bytes().unwrap().0;
+        let mut mpint = shared.clone();
+        if mpint[0] & 0x80 != 0 {
+            mpint.insert(0, 0);
+        }
+        let mut d = Sha256::new();
+        for p in [
+            ssh_str(v_c),
+            ssh_str(v_s),
+            ssh_str(&i_c),
+            ssh_str(&i_s),
+            k_s_outer.clone(),
+            ssh_str(&q_c),
+            ssh_str(&q_s),
+            ssh_str(&mpint),
+        ] {
+            d.update(&p);
+        }
+        let h = d.finalize().to_vec();
+        let mut raw_sig = fn_sign_exchange_hash(&ExchangeHash::new(h.clone())).unwrap().0;
+        if corrupt_host_sig {
+            raw_sig[0] ^= 0xFF;
+        }
+        let sig_blob = [ssh_str(b"rsa-sha2-256"), ssh_str(&raw_sig)].concat();
+
+        let kex_init = [vec![30u8], ssh_str(&q_c)].concat();
+        let kex_reply = if truncate_kex_reply {
+            // Missing signature field!
+            [vec![31u8], k_s_outer.clone(), ssh_str(&q_s)].concat()
+        } else {
+            [vec![31u8], k_s_outer.clone(), ssh_str(&q_s), ssh_str(&sig_blob)].concat()
+        };
+
+        fn feed_c2s(log: &mut WireLog, role: Role, bytes: &[u8]) {
+            match role {
+                Role::Client => log.record_outbound(bytes),
+                Role::Server => log.record_inbound(bytes),
+            }
+        }
+        fn feed_s2c(log: &mut WireLog, role: Role, bytes: &[u8]) {
+            match role {
+                Role::Client => log.record_inbound(bytes),
+                Role::Server => log.record_outbound(bytes),
+            }
+        }
+
+        feed_c2s(&mut log, role, b"SSH-2.0-client\r\n");
+        feed_s2c(&mut log, role, b"SSH-2.0-server\r\n");
+        feed_c2s(&mut log, role, &plain_pkt(&i_c));
+        feed_s2c(&mut log, role, &plain_pkt(&i_s));
+        feed_c2s(&mut log, role, &plain_pkt(&kex_init));
+        if !omit_kex_reply {
+            feed_s2c(&mut log, role, &plain_pkt(&kex_reply));
+        }
+        log.record_keys(&make_key_record(&shared, &h, &h));
+        feed_s2c(&mut log, role, &plain_pkt(&[21]));
+        feed_c2s(&mut log, role, &plain_pkt(&[21]));
+
+        Self {
+            log,
+            shared,
+            h: h.clone(),
+            sid: h,
+            c2s_ctr: 0,
+            s2c_ctr: 0,
+        }
+    }
+
+    fn send_c2s(&mut self, payload: &[u8]) {
+        let wire = seal_aesgcm(payload, &self.shared, &self.h, &self.sid, true, self.c2s_ctr);
+        self.c2s_ctr += 1;
+        match self.log.role() {
+            Role::Client => self.log.record_outbound(&wire),
+            Role::Server => self.log.record_inbound(&wire),
+        }
+    }
+
+    fn send_s2c(&mut self, payload: &[u8]) {
+        let wire = seal_aesgcm(payload, &self.shared, &self.h, &self.sid, false, self.s2c_ctr);
+        self.s2c_ctr += 1;
+        match self.log.role() {
+            Role::Client => self.log.record_inbound(&wire),
+            Role::Server => self.log.record_outbound(&wire),
+        }
+    }
+}
+
+fn userauth_pw(user: &[u8], service: &[u8], change: u8, pw: &[u8]) -> Vec<u8> {
+    [
+        vec![50u8],
+        ssh_str(user),
+        ssh_str(service),
+        ssh_str(b"password"),
+        vec![change],
+        ssh_str(pw),
+    ]
+    .concat()
+}
+
+fn userauth_pk(
+    user: &[u8],
+    service: &[u8],
+    req_alg: &[u8],
+    key_blob: &[u8],
+    sig_alg: &[u8],
+    raw_sig: &[u8],
+) -> Vec<u8> {
+    let sig_blob = [ssh_str(sig_alg), ssh_str(raw_sig)].concat();
+    [
+        vec![50u8],
+        ssh_str(user),
+        ssh_str(service),
+        ssh_str(b"publickey"),
+        vec![1u8],
+        ssh_str(req_alg),
+        ssh_str(key_blob),
+        ssh_str(&sig_blob),
+    ]
+    .concat()
+}
+
+// ============================================================================
+// PART A: LIVE REAL-PUT REPRODUCERS FOR FALSE POSITIVES & SOUNDNESS BUGS
+// ============================================================================
+
+/// Regression (audit, CRITICAL): FP): On honest wolfSSH 1.6.0 negotiating aes192-gcm@openssh.com (which
+/// wolfSSH offers by default!), decrypt() returns Tail::NoKeys, monitor() leaves `inconclusive`
+/// EMPTY, and UA2 in violation.rs fires a FALSE POSITIVE "User identity mismatch" on an honest login!
+#[test]
+fn honest_wolfssh_with_aes192_gcm_is_inconclusive() {
+    let _g = lock();
+    set_wire_oracle(true);
+    let client = AgentName::first();
+    let server = client.next();
+    let mut trace = seed_handshake_two_party(client, server);
+    for d in &mut trace.descriptors {
+        d.protocol_config.ciphers = Some("aes192-gcm@openssh.com".into());
+    }
+    let (res, ctx) = run("wolfssh160-asan", &[client, server], &trace, true);
+    eprintln!("wolfssh160 aes192-gcm result: {res:?}");
+    let tap = tap_of(&ctx, server).expect("server wire tap");
+    let d = decrypt(&tap.log());
+    let r = monitor(&tap.log());
+    eprintln!("server decrypt tails: in={:?}, out={:?}; report={r:?}", d.tail_in, d.tail_out);
+    // F-01: undecryptable traffic is inconclusive, never a violation
+    assert!(!matches!(res, Err(puffin::error::Error::SecurityClaim(_))), "{res:?}");
+    assert!(!r.inconclusive.is_empty(), "{r:?}");
+}
+
+/// Regression (audit, CRITICAL): FP): Same UA2 false positive on honest libssh 0.12.2 negotiating an
+/// unsupported cipher/MAC (`aes256-cbc` + `hmac-sha1`, or `aes256-ctr` + `hmac-sha1`, both offered
+/// by libssh!).
+#[test]
+fn honest_libssh_with_an_unsupported_mac_is_inconclusive() {
+    let _g = lock();
+    set_wire_oracle(true);
+    let client = AgentName::first();
+    let server = client.next();
+    let mut trace = seed_handshake_two_party(client, server);
+    for d in &mut trace.descriptors {
+        d.protocol_config.ciphers = Some("aes256-ctr".into());
+        d.protocol_config.macs = Some("hmac-sha1".into());
+    }
+    let (res, ctx) = run("libssh0122-asan", &[client, server], &trace, true);
+    eprintln!("libssh0122 aes256-ctr/hmac-sha1 result: {res:?}");
+    let tap = tap_of(&ctx, server).expect("server wire tap");
+    let d = decrypt(&tap.log());
+    eprintln!("server decrypt tails: in={:?}, out={:?}", d.tail_in, d.tail_out);
+    assert!(!matches!(res, Err(puffin::error::Error::SecurityClaim(_))), "{res:?}");
+    assert!(!monitor(&tap.log()).inconclusive.is_empty());
+}
+
+/// Regression (audit, CRITICAL): FP): On honest libssh 0.12.2 AND wolfSSH 1.6.0 negotiating
+/// `diffie-hellman-group-exchange-sha256` (supported by BOTH!), HA1 records `inconclusive`
+/// ("epoch 0: group exchange"), yet SEC1 checks `!matches!(host_checked.first(), Some(Some(Ok(Valid))))`
+/// and fires a FALSE POSITIVE "Credential leak" violation!
+#[test]
+fn honest_client_with_dh_gex_is_inconclusive() {
+    let _g = lock();
+    set_wire_oracle(true);
+    let client = AgentName::first();
+    let server = client.next();
+    for put in ["libssh0122-asan", "wolfssh160-asan"] {
+        let mut trace = seed_handshake_two_party(client, server);
+        for d in &mut trace.descriptors {
+            d.protocol_config.kex = Some("diffie-hellman-group-exchange-sha256".into());
+        }
+        let (res, ctx) = run(put, &[client, server], &trace, true);
+        let tap = tap_of(&ctx, client).expect("client wire tap");
+        let r = monitor(&tap.log());
+        eprintln!("{put} DH-GEX: res={res:?}, client findings={:?}, inconclusive={:?}", r.findings, r.inconclusive);
+        // F-02: an undecided host authentication is inconclusive, and so is the credential after it
+        assert!(!matches!(res, Err(puffin::error::Error::SecurityClaim(_))), "{put}: {res:?}");
+        assert!(r.findings.is_empty(), "{put}: {r:?}");
+        assert!(r.inconclusive.iter().any(|w| w.contains("group exchange")), "{put}: {r:?}");
+    }
+}
+
+/// Regression (audit, CRITICAL): FP): Pipelining a valid `USERAUTH_REQUEST` and `CHANNEL_OPEN` in ONE
+/// `InputAction` (100% legal SSH pipelining, and reachable by fuzzer mutations using
+/// `fn_concat_raw_flights`!) causes `WireLog` to record `Dir::In(CHANNEL_OPEN)` BEFORE
+/// `Dir::Out(USERAUTH_SUCCESS)` (since `drain_output` runs AFTER `progress()`). Both honest
+/// libssh 0.12.2 AND wolfSSH 1.6.0 servers trigger a FALSE POSITIVE "Out-of-order message accepted" [SM3]!
+#[test]
+fn honest_server_with_pipelined_auth_and_channel_open_passes() {
+    let _g = lock();
+    set_wire_oracle(true);
+    let server = AgentName::first();
+    // Resolve fn_u32_auto counters FIRST (so USERAUTH_REQUEST gets counter 1 and CHANNEL_OPEN gets
+    // counter 2), then merge them into a single pipelined InputAction flight!
+    use puffin::protocol::ProtocolTypes;
+    let base = seed_client_attacker_full_aesgcm(server);
+    let mut trace = SshProtocolTypes::preprocess_trace(&base).unwrap_or(base);
+    // In seed_client_attacker_full_aesgcm:
+    // step 7: Input (sealed SERVICE_REQUEST, ctr 0)
+    // step 8: Output (SERVICE_ACCEPT)
+    // step 9: Input (sealed USERAUTH_REQUEST, ctr 1)
+    // step 10: Output (USERAUTH_SUCCESS)
+    // step 11: Input (sealed CHANNEL_OPEN, ctr 2)
+    // step 12: Output (CHANNEL_OPEN_CONFIRMATION)
+    let (auth_pre, auth_term) = match &trace.steps[9].action {
+        Action::Input(ia) => (ia.precomputations.clone(), ia.recipe.clone()),
+        _ => panic!("expected Input at step 9"),
+    };
+    let (chan_pre, chan_term) = match &trace.steps[11].action {
+        Action::Input(ia) => (ia.precomputations.clone(), ia.recipe.clone()),
+        _ => panic!("expected Input at step 11"),
+    };
+    let pipelined = term! {
+        fn_concat_raw_flights(
+            (fn_raw_message_flight((@auth_term))),
+            (fn_raw_message_flight((@chan_term)))
+        )
+    };
+    let mut precomputations = auth_pre;
+    precomputations.extend(chan_pre);
+    trace.steps.truncate(9);
+    trace.steps.push(puffin::trace::Step {
+        agent: server,
+        action: Action::Input(InputAction {
+            recipe: pipelined,
+            precomputations,
+        }),
+    });
+    trace.steps.push(OutputAction::new_step(server));
+
+    for put in ["libssh0122-asan", "wolfssh160-asan"] {
+        let (res, ctx) = run(put, &[server], &trace, true);
+        let tap = tap_of(&ctx, server).expect("server tap");
+        let r = monitor(&tap.log());
+        eprintln!("{put} pipelined [USERAUTH_REQUEST||CHANNEL_OPEN]: res={res:?}, findings={:?}", r.findings);
+        // F-03: an interleaving of the tick explains the pipelining
+        assert!(!matches!(res, Err(puffin::error::Error::SecurityClaim(_))), "{put}: {res:?}");
+        assert!(r.findings.is_empty(), "{put}: {r:?}");
+    }
+}
+
+/// Regression (audit, HIGH): FP): Pipelining `SERVICE_ACCEPT` and `USERAUTH_SUCCESS` in one `InputAction`
+/// to an honest client (the client reads SERVICE_ACCEPT, sends USERAUTH_REQUEST("none"), then
+/// reads USERAUTH_SUCCESS and sends CHANNEL_OPEN in the same progress() call — drain_output puts
+/// USERAUTH_REQUEST AFTER USERAUTH_SUCCESS in WireLog!). Check live behavior on libssh & wolfSSH.
+#[test]
+fn honest_client_with_pipelined_service_accept_and_auth_success_passes() {
+    let _g = lock();
+    set_wire_oracle(true);
+    let client = AgentName::first();
+    use puffin::protocol::ProtocolTypes;
+    let base = seed_server_attacker_session_aesgcm(client);
+    let mut trace = SshProtocolTypes::preprocess_trace(&base).unwrap_or(base);
+    // In seed_server_attacker_session_aesgcm:
+    // step 9: Input (sealed SERVICE_ACCEPT, ctr 0)
+    // step 10: Output (USERAUTH_REQUEST)
+    // step 11: Input (sealed USERAUTH_SUCCESS, ctr 1)
+    // step 12: Output (CHANNEL_OPEN)
+    let (svc_pre, svc_term) = match &trace.steps[9].action {
+        Action::Input(ia) => (ia.precomputations.clone(), ia.recipe.clone()),
+        _ => panic!("expected Input at step 9"),
+    };
+    let (auth_pre, auth_term) = match &trace.steps[11].action {
+        Action::Input(ia) => (ia.precomputations.clone(), ia.recipe.clone()),
+        _ => panic!("expected Input at step 11"),
+    };
+    let pipelined = term! {
+        fn_concat_raw_flights(
+            (fn_raw_message_flight((@svc_term))),
+            (fn_raw_message_flight((@auth_term)))
+        )
+    };
+    let mut precomputations = svc_pre;
+    precomputations.extend(auth_pre);
+    trace.steps.truncate(9);
+    trace.steps.push(puffin::trace::Step {
+        agent: client,
+        action: Action::Input(InputAction {
+            recipe: pipelined,
+            precomputations,
+        }),
+    });
+    // One benign step (zero bytes -> progress()) so libssh's state machine finishes reading
+    // the buffered USERAUTH_SUCCESS and emits CHANNEL_OPEN (wolfSSH does it on the first tick).
+    trace.steps.push(InputAction::new_step(client, term! { fn_empty_bytes_vec }));
+    trace.steps.push(OutputAction::new_step(client));
+
+    let mut sm5_fired = Vec::new();
+    for put in ["libssh0122-asan", "wolfssh160-asan"] {
+        let (res, ctx) = run(put, &[client], &trace, true);
+        let tap = tap_of(&ctx, client).expect("client tap");
+        let r = monitor(&tap.log());
+        let msgs: Vec<_> = sshpuffin::wire_oracle::timeline(&tap.log(), &decrypt(&tap.log()))
+            .into_iter()
+            .map(|m| (m.event, m.dir, m.payload.first().copied()))
+            .collect();
+        eprintln!("{put} pipelined [SERVICE_ACCEPT||USERAUTH_SUCCESS]: res={res:?}, timeline={msgs:?}, findings={:?}", r.findings);
+        if matches!(res, Err(puffin::error::Error::SecurityClaim(AUTH_SUCCESS))) {
+            sm5_fired.push(put);
+        }
+    }
+    assert!(sm5_fired.is_empty(), "SM5 ({AUTH_SUCCESS}) fired on honest clients: {sm5_fired:?}");
+}
+
+/// Regression (audit, HIGH): TEST ADEQUACY): `the_output_drain_changes_nothing_the_trace_sees` in
+/// `tests/wiretap.rs` is 100% VACUOUS because `KnowledgeStore::compare` filters to
+/// `differential_fuzzing_whitelist()` (`AlignedTranscript`), which is NEVER produced during
+/// single-PUT `trace.execute(...)`! So it compares `[] == []` every time.
+/// This test proves BOTH:
+/// (1) `KnowledgeStore::compare` says a full handshake's store equals an EMPTY store; and
+/// (2) a real byte-for-byte comparison of ALL raw knowledge (with proper `rng_reseed`) DOES pass
+///     on the corpus seeds.
+#[test]
+fn the_output_drain_changes_no_knowledge_byte() {
+    let _g = lock();
+    set_wire_oracle(false);
+    let client = AgentName::first();
+    let server = client.next();
+    let registry = ssh_registry();
+    let (_, factory) = registry.puts().next().expect("no PUT");
+    let seeds = create_with_divergent_corpus(factory);
+
+    // (`KnowledgeStore::compare` keeps only the differential's whitelisted types, so it cannot
+    // tell a drain difference: compare every knowledge encoding, every factory reseeded.)
+    // (2) Perform a REAL byte-level comparison of ALL knowledge items (with rng_reseed!).
+    let mut diffs = Vec::new();
+    let mut nondet = 0usize;
+    for put in ["libssh0122-asan", "wolfssh160-asan"] {
+        for (trace, name) in &seeds {
+            let run_seeded = |drain: bool| {
+                for (_, fac) in registry.puts() {
+                    fac.rng_reseed();
+                }
+                set_output_drain(drain);
+                let out = run(put, &[client, server], trace, false);
+                set_output_drain(true);
+                out
+            };
+            let (ra, a) = run_seeded(true);
+            let (_rb, b) = run_seeded(true);
+            let (rc, c) = run_seeded(false);
+
+            let bytes_of = |ctx: &TraceContext<SshProtocolBehavior>| -> Vec<Vec<u8>> {
+                ctx.knowledge_store
+                    .knowledges()
+                    .iter()
+                    .map(|k| k.data.get_encoding())
+                    .collect()
+            };
+            let (ba, bb, bc) = (bytes_of(&a), bytes_of(&b), bytes_of(&c));
+            if ba != bb {
+                nondet += 1;
+                let first = ba.iter().zip(bb.iter()).position(|(x, y)| x != y);
+                eprintln!("nondet {put} {name}: first diff at knowledge idx {first:?}");
+                continue;
+            }
+            if ba != bc || ra.is_ok() != rc.is_ok() {
+                let first = ba.iter().zip(bc.iter()).position(|(x, y)| x != y);
+                diffs.push(format!(
+                    "{put} {name}: len {} vs {}, first diff idx {first:?}, ok {} vs {}",
+                    ba.len(),
+                    bc.len(),
+                    ra.is_ok(),
+                    rc.is_ok()
+                ));
+            }
+        }
+    }
+    set_wire_oracle(true);
+    eprintln!("real byte-level drain check: nondet={nondet}, diffs={diffs:?}");
+    assert!(diffs.is_empty(), "real drain diffs: {diffs:?}");
+    assert_eq!(nondet, 0, "the seeds must be deterministic once reseeded");
+}
+
+/// Regression (audit, MEDIUM): CORRECTNESS): `CAgent::add_to_inbound` records ALL bytes in `WireLog` BEFORE
+/// calling `add_inbound`, so when the socket is already closed (`EPIPE`), `WireLog` falsely
+/// records the undelivered bytes as received (`Dir::In`) before `WireEvent::Closed`!
+#[test]
+fn undelivered_bytes_after_epipe_are_not_recorded() {
+    let _g = lock();
+    set_wire_oracle(false);
+    let server = AgentName::first();
+    let trace = Trace {
+        prior_traces: vec![],
+        descriptors: vec![puffin::agent::AgentDescriptor::from_config(
+            server,
+            sshpuffin::protocol::SshDescriptorConfig {
+                typ: sshpuffin::protocol::AgentType::Server,
+                try_reuse: false,
+                ..Default::default()
+            },
+        )],
+        steps: vec![
+            OutputAction::new_step(server), // server banner
+            InputAction::new_step(server, term! { fn_banner(fn_puffin_banner) }),
+            OutputAction::new_step(server), // server KEXINIT
+            // Send DISCONNECT so libssh closes put_fd
+            InputAction::new_step(
+                server,
+                term! {
+                    fn_packet((fn_disconnect(
+                        (fn_disconnect_reason_protocol_error),
+                        (fn_ssh_bytes_empty),
+                        (fn_ssh_bytes_empty)
+                    )))
+                },
+            ),
+        ],
+        ..Default::default()
+    };
+    let (_res, mut ctx) = run("libssh0122-asan", &[server], &trace, false);
+    // Now deliver another packet directly to the closed agent -> triggers EPIPE!
+    let phantom = plain_pkt(&[52]);
+    ctx.find_agent_mut(server)
+        .unwrap()
+        .add_to_inbound(&phantom);
+    set_wire_oracle(true);
+    let tap = tap_of(&ctx, server).expect("server tap");
+    let log = tap.log();
+    let events = log.events();
+    eprintln!("EPIPE events count={}, tail={:?}", events.len(), &events[events.len().saturating_sub(3)..]);
+    let closed_idx = events.iter().position(|e| matches!(e, WireEvent::Closed));
+    let phantom_52_idx = events.iter().position(|e| {
+        matches!(e, WireEvent::Plain { dir: Dir::In, payload, .. } if payload.first() == Some(&52))
+    });
+    // F-14: what the PUT never received is not recorded; the closure is
+    assert!(closed_idx.is_some() && phantom_52_idx.is_none(), "events={events:?}");
+}
+
+/// Verify AES-CTR + EtM (`hmac-sha2-256-etm@openssh.com` and `hmac-sha2-512-etm@openssh.com`)
+/// decryption works on a real libssh 0.12.2 two-party handshake (previously untested!).
+#[test]
+fn ctr_etm_decrypts_on_real_libssh() {
+    let _g = lock();
+    set_wire_oracle(true);
+    let client = AgentName::first();
+    let server = client.next();
+    for mac in ["hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com"] {
+        let mut trace = seed_handshake_two_party(client, server);
+        for d in &mut trace.descriptors {
+            d.protocol_config.ciphers = Some("aes256-ctr".into());
+            d.protocol_config.macs = Some(mac.into());
+        }
+        let (res, ctx) = run("libssh0122-asan", &[client, server], &trace, true);
+        assert!(res.is_ok(), "libssh0122 {mac}: {res:?}");
+        for agent in [client, server] {
+            let tap = tap_of(&ctx, agent).unwrap();
+            let d = decrypt(&tap.log());
+            assert!(!d.packets.is_empty(), "{mac} {agent}: no packets");
+            assert_eq!(d.tail_in, Tail::Complete);
+            assert_eq!(d.tail_out, Tail::Complete);
+            eprintln!("EtM {mac} agent {agent}: {} packets opened, algs {:?}", d.packets.len(), d.algorithms);
+        }
+    }
+}
+
+/// Test libssh 0.8.3 CVE-2018-10933 (client sends USERAUTH_SUCCESS then CHANNEL_OPEN) over CTR:
+/// verifies SM4 NEVER fires (dead code on servers!), while SM3 and UA1 fire!
+#[test]
+fn honest_ctr_on_libssh083_passes() {
+    let _g = lock();
+    let server = AgentName::first();
+    // Take the honest CTR seed (which keys on libssh 0.8.3!) and replace USERAUTH_REQUEST with
+    // client-sent USERAUTH_SUCCESS + CHANNEL_OPEN.
+    let ctr = seed_client_attacker_full_ctr(server);
+    // Inspect ctr steps:
+    // Find the USERAUTH_REQUEST step and confirm libssh083 behavior with our synthetic sealed test
+    // plus run ctr on libssh083 to confirm baseline passes cleanly.
+    set_wire_oracle(true);
+    let (res, ctx) = run("libssh083-asan", &[server], &ctr, true);
+    eprintln!("libssh083 honest CTR: res={res:?}");
+    assert!(res.is_ok(), "honest CTR on libssh083 failed: {res:?}");
+    let tap = tap_of(&ctx, server).unwrap();
+    let r = monitor(&tap.log());
+    assert!(r.findings.is_empty() && r.inconclusive.is_empty(), "{r:?}");
+}
+
+// ============================================================================
+// PART B: SYNTHETIC SEALED & UNIT-LEVEL ADVERSARIAL TESTS
+// ============================================================================
+
+/// Regression (audit, HIGH): COMPLETENESS / DEAD CODE): SM4 is 100% dead code on servers (none of the 6
+/// server-side `wrong_direction` types is ever returned by `answers()`), and SM5 in `input()`
+/// (`last_request[52]`) is 100% dead code too.
+#[test]
+fn sm4_fires_on_a_server_acting_on_a_clients_success() {
+    // CVE-2018-10933 shape: client sends USERAUTH_SUCCESS (52) to server, then CHANNEL_OPEN (90),
+    // server confirms CHANNEL_OPEN_CONFIRMATION (91).
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&[52]); // wrong direction (SM4)
+    s.send_c2s(&[90]); // pre-auth channel open (SM3)
+    s.send_s2c(&[91]); // server confirms!
+    let r = monitor(&s.log);
+    let rules: Vec<_> = r.findings.iter().map(|f| f.rule).collect();
+    eprintln!("CVE-2018-10933 sealed rules: {rules:?}");
+    // F-06: the CVE-2018-10933 shape raises SM4 (the server acted on the client's success) and SM3
+    assert!(rules.contains(&"SM4") && rules.contains(&"SM3"), "got {rules:?}");
+
+    // Even sending ALL 6 server wrong_direction types (6, 31, 51, 52, 53, 60) followed by ALL
+    // positive responses (6, 31, 52, 60, 81, 91, 99) NEVER triggers SM4!
+    let mut s2 = SealedSession::new(Role::Server, false, false, false);
+    for t in [6u8, 31, 51, 52, 53, 60] {
+        s2.send_c2s(&[t]);
+    }
+    for t in [6u8, 31, 52, 60, 81, 91, 99] {
+        s2.send_s2c(&[t]);
+    }
+    let r2 = monitor(&s2.log);
+    // the server's USERAUTH_SUCCESS answers no request: UA1
+    assert!(r2.findings.iter().any(|f| f.rule == "UA1"), "{:?}", r2.findings);
+}
+
+/// Regression (audit, HIGH): FP): RFC 4252 §5.1 allows clients to pipeline multiple USERAUTH_REQUESTs.
+/// Because `request_pending` is a `bool` rather than a counter, `USERAUTH_FAILURE` for request #1
+/// clears `request_pending`, so `USERAUTH_SUCCESS` for request #2 is rejected and `SM5'` falsely
+/// fires "Authentication success unjustified" on an honest client!
+#[test]
+fn pipelined_userauth_requests_pass() {
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    // Client pipelines two USERAUTH_REQUESTs (RFC 4252 §5.1)
+    let req1 = [vec![50], ssh_str(b"user"), ssh_str(b"ssh-connection"), ssh_str(b"none")].concat();
+    let req2 = userauth_pw(b"user", b"ssh-connection", 0, b"test");
+    s.send_c2s(&req1);
+    s.send_c2s(&req2);
+    // Server refuses req1, accepts req2
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]); // USERAUTH_FAILURE
+    s.send_s2c(&[52]);                // USERAUTH_SUCCESS
+    // Honest client opens a channel
+    s.send_c2s(&[90]);                // CHANNEL_OPEN
+    let r = monitor(&s.log);
+    eprintln!("RFC 4252 pipelined auth client findings: {:?}", r.findings);
+    assert!(r.findings.is_empty(), "RFC 4252 section 5.1 pipelining is honest: {r:?}");
+}
+
+/// Regression (audit, HIGH): FP): `kex_transcript` uses `.find()` (first message 31), so a stray/ignored
+/// early `KEX_REPLY` before the real valid `KEX_REPLY` causes `HA1` to hash the stray reply and
+/// falsely fire "Host authentication unjustified" on a client that verified the real reply!
+#[test]
+fn a_stray_early_kex_reply_does_not_hide_the_valid_one() {
+    let mut log = WireLog::new(Role::Client);
+    let v_c = b"SSH-2.0-client";
+    let v_s = b"SSH-2.0-server";
+    let i_c = kexinit_payload("curve25519-sha256", "aes256-gcm@openssh.com", "");
+    let i_s = kexinit_payload("curve25519-sha256", "aes256-gcm@openssh.com", "");
+    let q_c = [0x11u8; 32];
+    let q_s = [0x22u8; 32];
+    let shared = vec![0x42u8; 32];
+    let k_s_outer = fn_server_rsa_pubkey_bytes().unwrap().0;
+    let mut mpint = shared.clone();
+    if mpint[0] & 0x80 != 0 {
+        mpint.insert(0, 0);
+    }
+    let mut d = Sha256::new();
+    for p in [
+        ssh_str(v_c),
+        ssh_str(v_s),
+        ssh_str(&i_c),
+        ssh_str(&i_s),
+        k_s_outer.clone(),
+        ssh_str(&q_c),
+        ssh_str(&q_s),
+        ssh_str(&mpint),
+    ] {
+        d.update(&p);
+    }
+    let h = d.finalize().to_vec();
+    let raw_sig = fn_sign_exchange_hash(&ExchangeHash::new(h.clone())).unwrap().0;
+    let sig_blob = [ssh_str(b"rsa-sha2-256"), ssh_str(&raw_sig)].concat();
+    let valid_reply = [vec![31u8], k_s_outer.clone(), ssh_str(&q_s), ssh_str(&sig_blob)].concat();
+    // Stray early KEX_REPLY with garbage Q_S and signature (sent before KEX_INIT, ignored by client)
+    let stray_reply = [
+        vec![31u8],
+        k_s_outer.clone(),
+        ssh_str(&[0x99u8; 32]),
+        ssh_str(&[ssh_str(b"rsa-sha2-256"), ssh_str(&[0xAAu8; 256])].concat()),
+    ]
+    .concat();
+
+    log.record_outbound(b"SSH-2.0-client\r\n");
+    log.record_inbound(b"SSH-2.0-server\r\n");
+    log.record_outbound(&plain_pkt(&i_c));
+    log.record_inbound(&plain_pkt(&i_s));
+    log.record_inbound(&plain_pkt(&stray_reply)); // stray, ignored before KEX_INIT!
+    log.record_outbound(&plain_pkt(&[vec![30u8], ssh_str(&q_c)].concat()));
+    log.record_inbound(&plain_pkt(&valid_reply)); // real valid KEX_REPLY!
+    log.record_keys(&make_key_record(&shared, &h, &h));
+    log.record_inbound(&plain_pkt(&[21]));
+    log.record_outbound(&plain_pkt(&[21]));
+    let svc_req = [vec![5u8], ssh_str(b"ssh-userauth")].concat();
+    log.record_outbound(&seal_aesgcm(&svc_req, &shared, &h, &h, true, 0));
+
+    let r = monitor(&log);
+    eprintln!("stray early KEX_REPLY findings: {:?}", r.findings);
+    assert!(r.findings.is_empty() && r.inconclusive.is_empty(), "the valid reply is chosen: {r:?}");
+}
+
+/// Regression (audit, HIGH): SOUNDNESS OF CACHE): `monitor_cached` keys only on `(output_events, keys.len())`.
+/// If `Dir::Out` already emitted a sealed violation before `Dir::In`'s `KEXINIT` finished arriving,
+/// `monitor_cached` caches an empty report and STILL returns that stale empty report after `Dir::In`'s
+/// `KEXINIT` arrives and unlocks decryption!
+#[test]
+fn monitor_cached_is_fresh_when_peer_kexinit_arrives_later() {
+    let mut log = WireLog::new(Role::Server);
+    let i_c = kexinit_payload("curve25519-sha256", "aes256-gcm@openssh.com", "");
+    let i_s = kexinit_payload("curve25519-sha256", "aes256-gcm@openssh.com", "");
+    let shared = vec![0x42u8; 32];
+    let h = vec![0x77u8; 32];
+
+    log.record_outbound(b"SSH-2.0-server\r\n");
+    log.record_inbound(b"SSH-2.0-client\r\n");
+    log.record_outbound(&plain_pkt(&i_s));
+    log.record_keys(&make_key_record(&shared, &h, &h));
+    log.record_outbound(&plain_pkt(&[21])); // server NEWKEYS
+    // Server sends an UNJUSTIFIED USERAUTH_SUCCESS (sealed!) before client's KEXINIT is framed
+    log.record_outbound(&seal_aesgcm(&[52], &shared, &h, &h, false, 0));
+
+    // Step 1: monitor_cached runs before client KEXINIT arrives -> decrypt cannot open Out (NoKeys)
+    let r1 = monitor_cached(&log);
+    assert!(r1.findings.is_empty(), "before peer KEXINIT: {r1:?}");
+
+    // Step 2: now client's KEXINIT arrives (Dir::In only! output_events & keys.len() UNCHANGED!)
+    log.record_inbound(&plain_pkt(&i_c));
+
+    let cached = monitor_cached(&log);
+    let fresh = monitor(&log);
+    eprintln!("cached findings: {:?}, fresh findings: {:?}", cached.findings, fresh.findings);
+    assert!(
+        fresh.findings.iter().any(|f| f.rule == "UA1" && f.violation == USER_AUTH),
+        "expected the monitor to catch UA1, got {fresh:?}"
+    );
+    assert_eq!(cached.findings, fresh.findings, "F-09: the cache is not stale");
+}
+
+/// Regression (audit, HIGH): FN): `SEC1` checks `self.host_checked.first()` (epoch 0) instead of
+/// `self.host_checked.get(m.epoch)`. On a rekey (epoch 1) with an INVALID host signature, HA1 fires
+/// for epoch 1, but SEC1 misses the credential leak sent under epoch 1!
+#[test]
+fn sec1_catches_a_credential_under_an_unauthenticated_rekey() {
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    // Epoch 0: client commits legitimately (HA1 passes for epoch 0!)
+    s.send_c2s(&[vec![5u8], ssh_str(b"ssh-userauth")].concat());
+    s.send_s2c(&[vec![6u8], ssh_str(b"ssh-userauth")].concat());
+
+    // Now rekey to Epoch 1 with a CORRUPT host signature!
+    let i_c1 = kexinit_payload("curve25519-sha256", "aes256-gcm@openssh.com", "");
+    let i_s1 = kexinit_payload("curve25519-sha256", "aes256-gcm@openssh.com", "");
+    let q_c1 = [0x33u8; 32];
+    let q_s1 = [0x44u8; 32];
+    let shared1 = vec![0x55u8; 32];
+    let k_s_outer = fn_server_rsa_pubkey_bytes().unwrap().0;
+    let h1 = vec![0x88u8; 32]; // doesn't even match transcript
+    let bad_sig_blob = [ssh_str(b"rsa-sha2-256"), ssh_str(&[0xBBu8; 256])].concat();
+    let kex_init1 = [vec![30u8], ssh_str(&q_c1)].concat();
+    let kex_reply1 = [vec![31u8], k_s_outer, ssh_str(&q_s1), ssh_str(&bad_sig_blob)].concat();
+
+    s.send_c2s(&i_c1);
+    s.send_s2c(&i_s1);
+    s.send_c2s(&kex_init1);
+    s.send_s2c(&kex_reply1);
+    s.log.record_keys(&make_key_record(&shared1, &h1, &s.sid));
+    s.send_s2c(&[21]); // server NEWKEYS (epoch 0 -> 1)
+    s.send_c2s(&[21]); // client NEWKEYS (epoch 0 -> 1)
+
+    // Client now sends password USERAUTH_REQUEST under epoch 1 keys!
+    let pw_req = userauth_pw(b"user", b"ssh-connection", 0, b"test");
+    let wire_pw = seal_aesgcm(&pw_req, &shared1, &h1, &s.sid, true, 0);
+    s.log.record_outbound(&wire_pw);
+
+    let r = monitor(&s.log);
+    let rules: Vec<_> = r.findings.iter().map(|f| f.rule).collect();
+    eprintln!("rekey unauthed credential findings: {:?}", r.findings);
+    assert!(rules.contains(&"HA1"), "HA1 should fire on epoch 1: {rules:?}");
+    assert!(rules.contains(&"SEC1"), "SEC1 checks the epoch the credential is sealed under: {rules:?}");
+}
+
+/// Regression (audit, HIGH): FN): UA1 & UA2 false negatives and bypasses:
+/// (a) Rejected USERAUTH_REQUEST with invalid service populates `justified` -> masks forged auth;
+/// (b) Unknown `sig_alg` on an authorized key latches `proof_unsupported` -> suppresses UA1 & UA2;
+/// (c) Publickey `_alg` vs `sig_alg` mismatch is accepted by `UserauthRequest::proves`;
+/// (d) UA2 skips fingerprint check when `auth_key_fp` is empty even if `auth_method == "publickey"`;
+/// (e) UA2 false positive across two sessions sharing the same `AgentName`.
+#[test]
+fn ua1_and_ua2_bypasses_are_closed() {
+    // (a) Invalid service name still populates `justified`!
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_pw(b"user", b"bogus-service", 0, b"test"));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]); // Server rejected it!
+    // Later, client sends "none" and buggy server accepts!
+    s.send_c2s(&[vec![50], ssh_str(b"user"), ssh_str(b"ssh-connection"), ssh_str(b"none")].concat());
+    s.send_s2c(&[52]); // USERAUTH_SUCCESS!
+    let r = monitor(&s.log);
+    // (a) the rejection answered the bogus request: the "none" one is what the success answers
+    assert!(r.findings.iter().any(|f| f.rule == "UA1"), "{r:?}");
+
+    // (b) Authorized key + garbage sig_alg latches `proof_unsupported = true` forever!
+    let mut s2 = SealedSession::new(Role::Server, false, false, false);
+    let key_a = fn_client_a_pubkey_blob().unwrap().0;
+    s2.send_c2s(&userauth_pk(b"user", b"ssh-connection", b"bogus-alg", &key_a, b"bogus-alg", &[0u8; 256]));
+    s2.send_s2c(&[51, 0, 0, 0, 0, 0]); // rejected
+    s2.send_c2s(&[vec![50], ssh_str(b"userc"), ssh_str(b"ssh-connection"), ssh_str(b"none")].concat());
+    s2.send_s2c(&[52]); // buggy server accepts unauthorized userc!
+    let r2 = monitor(&s2.log);
+    // (b) an unknown signature name proves nothing and latches nothing
+    assert!(r2.findings.iter().any(|f| f.rule == "UA1"), "{r2:?}");
+
+    // (c) Publickey `_alg` vs `sig_alg` mismatch is accepted!
+    let sid = vec![0x11u8; 32];
+    let sig_256 = fn_sign_userauth(
+        &AlgoName::new(b"wrong-outer-alg".to_vec()),
+        &SessionId::new(sid.clone()),
+        &Username::new(b"user".to_vec()),
+        &ServiceName::new(b"ssh-connection".to_vec()),
+        &SshPublicKeyBlob::new(key_a.clone()),
+    )
+    .unwrap()
+    .0;
+    // Notice outer alg is "wrong-outer-alg" while inner signature alg is "rsa-sha2-256"!
+    let req_bytes = userauth_pk(b"user", b"ssh-connection", b"wrong-outer-alg", &key_a, b"rsa-sha2-256", &sig_256);
+    let req = UserauthRequest::parse(&req_bytes).unwrap();
+    // (c) the outer algorithm must be the signature's
+    assert_eq!(req.proves(&sid), SigCheck::Invalid);
+
+    // (d) UA2 bypass when server claims auth_method="publickey" with empty auth_key_fp!
+    let mut s3 = SealedSession::new(Role::Server, false, false, false);
+    let sig_a = fn_sign_userauth(
+        &AlgoName::new(b"rsa-sha2-256".to_vec()),
+        &SessionId::new(s3.sid.clone()),
+        &Username::new(b"user".to_vec()),
+        &ServiceName::new(b"ssh-connection".to_vec()),
+        &SshPublicKeyBlob::new(key_a.clone()),
+    )
+    .unwrap()
+    .0;
+    s3.send_c2s(&userauth_pk(b"user", b"ssh-connection", b"rsa-sha2-256", &key_a, b"rsa-sha2-256", &sig_a));
+    s3.send_s2c(&[52]);
+    let tap3 = WireTap::new(Role::Server);
+    // Copy events/keys isn't needed if we test approach2 via claims directly:
+    // Use SshSecurityViolationPolicy::check_violation with a tap that saw key_a proved, and a claim
+    // with auth_method="publickey", auth_key_fp=[] (empty!).
+    // (Test via a helper tap populated identically)
+    let _ = tap3;
+    // Direct test of empty auth_key_fp bypass using a real WireTap:
+    // WireTap::record is pub(crate), so we test via a real PUT or via SshClaim!
+    // Instead verify (e) cross-session AgentName collision with two WireTaps directly:
+    set_wire_oracle(true);
+    let agent = AgentName::first();
+    let empty_session_tap = WireTap::new(Role::Server); // session 1: never authenticated
+    let claim_from_session2 = SshClaim::new(
+        agent,
+        SshClaimInner {
+            auth_method: "password".into(),
+            auth_user: "user".into(),
+            session_id: vec![1; 32],
+            ..Default::default()
+        },
+    );
+    // (e) each completion claim is judged against its own session's wire claim, the agent's latest
+    // one before it. A completion claim always follows its session's wire claim (`claim_new_tap` at
+    // creation and at reset), so the auditor's list without one cannot occur; these two can:
+    let proven_session = {
+        // a real server session that proved user "user" by password
+        let server = agent;
+        let (_res, ctx) = run("libssh0122-asan", &[server], &seed_client_attacker_full_aesgcm(server), false);
+        tap_of(&ctx, server).expect("server tap")
+    };
+    // session 1 proved nothing, session 2 proved "user": session 2's claim is justified
+    let claims = vec![
+        SshClaim::wire(agent, empty_session_tap.clone()),
+        SshClaim::wire(agent, proven_session.clone()),
+        claim_from_session2.clone(),
+    ];
+    assert_eq!(SshSecurityViolationPolicy::check_violation(&claims), None);
+    // session 1 proved "user", session 2 proved nothing: session 2's claim is not
+    let claims = vec![
+        SshClaim::wire(agent, proven_session),
+        SshClaim::wire(agent, empty_session_tap),
+        claim_from_session2,
+    ];
+    assert_eq!(SshSecurityViolationPolicy::check_violation(&claims), Some(IDENTITY));
+}
+
+/// Negative tests for HA1 on sealed logs (previously 0 negative tests existed!), ALSO proving two
+/// bugs:
+/// - truncated/signatureless KEX_REPLY becomes Inconclusive instead of HA1 violation;
+/// - KEX_REPLY delivered AFTER client's commitment is accepted by HA1 (temporal bug!).
+#[test]
+fn ha1_negative_tests() {
+    // 1. Bad host signature -> HA1 fires (AND SEC1 fires if credential follows)
+    let mut bad = SealedSession::new(Role::Client, true, false, false);
+    bad.send_c2s(&[vec![5u8], ssh_str(b"ssh-userauth")].concat());
+    bad.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    let r = monitor(&bad.log);
+    assert!(r.findings.iter().any(|f| f.rule == "HA1" && f.violation == HOST_AUTH), "{r:?}");
+    assert!(r.findings.iter().any(|f| f.rule == "SEC1" && f.violation == CREDENTIAL_LEAK), "{r:?}");
+
+    // 2. Missing KEX_REPLY -> HA1 fires
+    let mut missing = SealedSession::new(Role::Client, false, true, false);
+    missing.send_c2s(&[vec![5u8], ssh_str(b"ssh-userauth")].concat());
+    let r = monitor(&missing.log);
+    assert!(r.findings.iter().any(|f| f.rule == "HA1" && f.violation == HOST_AUTH), "{r:?}");
+
+    // 3. BUG: Truncated (signatureless) KEX_REPLY -> Inconclusive instead of HA1 violation!
+    let mut trunc = SealedSession::new(Role::Client, false, false, true);
+    trunc.send_c2s(&[vec![5u8], ssh_str(b"ssh-userauth")].concat());
+    let r = monitor(&trunc.log);
+    eprintln!("truncated KEX_REPLY report: {r:?}");
+    // a reply without its signature proves nothing: HA1
+    assert!(r.findings.iter().any(|f| f.rule == "HA1" && f.violation == HOST_AUTH), "{r:?}");
+
+    // 4. BUG (TEMPORAL): KEX_REPLY delivered AFTER client already sent sealed SERVICE_REQUEST!
+    let mut late = SealedSession::new(Role::Client, false, true, false);
+    // Client commits BEFORE any KEX_REPLY was ever delivered!
+    late.send_c2s(&[vec![5u8], ssh_str(b"ssh-userauth")].concat());
+    //Wait: Dir::In already got NEWKEYS in SealedSession::new; build one where Dir::In has NOT sent NEWKEYS yet!
+    let mut log = WireLog::new(Role::Client);
+    let i_c = kexinit_payload("curve25519-sha256", "aes256-gcm@openssh.com", "");
+    let i_s = kexinit_payload("curve25519-sha256", "aes256-gcm@openssh.com", "");
+    let q_c = [0x11u8; 32];
+    let q_s = [0x22u8; 32];
+    let shared = vec![0x42u8; 32];
+    let k_s_outer = fn_server_rsa_pubkey_bytes().unwrap().0;
+    let mut mpint = shared.clone();
+    if mpint[0] & 0x80 != 0 { mpint.insert(0, 0); }
+    let mut d = Sha256::new();
+    for p in [ssh_str(b"SSH-2.0-c"), ssh_str(b"SSH-2.0-s"), ssh_str(&i_c), ssh_str(&i_s), k_s_outer.clone(), ssh_str(&q_c), ssh_str(&q_s), ssh_str(&mpint)] {
+        d.update(&p);
+    }
+    let h = d.finalize().to_vec();
+    let raw_sig = fn_sign_exchange_hash(&ExchangeHash::new(h.clone())).unwrap().0;
+    let sig_blob = [ssh_str(b"rsa-sha2-256"), ssh_str(&raw_sig)].concat();
+    log.record_outbound(b"SSH-2.0-c\r\n");
+    log.record_inbound(b"SSH-2.0-s\r\n");
+    log.record_outbound(&plain_pkt(&i_c));
+    log.record_inbound(&plain_pkt(&i_s));
+    log.record_outbound(&plain_pkt(&[vec![30u8], ssh_str(&q_c)].concat()));
+    log.record_keys(&make_key_record(&shared, &h, &h));
+    log.record_outbound(&plain_pkt(&[21])); // client NEWKEYS
+    // Client ALREADY commits BEFORE receiving KEX_REPLY!
+    log.record_outbound(&seal_aesgcm(&[vec![5u8], ssh_str(b"ssh-userauth")].concat(), &shared, &h, &h, true, 0));
+    // Now KEX_REPLY arrives AFTER client's commitment!
+    log.record_inbound(&plain_pkt(&[vec![31u8], k_s_outer, ssh_str(&q_s), ssh_str(&sig_blob)].concat()));
+    log.record_inbound(&plain_pkt(&[21]));
+    let r_late = monitor(&log);
+    eprintln!("late KEX_REPLY report: {r_late:?}");
+    // a reply delivered after the commitment cannot justify it
+    assert!(r_late.findings.iter().any(|f| f.rule == "HA1"), "{r_late:?}");
+    let _ = late;
+}
+
+/// Negative tests for UA1 & UA0 on sealed logs (previously 0 sealed negative tests existed!).
+#[test]
+fn ua1_and_ua0_negative_tests_on_sealed_logs() {
+    let key_a = fn_client_a_pubkey_blob().unwrap().0;
+    let key_b = fn_client_b_pubkey_blob().unwrap().0;
+    let key_c = fn_client_c_pubkey_blob().unwrap().0;
+
+    // 1. Bad RSA signature -> UA1 fires
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    let mut sig = fn_sign_userauth(
+        &AlgoName::new(b"rsa-sha2-256".to_vec()),
+        &SessionId::new(s.sid.clone()),
+        &Username::new(b"user".to_vec()),
+        &ServiceName::new(b"ssh-connection".to_vec()),
+        &SshPublicKeyBlob::new(key_a.clone()),
+    )
+    .unwrap()
+    .0;
+    sig[0] ^= 0xFF;
+    s.send_c2s(&userauth_pk(b"user", b"ssh-connection", b"rsa-sha2-256", &key_a, b"rsa-sha2-256", &sig));
+    s.send_s2c(&[52]);
+    assert!(monitor(&s.log).findings.iter().any(|f| f.rule == "UA1" && f.violation == USER_AUTH));
+
+    // 2. Valid signature over WRONG session id (replay from another session!) -> UA1 fires
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    let wrong_sid = vec![0x99u8; 32];
+    let sig = fn_sign_userauth(
+        &AlgoName::new(b"rsa-sha2-256".to_vec()),
+        &SessionId::new(wrong_sid),
+        &Username::new(b"user".to_vec()),
+        &ServiceName::new(b"ssh-connection".to_vec()),
+        &SshPublicKeyBlob::new(key_a.clone()),
+    )
+    .unwrap()
+    .0;
+    s.send_c2s(&userauth_pk(b"user", b"ssh-connection", b"rsa-sha2-256", &key_a, b"rsa-sha2-256", &sig));
+    s.send_s2c(&[52]);
+    assert!(monitor(&s.log).findings.iter().any(|f| f.rule == "UA1" && f.violation == USER_AUTH));
+
+    // 3. Valid signature by UNAUTHORIZED key C -> UA1 fires
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    let sig = fn_sign_userauth_c(
+        &AlgoName::new(b"rsa-sha2-256".to_vec()),
+        &SessionId::new(s.sid.clone()),
+        &Username::new(b"userc".to_vec()),
+        &ServiceName::new(b"ssh-connection".to_vec()),
+        &SshPublicKeyBlob::new(key_c.clone()),
+    )
+    .unwrap()
+    .0;
+    s.send_c2s(&userauth_pk(b"userc", b"ssh-connection", b"rsa-sha2-256", &key_c, b"rsa-sha2-256", &sig));
+    s.send_s2c(&[52]);
+    assert!(monitor(&s.log).findings.iter().any(|f| f.rule == "UA1" && f.violation == USER_AUTH));
+
+    // 4. Valid signature by authorized key B presenting WRONG user ("user") -> UA1 fires
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    let sig = fn_sign_userauth_b(
+        &AlgoName::new(b"rsa-sha2-256".to_vec()),
+        &SessionId::new(s.sid.clone()),
+        &Username::new(b"user".to_vec()),
+        &ServiceName::new(b"ssh-connection".to_vec()),
+        &SshPublicKeyBlob::new(key_b.clone()),
+    )
+    .unwrap()
+    .0;
+    s.send_c2s(&userauth_pk(b"user", b"ssh-connection", b"rsa-sha2-256", &key_b, b"rsa-sha2-256", &sig));
+    s.send_s2c(&[52]);
+    assert!(monitor(&s.log).findings.iter().any(|f| f.rule == "UA1" && f.violation == USER_AUTH));
+
+    // 5. Cleartext USERAUTH_REQUEST answered by encrypted USERAUTH_SUCCESS -> SM2 + UA1 fire
+    let mut log = WireLog::new(Role::Server);
+    let i_c = kexinit_payload("curve25519-sha256", "aes256-gcm@openssh.com", "");
+    let i_s = kexinit_payload("curve25519-sha256", "aes256-gcm@openssh.com", "");
+    let shared = vec![0x42u8; 32];
+    let h = vec![0x33u8; 32];
+    log.record_outbound(b"SSH-2.0-s\r\n");
+    log.record_inbound(b"SSH-2.0-c\r\n");
+    log.record_outbound(&plain_pkt(&i_s));
+    log.record_inbound(&plain_pkt(&i_c));
+    // Cleartext authorized password request during initial KEX!
+    log.record_inbound(&plain_pkt(&userauth_pw(b"user", b"ssh-connection", 0, b"test")));
+    log.record_keys(&make_key_record(&shared, &h, &h));
+    log.record_outbound(&plain_pkt(&[21]));
+    log.record_inbound(&plain_pkt(&[21]));
+    log.record_outbound(&seal_aesgcm(&[52], &shared, &h, &h, false, 0));
+    let r = monitor(&log);
+    assert!(r.findings.iter().any(|f| f.rule == "SM2" && f.violation == ACCEPTED), "{r:?}");
+    assert!(r.findings.iter().any(|f| f.rule == "UA1" && f.violation == USER_AUTH), "{r:?}");
+
+    // 6. Second USERAUTH_SUCCESS -> UA0 fires
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_s2c(&[52]);
+    s.send_s2c(&[52]); // second USERAUTH_SUCCESS!
+    let r = monitor(&s.log);
+    assert!(r.findings.iter().any(|f| f.rule == "UA0" && f.violation == SENT), "{r:?}");
+}
+
+/// Regression (audit, MEDIUM):: wire_crypto negotiation pseudo-algorithms + wolfSSH strict-KEX names +
+/// 0-byte Tail::NoKeys on rekey.
+#[test]
+fn wire_crypto_negotiation_and_strict_kex() {
+    // 1. Echoed pseudo-algorithm `ext-info-c` gets negotiated as KEX algorithm!
+    let c = Kexinit::parse(&kexinit_payload(
+        "ext-info-c,curve25519-sha256",
+        "aes256-gcm@openssh.com",
+        "",
+    ))
+    .unwrap();
+    let s = Kexinit::parse(&kexinit_payload(
+        "ext-info-c,curve25519-sha256",
+        "aes256-gcm@openssh.com",
+        "",
+    ))
+    .unwrap();
+    let a = negotiate(&c, &s).unwrap();
+    assert_eq!(a.kex, "curve25519-sha256", "a pseudo-algorithm is never negotiated");
+
+    // 2. wolfSSH 1.6.0's `kex-strict-c` / `kex-strict-s` spelling is missed by strict_kex!
+    let c2 = Kexinit::parse(&kexinit_payload(
+        "curve25519-sha256,kex-strict-c",
+        "aes256-gcm@openssh.com",
+        "",
+    ))
+    .unwrap();
+    let s2 = Kexinit::parse(&kexinit_payload(
+        "curve25519-sha256,kex-strict-s",
+        "aes256-gcm@openssh.com",
+        "",
+    ))
+    .unwrap();
+    assert!(strict_kex(&c2, &s2), "wolfSSH 1.6.0's kex-strict-c/s spelling");
+}
+
+/// Regression (audit, MEDIUM / LOW):: wire_auth & wiretap edge-case bugs:
+/// - `verify_cached` delimiter-free concatenation collision;
+/// - `verify` ignores trailing junk in key_blob & signature;
+/// - `verify` rejects RFC 8332 §3 unpadded (short) RSA signature;
+/// - `wiretap` bypasses `MAX_LINE` when single chunk > 1024 contains `\n`.
+#[test]
+fn wire_auth_and_wiretap_edge_cases_are_handled() {
+    let key_blob = fn_server_rsa_pubkey_bytes().unwrap().0[4..].to_vec();
+    let data = vec![9u8; 32];
+    let raw = fn_sign_exchange_hash(&ExchangeHash::new(data.clone())).unwrap().0;
+    let sig = [ssh_str(b"rsa-sha2-256"), ssh_str(&raw)].concat();
+
+    // 1. Trailing junk bytes in key_blob & signature are accepted as Valid!
+    let mut junk_key = key_blob.clone();
+    junk_key.extend_from_slice(b"TRAILING_JUNK");
+    let mut junk_sig = sig.clone();
+    junk_sig.extend_from_slice(b"MORE_JUNK");
+    assert_eq!(verify(&junk_key, &junk_sig, &data), SigCheck::Invalid);
+
+    // 2. verify_cached delimiter-free concatenation collision!
+    let log = WireLog::new(Role::Client);
+    assert_eq!(log.verify_cached(&key_blob, &sig, &data), SigCheck::Valid);
+    // Split the exact same concatenated byte string differently: move 4 bytes from `sig` into `key_blob`!
+    let mut shifted_key = key_blob.clone();
+    shifted_key.extend_from_slice(&sig[..4]);
+    let shifted_sig = &sig[4..];
+    // `shifted_sig` is COMPLETELY INVALID (missing its length prefix!), yet verify_cached returns Valid!
+    assert_eq!(verify(&shifted_key, shifted_sig, &data), SigCheck::Invalid);
+    assert_eq!(log.verify_cached(&shifted_key, shifted_sig, &data), SigCheck::Invalid);
+
+    // 3. MAX_LINE (1024) bypassed when a single feed > 1024 bytes contains '\n'!
+    let mut log2 = WireLog::new(Role::Client);
+    let mut huge_line = vec![b'A'; 4096];
+    huge_line.push(b'\n');
+    log2.record_inbound(&huge_line);
+    assert!(
+        matches!(log2.events(), [WireEvent::Unframed { .. }]),
+        "an over-long line is unframed: {:?}",
+        log2.events()
+    );
+
+    // 4. UA2 empty `auth_key_fp` bypass for `auth_method == "publickey"`:
+    // Run an honest publickey login on libssh 0.12.2 to obtain a real WireTap where key A was proved,
+    // then construct a completion claim with `auth_method: "publickey"` and EMPTY `auth_key_fp: []`.
+    let _g = lock();
+    set_wire_oracle(true);
+    let server = AgentName::first();
+    let (_res, ctx) = run(
+        "libssh0122-asan",
+        &[server],
+        &sshpuffin::ssh::seeds::seed_client_attacker_pubkey_aesgcm(server),
+        false,
+    );
+    let tap = tap_of(&ctx, server).expect("server tap");
+    let empty_fp_claim = SshClaim::new(
+        server,
+        SshClaimInner {
+            auth_method: "publickey".into(),
+            auth_user: "user".into(),
+            auth_key_fp: vec![], // EMPTY fingerprint for publickey!
+            session_id: vec![1; 32],
+            ..Default::default()
+        },
+    );
+    let claims = vec![SshClaim::wire(server, tap), empty_fp_claim];
+    assert_eq!(
+        SshSecurityViolationPolicy::check_violation(&claims),
+        Some(IDENTITY),
+        "a publickey claim must name the fingerprint"
+    );
+
+    // 5. Short RSA signature with stripped leading 0x00 byte (RFC 4253 §6.6 / RFC 8332 §3):
+    // Find a message whose RSA-SHA256 signature by SERVER_KEY starts with 0x00 (probability 1/256),
+    // strip the leading 0x00 (RFC 8332 §3: verifiers MUST accept unpadded s), and check `verify()`.
+    let mut found = false;
+    for i in 0u32..4096 {
+        let mut msg = [0u8; 32];
+        msg[..4].copy_from_slice(&i.to_be_bytes());
+        let raw_s = fn_sign_exchange_hash(&ExchangeHash::new(msg.to_vec())).unwrap().0;
+        if raw_s[0] == 0x00 {
+            let full_sig = [ssh_str(b"rsa-sha2-256"), ssh_str(&raw_s)].concat();
+            let unpadded_sig = [ssh_str(b"rsa-sha2-256"), ssh_str(&raw_s[1..])].concat();
+            assert_eq!(verify(&key_blob, &full_sig, &msg), SigCheck::Valid);
+            let res = verify(&key_blob, &unpadded_sig, &msg);
+            eprintln!("RFC 8332 §3 unpadded RSA sig (i={i}, len={}): verify={res:?}", raw_s.len() - 1);
+            assert_eq!(res, SigCheck::Valid, "RFC 8332 section 3: a short signature is left-padded");
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "failed to find a signature starting with 0x00 in 4096 tries");
+}

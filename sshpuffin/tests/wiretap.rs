@@ -20,7 +20,7 @@ use puffin::term;
 use puffin::trace::{InputAction, Spawner, Trace, TraceContext};
 use sshpuffin::claim::SshClaimInner;
 use sshpuffin::protocol::{SshProtocolBehavior, SshProtocolTypes};
-use sshpuffin::put::set_output_drain;
+use sshpuffin::put::set_wire_tap;
 use sshpuffin::put_registry::{put_names, ssh_registry};
 use sshpuffin::ssh::fn_impl::*;
 use sshpuffin::ssh::seeds::{
@@ -128,6 +128,19 @@ fn seeds_pass_the_wire_oracle() {
                 }
                 let r = monitor(&log);
                 proven += r.justified.len();
+                // The one expected finding: wolfSSH 1.4.20-1.5.0 answers a client that starts a rekey
+                // before authentication and goes on authenticating, from inside its own rekey window
+                // (RFC 4253 section 7.1); wolfSSH 1.6.0 and libssh do not (audit F-12).
+                let expected = put.starts_with("wolfssh") && put != "wolfssh160-asan"
+                    && *name == "seed_client_attacker_kexinit_injection";
+                if expected {
+                    let rekey = |f: &Finding| (f.rule == "SM1" || f.rule == "SM2") && f.detail.contains("rekey")
+                        || f.violation == sshpuffin::wire_oracle::ACCEPTED;
+                    if r.findings.is_empty() || !r.findings.iter().all(rekey) {
+                        failures.push(format!("{put} {name}: expected the rekey-window finding, got {:?}", r.findings));
+                    }
+                    continue;
+                }
                 for n in &r.notes {
                     let rule = n.split(' ').next().unwrap_or("").to_string();
                     *notes.entry(format!("{name}/{rule}")).or_default() += 1;
@@ -140,7 +153,9 @@ fn seeds_pass_the_wire_oracle() {
                 }
             }
             // and the whole policy, approach 2 included, on the final claims
-            if let Err(e) = ctx.verify_security_violations() {
+            let expected = put.starts_with("wolfssh") && put != "wolfssh160-asan"
+                && *name == "seed_client_attacker_kexinit_injection";
+            if let (Err(e), false) = (ctx.verify_security_violations(), expected) {
                 failures.push(format!("{put} {name}: the policy reports {e:?}"));
             }
         }
@@ -198,48 +213,24 @@ fn dev_witnesses_rows() {
             if fixed(&put) && finding.is_some() {
                 failures.push(format!("{id} {variant} {put}: approach 2 fired on a fixed build: {a2}"));
             }
+            // Approach 2 fires exactly where approach 1 does, except on the witnesses that stop right
+            // after the injection, where only CVE-2025-11625's (a cleartext SERVICE_REQUEST) is seen.
+            let expected = approach1.is_some() && (*variant == "continued" || *id == "CVE-2025-11625");
+            if finding.is_some() != expected {
+                failures.push(format!("{id} {variant} {put}: approach 2 {a2}, expected a finding: {expected}"));
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Draining the PUT's output into the tap at every progress changes nothing the trace sees: the
-/// knowledge of every seed is the same with the drain on and off.
-#[test]
-fn the_output_drain_changes_nothing_the_trace_sees() {
-    let client = AgentName::first();
-    let server = client.next();
-    let registry = ssh_registry();
-    let (_, factory) = registry.puts().next().expect("no PUT");
-    let seeds = create_with_divergent_corpus(factory);
-    let _exec = put_exec_lock();
-    let mut failures = Vec::new();
-    let mut nondeterministic = 0;
-    for put in puts() {
-        for (trace, name) in &seeds {
-            set_output_drain(true);
-            let (ra, a) = run(&put, &[client, server], trace, false);
-            let (_, b) = run(&put, &[client, server], trace, false);
-            set_output_drain(false);
-            let (rc, c) = run(&put, &[client, server], trace, false);
-            set_output_drain(true);
-            if a.knowledge_store.compare(&b.knowledge_store).is_err() {
-                nondeterministic += 1; // the seed itself differs run to run: no comparison possible
-                continue;
-            }
-            if let Err(d) = a.knowledge_store.compare(&c.knowledge_store) {
-                failures.push(format!("{put} {name}: {} knowledge differences, e.g. {}", d.len(), d[0]));
-            }
-            if ra.is_ok() != rc.is_ok() {
-                failures.push(format!("{put} {name}: {ra:?} with the drain, {rc:?} without"));
-            }
-        }
-    }
-    eprintln!("drain identity: {nondeterministic} seed runs not deterministic, skipped");
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
+// The drain's identity check is `wire_oracle_audit::the_output_drain_changes_no_knowledge_byte`: it
+// compares every knowledge encoding with every factory reseeded (`KnowledgeStore::compare` keeps
+// only the differential's whitelisted types, so a comparison through it was vacuous: audit F-05).
 
-/// The policy's cost: all seeds with the security check after every step, approach 2 off and on.
+/// The cost of approach 2: all seeds with the security check after every step, with nothing (no tap,
+/// no oracle), the tap alone, and the tap with the oracle. A warm-up run first; every factory
+/// reseeded before each execution.
 #[test]
 fn the_cost_of_the_wire_oracle() {
     let client = AgentName::first();
@@ -249,24 +240,30 @@ fn the_cost_of_the_wire_oracle() {
     let seeds = create_with_divergent_corpus(factory);
     let _exec = put_exec_lock();
     for put in puts().into_iter().filter(|p| p == "libssh0122-asan" || p == "wolfssh160-asan") {
-        let time = |on: bool| {
-            set_wire_oracle(on);
+        let time = |tap: bool, oracle: bool| {
+            set_wire_tap(tap);
+            set_wire_oracle(oracle);
             let start = Instant::now();
             for _ in 0..3 {
                 for (trace, _) in &seeds {
+                    for (_, f) in registry.puts() {
+                        f.rng_reseed();
+                    }
                     let _ = run(&put, &[client, server], trace, true);
                 }
             }
             start.elapsed()
         };
-        let (off, on) = (time(false), time(true));
+        let _warm = time(true, true);
+        let (none, tap, full) = (time(false, false), time(true, false), time(true, true));
+        set_wire_tap(true);
         set_wire_oracle(true);
+        let x = |d: std::time::Duration| d.as_secs_f64() / none.as_secs_f64();
         eprintln!(
-            "COST {put}: {} executions, approach 2 off {:?}, on {:?} ({:.2}x)",
+            "COST {put}: {} executions: nothing {none:?}, tap {tap:?} ({:.2}x), tap and oracle {full:?} ({:.2}x)",
             3 * seeds.len(),
-            off,
-            on,
-            on.as_secs_f64() / off.as_secs_f64()
+            x(tap),
+            x(full)
         );
     }
 }

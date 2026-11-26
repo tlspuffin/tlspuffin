@@ -400,10 +400,11 @@ impl State {
             (Role::Server, USERAUTH_SUCCESS) => self.success_delivered = true,
             (Role::Server, USERAUTH_REQUEST) => {
                 // every request is queued, to keep the answers aligned; only one delivered under
-                // keys, where it may be, can prove anything
+                // keys can prove anything (one delivered out of window is SM2's concern, not a
+                // missing proof)
                 let pending = match UserauthRequest::parse(&m.payload) {
                     Some(req) => Pending {
-                        proof: match (m.sealed && valid, ctx.log.keys().first()) {
+                        proof: match (m.sealed, ctx.log.keys().first()) {
                             (true, Some(rec)) => req.proves(&rec.session_id),
                             (true, None) => SigCheck::Unsupported,
                             (false, _) => SigCheck::Invalid,

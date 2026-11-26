@@ -1,8 +1,9 @@
 //! The wire tap: what each PUT agent was delivered and what it emitted, in its own order.
 //!
-//! See `hunt/ENTITY-AUTH-GENERALISATION-PLAN.md` (§4.1–§4.2). `CAgent` records every byte the trace
-//! delivers to its PUT (`add_to_inbound`) and every byte the PUT emits (read from the harness in
-//! `take_message_from_outbound`) into one `WireLog` per agent session. The log is the PUT's own view
+//! See `hunt/ENTITY-AUTH-GENERALISATION-PLAN.md` (§4.1–§4.2). `CAgent` records every byte delivered
+//! to its PUT (`add_to_inbound`, only what the harness accepted) and every byte the PUT emits (read
+//! from the harness at the end of each `progress`, after a `WireEvent::Tick`, or when the trace takes
+//! it) into one `WireLog` per agent session. The log is the PUT's own view
 //! of the wire, independent of the library, and is read by the wire oracle (`crate::wire_oracle`) and
 //! the tests. It also records the library's key derivations (`CAgent` takes them from the harness's
 //! key log after every progress), so that `crate::wire_crypto` can decrypt the sealed traffic.

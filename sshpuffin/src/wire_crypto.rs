@@ -821,21 +821,32 @@ pub fn kex_candidates(
             ) else {
                 continue;
             };
-            let h = hash.digest(&[
-                &ssh_string(&v_c),
-                &ssh_string(&v_s),
-                &ssh_string(&i_c),
-                &ssh_string(&i_s),
-                k_s,
-                q_c,
-                q_s,
-                &rec.k,
-            ]);
-            pairs.push(KexTranscript {
-                h,
-                host_key: k_s[4..].to_vec(),
-                signature: sig[4..].to_vec(),
-            });
+            // the public values as on the wire, and for the fixed-group DH methods (whose e and f
+            // are mpints) also re-encoded canonically
+            let mut publics = vec![(q_c.to_vec(), q_s.to_vec())];
+            if algs.kex.starts_with("diffie-hellman-group") && !algs.kex.contains("group-exchange") {
+                let canonical = (canonical_mpint_field(q_c), canonical_mpint_field(q_s));
+                if canonical != publics[0] {
+                    publics.push(canonical);
+                }
+            }
+            for (q_c, q_s) in publics {
+                let h = hash.digest(&[
+                    &ssh_string(&v_c),
+                    &ssh_string(&v_s),
+                    &ssh_string(&i_c),
+                    &ssh_string(&i_s),
+                    k_s,
+                    &q_c,
+                    &q_s,
+                    &rec.k,
+                ]);
+                pairs.push(KexTranscript {
+                    h,
+                    host_key: k_s[4..].to_vec(),
+                    signature: sig[4..].to_vec(),
+                });
+            }
         }
     }
     Ok(KexCandidates {
@@ -844,6 +855,21 @@ pub fn kex_candidates(
         pairs,
         library_h: rec.h.clone(),
     })
+}
+
+/// The canonical encoding (RFC 4251 §5) of an mpint field (length and bytes): no superfluous leading
+/// zero, for a non-negative value. A library hashes the value it parsed, re-encoded: a wire field
+/// with extra leading zeros hashes differently.
+fn canonical_mpint_field(field: &[u8]) -> Vec<u8> {
+    let v = &field[4..];
+    let mut start = 0;
+    while start + 1 < v.len() && v[start] == 0 && v[start + 1] & 0x80 == 0 {
+        start += 1;
+    }
+    if v.len() == 1 && v[0] == 0 {
+        start = 1; // zero is the empty mpint
+    }
+    ssh_string(&v[start..])
 }
 
 /// What [`kex_candidates`] found for one key exchange.
@@ -993,6 +1019,15 @@ mod tests {
         let (_, second) = opener.open(&wire[n..], 4).unwrap().unwrap();
         assert_eq!(second, payload);
         assert_eq!(opener.open(&wire[n..n + 10], 4), Ok(None));
+    }
+
+    #[test]
+    fn mpints_are_canonicalised() {
+        assert_eq!(canonical_mpint_field(&ssh_string(&[0, 0, 0x12])), ssh_string(&[0x12]));
+        assert_eq!(canonical_mpint_field(&ssh_string(&[0, 0x80])), ssh_string(&[0, 0x80]));
+        assert_eq!(canonical_mpint_field(&ssh_string(&[0, 0, 0x80])), ssh_string(&[0, 0x80]));
+        assert_eq!(canonical_mpint_field(&ssh_string(&[0])), ssh_string(&[]));
+        assert_eq!(canonical_mpint_field(&ssh_string(&[0x7f, 0])), ssh_string(&[0x7f, 0]));
     }
 
     #[test]

@@ -1,7 +1,9 @@
 # Generalising the entity-authentication oracle: investigation, design, measurement (plan)
 
-Status: **plan, not implemented.** Branch `cves/entity-auth-general-ddyf`, on `cves/WOLFSSH-F-7628-ddyf`
-(3d1f1f17f). It extends approach 1 ([`ENTITY-AUTH-ORACLE.md`](ENTITY-AUTH-ORACLE.md)), which stays
+Status: **plan; Phases 1–3 implemented and audited.** See the work log
+([`ENTITY-AUTH-GENERALISATION-LOG.md`](ENTITY-AUTH-GENERALISATION-LOG.md)) for what was built and the audit's
+corrections. Branch `cves/entity-auth-general-ddyf`, on `cves/WOLFSSH-F-7628-ddyf` (adde2f2b6 since
+the rebase of 2026-11-26). It extends approach 1 ([`ENTITY-AUTH-ORACLE.md`](ENTITY-AUTH-ORACLE.md)), which stays
 active and unchanged. It also revises the approach-2 plan
 ([`ENTITY-AUTH-TRACE-ORACLE-PLAN.md`](ENTITY-AUTH-TRACE-ORACLE-PLAN.md)), critiqued in §2.
 
@@ -120,7 +122,8 @@ The plan has the right shape: beliefs from the PUT, evidence from the trace, J1/
   - Re-evaluating afterwards can diverge: claim-reading symbols (`fn_claim_exchange_hash`) see more
     claims later, and precomputations append `Source::Label` knowledge.
   - Instead, tap the bytes in `CAgent::add_to_inbound` and `take_message_from_outbound`
-    (`sshpuffin/src/put.rs:356`, `:376`). That captures exactly what each PUT received and sent,
+    (`CAgent::add_to_inbound`, and the drain at `CAgent::progress`, in `sshpuffin/src/put.rs`). That
+    captures exactly what each PUT received and sent,
     with no `puffin/` change.
 - **K3. Do not decrypt with the attacker's recipe keys.**
   - Those keys come from `fn_client_ecdh_privkey`/`fn_derive_*`. They fail on two-party relays and on
@@ -245,8 +248,8 @@ reports facts in this vocabulary.
 - **Verdicts:** violation, ok, or **inconclusive**. A packet that cannot be decrypted or parsed is
   inconclusive, and the rate is reported.
 - **Transport.** The monitor writes its results as `#[comparable_ignore]` fields of `SshClaimInner`,
-  pushed from Rust into the same `GlobalClaimList` (the `ssh_claim_notify` filter at `put.rs:73`
-  lets them through).
+  pushed from Rust into the same `GlobalClaimList` by `claim_new_tap`, directly: they do not go
+  through `ssh_claim_notify`.
   - Flags are emitted only on a violation, like today's safety claims.
   - Per-agent summary claims (H, accepted host key, beliefs) feed the two-party checks. They are
     emitted only outside differential mode, because `ClaimList::compare` counts claims per agent
@@ -466,7 +469,7 @@ which reorder these stages (the identity model after the first held-out comparis
    - In withheld mode, server-attacker seeds with intended = D complete on every build, and a MITM
      with intended = A is rejected by every correct client (HA2's negative control).
 2. **Stage 1: tap, keylog, event log.**
-   - 100 % of honest packets decrypt on all 10 builds.
+   - 100 % of honest packets decrypt on the 10 of the 11 builds that reach encryption.
    - Knowledge stays byte-identical with the tap on.
    - 0 inconclusive on the seeds.
    - Cost is measured.
@@ -481,9 +484,10 @@ which reorder these stages (the identity model after the first held-out comparis
 5. **Stage 4: the evaluation of §7.** The oracle is frozen first; campaigns run on cores free of
    other experiments.
 
-Distinct violation strings throughout: "Host authentication unjustified", "Untrusted host key
-accepted", "User authentication unjustified", "User identity mismatch", "Authentication
-disagreement", "Credential leak", "Out-of-order message accepted", "Transport integrity violation".
+Distinct violation strings throughout. Implemented: "Out-of-order message sent", "Out-of-order
+message accepted", "User authentication unjustified", "Authentication success unjustified", "Host
+authentication unjustified", "Credential leak", "User identity mismatch". Planned: "Untrusted host key
+accepted", "Authentication disagreement", "Transport integrity violation".
 Approach 1 runs first, so the catalogue entries keep their strings.
 
 ## 10. Risks and decisions
