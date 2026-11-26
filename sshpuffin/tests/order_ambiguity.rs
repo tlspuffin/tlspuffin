@@ -63,6 +63,20 @@ fn batches(log: &WireLog) -> (usize, usize) {
     (per_tick.len(), per_tick.values().filter(|n| **n >= 2).count())
 }
 
+/// Copy a flagged trace to `out` and add a line to `out/index.tsv`: file, verdict, first finding.
+fn export(out: &str, path: &std::path::Path, verdict: &str, reports: &[(WireTap, Report)]) {
+    use std::io::Write;
+    std::fs::create_dir_all(out).unwrap();
+    let name = path.file_name().unwrap();
+    std::fs::copy(path, std::path::Path::new(out).join(name)).unwrap();
+    let first = reports
+        .iter()
+        .find_map(|(tap, r)| r.findings.first().map(|f| format!("{:?} {} at event {}: {}", tap.log().role(), f.rule, f.event, f.detail)))
+        .unwrap_or_default();
+    let mut index = std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(out).join("index.tsv")).unwrap();
+    writeln!(index, "{}\t{verdict}\t{first}", name.to_string_lossy()).unwrap();
+}
+
 /// The distinct findings of all agents, as "rule violation", sorted.
 fn verdict_of(ctx: &TraceContext<SshProtocolBehavior>, trace: &Trace<SshProtocolTypes>) -> String {
     let mut v: Vec<String> = reports(ctx, trace)
@@ -139,7 +153,11 @@ fn corpus_order_ambiguity() {
         }
         traces_multi += any_multi as usize;
         let flagged = !verdict_of(&ctx, &trace).is_empty();
-        if ambiguous || flagged || traces % 10 == 0 {
+        let replay = std::env::var("SSHPUFFIN_CORPUS_NO_EXACT").is_err();
+        if let (true, Ok(out)) = (flagged, std::env::var("SSHPUFFIN_CORPUS_EXPORT")) {
+            export(&out, path, &verdict_of(&ctx, &trace), &reports(&ctx, &trace));
+        }
+        if replay && (ambiguous || flagged || traces % 10 == 0) {
             ambiguous_traces.push((verdict_of(&ctx, &trace), trace));
         }
     }
@@ -167,7 +185,7 @@ fn corpus_order_ambiguity() {
         let exact = verdict_of(&ctx, trace);
         for (tap, r) in reports(&ctx, trace) {
             if !tap.log().exact_order() {
-                eprintln!("    a log lost exact order (the PUT did not settle)");
+                eprintln!("    a log lost exact order (the PUT did not settle, or past MAX_EXACT_BYTES)");
             }
             for f in &r.findings {
                 if shown < 10 && *normal != exact {

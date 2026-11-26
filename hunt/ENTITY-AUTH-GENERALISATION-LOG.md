@@ -49,6 +49,13 @@ work.
     CARGO_BUILD_JOBS=20`;
   - run with `ASAN_OPTIONS=abort_on_error=1:detect_leaks=0` (all builds are ASan);
   - use a dedicated target dir per worktree: mixing them breaks the CMake caches.
+- **Replay and fuzz from this branch** (2026-11-26):
+  - single-PUT binary: `tools/general/build_single_put.sh <put> <vendor dir> <out> [cores]`;
+  - replay, normal and exact order: `tools/general/replay.sh <binary> <put> <trace or dir>...`;
+  - campaign: `tools/general/campaign.sh <binary> <put> <cores> <port> <hours> <title>`, run from the
+    repository root; objectives land in `experiments/<…><title>…/objective/`;
+  - the flagged corpus traces and three binaries are in
+    `/home/lhirschi/ssh-CVE-hunt/experiments/wire-oracle-triage-2026-11-26/` (README there).
 - **Budget** (Claude Pro): one Claude session at a time; heavy reasoning only on the hard parts; wait
   for campaigns with a background watcher, never by polling.
 
@@ -572,3 +579,49 @@ Commits 68a436b6e (code), then the regression suite, the docs and this entry. Th
   changes nothing the trace sees), `catalogue` 23/23, `determinism` 2/2, `traces` 13/16 (the same 3
   pre-existing failures on wolfSSH 1.4.21).
 - **Next:** the user's call on the two triage items, then Phase 4.
+
+### 2026-11-26 (cont.), Phase 4 started: SM6, SM7, the held-out builds
+
+- **Replay and fuzzing tooling** (`tools/general/`): `build_single_put.sh`, `replay.sh` (normal and
+  exact order per trace), `campaign.sh`. Checked: the wolfSSH 1.6.0 binary replays an exported
+  trace to "Out-of-order message sent" in both orders.
+- **Triage set exported** to `/home/lhirschi/ssh-CVE-hunt/experiments/wire-oracle-triage-2026-11-26/`
+  (README, `index.tsv` per PUT, binaries in `bin/`): 110 wolfSSH 1.6.0 traces, 245 wolfSSH 1.4.21,
+  15 libssh 0.12.2 (many are copies of one trace).
+- **Exact order is capped** at `put::MAX_EXACT_BYTES` = 256 KiB per session. A replay of the full
+  wolfSSH 1.4.21 corpus in exact order stalled: a fuzzed trace with a very large input costs a
+  library step per byte. Past the cap the log loses the exact mark and is searched again (safe).
+- **SM6** (strict KEX, single agent, `wire_oracle.rs`). When both first KEXINITs announce strict KEX,
+  the initial KEX may carry only the KEXINIT (first), the method's messages and NEWKEYS.
+  - A PUT sending another message that SM1 allows is "Out-of-order message sent".
+  - A PUT sending anything but DISCONNECT after such a message was delivered is "Out-of-order
+    message accepted".
+  - Unit test: `sm6_flags_a_put_going_on_after_a_message_the_initial_strict_kex_forbids`.
+  - On the libssh 0.12.2 corpus it flags 10 traces: the client answers an unknown message type
+    during the initial strict KEX with UNIMPLEMENTED. A triage item: by OpenSSH `PROTOCOL` the
+    receiver must end the session.
+- **SM7** (two-party, `wire_oracle::transport_integrity`, run by the policy on every two wire logs
+  with the same session id). Per key exchange, the packets one side accepted must be, in order, a
+  prefix of those the other sent under the same keys.
+  - Unit test of the prefix comparison.
+  - `two_party_relays_keep_transport_integrity`: on every build, both honest relay seeds are
+    recognised as one keyed session and nothing fires. libssh 0.8.3 is skipped: the relay seeds
+    stop at its flight 1 (it batches differently).
+  - Decryption is now cached per log (`wire_crypto::decrypt_cached`).
+- **Held-out builds** (ASan, key-log instrument; the presets were added), kept out of `vendor2/` in
+  `<worktree>/vendor-heldout/`: a harness is built for every build of a vendor dir, so link one at a
+  time.
+  - libssh 0.8.4 and 0.10.6 (the fixed controls of CVE-2018-10933 and Terrapin);
+  - wolfSSH 1.4.16 (`ref = "v1.4.16"`) and 1.4.17 (CVE-2024-2873, vulnerable and fixed).
+  - wolfSSH ≤ 1.4.17 needed two build fixes:
+    - `suppress_tests.cmake`: `make` linked the test programs, which cannot link the harness RNG
+      shim;
+    - a harness fallback for `wolfSSH_GetText`, which exists only from 1.4.18: no algorithm names
+      in the claims, and the post-KEX claim waits for the session id only.
+- **Tests:** `--lib` 107, `wiretap` 6/6, `wire_oracle_audit` 20/20.
+- **Not done yet (next):**
+  - the held-out witnesses: a CTR variant for libssh 0.8.3 / 0.8.4, and a channel-before-auth one for
+    wolfSSH 1.4.16 / 1.4.17;
+  - the freeze commit;
+  - the held-out runs against the registered predictions;
+  - the message-class sweep.

@@ -17,6 +17,8 @@
 //! | SM5 | a client sending a positive connection-protocol message (O3) got a USERAUTH_SUCCESS answering one of its own outstanding requests, under keys | "Authentication success unjustified" |
 //! | HA1 | a client committing to a key exchange (its first service, user-auth or connection message under its keys, O4) was delivered, *before* that, a KEX reply of that exchange whose H (recomputed from the wire) is the library's and whose signature verifies under its host key | "Host authentication unjustified" |
 //! | SEC1 | a client sends a credential (O5) only under keys, and only where HA1 held for the key exchange it is sealed under | "Credential leak" |
+//! | SM6 | under strict KEX (both first KEXINITs announce it; OpenSSH `PROTOCOL`), the initial KEX carries only its KEXINIT (first), the method's messages and NEWKEYS: a PUT sending another message (one SM1 allows), or sending anything but DISCONNECT after one was delivered, breaks it. (The sequence-number reset is the tap's: a PUT that does not reset fails to decrypt.) | "Out-of-order message sent" / "Out-of-order message accepted" |
+//! | SM7 | two-party: for two PUTs of one session (the same session id), the packets each accepted under a key exchange's keys are, in order, a prefix of those its peer sent under them (RFC 4253 §6.4; the Terrapin prefix truncation breaks it) | "Transport integrity violation" |
 //! | ORD | the order of a tick is not known and decides: one possible order breaks a rule and another explains the tick, or two that explain it leave different states (see "Order within a tick") | "Ambiguous order" |
 //!
 //! **The safe side.** When the monitor cannot rule a violation out, it reports it: a possible false
@@ -69,7 +71,7 @@
 use std::collections::VecDeque;
 
 use crate::wire_auth::{SigCheck, UserauthRequest};
-use crate::wire_crypto::{decrypt, kex_candidates, Decrypted, Tail};
+use crate::wire_crypto::{decrypt_cached, kex_candidates, Decrypted, Opened, Tail};
 use crate::wiretap::{Dir, Role, WireEvent, WireLog};
 
 pub const SENT: &str = "Out-of-order message sent";
@@ -82,9 +84,12 @@ pub const IDENTITY: &str = "User identity mismatch";
 /// Some order the tap cannot rule out breaks a rule, and another explains the observation: replay in
 /// exact order (`crate::put::set_exact_order`) to settle.
 pub const AMBIGUOUS: &str = "Ambiguous order";
+/// Two PUTs of one session: one accepted a packet its peer did not send there (SM7).
+pub const TRANSPORT: &str = "Transport integrity violation";
 /// The environment variable that replays in exact order (`crate::put::set_exact_order`).
 pub const EXACT_ORDER_ENV: &str = "SSHPUFFIN_EXACT_ORDER";
 
+const DISCONNECT: u8 = 1;
 const SERVICE_REQUEST: u8 = 5;
 const SERVICE_ACCEPT: u8 = 6;
 const EXT_INFO: u8 = 7;
@@ -236,6 +241,18 @@ fn kex_allowed(t: u8, kexinits: u32) -> bool {
     }
 }
 
+/// Whether type `t` is one the initial key exchange requires, under strict KEX (OpenSSH `PROTOCOL`,
+/// "strict key exchange"): its one KEXINIT, as the first message, then the method's messages and
+/// NEWKEYS. A DISCONNECT ends the session and is never the breach.
+fn strict_allowed(t: u8, kexinits: u32, first: bool) -> bool {
+    match t {
+        DISCONNECT => true,
+        KEXINIT => first && kexinits == 0,
+        NEWKEYS | 30..=49 => kexinits > 0,
+        _ => false,
+    }
+}
+
 /// Messages defined for the other direction only (RFC 4253 §10, §12; RFC 4252 §5–§7, RFC 4256).
 fn wrong_direction(role: Role, t: u8) -> bool {
     match role {
@@ -357,6 +374,12 @@ struct State {
     requests_outstanding: u32,
     legit_success: bool,
     host_checked: Vec<Option<HostCheck>>,
+    // strict KEX (SM6)
+    inputs_seen: usize,
+    outputs_seen: usize,
+    /// A message the initial strict KEX forbids was delivered (its event and type), and the PUT has
+    /// sent nothing since.
+    strict_breach: Option<(usize, u8)>,
 }
 
 impl State {
@@ -374,6 +397,9 @@ impl State {
             requests_outstanding: 0,
             legit_success: false,
             host_checked: Vec::new(),
+            inputs_seen: 0,
+            outputs_seen: 0,
+            strict_breach: None,
         }
     }
 
@@ -412,6 +438,12 @@ impl State {
         };
         let rule = if in_window { Some("SM2") } else { other };
         self.last_request[t as usize] = (Some(m.event), rule);
+        // SM6: in the initial strict KEX, a message it does not require (one SM2 does not cover)
+        let initial = self.in_window.open && !self.in_window.rekey;
+        if ctx.decrypted.strict && initial && !in_window && !strict_allowed(t, self.in_window.kexinits, self.inputs_seen == 0) {
+            self.strict_breach.get_or_insert((m.event, t));
+        }
+        self.inputs_seen += 1;
         // A delivery counts for the protocol state unless a rule forbids it.
         let valid = rule.is_none();
         match (role, t) {
@@ -463,6 +495,24 @@ impl State {
         if self.out_window.open && !kex_allowed(t, self.out_window.kexinits) {
             let what = if self.out_window.rekey { "rekey" } else { "KEX" };
             self.flag(ctx, m, "SM1", SENT, format!("type {t} sent during the {what}"), false);
+        }
+        // SM6: the PUT's own initial strict KEX (what SM1 does not cover), and going on after a breach
+        if ctx.decrypted.strict && self.out_window.open && !self.out_window.rekey
+            && kex_allowed(t, self.out_window.kexinits)
+            && !strict_allowed(t, self.out_window.kexinits, self.outputs_seen == 0)
+        {
+            self.flag(ctx, m, "SM6", SENT, format!("type {t} sent during the initial strict KEX"), false);
+        }
+        self.outputs_seen += 1;
+        if let Some((at, q)) = self.strict_breach {
+            if t != DISCONNECT {
+                self.strict_breach = None;
+                let detail = format!(
+                    "type {t} sent after the type {q} delivered at event {at} during the initial strict KEX, \
+                     which must end the session"
+                );
+                self.flag(ctx, m, "SM6", ACCEPTED, detail, true);
+            }
         }
         // UA0
         if role == Role::Server && t == USERAUTH_SUCCESS && self.sent_success {
@@ -749,7 +799,7 @@ pub fn monitor(log: &WireLog) -> Report {
 
 /// The report, and whether it may be cached (see [`monitor_cached`]).
 fn monitor_and_cacheable(log: &WireLog) -> (Report, bool) {
-    let decrypted = decrypt(log);
+    let decrypted = decrypt_cached(log);
     let msgs = timeline(log, &decrypted);
     let unframed = |dir: Dir| {
         log.events()
@@ -905,9 +955,71 @@ pub fn monitor_cached(log: &WireLog) -> Report {
     report
 }
 
+/// SM7, for two agents' wire logs: if they are the two ends of one session (opposite roles, the same
+/// session id), the first packet one of them accepted under some key exchange's keys that is not, in
+/// order, the packet its peer sent there (RFC 4253 §6.4: the MAC, or the AEAD tag, under the
+/// sequence number authenticates each packet's place in the stream; Terrapin, CVE-2023-48795, makes a
+/// receiver accept the peer's stream without its first packets). `None` for logs of different
+/// sessions, which one agent cannot compare.
+pub fn transport_integrity(a: &WireLog, b: &WireLog) -> Option<Finding> {
+    if a.role() == b.role() {
+        return None;
+    }
+    let (sa, sb) = (a.keys().first()?, b.keys().first()?);
+    if sa.session_id != sb.session_id {
+        return None;
+    }
+    let (da, db) = (decrypt_cached(a), decrypt_cached(b));
+    for (receiver, dr, sender, ds) in [(a, &*da, b, &*db), (b, &*db, a, &*da)] {
+        for (er, key) in receiver.keys().iter().enumerate() {
+            let Some(es) = sender.keys().iter().position(|k| k.k == key.k && k.h == key.h) else {
+                continue;
+            };
+            let accepted = dr.packets.iter().filter(|p| p.dir == Dir::In && p.epoch == er);
+            let sent = ds.packets.iter().filter(|p| p.dir == Dir::Out && p.epoch == es);
+            if let Some((i, got, expected)) = prefix_gap(accepted, sent) {
+                let what = match expected {
+                    Some(e) => format!("the peer's packet {i} there is a type {}", e.payload.first().copied().unwrap_or(0)),
+                    None => format!("the peer sent only {i} packets there"),
+                };
+                return Some(Finding {
+                    rule: "SM7",
+                    violation: TRANSPORT,
+                    event: got.event,
+                    msg_type: got.payload.first().copied().unwrap_or(0),
+                    detail: format!(
+                        "the {:?} accepted as its packet {i} under KEX {er} a type {}, but {what} (the {:?}'s \
+                         log)",
+                        receiver.role(),
+                        got.payload.first().copied().unwrap_or(0),
+                        sender.role()
+                    ),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// The first packet of `accepted` that is not, in order, the packet of `sent` at its place: its
+/// index, the packet, and the one `sent` has there (none if `sent` is shorter).
+fn prefix_gap<'p>(
+    accepted: impl Iterator<Item = &'p Opened>,
+    mut sent: impl Iterator<Item = &'p Opened>,
+) -> Option<(usize, &'p Opened, Option<&'p Opened>)> {
+    for (i, got) in accepted.enumerate() {
+        let expected = sent.next();
+        if !expected.is_some_and(|e| e.payload == got.payload) {
+            return Some((i, got, expected));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire_crypto::decrypt;
     use crate::wiretap::test_packet;
 
     fn string(s: &[u8]) -> Vec<u8> {
@@ -1112,6 +1224,77 @@ mod tests {
         log.record_tick();
         log.record_outbound(&test_packet(&[KEX_REPLY]));
         assert_eq!(rules(&log), vec!["SM2"]);
+    }
+
+    /// A KEXINIT announcing strict KEX for `role`'s side if `strict`.
+    fn strict_kexinit(role: Role, strict: bool) -> Vec<u8> {
+        let marker = match role {
+            Role::Client => ",kex-strict-c-v00@openssh.com",
+            Role::Server => ",kex-strict-s-v00@openssh.com",
+        };
+        let kex = format!("curve25519-sha256{}", if strict { marker } else { "" });
+        let mut p = vec![KEXINIT];
+        p.extend([7u8; 16]);
+        for l in [kex.as_str(), "rsa-sha2-256", "aes256-gcm@openssh.com", "aes256-gcm@openssh.com", "", "", "none", "none", "", ""] {
+            p.extend(string(l.as_bytes()));
+        }
+        p.extend([0, 0, 0, 0, 0]);
+        p
+    }
+
+    #[test]
+    fn sm6_flags_a_put_going_on_after_a_message_the_initial_strict_kex_forbids() {
+        // a client PUT, delivered an IGNORE after the server's KEXINIT, sends its KEX_INIT
+        let run = |strict: bool, then: u8| {
+            let log = log_of(
+                Role::Client,
+                &[
+                    (Dir::Out, strict_kexinit(Role::Client, strict)),
+                    (Dir::In, strict_kexinit(Role::Server, strict)),
+                    (Dir::In, vec![2, 0, 0, 0, 0]),
+                    (Dir::Out, vec![then]),
+                ],
+            );
+            monitor(&log).findings
+        };
+        let f = run(true, KEX_INIT);
+        assert_eq!(f.iter().map(|f| (f.rule, f.violation)).collect::<Vec<_>>(), vec![("SM6", ACCEPTED)], "{f:?}");
+        // a DISCONNECT is what strict KEX requires; without strict KEX an IGNORE is fine
+        assert!(run(true, DISCONNECT).is_empty());
+        assert!(run(false, KEX_INIT).is_empty());
+        // the PUT's own: an IGNORE it sends during its initial strict KEX
+        let log = log_of(
+            Role::Client,
+            &[(Dir::Out, strict_kexinit(Role::Client, true)), (Dir::In, strict_kexinit(Role::Server, true)), (Dir::Out, vec![2, 0, 0, 0, 0])],
+        );
+        assert_eq!(rules(&log), vec!["SM6"]);
+        // and a KEXINIT that is not the first message
+        let log = log_of(
+            Role::Server,
+            &[
+                (Dir::Out, strict_kexinit(Role::Server, true)),
+                (Dir::In, vec![2, 0, 0, 0, 0]),
+                (Dir::In, strict_kexinit(Role::Client, true)),
+                (Dir::Out, vec![KEX_REPLY]),
+            ],
+        );
+        assert_eq!(rules(&log), vec!["SM6"]);
+    }
+
+    #[test]
+    fn sm7_wants_the_accepted_packets_a_prefix_of_the_sent_ones() {
+        let p = |dir: Dir, t: u8| Opened { dir, epoch: 1, seq: 0, event: 0, payload: vec![t] };
+        let sent = [p(Dir::Out, EXT_INFO), p(Dir::Out, SERVICE_ACCEPT), p(Dir::Out, USERAUTH_SUCCESS)];
+        let gap = |accepted: &[Opened]| prefix_gap(accepted.iter(), sent.iter()).map(|(i, g, e)| (i, g.payload[0], e.map(|e| e.payload[0])));
+        // in order, from the first: complete or not yet, fine
+        assert_eq!(gap(&sent), None);
+        assert_eq!(gap(&sent[..1]), None);
+        assert_eq!(gap(&[]), None);
+        // the first one missing (prefix truncation), one replaced, one more than sent
+        assert_eq!(gap(&sent[1..]), Some((0, SERVICE_ACCEPT, Some(EXT_INFO))));
+        assert_eq!(gap(&[p(Dir::In, EXT_INFO), p(Dir::In, 2)]), Some((1, 2, Some(SERVICE_ACCEPT))));
+        let more = [sent.as_slice(), &[p(Dir::In, 2)]].concat();
+        assert_eq!(gap(&more), Some((3, 2, None)));
     }
 
     #[test]

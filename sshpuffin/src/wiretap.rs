@@ -255,6 +255,8 @@ pub struct WireLog {
     /// Signature verifications already done on this log, keyed by the length-prefixed (key,
     /// signature, data): the oracle runs after every trace step.
     sig_cache: RefCell<HashMap<Vec<u8>, SigCheck>>,
+    /// The last decryption of this log, with the event and key-record counts it saw.
+    pub(crate) decrypt_cache: RefCell<Option<(usize, usize, Rc<crate::wire_crypto::Decrypted>)>>,
     /// The wire oracle's last report, with the output-event and key-record counts it saw.
     pub(crate) report_cache: RefCell<Option<(usize, usize, crate::wire_oracle::Report)>>,
 }
@@ -273,6 +275,7 @@ impl WireLog {
             settled: false,
             exact_order: false,
             sig_cache: RefCell::new(HashMap::new()),
+            decrypt_cache: RefCell::new(None),
             report_cache: RefCell::new(None),
         }
     }
@@ -317,6 +320,11 @@ impl WireLog {
         debug_assert!(self.events.is_empty());
         self.settled = true;
         self.exact_order = exact;
+    }
+
+    /// Exact order stopped (`crate::put::MAX_EXACT_BYTES`): the PUT is still settled.
+    pub(crate) fn lose_exact_order(&mut self) {
+        self.exact_order = false;
     }
 
     /// The PUT did not settle before a delivery: from then on, neither mark holds.

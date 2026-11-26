@@ -551,6 +551,19 @@ struct DirDecrypt {
     end: Option<Tail>,
 }
 
+/// [`decrypt`], remembered per log until it records another event or key record.
+pub fn decrypt_cached(log: &WireLog) -> std::rc::Rc<Decrypted> {
+    let key = (log.events().len(), log.keys().len());
+    if let Some((events, keys, d)) = &*log.decrypt_cache.borrow() {
+        if (*events, *keys) == key {
+            return d.clone();
+        }
+    }
+    let d = std::rc::Rc::new(decrypt(log));
+    *log.decrypt_cache.borrow_mut() = Some((key.0, key.1, d.clone()));
+    d
+}
+
 /// Decrypt everything the tap sealed, both directions.
 pub fn decrypt(log: &WireLog) -> Decrypted {
     let dirs = c2s_s2c(log.role());
