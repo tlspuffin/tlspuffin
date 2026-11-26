@@ -61,7 +61,7 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
 | 1 | **Plaintext wire tap** (§4.1, part of §4.4): per-agent log of everything delivered to and emitted by each PUT, framed, cleartext packets decoded up to each direction's NEWKEYS, sealed bytes kept raw, `Closed` events; the log reaches the policy and the tests as a claim of its own type, kept out of the differential. Two first checks on cleartext, as functions only (not yet in the policy): SM1 on the initial KEX (§5.4) and the cleartext half of SEC1 (§5.3) | unit tests; every `with-divergent` seed on every build: the tap frames all cleartext, SM1 and SEC1 stay silent; the dev witnesses' row filled in (which check fires on which build); knowledge and claims unchanged for the existing tests | 2–3 | **done** (journal 2026-11-25) |
 | 2 | **Keys and decryption** (§4.2): keylog instrument (K, H, names at the KDF call) for libssh and wolfSSH; Rust KDF; the tap decrypts both directions with its own sequence numbers | 100 % of honest packets decrypt on all builds; recomputed H = claimed session id; 0 inconclusive on seeds | 3–5 | **done** (journal 2026-11-25) |
 | 3 | **Single-agent properties** (§4.3, §5.1–§5.4): drain outbound at `progress` (byte-identical knowledge), output-implied beliefs O1–O5, acceptance inference, HA1, UA0–UA2, SEC1, SM1–SM6; into `SshSecurityViolationPolicy` after approach 1, with distinct strings | 0 violations on seeds × builds (incl. rejected logins); dev witnesses fire; agreement matrix with approach 1 | 4–6 | **done** (journal 2026-11-26) |
-| 4 | **Two-party SM7 and the held-out Tier R** (§5.4, §7.2): Terrapin check; libssh 0.8.3 CTR witness for CVE-2018-10933; wolfSSH 1.4.16 preset and witness for CVE-2024-2873; Terrapin on libssh 0.10.4; message-class sweep (§7.3) | pre-registered predictions checked; first recall table approach 1 vs 2; sweep numbers | 3–5 | **next** |
+| 4 | **Two-party SM7 and the held-out Tier R** (§5.4, §7.2): Terrapin check; libssh 0.8.3 CTR witness for CVE-2018-10933; wolfSSH 1.4.16 preset and witness for CVE-2024-2873; Terrapin on libssh 0.10.4; message-class sweep (§7.3) | pre-registered predictions checked; first recall table approach 1 vs 2; sweep numbers | 3–5 | after the audit fixes |
 | 5 | **Identity model** (§3, §5.1 HA2/HA3, §5.2 UA3): withheld mode, new keys D/A′/E, pinning in both harnesses | the plan's Stage-0 and Stage-3 exit criteria | 3–5 | todo |
 | 6 | **Full evaluation** (§7.3, §7.4): paired library mutants, organic campaigns, precision runs, report | the §7 tables filled in | 4–7 | todo |
 | 7 | optional: fault injection (Tier F), Dropbear (Tier S) | — | 10–19 | not planned |
@@ -336,3 +336,53 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
   - Not supported: AES-192-GCM, CBC, hmac-sha1, non-RSA host or user keys (inconclusive).
 - **Next:** the auditor prompt is written (`ENTITY-AUTH-GENERALISATION-AUDIT-PROMPT.md`). Then Phase 4, or the
   audit's findings first.
+
+### 2026-11-26 (cont.), external audit received: triage
+
+- **The audit:** 24 findings on `adde2f2b6..882b492a6`, from an independent auditor working read-only in
+  a scratch worktree. Their 19 tests are in
+  `/home/lhirschi/.gemini/antigravity-cli/brain/b545f8ea-5879-4aa2-a96a-e68b238a3092/scratch/wt-audit/sshpuffin/tests/audit_wire_oracle.rs`.
+  The report was pasted into the session; its findings are summarised here as F-01 to F-24.
+- **Verdict:** I accept them all, except that F-12 is a design trade-off. What I do about each:
+  - **Critical false positives, first:**
+    - F-01: UA2 fires when the In traffic is undecryptable. Fix: a non-complete tail is
+      inconclusive, and UA2 is skipped.
+    - F-02: SEC1 fires when HA1 is unsupported. Fix: only a definite HA1 failure counts, per epoch
+      (also F-11.1).
+    - F-03: pipelined inputs, because the drain orders outputs after *all* inputs of a tick. Fix: a
+      tick marker in the log, and the monitor tries every interleaving of a tick's inputs and outputs
+      (bounded). A finding is kept only if every interleaving has it; past the bound, the tick is
+      inconclusive.
+  - **High:**
+    - F-04: the harnesses do not compile without HAS_CLAIMS. Move the weak externs.
+    - F-05: the drain-identity test is vacuous (`KnowledgeStore::compare` keeps only
+      `AlignedTranscript`). Compare the full knowledge encodings, with every factory reseeded.
+    - F-06: SM4 on servers and SM5 in `input()` are dead code. Detect acceptance by its
+      consequences, with the rule attribution fixed.
+    - F-07: `request_pending` becomes a counter (RFC 4252 §5.1 pipelining).
+    - F-08 and F-11: HA1 picks the (init, reply) pair whose H equals the library's, among the
+      replies delivered *before* the commitment. A missing or malformed reply is a violation.
+    - F-09: no caching while the Out tail is not complete.
+    - F-10: UA1 becomes a FIFO of pending requests answered by 51, 52 or 60 (RFC 4252 §5.1). Also:
+      service = ssh-connection, password change parsed, outer algorithm equal to the signature's,
+      unknown signature names Invalid (not Unsupported), and UA2 requires a fingerprint for
+      publickey.
+    - F-12: the rekey severity. Proposed middle ground: violations until user authentication
+      completes, notes after it. The kexinit-injection seed on wolfSSH ≤ 1.5.0 then becomes an
+      *expected* finding in the seeds test. Flagged for the user.
+  - **Medium:**
+    - F-13: filter pseudo-algorithms; strict KEX also on `kex-strict-c`/`-s`.
+    - F-14: record only the delivered bytes; `Closed` only on non-WouldBlock errors; `drain_output`
+      keeps a failure for `take`.
+    - F-15: the C ring goes thread-local, with a u64 order, NULL checks, no wedge on `len > cap`, and
+      a drain on drop.
+    - F-16: UA2 pairs each completion claim with its own session's wire claim; `reset` calls C
+      first.
+    - F-17: RSA: left-pad short signatures, reject trailing bytes and negative mpints; the cache key
+      becomes length-prefixed.
+    - F-18: a real tokenizer for the header.
+    - F-19: the audit tests, inverted to the correct expectations, become a regression suite;
+      positive assertions in the dev rows; a real cost baseline.
+    - F-20: framing and window edge cases.
+    - F-21: the docs.
+  - **Low:** F-22 (prototypes), F-23 (allocations), F-24 (minor).
