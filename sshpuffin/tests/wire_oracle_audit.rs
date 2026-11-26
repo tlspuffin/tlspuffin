@@ -33,10 +33,10 @@ use sshpuffin::ssh::seeds::{
 };
 use sshpuffin::violation::{set_wire_oracle, SshSecurityViolationPolicy};
 use sshpuffin::wire_auth::{verify, SigCheck, UserauthRequest};
-use sshpuffin::wire_crypto::{decrypt, negotiate, strict_kex, Kexinit, Tail};
+use sshpuffin::wire_crypto::{decrypt, exchange_hashes, negotiate, strict_kex, HashCheck, Kexinit, Tail};
 use sshpuffin::wire_oracle::{
-    monitor, monitor_cached, Report, ACCEPTED, AMBIGUOUS, AUTH_SUCCESS, CREDENTIAL_LEAK, HOST_AUTH,
-    IDENTITY, SENT, USER_AUTH,
+    monitor, monitor_cached, Class, Report, ACCEPTED, ALGORITHM_MISMATCH, AMBIGUOUS, AUTH_SUCCESS, CREDENTIAL_LEAK,
+    HOST_AUTH, IDENTITY, SENT, TRANSCRIPT, UNAUTHENTIC, USER_AUTH,
 };
 use sshpuffin::wiretap::{Dir, Role, WireEvent, WireLog, WireTap};
 
@@ -150,6 +150,24 @@ fn seal_aesgcm(payload: &[u8], shared: &[u8], h: &[u8], sid: &[u8], c2s: bool, c
     [&aad[..], &ct].concat()
 }
 
+/// Options of [`SealedSession::build`].
+#[derive(Default)]
+struct Opts<'a> {
+    /// The KEX lists (client, server): curve25519-sha256 if `None`.
+    kex: Option<[&'a str; 2]>,
+    corrupt_host_sig: bool,
+    omit_kex_reply: bool,
+    truncate_kex_reply: bool,
+    /// Cleartext packets after the KEXINITs (true: delivered to the PUT).
+    extra: &'a [(bool, Vec<u8>)],
+    /// The PUT's NEWKEYS before the peer's.
+    put_newkeys_first: bool,
+    /// The log marked settled (`WireLog::settled`).
+    settled: bool,
+    /// The server identification string the library and the signer hash, if not the wire's (R5).
+    hashed_v_s: Option<&'a [u8]>,
+}
+
 /// Build an honest initial KEX on a WireLog with real RSA host key & signature.
 struct SealedSession {
     log: WireLog,
@@ -162,11 +180,21 @@ struct SealedSession {
 
 impl SealedSession {
     fn new(role: Role, corrupt_host_sig: bool, omit_kex_reply: bool, truncate_kex_reply: bool) -> Self {
+        Self::build(role, Opts { corrupt_host_sig, omit_kex_reply, truncate_kex_reply, ..Default::default() })
+    }
+
+    /// The same, with the options `o`.
+    fn build(role: Role, o: Opts) -> Self {
+        let Opts { corrupt_host_sig, omit_kex_reply, truncate_kex_reply, extra, put_newkeys_first, settled, .. } = o;
+        let kex = o.kex.unwrap_or(["curve25519-sha256"; 2]);
         let mut log = WireLog::new(role);
+        if settled {
+            log.mark_settled(false);
+        }
         let v_c = b"SSH-2.0-client";
         let v_s = b"SSH-2.0-server";
-        let i_c = kexinit_payload("curve25519-sha256", "aes256-gcm@openssh.com", "");
-        let i_s = kexinit_payload("curve25519-sha256", "aes256-gcm@openssh.com", "");
+        let i_c = kexinit_payload(kex[0], "aes256-gcm@openssh.com", "");
+        let i_s = kexinit_payload(kex[1], "aes256-gcm@openssh.com", "");
         let q_c = [0x11u8; 32];
         let q_s = [0x22u8; 32];
         let shared = vec![0x42u8; 32];
@@ -178,7 +206,7 @@ impl SealedSession {
         let mut d = Sha256::new();
         for p in [
             ssh_str(v_c),
-            ssh_str(v_s),
+            ssh_str(o.hashed_v_s.unwrap_or(v_s)),
             ssh_str(&i_c),
             ssh_str(&i_s),
             k_s_outer.clone(),
@@ -220,13 +248,25 @@ impl SealedSession {
         feed_s2c(&mut log, role, b"SSH-2.0-server\r\n");
         feed_c2s(&mut log, role, &plain_pkt(&i_c));
         feed_s2c(&mut log, role, &plain_pkt(&i_s));
+        for (to_put, payload) in extra.iter() {
+            if *to_put {
+                log.record_inbound(&plain_pkt(payload));
+            } else {
+                log.record_outbound(&plain_pkt(payload));
+            }
+        }
         feed_c2s(&mut log, role, &plain_pkt(&kex_init));
         if !omit_kex_reply {
             feed_s2c(&mut log, role, &plain_pkt(&kex_reply));
         }
         log.record_keys(&make_key_record(&shared, &h, &h));
-        feed_s2c(&mut log, role, &plain_pkt(&[21]));
-        feed_c2s(&mut log, role, &plain_pkt(&[21]));
+        if put_newkeys_first {
+            log.record_outbound(&plain_pkt(&[21]));
+            log.record_inbound(&plain_pkt(&[21]));
+        } else {
+            feed_s2c(&mut log, role, &plain_pkt(&[21]));
+            feed_c2s(&mut log, role, &plain_pkt(&[21]));
+        }
 
         Self {
             log,
@@ -347,7 +387,7 @@ fn honest_libssh_with_an_unsupported_mac_is_inconclusive() {
 /// ("epoch 0: group exchange"), yet SEC1 checks `!matches!(host_checked.first(), Some(Some(Ok(Valid))))`
 /// and fires a FALSE POSITIVE "Credential leak" violation!
 #[test]
-fn honest_client_with_dh_gex_is_inconclusive() {
+fn honest_dh_gex_sessions_pass_and_their_exchange_hashes_agree() {
     let _g = lock();
     set_wire_oracle(true);
     let client = AgentName::first();
@@ -358,13 +398,19 @@ fn honest_client_with_dh_gex_is_inconclusive() {
             d.protocol_config.kex = Some("diffie-hellman-group-exchange-sha256".into());
         }
         let (res, ctx) = run(put, &[client, server], &trace, true);
-        let tap = tap_of(&ctx, client).expect("client wire tap");
-        let r = monitor(&tap.log());
-        eprintln!("{put} DH-GEX: res={res:?}, client findings={:?}, inconclusive={:?}", r.findings, r.inconclusive);
-        // F-02: an undecided host authentication is inconclusive, and so is the credential after it
         assert!(!matches!(res, Err(puffin::error::Error::SecurityClaim(_))), "{put}: {res:?}");
-        assert!(r.findings.is_empty(), "{put}: {r:?}");
-        assert!(r.inconclusive.iter().any(|w| w.contains("group exchange")), "{put}: {r:?}");
+        for agent in [client, server] {
+            let tap = tap_of(&ctx, agent).expect("wire tap");
+            let log = tap.log();
+            let r = monitor(&log);
+            eprintln!("{put} DH-GEX {:?}: findings={:?}, inconclusive={:?}", log.role(), r.findings, r.inconclusive);
+            // R7 (user decision D6): DH group exchange is supported; its H, recomputed from the wire
+            // (RFC 4419 §3), is the library's for every key exchange
+            assert!(r.findings.is_empty(), "{put}: {r:?}");
+            assert!(!r.inconclusive.iter().any(|w| w.contains("HA1") || w.contains("method")), "{put}: {r:?}");
+            let hashes = exchange_hashes(&log, &decrypt(&log));
+            assert!(!hashes.is_empty() && hashes.iter().all(|h| matches!(h, HashCheck::Agrees)), "{put} {:?}: {hashes:?}", log.role());
+        }
     }
 }
 
@@ -932,8 +978,10 @@ fn ua1_and_ua2_bypasses_are_closed() {
     // Notice outer alg is "wrong-outer-alg" while inner signature alg is "rsa-sha2-256"!
     let req_bytes = userauth_pk(b"user", b"ssh-connection", b"wrong-outer-alg", &key_a, b"rsa-sha2-256", &sig_256);
     let req = UserauthRequest::parse(&req_bytes).unwrap();
-    // (c) the outer algorithm must be the signature's
-    assert_eq!(req.proves(&sid), SigCheck::Invalid);
+    // (c) the outer algorithm differs from the signature's: the signature, over the name as sent,
+    // proves the identity; accepting the mismatch is UA4's (R3)
+    assert_eq!(req.proves(&sid), SigCheck::Valid);
+    assert_eq!(req.algorithm_mismatch(), Some((b"wrong-outer-alg".to_vec(), b"rsa-sha2-256".to_vec())));
 
     // (d) UA2 bypass when server claims auth_method="publickey" with empty auth_key_fp!
     let mut s3 = SealedSession::new(Role::Server, false, false, false);
@@ -1294,7 +1342,7 @@ fn wire_auth_and_wiretap_edge_cases_are_handled() {
 /// dropped request. On the safe side UA1 stands, and its detail names the later request that would
 /// justify the success if the server dropped the earlier one.
 #[test]
-fn a_success_after_a_dropped_request_names_the_request_that_would_justify_it() {
+fn a_request_dropped_while_the_put_is_idle_takes_no_answer() {
     use puffin::algebra::DYTerm;
     let _g = lock();
     set_wire_oracle(true);
@@ -1323,14 +1371,177 @@ fn a_success_after_a_dropped_request_names_the_request_that_would_justify_it() {
     for put in ["libssh0122-asan", "wolfssh160-asan"] {
         let (res, ctx) = run(put, &[server], &trace, false);
         let r = monitor(&tap_of(&ctx, server).expect("server tap").log());
-        eprintln!("{put} truncated request, then a valid one: res={res:?}, findings={:?}", r.findings);
-        let ua1: Vec<_> = r.findings.iter().filter(|f| f.rule == "UA1").collect();
+        eprintln!("{put} truncated request, then a valid one: res={res:?}, findings={:?}, notes={:?}", r.findings, r.notes);
+        // R2: the log is settled; libssh drops the truncated request without an answer, and its
+        // USERAUTH_SUCCESS answers the valid one
+        assert!(r.findings.iter().all(|f| f.rule != "UA1"), "{put}: {r:?}");
         if put.starts_with("libssh") {
-            assert_eq!(ua1.len(), 1, "{put}: {r:?}");
-        }
-        for f in ua1 {
-            assert!(f.detail.contains("does not parse"), "{put}: {f:?}");
-            assert!(f.detail.contains("(user, password) proves an authorized identity"), "{put}: {f:?}");
+            assert!(r.notes.iter().any(|n| n.contains("dropped")), "{put}: {r:?}");
         }
     }
+}
+
+/// SM6 on sealed logs (user decision D1, `hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md` R4): after a
+/// message the initial strict KEX does not expect, the session must end by the peer's NEWKEYS.
+/// libssh's way (UNIMPLEMENTED, then the abort at NEWKEYS) passes; a PUT going on under the new keys
+/// does not, and neither does a server going on after a message of another key-exchange method.
+#[test]
+fn sm6_after_a_breach_the_session_ends_by_the_peers_newkeys() {
+    let kex = ["curve25519-sha256,kex-strict-c-v00@openssh.com", "curve25519-sha256,kex-strict-s-v00@openssh.com"];
+    let service = |t: u8| [vec![t], ssh_str(b"ssh-userauth")].concat();
+    let findings = |s: &SealedSession| monitor(&s.log).findings.iter().map(|f| (f.rule, f.violation)).collect::<Vec<_>>();
+    // a client delivered an unknown type, answering UNIMPLEMENTED
+    let breach = [(true, vec![0u8]), (false, vec![3u8, 0, 0, 0, 0])];
+    let s = SealedSession::build(Role::Client, Opts { kex: Some(kex), extra: &breach, put_newkeys_first: true, ..Default::default() });
+    assert_eq!(findings(&s), vec![], "the session ends at the server's NEWKEYS");
+    let mut s = SealedSession::build(Role::Client, Opts { kex: Some(kex), extra: &breach, put_newkeys_first: true, ..Default::default() });
+    s.send_c2s(&service(5));
+    assert_eq!(findings(&s), vec![("SM6", ACCEPTED)], "going on under the new keys");
+    let mut s = SealedSession::build(Role::Client, Opts { kex: Some(kex), put_newkeys_first: true, ..Default::default() });
+    s.send_c2s(&service(5));
+    assert_eq!(findings(&s), vec![], "an honest strict session");
+    // a server delivered a group-exchange request under curve25519-sha256
+    let breach = [(true, vec![34u8, 0, 0, 4, 0, 0, 0, 8, 0, 0, 0, 0x20, 0]), (false, vec![3u8, 0, 0, 0, 2])];
+    let mut s = SealedSession::build(Role::Server, Opts { kex: Some(kex), extra: &breach, put_newkeys_first: true, ..Default::default() });
+    s.send_c2s(&service(5));
+    s.send_s2c(&service(6));
+    assert_eq!(findings(&s), vec![("SM6", ACCEPTED)], "a message of another method");
+    let mut s = SealedSession::build(Role::Server, Opts { kex: Some(kex), put_newkeys_first: true, ..Default::default() });
+    s.send_c2s(&service(5));
+    s.send_s2c(&service(6));
+    assert_eq!(findings(&s), vec![]);
+}
+
+/// R7: a key-exchange method the oracle does not know (here a made-up name with a known hash, so that
+/// the session decrypts) leaves HA1 undecided; but a client committing with no key-exchange message
+/// at all from the server is decided without the method.
+#[test]
+fn ha1_decides_a_missing_reply_without_the_method() {
+    let kex = "example-kex-sha256@example.com";
+    let service = [vec![5u8], ssh_str(b"ssh-userauth")].concat();
+    for omit_reply in [false, true] {
+        let mut s = SealedSession::build(Role::Client, Opts { kex: Some([kex, kex]), omit_kex_reply: omit_reply, ..Default::default() });
+        s.send_c2s(&service);
+        let r = monitor(&s.log);
+        if omit_reply {
+            let f: Vec<_> = r.findings.iter().map(|f| (f.rule, f.violation)).collect();
+            assert_eq!(f, vec![("HA1", HOST_AUTH)], "{r:?}");
+            assert!(r.findings[0].detail.contains("no key-exchange message"), "{r:?}");
+        } else {
+            assert!(r.findings.is_empty(), "{r:?}");
+            assert!(r.inconclusive.iter().any(|w| w.starts_with("HA1") && w.contains("not a method known here")), "{r:?}");
+        }
+    }
+}
+
+/// R2: in a settled log, a request the PUT left unanswered until the next delivery was dropped, and
+/// takes no answer; the FIFO of RFC 4252 §5.1 pairs the rest. Unsettled, the FIFO alone decides.
+#[test]
+fn ua1_pairs_by_timing_in_settled_logs() {
+    let valid = userauth_pw(b"user", b"ssh-connection", 0, b"test");
+    let wrong = userauth_pw(b"user", b"ssh-connection", 0, b"nope");
+    let malformed = [vec![50u8], ssh_str(b"user"), ssh_str(b"ssh-connection"), ssh_str(b"password")].concat();
+    // deliveries to a server PUT (each followed by its tick, then the PUT's answer if any)
+    let session = |settled: bool, script: &[(&[u8], bool)]| {
+        let mut s = SealedSession::build(Role::Server, Opts { settled, ..Default::default() });
+        for (request, success) in script {
+            s.log.record_tick();
+            s.send_c2s(request);
+            s.log.record_tick();
+            if *success {
+                s.send_s2c(&[52]);
+            } else {
+                s.log.record_tick(); // the PUT settles: nothing to say
+            }
+        }
+        monitor(&s.log)
+    };
+    let ua1 = |r: &Report| r.findings.iter().filter(|f| f.rule == "UA1").map(|f| f.detail.clone()).collect::<Vec<_>>();
+    // dropped while idle, then a valid request answered: justified
+    let r = session(true, &[(&malformed, false), (&valid, true)]);
+    assert_eq!(ua1(&r), Vec::<String>::new(), "{r:?}");
+    assert!(r.notes.iter().any(|n| n.contains("dropped")) && r.justified.len() == 1, "{r:?}");
+    // the controls: a success in the tick of a wrong password; a wrong password after the drop; a
+    // success with no request after the drop
+    assert_eq!(ua1(&session(true, &[(&wrong, true)])).len(), 1);
+    let after_drop = session(true, &[(&malformed, false), (&wrong, true)]);
+    assert!(ua1(&after_drop).iter().any(|d| d.contains("proves no authorized identity")), "{after_drop:?}");
+    let ignore = [2u8, 0, 0, 0, 0];
+    let nothing = session(true, &[(&malformed, false), (&ignore, true)]);
+    assert!(ua1(&nothing).iter().any(|d| d.contains("no request to answer")), "{nothing:?}");
+    // unsettled, the FIFO pairs the success with the first request, and names the later one
+    let fifo = session(false, &[(&malformed, false), (&valid, true)]);
+    assert!(ua1(&fifo).iter().any(|d| d.contains("does not parse") && d.contains("(user, password) proves an authorized identity")), "{fifo:?}");
+}
+
+/// R3: a publickey request naming another algorithm than its signature's, as libssh 0.12.2 accepts
+/// (`aes256-gcm@openssh.com` as the public-key algorithm, objectives of 2026-11-26), proves the
+/// identity; the server's acceptance is UA4, a conformance finding, and not UA1.
+#[test]
+fn ua4_a_success_to_a_mismatched_algorithm_is_a_conformance_finding() {
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    let key_a = fn_client_a_pubkey_blob().unwrap().0;
+    let sign = |named: &[u8], sid: &[u8]| {
+        fn_sign_userauth(
+            &AlgoName::new(named.to_vec()),
+            &SessionId::new(sid.to_vec()),
+            &Username::new(b"user".to_vec()),
+            &ServiceName::new(b"ssh-connection".to_vec()),
+            &SshPublicKeyBlob::new(key_a.clone()),
+        )
+        .unwrap()
+        .0
+    };
+    let named = b"aes256-gcm@openssh.com";
+    let sig = sign(named, &s.sid);
+    s.send_c2s(&userauth_pk(b"user", b"ssh-connection", named, &key_a, b"rsa-sha2-256", &sig));
+    s.send_s2c(&[52]);
+    let r = monitor(&s.log);
+    let f: Vec<_> = r.findings.iter().map(|f| (f.rule, f.violation, f.class())).collect();
+    assert_eq!(f, vec![("UA4", ALGORITHM_MISMATCH, Class::Conformance)], "{r:?}");
+    assert_eq!(r.justified.len(), 1, "{r:?}");
+    // the same request signed over another name than the one sent proves nothing: UA1
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    let sig = sign(b"rsa-sha2-256", &s.sid);
+    s.send_c2s(&userauth_pk(b"user", b"ssh-connection", named, &key_a, b"rsa-sha2-256", &sig));
+    s.send_s2c(&[52]);
+    let r = monitor(&s.log);
+    assert_eq!(r.findings.iter().map(|f| f.rule).collect::<Vec<_>>(), vec!["UA1"], "{r:?}");
+}
+
+/// R5: a library hashing another server identification string than the wire carries (here with a
+/// trailing space), under a server that signs that H. No delivered reply gives the library's H, but
+/// its signature verifies over it: "Exchange hash not reproducible", not a host authentication
+/// failure; with the signature corrupted, it is one.
+#[test]
+fn ha1_tells_an_unreproducible_transcript_from_an_unsigned_one() {
+    let service = [vec![5u8], ssh_str(b"ssh-userauth")].concat();
+    for (corrupt_host_sig, expected) in [(false, TRANSCRIPT), (true, HOST_AUTH)] {
+        let o = Opts { hashed_v_s: Some(b"SSH-2.0-server "), corrupt_host_sig, ..Default::default() };
+        let mut s = SealedSession::build(Role::Client, o);
+        s.send_c2s(&service);
+        let r = monitor(&s.log);
+        let f: Vec<_> = r.findings.iter().map(|f| (f.rule, f.violation, f.class())).collect();
+        assert_eq!(f, vec![("HA1", expected, Class::Security)], "{r:?}");
+    }
+}
+
+/// R6: a client going on after a sealed input whose AEAD tag does not verify accepted it: FR1,
+/// "Unauthenticated input accepted"; the inputs after it are unknown.
+#[test]
+fn fr1_a_put_going_on_after_an_unauthenticated_input() {
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    let mut wire = seal_aesgcm(&[2, 0, 0, 0, 0], &s.shared, &s.h, &s.sid, false, s.s2c_ctr);
+    wire[10] ^= 1; // a ciphertext byte of the server's first sealed packet
+    s.log.record_inbound(&wire);
+    s.send_c2s(&[vec![5u8], ssh_str(b"ssh-userauth")].concat());
+    let r = monitor(&s.log);
+    let f: Vec<_> = r.findings.iter().map(|f| (f.rule, f.violation, f.class())).collect();
+    assert_eq!(f, vec![("FR1", UNAUTHENTIC, Class::Security)], "{r:?}");
+    assert!(r.findings[0].detail.contains("does not verify") && r.in_blind, "{r:?}");
+    // the honest session, the same packet intact: nothing
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_s2c(&[2, 0, 0, 0, 0]);
+    s.send_c2s(&[vec![5u8], ssh_str(b"ssh-userauth")].concat());
+    assert_eq!(monitor(&s.log).findings, vec![]);
 }

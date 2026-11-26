@@ -5,13 +5,19 @@
 //!   harnesses enforce, so there is one source of truth. It is tokenized like C (comments, string
 //!   literals, braces), and a header this module cannot read makes every proof `Unsupported`, never a
 //!   violation.
-//! - Signatures: RSA with rsa-sha2-256 / rsa-sha2-512 (RFC 8332), over the exchange hash H (RFC 4253
-//!   §8) or the user-authentication data (RFC 4252 §7). Other real SSH key or signature types are
-//!   `Unsupported` (the check that needs them is inconclusive). A malformed blob or a name that is no
-//!   SSH algorithm is `Invalid`.
-//! - **Scope: the mapper's signatures.** The mapper (`crate::ssh::fn_impl::fn_crypto`) signs with
-//!   rsa-sha2-256 only, by RSA keys. Extending the mapper to another signature or key type requires
-//!   extending `verify` accordingly.
+//! - Signatures over the exchange hash H (RFC 4253 §8) or the user-authentication data (RFC 4252 §7):
+//!   RSA with rsa-sha2-256 / rsa-sha2-512 (RFC 8332), Ed25519 (RFC 8709, verified as RFC 8032 §5.1.7
+//!   and OpenSSH's ref10 do: S canonical, [S]B = R + [k]A), and ECDSA on P-256, P-384 and P-521 (RFC
+//!   5656 §3.1). Other real SSH key or signature types (`ssh-rsa` with SHA-1, DSA, Ed448, other
+//!   curves, certificates, security keys, X.509) are `Unsupported`: the check that needs them is
+//!   inconclusive. A malformed blob, a signature of another algorithm than its key's, or a name that
+//!   is no SSH algorithm is `Invalid`.
+//! - **Scope: what the PUTs offer by default** (user decision D6 of 2026-11-26, which replaced "the
+//!   mapper's signatures"). An attacker can name any key type a PUT accepts and send any signature
+//!   without being able to sign: a bypass needs no valid signature. So the oracle verifies the types
+//!   of the PUTs' default offers (libssh 0.12.2: Ed25519, ECDSA, RSA; wolfSSH 1.6.0: ECDSA, Ed25519,
+//!   RSA), not only rsa-sha2-256, the mapper's. `ssh-rsa` (SHA-1) stays unverified: no SHA-1
+//!   implementation is available offline, and libssh's default list leaves it out.
 
 use once_cell::sync::Lazy;
 use rsa::signature::Verifier;
@@ -235,6 +241,8 @@ pub enum SigCheck {
 
 /// SSH key and signature algorithm names this module does not verify but are real (RFC 4253 §6.6,
 /// RFC 5656, RFC 8709, OpenSSH `PROTOCOL.certkeys` and `PROTOCOL.u2f`): `Unsupported`, not `Invalid`.
+/// (`verify` matches the plain Ed25519 and NIST ECDSA names before; the prefixes here catch their
+/// certificates, other curves and the security-key variants.)
 fn known_unverified(name: &[u8]) -> bool {
     let name = String::from_utf8_lossy(name);
     name == "ssh-rsa"
@@ -249,9 +257,8 @@ fn known_unverified(name: &[u8]) -> bool {
 }
 
 /// Verify `signature` (an SSH signature blob: string algorithm, string signature) by `key_blob` (an
-/// SSH public-key blob) over `data`. Only "ssh-rsa" keys with rsa-sha2-256 or rsa-sha2-512; a
-/// signature shorter than the modulus is left-padded with zeros, as RFC 8332 §3 requires of
-/// verifiers. Blobs with trailing bytes or negative integers are `Invalid`.
+/// SSH public-key blob) over `data`: RSA, Ed25519 and ECDSA (see the module docs). Blobs with trailing
+/// bytes or negative integers are `Invalid`, and so is a signature of another algorithm than the key's.
 pub fn verify(key_blob: &[u8], signature: &[u8], data: &[u8]) -> SigCheck {
     let mut k = key_blob;
     let mut sg = signature;
@@ -263,9 +270,106 @@ pub fn verify(key_blob: &[u8], signature: &[u8], data: &[u8]) -> SigCheck {
     if !sg.is_empty() {
         return SigCheck::Invalid;
     }
-    if key_type != b"ssh-rsa" {
-        return if known_unverified(key_type) { SigCheck::Unsupported } else { SigCheck::Invalid };
+    match key_type {
+        b"ssh-rsa" => verify_rsa(k, sig_alg, sig, data),
+        b"ssh-ed25519" => {
+            let Some(public) = take_string(&mut k) else {
+                return SigCheck::Invalid;
+            };
+            valid_if(k.is_empty() && sig_alg == b"ssh-ed25519" && verify_ed25519(public, sig, data))
+        }
+        b"ecdsa-sha2-nistp256" | b"ecdsa-sha2-nistp384" | b"ecdsa-sha2-nistp521" => {
+            let (Some(curve), Some(q)) = (take_string(&mut k), take_string(&mut k)) else {
+                return SigCheck::Invalid;
+            };
+            let named = curve == &key_type[b"ecdsa-sha2-".len()..];
+            valid_if(k.is_empty() && named && sig_alg == key_type && verify_ecdsa(curve, q, sig, data))
+        }
+        other if known_unverified(other) => SigCheck::Unsupported,
+        _ => SigCheck::Invalid,
     }
+}
+
+fn valid_if(ok: bool) -> SigCheck {
+    if ok {
+        SigCheck::Valid
+    } else {
+        SigCheck::Invalid
+    }
+}
+
+/// Ed25519 (RFC 8032 §5.1.7), as OpenSSH's ref10 checks it: the 32-byte key decodes, S is canonical
+/// (below L), and the encoding of [S]B − [k]A, with k = SHA-512(R || A || M) mod L, is R.
+fn verify_ed25519(public: &[u8], sig: &[u8], data: &[u8]) -> bool {
+    use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
+    use curve25519_dalek::scalar::Scalar;
+    let (Ok(a), Ok(sig)) = (<[u8; 32]>::try_from(public), <[u8; 64]>::try_from(sig)) else {
+        return false;
+    };
+    let Some(a_point) = CompressedEdwardsY(a).decompress() else {
+        return false;
+    };
+    let mut s_bytes = [0u8; 32];
+    s_bytes.copy_from_slice(&sig[32..]);
+    let Some(s) = Option::<Scalar>::from(Scalar::from_canonical_bytes(s_bytes)) else {
+        return false;
+    };
+    let mut k = Sha512::new();
+    k.update(&sig[..32]);
+    k.update(a);
+    k.update(data);
+    let mut wide = [0u8; 64];
+    wide.copy_from_slice(&k.finalize());
+    let k = Scalar::from_bytes_mod_order_wide(&wide);
+    let r = EdwardsPoint::vartime_double_scalar_mul_basepoint(&k, &(-a_point), &s);
+    r.compress().as_bytes() == &sig[..32]
+}
+
+/// ECDSA (RFC 5656 §3.1.2): the signature holds mpint r and mpint s, the point Q is SEC1-encoded, and
+/// the hash is the curve's (SHA-256, SHA-384, SHA-512).
+fn verify_ecdsa(curve: &[u8], q: &[u8], sig: &[u8], data: &[u8]) -> bool {
+    use signature::Verifier;
+    let mut rs = sig;
+    let (Some(r), Some(s)) = (take_string(&mut rs), take_string(&mut rs)) else {
+        return false;
+    };
+    let size = match curve {
+        b"nistp256" => 32,
+        b"nistp384" => 48,
+        b"nistp521" => 66,
+        _ => return false,
+    };
+    // a non-negative mpint as the curve's fixed-width big-endian bytes
+    let fixed = |m: &[u8]| -> Option<Vec<u8>> {
+        if m.first().is_some_and(|b| b & 0x80 != 0) {
+            return None;
+        }
+        let v = &m[m.iter().take_while(|b| **b == 0).count()..];
+        (v.len() <= size).then(|| [vec![0; size - v.len()], v.to_vec()].concat())
+    };
+    let (true, Some(r), Some(s)) = (rs.is_empty(), fixed(r), fixed(s)) else {
+        return false;
+    };
+    let rs = [r, s].concat();
+    match curve {
+        b"nistp256" => match (p256::ecdsa::VerifyingKey::from_sec1_bytes(q), p256::ecdsa::Signature::from_slice(&rs)) {
+            (Ok(key), Ok(sig)) => key.verify(data, &sig).is_ok(),
+            _ => false,
+        },
+        b"nistp384" => match (p384::ecdsa::VerifyingKey::from_sec1_bytes(q), p384::ecdsa::Signature::from_slice(&rs)) {
+            (Ok(key), Ok(sig)) => key.verify(data, &sig).is_ok(),
+            _ => false,
+        },
+        _ => match (p521::ecdsa::VerifyingKey::from_sec1_bytes(q), p521::ecdsa::Signature::from_slice(&rs)) {
+            (Ok(key), Ok(sig)) => key.verify(data, &sig).is_ok(),
+            _ => false,
+        },
+    }
+}
+
+/// RSA (RFC 8332): rsa-sha2-256 and rsa-sha2-512; a signature shorter than the modulus is left-padded
+/// with zeros, as RFC 8332 §3 requires of verifiers. `ssh-rsa` (SHA-1) is not verified here.
+fn verify_rsa(mut k: &[u8], sig_alg: &[u8], sig: &[u8], data: &[u8]) -> SigCheck {
     let (Some(e), Some(n)) = (take_string(&mut k), take_string(&mut k)) else {
         return SigCheck::Invalid;
     };
@@ -293,7 +397,7 @@ pub fn verify(key_blob: &[u8], signature: &[u8], data: &[u8]) -> SigCheck {
         b"rsa-sha2-512" => rsa::pkcs1v15::VerifyingKey::<Sha512>::new(public)
             .verify(data, &sig)
             .is_ok(),
-        other if known_unverified(other) => return SigCheck::Unsupported,
+        b"ssh-rsa" => return SigCheck::Unsupported,
         _ => return SigCheck::Invalid,
     };
     if ok {
@@ -312,6 +416,9 @@ pub struct UserauthRequest {
     pub service: Vec<u8>,
     pub method: Vec<u8>,
     pub credential: Credential,
+    /// Bytes after the fields RFC 4252 defines for the method. They do not touch the credential and
+    /// no RFC rule refuses them: counted, not refused (R3 of `hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md`).
+    pub trailing: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,8 +441,8 @@ pub enum Credential {
 }
 
 impl UserauthRequest {
-    /// Parse a USERAUTH_REQUEST payload (message number 50 first). `None` if malformed, trailing
-    /// bytes included.
+    /// Parse a USERAUTH_REQUEST payload (message number 50 first). `None` if malformed: a field
+    /// missing or cut short. Bytes after the method's fields are counted in `trailing`.
     pub fn parse(payload: &[u8]) -> Option<Self> {
         if payload.first() != Some(&50) {
             return None;
@@ -349,7 +456,9 @@ impl UserauthRequest {
                 let change = *r.first()? != 0;
                 r = &r[1..];
                 let password = take_string(&mut r)?.to_vec();
-                let new = if change { Some(take_string(&mut r)?.to_vec()) } else { None };
+                // a change request's new password cut short leaves the old one, which is what proves the
+                // identity (libssh authenticates on it): the rest is counted in `trailing` (R3)
+                let new = if change { take_string(&mut r).map(<[u8]>::to_vec) } else { None };
                 Credential::Password { password, new }
             }
             b"publickey" => {
@@ -378,21 +487,21 @@ impl UserauthRequest {
                 Credential::None
             }
         };
-        if !r.is_empty() {
-            return None;
-        }
         Some(Self {
             user,
             service,
             method,
             credential,
+            trailing: r.len(),
         })
     }
 
     /// Whether this request proves an authorized identity in the session `session_id`, for the
     /// connection service: an authorized password (the old one of a change request), or a
-    /// signature over this session's RFC 4252 §7 data, by a key authorized for the user, of the
-    /// algorithm the request names.
+    /// signature over this session's RFC 4252 §7 data, by a key authorized for the user. The data
+    /// signed includes the algorithm name the request gives, so a signature of another algorithm still
+    /// proves the key holder sent it: that mismatch is [`Self::algorithm_mismatch`]'s, a conformance
+    /// question (R3).
     pub fn proves(&self, session_id: &[u8]) -> SigCheck {
         let Some(authorized) = &*AUTHORIZED else {
             return SigCheck::Unsupported;
@@ -405,19 +514,28 @@ impl UserauthRequest {
                 SigCheck::Valid
             }
             Credential::KeySignature {
-                algorithm,
                 key_blob,
                 signature,
                 signed_suffix,
+                ..
             } if authorized.key(&self.user, key_blob) => {
-                let mut sg = signature.as_slice();
-                if take_string(&mut sg) != Some(algorithm.as_slice()) {
-                    return SigCheck::Invalid; // the signature is not of the algorithm named
-                }
                 let data = [&(session_id.len() as u32).to_be_bytes()[..], session_id, signed_suffix].concat();
                 verify(key_blob, signature, &data)
             }
             _ => SigCheck::Invalid,
+        }
+    }
+
+    /// For a signed publickey request whose public-key algorithm name is not its signature's: (the name
+    /// given, the signature's). RFC 4252 §7: a server rejects an algorithm it does not support.
+    pub fn algorithm_mismatch(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        match &self.credential {
+            Credential::KeySignature { algorithm, signature, .. } => {
+                let mut sg = signature.as_slice();
+                let signed = take_string(&mut sg).unwrap_or_default();
+                (signed != algorithm.as_slice()).then(|| (algorithm.clone(), signed.to_vec()))
+            }
+            _ => None,
         }
     }
 
@@ -499,8 +617,13 @@ mod tests {
         let sig = [s(b"rsa-sha2-256"), s(&raw)].concat();
         assert_eq!(verify(&key_blob, &sig, &h), SigCheck::Valid);
         assert_eq!(verify(&key_blob, &sig, &[8u8; 32]), SigCheck::Invalid);
+        // an RSA signature by an Ed25519 key, an Ed25519 signature by an RSA key: of another algorithm
         let ed = [s(b"ssh-ed25519"), s(&[1; 32])].concat();
-        assert_eq!(verify(&ed, &sig, &h), SigCheck::Unsupported);
+        assert_eq!(verify(&ed, &sig, &h), SigCheck::Invalid);
+        assert_eq!(verify(&key_blob, &[s(b"ssh-ed25519"), s(&[0; 64])].concat(), &h), SigCheck::Invalid);
+        // certificates and other real types stay unverified
+        let cert = [s(b"ssh-ed25519-cert-v01@openssh.com"), s(&[1; 32])].concat();
+        assert_eq!(verify(&cert, &sig, &h), SigCheck::Unsupported);
         assert_eq!(verify(&[s(b"no-such-key"), s(&[1])].concat(), &sig, &h), SigCheck::Invalid);
         assert_eq!(verify(&key_blob, &[s(b"ssh-rsa"), s(&raw)].concat(), &h), SigCheck::Unsupported);
         assert_eq!(verify(&key_blob, &[s(b"bogus-alg"), s(&raw)].concat(), &h), SigCheck::Invalid);
@@ -531,14 +654,24 @@ mod tests {
         let pw = [vec![50], s(b"user"), s(b"ssh-connection"), s(b"password"), vec![0], s(b"test")].concat();
         let r = UserauthRequest::parse(&pw).unwrap();
         assert_eq!(r.credential, Credential::Password { password: b"test".to_vec(), new: None });
-        assert_eq!(r.proves(b"sid"), SigCheck::Valid);
+        assert_eq!((r.proves(b"sid"), r.trailing), (SigCheck::Valid, 0));
+        // bytes after the password (the 4669-byte objective of 2026-11-26): the same credential
+        let padded = UserauthRequest::parse(&[&pw[..], &[0u8; 4600][..]].concat()).unwrap();
+        assert_eq!((padded.proves(b"sid"), padded.trailing), (SigCheck::Valid, 4600));
+        // a password cut short is no request
+        assert_eq!(UserauthRequest::parse(&pw[..pw.len() - 1]), None);
         // the wrong service proves nothing
         let other = [vec![50], s(b"user"), s(b"bogus-service"), s(b"password"), vec![0], s(b"test")].concat();
         assert_eq!(UserauthRequest::parse(&other).unwrap().proves(b"sid"), SigCheck::Invalid);
-        // a change request carries both passwords; one without its new password is malformed
+        // a change request carries both passwords; one with its new password cut short still carries
+        // the old one, which proves the identity (the bit-level objectives of 2026-11-26)
         let change = [vec![50], s(b"user"), s(b"ssh-connection"), s(b"password"), vec![1], s(b"test"), s(b"new")].concat();
         assert!(matches!(UserauthRequest::parse(&change).unwrap().credential, Credential::Password { new: Some(_), .. }));
-        assert_eq!(UserauthRequest::parse(&change[..change.len() - 7]), None);
+        let cut = UserauthRequest::parse(&change[..change.len() - 1]).unwrap();
+        assert_eq!(cut.credential, Credential::Password { password: b"test".to_vec(), new: None });
+        assert_eq!((cut.proves(b"sid"), cut.trailing), (SigCheck::Valid, 6));
+        // the old password cut short is no request
+        assert_eq!(UserauthRequest::parse(&change[..change.len() - 8]), None);
         let q = [vec![50], s(b"user"), s(b"ssh-connection"), s(b"publickey"), vec![0], s(b"rsa-sha2-256"), s(b"blob")].concat();
         assert!(matches!(UserauthRequest::parse(&q).unwrap().credential, Credential::KeyQuery { .. }));
         // a non-canonical TRUE is signed as 1
@@ -555,9 +688,10 @@ mod tests {
         }
     }
 
-    /// The outer algorithm must be the signature's (RFC 8332 §3, RFC 4252 §7).
+    /// A signature of another algorithm than the name the request gives still proves the identity (the
+    /// name is in the signed data); the mismatch is named for UA4 (RFC 4252 §7).
     #[test]
-    fn a_signature_of_another_algorithm_proves_nothing() {
+    fn a_signature_of_another_algorithm_proves_the_identity_and_names_the_mismatch() {
         use crate::ssh::fn_impl::fn_crypto::{fn_client_a_pubkey_blob, fn_sign_userauth};
         use crate::ssh::message::{AlgoName, ServiceName, SessionId, SshPublicKeyBlob, Username};
         let sid = vec![0x11u8; 32];
@@ -579,7 +713,172 @@ mod tests {
         };
         let good = req(b"rsa-sha2-256", &sign(b"rsa-sha2-256"));
         assert_eq!(UserauthRequest::parse(&good).unwrap().proves(&sid), SigCheck::Valid);
-        let mismatched = req(b"wrong-outer-alg", &sign(b"wrong-outer-alg"));
-        assert_eq!(UserauthRequest::parse(&mismatched).unwrap().proves(&sid), SigCheck::Invalid);
+        assert_eq!(UserauthRequest::parse(&good).unwrap().algorithm_mismatch(), None);
+        let mismatched = UserauthRequest::parse(&req(b"wrong-outer-alg", &sign(b"wrong-outer-alg"))).unwrap();
+        assert_eq!(mismatched.proves(&sid), SigCheck::Valid);
+        assert_eq!(mismatched.algorithm_mismatch(), Some((b"wrong-outer-alg".to_vec(), b"rsa-sha2-256".to_vec())));
+        // signed over another name than the one sent: proves nothing
+        let resent = UserauthRequest::parse(&req(b"wrong-outer-alg", &sign(b"rsa-sha2-256"))).unwrap();
+        assert_eq!(resent.proves(&sid), SigCheck::Invalid);
+    }
+
+    fn hex(x: &str) -> Vec<u8> {
+        (0..x.len()).step_by(2).map(|i| u8::from_str_radix(&x[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// RFC 8032 §5.1.6 signing, for the tests: (public key, signature).
+    fn ed25519_sign(seed: &[u8], msg: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        use curve25519_dalek::{edwards::EdwardsPoint, scalar::Scalar};
+        let wide = |d: &[u8]| -> [u8; 64] { d.try_into().unwrap() };
+        let h = Sha512::digest(seed);
+        let mut a = [0u8; 32];
+        a.copy_from_slice(&h[..32]);
+        a[0] &= 248;
+        a[31] &= 127;
+        a[31] |= 64;
+        let a = Scalar::from_bytes_mod_order(a);
+        let public = EdwardsPoint::mul_base(&a).compress().to_bytes();
+        let r = Scalar::from_bytes_mod_order_wide(&wide(&Sha512::new().chain_update(&h[32..]).chain_update(msg).finalize()));
+        let big_r = EdwardsPoint::mul_base(&r).compress().to_bytes();
+        let k = Scalar::from_bytes_mod_order_wide(&wide(
+            &Sha512::new().chain_update(big_r).chain_update(public).chain_update(msg).finalize(),
+        ));
+        let sig_s = r + k * a;
+        (public.to_vec(), [big_r.to_vec(), sig_s.to_bytes().to_vec()].concat())
+    }
+
+    #[test]
+    fn verifies_ed25519_as_rfc_8032_and_refuses_forgeries() {
+        let vectors = [
+            (
+                "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                "",
+                "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+            ),
+            (
+                "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+                "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+                "72",
+                "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+            ),
+            (
+                "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+                "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+                "af82",
+                "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+            ),
+        ];
+        for (seed, public, msg, sig) in vectors {
+            let (seed, public, msg, sig) = (hex(seed), hex(public), hex(msg), hex(sig));
+            assert_eq!(ed25519_sign(&seed, &msg), (public.clone(), sig.clone()), "the test signer is RFC 8032's");
+            let key = [s(b"ssh-ed25519"), s(&public)].concat();
+            let blob = |sig: &[u8]| [s(b"ssh-ed25519"), s(sig)].concat();
+            assert_eq!(verify(&key, &blob(&sig), &msg), SigCheck::Valid);
+            assert_eq!(verify(&key, &blob(&sig), &[&msg[..], b"x"].concat()), SigCheck::Invalid);
+            for bit in [0, 255, 256, 511] {
+                let mut bad = sig.clone();
+                bad[bit / 8] ^= 1 << (bit % 8);
+                assert_eq!(verify(&key, &blob(&bad), &msg), SigCheck::Invalid, "bit {bit}");
+            }
+            // S + L: the same point equation, but S not canonical
+            let l = hex("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
+            let mut bad = sig.clone();
+            let mut carry = 0u16;
+            for i in 0..32 {
+                let v = bad[32 + i] as u16 + l[i] as u16 + carry;
+                bad[32 + i] = v as u8;
+                carry = v >> 8;
+            }
+            assert_eq!(verify(&key, &blob(&bad), &msg), SigCheck::Invalid, "S + L");
+            // a short signature, trailing key bytes, another algorithm name
+            assert_eq!(verify(&key, &blob(&sig[..63]), &msg), SigCheck::Invalid);
+            assert_eq!(verify(&[&key[..], b"x"].concat(), &blob(&sig), &msg), SigCheck::Invalid);
+            assert_eq!(verify(&key, &[s(b"rsa-sha2-256"), s(&sig)].concat(), &msg), SigCheck::Invalid);
+        }
+    }
+
+    /// A deterministic generator, for the P-521 test signature's nonce.
+    struct TestRng(u64);
+
+    impl p521::elliptic_curve::rand_core::RngCore for TestRng {
+        fn next_u32(&mut self) -> u32 {
+            self.next_u64() as u32
+        }
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            for b in dest.iter_mut() {
+                *b = (self.next_u64() >> 32) as u8;
+            }
+        }
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), p521::elliptic_curve::rand_core::Error> {
+            self.fill_bytes(dest);
+            Ok(())
+        }
+    }
+
+    impl p521::elliptic_curve::rand_core::CryptoRng for TestRng {}
+
+    #[test]
+    fn verifies_ecdsa_on_the_three_nist_curves() {
+        use signature::Signer;
+        // a non-negative mpint (RFC 4251 §5) of big-endian bytes
+        fn mpint(b: &[u8]) -> Vec<u8> {
+            let v = &b[b.iter().take_while(|x| **x == 0).count()..];
+            if v.first().is_some_and(|x| x & 0x80 != 0) {
+                [&[0u8][..], v].concat()
+            } else {
+                v.to_vec()
+            }
+        }
+        let data = b"the exchange hash".to_vec();
+        let p256_key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let p384_key = p384::ecdsa::SigningKey::from_slice(&[7u8; 48]).unwrap();
+        let p521_key = p521::ecdsa::SigningKey::from_slice(&[1u8; 66]).unwrap();
+        let signed: Vec<(&str, Vec<u8>, Vec<u8>, Vec<u8>)> = vec![
+            {
+                let sig: p256::ecdsa::Signature = p256_key.sign(&data);
+                let (r, s_) = sig.split_bytes();
+                ("nistp256", p256_key.verifying_key().to_encoded_point(false).as_bytes().to_vec(), r.to_vec(), s_.to_vec())
+            },
+            {
+                let sig: p384::ecdsa::Signature = p384_key.sign(&data);
+                let (r, s_) = sig.split_bytes();
+                ("nistp384", p384_key.verifying_key().to_encoded_point(false).as_bytes().to_vec(), r.to_vec(), s_.to_vec())
+            },
+            {
+                // P-521 signs with a random nonce only (no RFC 6979 in this crate version)
+                use signature::RandomizedSigner;
+                let sig: p521::ecdsa::Signature = p521_key.sign_with_rng(&mut TestRng(1), &data);
+                let (r, s_) = sig.split_bytes();
+                let q = p521::ecdsa::VerifyingKey::from(&p521_key).to_encoded_point(false);
+                ("nistp521", q.as_bytes().to_vec(), r.to_vec(), s_.to_vec())
+            },
+        ];
+        for (curve, q, r, sig_s) in signed {
+            let name = format!("ecdsa-sha2-{curve}");
+            let key = [s(name.as_bytes()), s(curve.as_bytes()), s(&q)].concat();
+            let blob = |name: &str, r: &[u8], sig_s: &[u8]| [s(name.as_bytes()), s(&[s(r), s(sig_s)].concat())].concat();
+            let good = blob(&name, &mpint(&r), &mpint(&sig_s));
+            assert_eq!(verify(&key, &good, &data), SigCheck::Valid, "{curve}");
+            assert_eq!(verify(&key, &good, b"another hash"), SigCheck::Invalid, "{curve}");
+            // leading zeros an mpint does not need are tolerated, a negative one is not
+            assert_eq!(verify(&key, &blob(&name, &[&[0u8, 0][..], &mpint(&r)].concat(), &mpint(&sig_s)), &data), SigCheck::Valid);
+            assert_eq!(verify(&key, &blob(&name, &[0x80], &mpint(&sig_s)), &data), SigCheck::Invalid);
+            assert_eq!(verify(&key, &blob(&name, &[], &mpint(&sig_s)), &data), SigCheck::Invalid, "r = 0");
+            // another curve's signature name, another curve in the key, trailing bytes
+            let other = if curve == "nistp256" { "ecdsa-sha2-nistp384" } else { "ecdsa-sha2-nistp256" };
+            assert_eq!(verify(&key, &blob(other, &mpint(&r), &mpint(&sig_s)), &data), SigCheck::Invalid);
+            let wrong_curve = [s(name.as_bytes()), s(b"nistp999"), s(&q)].concat();
+            assert_eq!(verify(&wrong_curve, &good, &data), SigCheck::Invalid);
+            let trailing = [s(name.as_bytes()), s(&[s(&mpint(&r)), s(&mpint(&sig_s)), vec![0]].concat())].concat();
+            assert_eq!(verify(&key, &trailing, &data), SigCheck::Invalid);
+            let mut bad_q = q.clone();
+            bad_q[5] ^= 1;
+            assert_eq!(verify(&[s(name.as_bytes()), s(curve.as_bytes()), s(&bad_q)].concat(), &good, &data), SigCheck::Invalid);
+        }
     }
 }

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use puffin::claims::{Claim, SecurityViolationPolicy};
 
 use crate::claim::SshClaim;
-use crate::wire_oracle::{monitor, monitor_cached, Identity, IDENTITY};
+use crate::wire_oracle::{monitor, monitor_cached, transport_integrity, Identity, IDENTITY};
 
 /// Single-PUT security oracle of sshpuffin: the entity-authentication invariants.
 ///
@@ -56,7 +56,8 @@ pub fn set_wire_oracle(on: bool) {
     WIRE_ORACLE.store(if on { 1 } else { 2 }, Ordering::SeqCst);
 }
 
-/// Approach 2 alone: the wire oracle on every wire claim, then UA2.
+/// Approach 2 alone: the wire oracle on every wire claim, SM7 on every two of them that are the ends
+/// of one session, then UA2.
 ///
 /// UA2: a server's completion claim must name an identity its own session's wire proved, the
 /// session being the agent's latest wire claim before the completion claim (an agent name is reused
@@ -70,6 +71,15 @@ pub fn approach2(claims: &[SshClaim]) -> Option<&'static str> {
         .collect();
     if let Some(f) = reports.iter().flatten().find_map(|r| r.findings.first()) {
         return Some(f.violation);
+    }
+    // SM7: every two wire logs that are the ends of one session (relayed by the attacker)
+    let taps: Vec<_> = claims.iter().filter_map(|c| c.wire_tap()).collect();
+    for (i, a) in taps.iter().enumerate() {
+        for b in &taps[i + 1..] {
+            if let Some(f) = transport_integrity(&a.log(), &b.log()) {
+                return Some(f.violation);
+            }
+        }
     }
     for (i, claim) in claims.iter().enumerate() {
         let c = claim.inner_ref();
