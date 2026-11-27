@@ -566,13 +566,15 @@ mod tests {
     #[test]
     fn the_allow_list_is_the_headers() {
         let a = AUTHORIZED.as_ref().expect("the header parses");
-        assert_eq!(a.keys.len(), 2, "{a:?}");
+        assert_eq!(a.keys.len(), 4, "{a:?}");
         assert_eq!(a.keys[0].0, "user");
         assert_eq!(a.keys[0].1[..2], [0xa4, 0x9e]);
         assert_eq!(a.keys[1].0, "userb");
         assert_eq!(a.keys[1].1[31], 0x0a);
+        assert_eq!((a.keys[2].0.as_str(), a.keys[3].0.as_str()), ("user", "usere"), "A' and E");
         assert!(a.password(b"user", b"test"));
         assert!(a.password(b"userb", b"testb"));
+        assert!(a.password(b"usere", b"teste"));
         assert!(!a.password(b"userc", b"testc"), "identity C is not authorized");
         assert!(!a.password(b"user", b"testb"));
     }
@@ -686,6 +688,47 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The identities of plan §3 (Phase 5): the mapper's keys A′ and E are the header's grants for
+    /// `user` and `usere` (no cross-identity grant), requests they sign prove those identities, host
+    /// key D is no user credential, and D's exchange-hash signature verifies under D, not under A.
+    #[test]
+    fn the_identity_model_keys_match_the_header() {
+        use crate::ssh::fn_impl::fn_crypto::*;
+        use crate::ssh::message::{AlgoName, ExchangeHash, ServiceName, SessionId, SshPublicKeyBlob, Username};
+        let a = AUTHORIZED.as_ref().unwrap();
+        let a2 = fn_client_a2_pubkey_blob().unwrap().0;
+        let e = fn_client_e_pubkey_blob().unwrap().0;
+        let d = fn_server_d_rsa_pubkey_bytes().unwrap().0[4..].to_vec();
+        let host_a = fn_server_rsa_pubkey_bytes().unwrap().0[4..].to_vec();
+        assert!(a.key(b"user", &a2) && a.key(b"usere", &e));
+        assert!(!a.key(b"userb", &a2) && !a.key(b"user", &e) && !a.key(b"usere", &a2), "no cross-identity grant");
+        assert!(!a.key(b"user", &d) && !a.key(b"usere", &d), "D is a host key only");
+        assert!(a2 != host_a && d != host_a && e != a2, "four distinct keys");
+        let sid = vec![0x22u8; 32];
+        type Signer = fn(&AlgoName, &SessionId, &Username, &ServiceName, &SshPublicKeyBlob) -> Result<crate::ssh::message::SshBytes, puffin::algebra::error::FnError>;
+        let request = |user: &[u8], blob: &[u8], signer: Signer| {
+            let sig = signer(
+                &AlgoName::new(b"rsa-sha2-256".to_vec()),
+                &SessionId::new(sid.clone()),
+                &Username::new(user.to_vec()),
+                &ServiceName::new(b"ssh-connection".to_vec()),
+                &SshPublicKeyBlob::new(blob.to_vec()),
+            )
+            .unwrap()
+            .0;
+            let payload = [vec![50], s(user), s(b"ssh-connection"), s(b"publickey"), vec![1], s(b"rsa-sha2-256"), s(blob),
+                s(&[s(b"rsa-sha2-256"), s(&sig)].concat())].concat();
+            UserauthRequest::parse(&payload).unwrap().proves(&sid)
+        };
+        assert_eq!(request(b"user", &a2, fn_sign_userauth_a2), SigCheck::Valid);
+        assert_eq!(request(b"usere", &e, fn_sign_userauth_e), SigCheck::Valid);
+        assert_eq!(request(b"user", &a2, fn_sign_userauth_e), SigCheck::Invalid, "E's signature on A′'s blob");
+        let h = ExchangeHash::new(vec![7u8; 32]);
+        let sig = [s(b"rsa-sha2-256"), s(&fn_sign_exchange_hash_d(&h).unwrap().0)].concat();
+        assert_eq!(verify(&d, &sig, &h.0), SigCheck::Valid);
+        assert_eq!(verify(&host_a, &sig, &h.0), SigCheck::Invalid);
     }
 
     /// A signature of another algorithm than the name the request gives still proves the identity (the
