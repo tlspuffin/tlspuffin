@@ -809,3 +809,47 @@ Commits 68a436b6e (code), then the regression suite, the docs and this entry. Th
   puffin `--lib` 67.
 - **Next:** the freeze commit (the oracle as it stands). The held-out runs stay on hold until the user
   says otherwise.
+
+### 2026-11-27 (cont.), Phase 5 started: the identity model (plan §3, §5.1, §5.2, §9 Stages 0 and 3)
+
+The user's go: run the refined oracle on live campaigns (item 1), and start Phase 5 (item 2). Item 1:
+two 12 h no-bit campaigns, libssh 0.12.2 and wolfSSH 1.6.0 (the latter with `ACK=tools/general/acknowledged.tsv`),
+single-PUT binaries from the freeze commit `47b70263e`.
+
+**Phase 5 tasks** (in order; each with tests and a commit):
+- [ ] 5.1 **Key material.**
+  - New RSA-3072 OpenSSH keys, embedded in `ssh/fn_crypto.rs`: H_D (a host key the attacker holds),
+    A′ (user `user`'s own key, separate from the host key A) and E (a new authorized user `usere`, the
+    attacker's own account).
+  - Their mapper symbols (public blobs, signing) and fingerprints in `ssh_authorized_creds.h`: A′ for
+    `user` and E for `usere` are authorized.
+  - Owned mode keeps today's grants, A for `user` included, so that it stays bit-identical.
+- [ ] 5.2 **One source of truth for ownership.** An ownership table (identity, kind, secret holders per
+  mode, trusted by) as C data in `ssh_authorized_creds.h`, which the harnesses ignore and `wire_auth`
+  parses with its tokenizer. No code generation.
+- [ ] 5.3 **Pinning in both harnesses**, through the libraries' own paths, only when the client
+  descriptor sets `intended_server` (A or D). Without it, owned mode is unchanged.
+  - libssh: a generated `known_hosts` and `ssh_session_is_known_server` after the KEX.
+  - wolfSSH: the public-key-check callback against the pin.
+  - The pin reaches the C descriptor.
+- [ ] 5.4 **Withheld mode.** `SSHPUFFIN_WITHHELD=1` makes `SshProtocolTypes::signature()` return
+  `SSH_SIGNATURE` without the symbols that use H_A's, U_A's or U_B's secrets (signing, the passwords).
+  It is built from `Signature::functions` / `attrs_by_name`, sshpuffin only. The withheld set is listed
+  in one place, with a test that no seed of the withheld corpus uses it.
+- [ ] 5.5 **Seeds.**
+  - Server-attacker seeds with `intended_server = D`, signing with D: they must complete on every
+    build in withheld mode.
+  - The negative control for HA2: a client pinned to A, presented D, is rejected by every correct
+    client.
+- [ ] 5.6 **HA2 in the wire oracle,** "Untrusted host key accepted". The tap records the client's pin
+  (from the descriptor, at `claim_new_tap`). At the commitment, the host key of the reply that
+  justified HA1 must be the pin. No pin, no HA2 (owned mode).
+- [ ] 5.7 **HA3 and UA3** (two-party, withheld mode), "Authentication disagreement".
+  - HA3: a commit to H_A needs an honest server with `session_id` = H_X that emitted the signature.
+  - UA3: a server that authenticated an honest U needs an honest client that sent that request in the
+    same session and believes it logged in as U.
+  - Injectivity: no H committed twice in a trace.
+- [ ] 5.8 **Exit criteria.**
+  - Owned mode bit-identical on every seed and the catalogue (knowledge and claims compared).
+  - Withheld mode: the 5.5 seeds behave as stated.
+  - Stage 3: HA3/UA3 on the two-party seeds; `seed_terrapin_s2c` stays SM7's.
