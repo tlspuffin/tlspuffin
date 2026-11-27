@@ -1009,3 +1009,38 @@ single-PUT binaries from the freeze commit `47b70263e`.
 - **Cost:** one more tick for a settle in which the PUT read input, so in exact order, two ticks per
   byte instead of one.
 - **The running libssh campaign predates R9:** restarting it is the user's call.
+
+### 2026-11-27 (cont.), the campaigns restarted at R9 (user: "restart all campaigns, launch a bunch, max 40 cores in total")
+
+- **Running**, 12 h each, 32 cores, no bit-level mutations (D5). Each run's directory under
+  `/home/lhirschi/ssh-CVE-hunt/campaign-runs/2026-11-27-r9/` holds its log, its own copy of the
+  acknowledgment list and its commit.
+
+| run | PUT | cores, port | binary | start | corpus | acknowledged |
+|---|---|---|---|---|---|---|
+| `_r9_w160` | wolfSSH 1.6.0 | 16-23, 2861 | `d14a2e209` | 15:24 | resumed: the 8,741 traces of `_wire2_w160_ack` | D2 (31) |
+| `_r9_w160b` | wolfSSH 1.6.0 | 32-39, 2866 | `d14a2e209` | 15:28 | the seeds | D2 (31) |
+
+  The libssh binaries predate `d14a2e209`, whose only change for them is the wording of SM2 details.
+  Each of a resumed run's 8 clients imports the old corpus, so its corpus directory is large (57k and
+  68k entries).
+- **Stopped after a few minutes**, their objectives kept but not analysed. Old, unpatched builds bring
+  back known vulnerabilities, which is held-out work, on hold per the user.
+  - libssh 0.10.4: 27,765 objectives in 14 min, mostly server FR1 (UNIMPLEMENTED after a packet that does
+    not authenticate). Four replay shards ended in an ASan SEGV, a NULL read in `strchr`, likely a known
+    CVE of that release.
+  - libssh 0.11.4: 110,935 objectives in 14 min, the same FR1. On one decoded objective the server
+    answers `03 00000003`, an UNIMPLEMENTED for the first sealed c2s packet (seq 3), whose AES-GCM tag
+    does not verify under libssh's own key log. On the same trace, 0.12.2 and 0.10.4 reject the packet
+    silently. The KEXINITs negotiate AES-256-GCM both ways, and all three builds use OpenSSL 3.0.14. So
+    either libssh 0.11.4 processed a packet that does not authenticate, or our 0.11.4 build (its
+    key-log patch) does. **Open: to check against the 0.11.4 source and our patch.**
+  - wolfSSH 1.5.0 fix-all: 251 objectives in 4 min. Replaying the 1.6.0 campaigns' objectives on it gave
+    22 server UA1 ("proves no authorized identity") besides the D2 classes. This is close to the
+    catalogued F-7628. **Open, left to the user.**
+- **SM2 details name their window** (`d14a2e209`). The D2 SM2 signatures had also matched answers to
+  messages delivered during the initial key exchange. They now name the rekey. On the 2026-11-26
+  wolfSSH 1.6.0 objectives, all 5,116 SM2 findings are a rekey's, and the list still covers all 57,254
+  findings. The list also gained a wolfSSH 1.5.0 block, unused now.
+- **The first objective of the R9 runs:** `_r9_l0122` has 1, FR1 on a `packet_length` 4 packet (the
+  known class).
