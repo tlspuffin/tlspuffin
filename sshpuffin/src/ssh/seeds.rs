@@ -3216,6 +3216,21 @@ pub fn seed_server_attacker_full_aesgcm(client: AgentName) -> Trace<SshProtocolT
 /// the shell request. This drives both clients' channel-setup parsers (a
 /// confirmation, a request reply) instead of stopping at USERAUTH_SUCCESS.
 pub fn seed_server_attacker_session_aesgcm(client: AgentName) -> Trace<SshProtocolTypes> {
+    seed_server_attacker_session_aesgcm_with(client, crate::put::HostId::A)
+}
+
+/// The same session, the attacker presenting host key D and signing with it (plan §3, Phase 5):
+/// withheld mode's server-attacker seed, for a client pinned to D. It uses no withheld symbol.
+pub fn seed_server_attacker_session_aesgcm_d(client: AgentName) -> Trace<SshProtocolTypes> {
+    seed_server_attacker_session_aesgcm_with(client, crate::put::HostId::D)
+}
+
+fn seed_server_attacker_session_aesgcm_with(client: AgentName, host: crate::put::HostId) -> Trace<SshProtocolTypes> {
+    use crate::put::HostId;
+    let (host_key_bytes, host_key) = match host {
+        HostId::A => (term! { fn_server_rsa_pubkey_bytes }, term! { fn_server_rsa_pubkey }),
+        HostId::D => (term! { fn_server_d_rsa_pubkey_bytes }, term! { fn_server_d_rsa_pubkey }),
+    };
     let client_banner_id = term! { fn_banner_id(((client, 0)[None]/RawSshMessage)) };
     let client_kexinit = term! { (client, 0)[None]/SshMessage };
     let q_c = term! { (client, 0)[None]/SshBytes };
@@ -3227,10 +3242,13 @@ pub fn seed_server_attacker_session_aesgcm(client: AgentName) -> Trace<SshProtoc
     let exch_hash = term! {
         fn_kex_exchange_hash(
             (@client_banner_id), (fn_puffin_id), (@i_c), (@i_s),
-            (fn_server_rsa_pubkey_bytes), (@q_c), (fn_client_ecdh_pubkey), (@shared)
+            (@host_key_bytes), (@q_c), (fn_client_ecdh_pubkey), (@shared)
         )
     };
-    let sig = term! { fn_sign_exchange_hash((@exch_hash)) };
+    let sig = match host {
+        HostId::A => term! { fn_sign_exchange_hash((@exch_hash)) },
+        HostId::D => term! { fn_sign_exchange_hash_d((@exch_hash)) },
+    };
     let keys = SealKeys::server(client, &shared, &exch_hash);
     let key_c2s = keys.open_key();
     let iv_c2s = keys.open_iv();
@@ -3272,7 +3290,7 @@ pub fn seed_server_attacker_session_aesgcm(client: AgentName) -> Trace<SshProtoc
                 client,
                 term! {
                     fn_packet((fn_kex_ecdh_reply(
-                        (fn_server_rsa_pubkey),
+                        (@host_key),
                         (fn_client_ecdh_pubkey),
                         (fn_ssh_signature((fn_algo_rsa_sha2_256), (@sig)))
                     )))

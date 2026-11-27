@@ -836,7 +836,7 @@ single-PUT binaries from the freeze commit `47b70263e`.
   `SSH_SIGNATURE` without the symbols that use H_A's, U_A's or U_B's secrets (signing, the passwords).
   It is built from `Signature::functions` / `attrs_by_name`, sshpuffin only. The withheld set is listed
   in one place, with a test that no seed of the withheld corpus uses it.
-- [ ] 5.5 **Seeds.**
+- [x] 5.5 **Seeds.**
   - Server-attacker seeds with `intended_server = D`, signing with D: they must complete on every
     build in withheld mode.
   - The negative control for HA2: a client pinned to A, presented D, is rejected by every correct
@@ -914,3 +914,23 @@ single-PUT binaries from the freeze commit `47b70263e`.
     HA2 stays silent on correct libraries by construction.
   - lib 117, wire_oracle_audit 27, pinning 1, catalogue 31, wiretap 6, determinism 2.
 - **Next:** 5.5, the D seeds and the withheld corpus check, then 5.7 (HA3/UA3).
+
+### 2026-11-27 (cont.), Phase 5.5: the D seed and its negative control
+
+- **The seed.** `seed_server_attacker_session_aesgcm_with(client, host)` builds the server-attacker
+  session seed for host key A (unchanged: `seed_server_attacker_session_aesgcm`) or D
+  (`seed_server_attacker_session_aesgcm_d`, signing with `fn_sign_exchange_hash_d`).
+- **The symbol check.** `identities::symbols_of(trace)` lists the symbols a trace uses: the D seed uses
+  no withheld one.
+- **`tests/pinning.rs`, on every client PUT:**
+  - pinned to D, the D seed completes (`[20, 30, 21, 5, 50, 90, 98]`), as unpinned;
+  - pinned to A, it is refused, HA2's negative control: libssh stops after the KEX, wolfSSH 1.6.0
+    disconnects, wolfSSH ≤ 1.5.0 stops before NEWKEYS;
+  - no finding of the oracle on any of these sessions.
+- **Tests:** lib 117, catalogue 31, determinism 2, wire_oracle_audit 27, wiretap 6, pinning 2, traces 13/16
+  (the 3 pre-existing failures).
+- **Left for withheld campaigns:**
+  - a full withheld corpus: the other server-attacker seeds in D form, and client-attacker seeds that
+    authenticate as E (the attacker's own account), since U_A's and U_B's secrets are withheld;
+  - its runner: `SSHPUFFIN_WITHHELD=1` and `SSHPUFFIN_INTENDED_SERVER=D` in `campaign.sh`.
+- **Next:** 5.7, HA3 and UA3 (two-party agreement, withheld mode), then 5.8, the exit criteria.

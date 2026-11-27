@@ -17,19 +17,31 @@ use puffin::trace::{Spawner, TraceContext};
 use sshpuffin::protocol::SshProtocolBehavior;
 use sshpuffin::put::{set_intended_server, HostId};
 use sshpuffin::put_registry::{put_names, ssh_registry};
-use sshpuffin::ssh::seeds::seed_server_attacker_session_aesgcm;
+use sshpuffin::ssh::identities::{symbols_of, withheld_symbols};
+use sshpuffin::ssh::seeds::{seed_server_attacker_session_aesgcm, seed_server_attacker_session_aesgcm_d};
 use sshpuffin::wire_crypto::decrypt;
 use sshpuffin::wire_oracle::timeline;
 use sshpuffin::wiretap::{Dir, WireTap};
 
-/// The message types the client PUT sent, cleartext and decrypted, under the pin `pin`.
+/// The message types the client PUT sent, cleartext and decrypted, under the pin `pin`, for the
+/// server-attacker seed presenting host key A.
 fn client_outputs(put: &str, pin: Option<HostId>) -> Vec<u8> {
+    outputs_of(put, pin, HostId::A)
+}
+
+/// The same, for the seed presenting host key `presented`. The wire oracle must have no finding on
+/// the session (HA2 included: a correct client never commits under an unpinned key).
+fn outputs_of(put: &str, pin: Option<HostId>, presented: HostId) -> Vec<u8> {
     let client = AgentName::first();
     set_intended_server(pin);
     let desc = PutDescriptor::new(put, PutOptions::default());
     let mut ctx: TraceContext<SshProtocolBehavior> =
         TraceContext::new(Spawner::new(ssh_registry()).with_mapping(&[(client, desc)]));
-    let _ = seed_server_attacker_session_aesgcm(client).execute(&mut ctx, &mut 0, false);
+    let seed = match presented {
+        HostId::A => seed_server_attacker_session_aesgcm(client),
+        HostId::D => seed_server_attacker_session_aesgcm_d(client),
+    };
+    let _ = seed.execute(&mut ctx, &mut 0, false);
     set_intended_server(None);
     let Some(inner) = ctx.find_claim(client, TypeShape::of::<WireTap>()) else {
         return vec![];
@@ -64,4 +76,32 @@ fn clients_trust_only_the_pinned_host_key() {
         checked += 1;
     }
     assert!(checked > 0, "no client PUT got past the key exchange");
+}
+
+/// Withheld mode's server-attacker seed presents host key D (plan §3, Phase 5.5). It uses no withheld
+/// symbol. On every client PUT it completes pinned to D, or unpinned (owned mode accepts any key), and
+/// is refused pinned to A: the negative control of HA2, an attacker presenting its own key to a
+/// client that trusts A.
+#[test]
+fn the_d_seed_completes_pinned_to_d_and_is_refused_pinned_to_a() {
+    let withheld = withheld_symbols();
+    let used = symbols_of(&seed_server_attacker_session_aesgcm_d(AgentName::first()));
+    let leaked: Vec<_> = used.iter().filter(|s| withheld.contains(s)).collect();
+    assert!(leaked.is_empty(), "the D seed uses withheld symbols: {leaked:?}");
+    assert!(used.contains(&"fn_sign_exchange_hash_d"), "{used:?}");
+    let mut checked = 0;
+    for put in [put_names("libssh"), put_names("wolfssh")].concat() {
+        let pinned_d = outputs_of(&put, Some(HostId::D), HostId::D);
+        if !pinned_d.iter().any(|t| *t == 5 || *t >= 50) {
+            assert!(put.starts_with("libssh083"), "{put}: pinned to D, the D seed must complete: {pinned_d:?}");
+            continue; // no AES-GCM on libssh 0.8.3
+        }
+        let unpinned = outputs_of(&put, None, HostId::D);
+        let pinned_a = outputs_of(&put, Some(HostId::A), HostId::D);
+        eprintln!("{put}: D seed pinned to D {pinned_d:?}, unpinned {unpinned:?}, pinned to A {pinned_a:?}");
+        assert_eq!(unpinned, pinned_d, "{put}");
+        assert!(!pinned_a.iter().any(|t| *t == 5 || *t >= 50), "{put}: pinned to A, D must be refused: {pinned_a:?}");
+        checked += 1;
+    }
+    assert!(checked > 0);
 }

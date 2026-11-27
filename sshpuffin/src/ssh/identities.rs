@@ -104,6 +104,35 @@ pub fn withheld_signature() -> Signature<SshProtocolTypes> {
     )
 }
 
+/// The bare names of the function symbols a trace uses, in its recipes and precomputations, prior
+/// traces included: what withheld mode must not see.
+pub fn symbols_of(trace: &puffin::trace::Trace<SshProtocolTypes>) -> Vec<&'static str> {
+    use puffin::algebra::{DYTerm, Term};
+    use puffin::trace::Action;
+    fn walk(t: &Term<SshProtocolTypes>, out: &mut Vec<&'static str>) {
+        if let DYTerm::Application(f, args) = &t.term {
+            out.push(bare(f.name()));
+            for a in args {
+                walk(a, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for t in trace.prior_traces.iter().chain(std::iter::once(trace)) {
+        for step in &t.steps {
+            if let Action::Input(input) = &step.action {
+                walk(&input.recipe, &mut out);
+                for p in &input.precomputations {
+                    walk(&p.recipe, &mut out);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// [`withheld_signature`], built once.
 pub static SSH_SIGNATURE_WITHHELD: Lazy<Signature<SshProtocolTypes>> = Lazy::new(withheld_signature);
 
