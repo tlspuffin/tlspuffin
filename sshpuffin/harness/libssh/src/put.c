@@ -150,6 +150,7 @@ struct AGENT_TYPE
 
     /* Client-role progress flags (see the SSH_CLIENT branch of libssh_progress). */
     bool auth_none_done;     /* the "none" probe was refused; now use password */
+    bool pinned;             /* client: a known_hosts pin is set (Phase 5), checked after KEX */
     bool client_chan_opened; /* CHANNEL_OPEN confirmed; now send the shell request */
 
     const CLAIMER_CB *claimer; /* registered claim callback, or NULL */
@@ -426,6 +427,14 @@ static AGENT libssh_create(const SSH_AGENT_DESCRIPTOR *descriptor)
         /* A directory that does not exist: the user's own ~/.ssh (keys, known_hosts) must not
          * influence a trace. */
         ssh_options_set(session, SSH_OPTIONS_SSH_DIR, "/nonexistent");
+        /* Host-key pinning (Phase 5): the pinned key is the only known one; libssh copies the path. */
+        if (descriptor->known_hosts)
+        {
+            ssh_options_set(session, SSH_OPTIONS_KNOWNHOSTS, descriptor->known_hosts);
+#if LIBSSH_VERSION_INT >= SSH_VERSION_INT(0, 9, 0)
+            ssh_options_set(session, SSH_OPTIONS_GLOBAL_KNOWNHOSTS, descriptor->known_hosts);
+#endif
+        }
         /* Apply the SAME negotiable-algorithm pins the SSH_SERVER branch applies
          * via ssh_bind_options_set, so a CLIENT PUT honours
          * differential_fuzzing_uniformise_put_config too. The wolfSSH harness sets
@@ -465,7 +474,8 @@ static AGENT libssh_create(const SSH_AGENT_DESCRIPTOR *descriptor)
     }
 
     agent->name = descriptor->name;
-    agent->descriptor = *descriptor;
+    agent->descriptor = *descriptor; /* its pin pointers are dangling after create: not used */
+    agent->pinned = descriptor->role == SSH_CLIENT && descriptor->known_hosts != NULL;
     agent->fuzz_fd = fuzz_fd;
     agent->put_fd = put_fd;
     agent->put_stat = put_stat;
@@ -1282,6 +1292,15 @@ static RESULT libssh_step(AGENT agent)
                     snprintf(agent->state_desc, sizeof(agent->state_desc), "KEX/ERROR");
                     agent->state = PUT_STATE_ERROR;
                     return error_result(ssh_get_error(agent->session));
+                }
+                /* Host-key pinning (Phase 5): the library's own known_hosts check, before any user
+                 * authentication. A key that is not the pinned one ends the client's part: it sends
+                 * nothing more. */
+                if (agent->pinned && ssh_session_is_known_server(agent->session) != SSH_KNOWN_HOSTS_OK)
+                {
+                    snprintf(agent->state_desc, sizeof(agent->state_desc), "HOSTKEY_UNTRUSTED");
+                    agent->state = PUT_STATE_ERROR;
+                    return error_result("host key is not the pinned one");
                 }
                 agent->state = PUT_STATE_AUTH;
                 snprintf(agent->state_desc, sizeof(agent->state_desc), "AUTH");

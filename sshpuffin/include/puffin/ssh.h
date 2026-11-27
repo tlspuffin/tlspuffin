@@ -112,6 +112,19 @@ extern "C"
          * wolfSSH_CTX_SetAlgoListKeyAccepted.
          */
         const char *server_sig_algs;
+        /*
+         * Host-key pinning of a CLIENT (hunt/ENTITY-AUTH-GENERALISATION-PLAN.md §3, Phase 5),
+         * through the library's own verification. NULL / 0: the client accepts any host key, as
+         * in owned mode. The pointers are valid during create() only: the harness copies what it
+         * keeps.
+         *   <known_hosts>: a known_hosts file with the pinned key for host "puffin-dummy" (libssh:
+         *                  SSH_OPTIONS_KNOWNHOSTS, then ssh_session_is_known_server after KEX);
+         *   <host_key_pin>, <host_key_pin_len>: the pinned public-key blob (wolfSSH: the
+         *                  public-key-check callback compares it).
+         */
+        const char *known_hosts;
+        const uint8_t *host_key_pin;
+        size_t host_key_pin_len;
     } SSH_AGENT_DESCRIPTOR;
 
     typedef struct SSH_PUT_INTERFACE

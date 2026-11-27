@@ -1347,6 +1347,130 @@ sipW8OKh2aOJ/ercXTvLurKWkaHy8J2Cji7LgKh1QO1QAw5nRlk2SLqVbnIQaZkAgHYcgd
 EKNKslfLTRrlWvAAAAD2NsaWVudC1jQHB1ZmZpbgECAw==
 -----END OPENSSH PRIVATE KEY-----";
 
+/// Host key D (RSA-3072; plan §3, Phase 5): a host key the attacker holds in every mode.
+/// Withheld-mode server-attacker seeds sign their KEX replies with D, for clients whose
+/// `intended_server` is D; a client pinned to A must refuse it.
+const HOST_D_KEY_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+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
+-----END OPENSSH PRIVATE KEY-----";
+
+/// Client identity A′: user `user`'s own key (RSA-3072), separate from the host key A, so that a
+/// signature by A can only come from the host (plan §3). Authorized for `user`.
+const CLIENT_A2_KEY_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABlwAAAAdzc2gtcn
+NhAAAAAwEAAQAAAYEAyKN3VOanP6Zl16cPLHgcor3qjLAHDYk0rgxbp82qfb471iie/aog
+IafGLEEgQZ9Xda98bBthAzKGaSECh+r+sNreVwlxDeMJ4DrDyvtp6mYhOadZis/QIXWIMq
+RPWueyLbxwLA5pE2TpNkXfoUDq+8esgru2RbH/DsPAZcTEpGAsAt3onaeZIccLEt05rbRv
+lXFNJTQuyPMHRpnb29jIXaHKinh8K9jN+Mnx9gOqPaN6Ev02JdY2B3XwWS5pvKhfycnC3/
+d0YrghOWLi+xy82w4k9ZDoV8+V4JFG+yaB4KNdMYbDaYJ1ozyBfBH2VdY2KQcBb4F5AR0b
+2J/Fmg8qZXS2BkAzbbI2ZveRrNo+YJwDi1ZJWi8qZNfkx25ijlUv/6yz7itWaXeBOe6cGf
+B/PnOOEpjNbiTD4cWFZuBZh4+alYXR9md5GP4Nrugoh3RGSy+hexjAaSZPBm5uaAGNhQH7
+jDySkqtyVkkmoPYfRVo6jTGDonkVtT6EHn0OmtR7AAAFiN7g/o7e4P6OAAAAB3NzaC1yc2
+EAAAGBAMijd1Tmpz+mZdenDyx4HKK96oywBw2JNK4MW6fNqn2+O9Yonv2qICGnxixBIEGf
+V3WvfGwbYQMyhmkhAofq/rDa3lcJcQ3jCeA6w8r7aepmITmnWYrP0CF1iDKkT1rnsi28cC
+wOaRNk6TZF36FA6vvHrIK7tkWx/w7DwGXExKRgLALd6J2nmSHHCxLdOa20b5VxTSU0Lsjz
+B0aZ29vYyF2hyop4fCvYzfjJ8fYDqj2jehL9NiXWNgd18FkuabyoX8nJwt/3dGK4ITli4v
+scvNsOJPWQ6FfPleCRRvsmgeCjXTGGw2mCdaM8gXwR9lXWNikHAW+BeQEdG9ifxZoPKmV0
+tgZAM22yNmb3kazaPmCcA4tWSVovKmTX5MduYo5VL/+ss+4rVml3gTnunBnwfz5zjhKYzW
+4kw+HFhWbgWYePmpWF0fZneRj+Da7oKId0RksvoXsYwGkmTwZubmgBjYUB+4w8kpKrclZJ
+JqD2H0VaOo0xg6J5FbU+hB59DprUewAAAAMBAAEAAAGABLbg7ue9mRJN1CFLOC+oUgGPCk
+sPCE62s0I/uaw3yhHTcgyDpq8YOj50SbMISX+gbWE4IS+xgXtJPB00PmcL86Mdn8rPNSfE
+VudvSecWeu+kZzd8/3T25AeNOShXvg8qTeTes+BtCqJa7rc2AU8goaiK75k51fyi26L8KG
+2n7CR9iPSIiNz6nD2ovJHiOKCxAmYElQDizVy6o7aarEpTdBtMb6jMNaghRxVncBasBCsN
+GknjBq4pLsffNqBLxGNxrpGEov8ymDAqByS+FeztoicC/qDU7yXNFvdN1fpUpeX8i7/wL4
+IGh/rkKy722d2Klkb4uhw4PsLCgO7+5QRT/KaGLCD61rapVVfz4gxvULwDLdrdIL1ehH7z
+dSAOMfuBiLzIBsnfOgeKlp+aNdFyQkVAl/r9q88nmk4i1/GR5v+FXlmAve7t0lDmQ/DwBV
+UJbPLavGN1oNOH/XqTYuMQ72yXp6C/vpPR8No3EtG/l4394+DJC0sI8RGG9ZnClzjFAAAA
+wFUqKy9pyCXg8lZKq70hfLCJ6246c8wUBPFlZB9xrdjNl8HN3stKtz1GoaEMyOlAv0AjUu
+tTpQXxLk2HFI5ebZXNaOdJzP2T69D7YN8GkddQQatF3VmKkUUoeqBV/CfbmA8tn5zhf36d
++NCoJ4xxicy4qp1U6HFgPzVAn5c+4/ldZTMieAnXBT/II6kGhgvC2Huax8j/ZwUMJO2owL
+unbbJU3H/Qnx27Kg7GsvRSc3oSlg9iV2QBdAXkr45bAnIA/wAAAMEA5QzANEvVplHlMc66
+VT+xOVJhqS4QQL8UDgmHFoBkqhg+8RG2yqsX7dBOlyUVj8IXIUDkndJ+j5TH99+9puvXhe
+yEXG+w8VNSxd/Zj5GpD2fzuwJruMeRoVdMAUR2fUP0yTr1SCEPMcbFPfVeyNpkB6SuJCAE
+yPn0JmfTKgxgG2uC2t/gKjXL8xEWVLgUbDWiJqBUgaBnPznV68dv5+h4DxLzIc/2cFLNH+
+0cHbqJHqKw0GTSpCvrVgm7Il9wsW3dAAAAwQDgPu9AedRl0SMTgNijLALP9s2/mh1QdSDC
+pbJP6CQCsTi6cr4PVpWmDFq4tjol5sno5Et4j7+j/w9D+ljyf+LpcPMK3FBAyr5y2BkuQs
+cQc230OCAikkEIunPJdQaG+8S7z9frrcGiC+EuQoMS62h4rX3//xVJiFaDUmV0RRbgEv8m
+yBFeuUibw+K9fAOX/azpgHHsWTHHuISwydRycJEvuH3wAwhLZIsboIptHOZpOYtpa0BjvZ
+6RjIIOUStagjcAAAAQY2xpZW50LWEyQHB1ZmZpbgECAw==
+-----END OPENSSH PRIVATE KEY-----";
+
+/// Client identity E: a new authorized user `usere` with its own key (RSA-3072), the attacker's own
+/// account (plan §3: it makes the rogue-session class expressible).
+const CLIENT_E_KEY_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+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
+-----END OPENSSH PRIVATE KEY-----";
+
 /// An embedded private key, parsed once: every signature and public-key blob of a trace needs
 /// one, and parsing the PEM and rebuilding the RSA key are the slowest part of those recipes.
 struct EmbeddedKey {
@@ -1400,10 +1524,22 @@ impl EmbeddedKey {
 static SERVER_KEY: EmbeddedKey = EmbeddedKey::new(SERVER_HOST_KEY_OPENSSH, "server");
 static CLIENT_B_KEY: EmbeddedKey = EmbeddedKey::new(CLIENT_B_KEY_OPENSSH, "client B");
 static CLIENT_C_KEY: EmbeddedKey = EmbeddedKey::new(CLIENT_C_KEY_OPENSSH, "client C");
+static HOST_D_KEY: EmbeddedKey = EmbeddedKey::new(HOST_D_KEY_OPENSSH, "host D");
+static CLIENT_A2_KEY: EmbeddedKey = EmbeddedKey::new(CLIENT_A2_KEY_OPENSSH, "client A'");
+static CLIENT_E_KEY: EmbeddedKey = EmbeddedKey::new(CLIENT_E_KEY_OPENSSH, "client E");
 
 /// Return the server RSA public key as a `SshPublicKey` (for use in `fn_kex_ecdh_reply`).
 pub fn fn_server_rsa_pubkey() -> Result<SshPublicKey, FnError> {
-    let key = SERVER_KEY.parsed()?;
+    host_pubkey(&SERVER_KEY)
+}
+
+/// Host key D's public key as a `SshPublicKey`, like [`fn_server_rsa_pubkey`] for A.
+pub fn fn_server_d_rsa_pubkey() -> Result<SshPublicKey, FnError> {
+    host_pubkey(&HOST_D_KEY)
+}
+
+fn host_pubkey(embedded: &EmbeddedKey) -> Result<SshPublicKey, FnError> {
+    let key = embedded.parsed()?;
     // Encode using ssh-key's wire format then parse into our SshPublicKey
     let pubkey = key.public_key();
     let wire = pubkey
@@ -1427,7 +1563,16 @@ pub fn fn_server_rsa_pubkey() -> Result<SshPublicKey, FnError> {
 /// Return the server RSA public key as raw outer-SSH-string bytes for use in
 /// the K_S position of the exchange hash.
 pub fn fn_server_rsa_pubkey_bytes() -> Result<SshBytes, FnError> {
-    let key = SERVER_KEY.parsed()?;
+    host_pubkey_bytes(&SERVER_KEY)
+}
+
+/// Host key D's K_S (the outer SSH string), like [`fn_server_rsa_pubkey_bytes`] for A.
+pub fn fn_server_d_rsa_pubkey_bytes() -> Result<SshBytes, FnError> {
+    host_pubkey_bytes(&HOST_D_KEY)
+}
+
+fn host_pubkey_bytes(embedded: &EmbeddedKey) -> Result<SshBytes, FnError> {
+    let key = embedded.parsed()?;
     let wire = key
         .public_key()
         .to_bytes()
@@ -1444,12 +1589,21 @@ pub fn fn_server_rsa_pubkey_bytes() -> Result<SshBytes, FnError> {
 /// Sign the exchange hash with the embedded server RSA private key using rsa-sha2-256.
 /// Returns the raw PKCS#1v1.5 signature bytes (without algorithm wrapper).
 pub fn fn_sign_exchange_hash(h: &ExchangeHash) -> Result<SshBytes, FnError> {
+    sign_exchange_hash_with(&SERVER_KEY, h)
+}
+
+/// Sign the exchange hash with host key D (rsa-sha2-256), like [`fn_sign_exchange_hash`] for A.
+pub fn fn_sign_exchange_hash_d(h: &ExchangeHash) -> Result<SshBytes, FnError> {
+    sign_exchange_hash_with(&HOST_D_KEY, h)
+}
+
+fn sign_exchange_hash_with(key: &EmbeddedKey, h: &ExchangeHash) -> Result<SshBytes, FnError> {
     use rsa::pkcs1v15::SigningKey;
     use rsa::signature::{SignatureEncoding, Signer};
     use sha2::Sha256;
 
     // rsa-sha2-256 = RSASSA-PKCS1-v1_5 over SHA-256.
-    let signing_key = SigningKey::<Sha256>::new(SERVER_KEY.rsa()?.clone());
+    let signing_key = SigningKey::<Sha256>::new(key.rsa()?.clone());
     let signature = signing_key
         .try_sign(h.0.as_slice())
         .map_err(|e| FnError::Malformed(format!("signing failed: {e}")))?;
@@ -1544,6 +1698,38 @@ pub fn fn_client_c_pubkey_blob() -> Result<SshPublicKeyBlob, FnError> {
     Ok(SshPublicKeyBlob::new(
         pubkey_blob_of(CLIENT_C_KEY.parsed()?)?.0,
     ))
+}
+
+/// Client identity A′'s public key blob: user `user`'s own key, separate from the host key A.
+pub fn fn_client_a2_pubkey_blob() -> Result<SshPublicKeyBlob, FnError> {
+    Ok(SshPublicKeyBlob::new(pubkey_blob_of(CLIENT_A2_KEY.parsed()?)?.0))
+}
+
+/// Client identity E's public key blob: user `usere`, the attacker's own authorized account.
+pub fn fn_client_e_pubkey_blob() -> Result<SshPublicKeyBlob, FnError> {
+    Ok(SshPublicKeyBlob::new(pubkey_blob_of(CLIENT_E_KEY.parsed()?)?.0))
+}
+
+/// Sign a publickey USERAUTH_REQUEST with client identity key A′.
+pub fn fn_sign_userauth_a2(
+    algorithm: &AlgoName,
+    session_id: &SessionId,
+    user: &Username,
+    service: &ServiceName,
+    pubkey_blob: &SshPublicKeyBlob,
+) -> Result<SshBytes, FnError> {
+    sign_userauth_with(&CLIENT_A2_KEY, algorithm, session_id, user, service, pubkey_blob)
+}
+
+/// Sign a publickey USERAUTH_REQUEST with client identity key E.
+pub fn fn_sign_userauth_e(
+    algorithm: &AlgoName,
+    session_id: &SessionId,
+    user: &Username,
+    service: &ServiceName,
+    pubkey_blob: &SshPublicKeyBlob,
+) -> Result<SshBytes, FnError> {
+    sign_userauth_with(&CLIENT_E_KEY, algorithm, session_id, user, service, pubkey_blob)
 }
 
 /// Sign a publickey USERAUTH_REQUEST with client identity key A.

@@ -596,6 +596,13 @@ pub fn fn_username_c() -> Result<Username, FnError> {
 pub fn fn_password_b() -> Result<Vec<u8>, FnError> {
     Ok(b"testb".to_vec())
 }
+/// User `usere`, identity E: the attacker's own authorized account (plan §3, Phase 5).
+pub fn fn_username_e() -> Result<Username, FnError> {
+    Ok(Username::new(b"usere".to_vec()))
+}
+pub fn fn_password_e() -> Result<Vec<u8>, FnError> {
+    Ok(b"teste".to_vec())
+}
 pub fn fn_password_c() -> Result<Vec<u8>, FnError> {
     Ok(b"testc".to_vec())
 }

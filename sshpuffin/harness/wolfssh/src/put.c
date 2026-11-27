@@ -82,6 +82,8 @@ struct AGENT_TYPE
     bool kex_claim_emitted;    /* guard so the post-KEX (session-id) claim fires once */
     bool auth_while_keying_emitted; /* guard so the CVE-2025-14942 safety claim fires once */
     bool host_key_checked;          /* the client's host-key-check callback ran (CVE-2025-11625) */
+    uint8_t pin[1024];              /* client: the pinned host-key blob (Phase 5), if pin_len > 0 */
+    size_t pin_len;
     bool host_auth_skipped_emitted; /* guard so the CVE-2025-11625 safety claim fires once */
     bool auth_approved; /* SERVER: this harness approved a credential (entity-auth S1) */
     bool user_auth_unapproved_emitted; /* guard so the S1 safety claim fires once */
@@ -264,13 +266,17 @@ static int auth_result_callback(uint8_t result, WS_UserAuthData *authData, void 
    client rejects the (fuzzer-supplied) host key and aborts the handshake. */
 static int public_key_check_callback(const uint8_t *publicKey, uint32_t publicKeySz, void *ctx)
 {
-    (void)publicKey;
-    (void)publicKeySz;
     /* Only DoKexDhReply calls it, after checking the server's signature over H: record that the
        host key was checked, for the CVE-2025-11625 oracle. ctx is the AGENT. */
-    if (ctx != NULL)
-        ((AGENT)ctx)->host_key_checked = true;
-    return 0; /* 0 = accept */
+    AGENT agent = (AGENT)ctx;
+    if (agent == NULL)
+        return 0;
+    agent->host_key_checked = true;
+    /* Host-key pinning (Phase 5): with a pin, only the pinned key is accepted. */
+    if (agent->pin_len > 0 &&
+        (publicKeySz != agent->pin_len || publicKey == NULL || memcmp(publicKey, agent->pin, agent->pin_len) != 0))
+        return -1; /* reject */
+    return 0;      /* 0 = accept */
 }
 
 /* ── PUT interface table ─────────────────────────────────────────────────── */
@@ -442,7 +448,13 @@ static AGENT wolfssh_create(const SSH_AGENT_DESCRIPTOR *descriptor)
         return NULL;
     }
     agent->name = descriptor->name;
-    agent->descriptor = *descriptor;
+    agent->descriptor = *descriptor; /* its pin pointers are dangling after create: not used */
+    if (descriptor->role == SSH_CLIENT && descriptor->host_key_pin != NULL &&
+        descriptor->host_key_pin_len <= sizeof(agent->pin))
+    {
+        memcpy(agent->pin, descriptor->host_key_pin, descriptor->host_key_pin_len);
+        agent->pin_len = descriptor->host_key_pin_len;
+    }
     agent->fuzz_fd = fuzz_fd;
     agent->put_fd = put_fd;
     agent->ctx = ctx;

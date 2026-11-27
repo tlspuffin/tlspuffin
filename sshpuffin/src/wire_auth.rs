@@ -46,6 +46,34 @@ impl Authorized {
     }
 }
 
+/// Who holds an identity's secret, per mode (plan §3), from the header's `SSH_IDENTITIES`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ownership {
+    /// `H_A`, `H_D` (host keys), `U_A` … `U_E` (users).
+    pub id: String,
+    /// The holders in owned mode, the default: "attacker", "server", "client".
+    pub owned: Vec<String>,
+    /// The holders in withheld mode.
+    pub withheld: Vec<String>,
+}
+
+/// The header's ownership table; `None` if it does not parse.
+pub static IDENTITIES: Lazy<Option<Vec<Ownership>>> = Lazy::new(|| parse_identities(CREDS_HEADER));
+
+fn parse_identities(header: &str) -> Option<Vec<Ownership>> {
+    let toks = tokenize(header)?;
+    let holders = |s: &str| s.split(',').map(str::to_string).collect::<Vec<_>>();
+    entries(initializer(&toks, "SSH_IDENTITIES")?)?
+        .into_iter()
+        .map(|e| match e {
+            [Tok::Str(id), Tok::Punct(','), Tok::Str(owned), Tok::Punct(','), Tok::Str(withheld)] => {
+                Some(Ownership { id: id.clone(), owned: holders(owned), withheld: holders(withheld) })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 // ── A small C tokenizer for the header ───────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -566,13 +594,21 @@ mod tests {
     #[test]
     fn the_allow_list_is_the_headers() {
         let a = AUTHORIZED.as_ref().expect("the header parses");
-        assert_eq!(a.keys.len(), 2, "{a:?}");
+        assert_eq!(a.keys.len(), 4, "{a:?}");
         assert_eq!(a.keys[0].0, "user");
         assert_eq!(a.keys[0].1[..2], [0xa4, 0x9e]);
         assert_eq!(a.keys[1].0, "userb");
         assert_eq!(a.keys[1].1[31], 0x0a);
+        assert_eq!((a.keys[2].0.as_str(), a.keys[3].0.as_str()), ("user", "usere"), "A' and E");
         assert!(a.password(b"user", b"test"));
         assert!(a.password(b"userb", b"testb"));
+        assert!(a.password(b"usere", b"teste"));
+        // the ownership table (plan §3)
+        let ids = IDENTITIES.as_ref().expect("SSH_IDENTITIES parses");
+        let row = |id: &str| ids.iter().find(|o| o.id == id).unwrap().clone();
+        assert_eq!(ids.len(), 6);
+        assert_eq!((row("H_A").owned, row("H_A").withheld), (vec!["attacker".to_string(), "server".to_string()], vec!["server".to_string()]));
+        assert_eq!(row("U_E").withheld, vec!["attacker".to_string()]);
         assert!(!a.password(b"userc", b"testc"), "identity C is not authorized");
         assert!(!a.password(b"user", b"testb"));
     }
@@ -686,6 +722,47 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The identities of plan §3 (Phase 5): the mapper's keys A′ and E are the header's grants for
+    /// `user` and `usere` (no cross-identity grant), requests they sign prove those identities, host
+    /// key D is no user credential, and D's exchange-hash signature verifies under D, not under A.
+    #[test]
+    fn the_identity_model_keys_match_the_header() {
+        use crate::ssh::fn_impl::fn_crypto::*;
+        use crate::ssh::message::{AlgoName, ExchangeHash, ServiceName, SessionId, SshPublicKeyBlob, Username};
+        let a = AUTHORIZED.as_ref().unwrap();
+        let a2 = fn_client_a2_pubkey_blob().unwrap().0;
+        let e = fn_client_e_pubkey_blob().unwrap().0;
+        let d = fn_server_d_rsa_pubkey_bytes().unwrap().0[4..].to_vec();
+        let host_a = fn_server_rsa_pubkey_bytes().unwrap().0[4..].to_vec();
+        assert!(a.key(b"user", &a2) && a.key(b"usere", &e));
+        assert!(!a.key(b"userb", &a2) && !a.key(b"user", &e) && !a.key(b"usere", &a2), "no cross-identity grant");
+        assert!(!a.key(b"user", &d) && !a.key(b"usere", &d), "D is a host key only");
+        assert!(a2 != host_a && d != host_a && e != a2, "four distinct keys");
+        let sid = vec![0x22u8; 32];
+        type Signer = fn(&AlgoName, &SessionId, &Username, &ServiceName, &SshPublicKeyBlob) -> Result<crate::ssh::message::SshBytes, puffin::algebra::error::FnError>;
+        let request = |user: &[u8], blob: &[u8], signer: Signer| {
+            let sig = signer(
+                &AlgoName::new(b"rsa-sha2-256".to_vec()),
+                &SessionId::new(sid.clone()),
+                &Username::new(user.to_vec()),
+                &ServiceName::new(b"ssh-connection".to_vec()),
+                &SshPublicKeyBlob::new(blob.to_vec()),
+            )
+            .unwrap()
+            .0;
+            let payload = [vec![50], s(user), s(b"ssh-connection"), s(b"publickey"), vec![1], s(b"rsa-sha2-256"), s(blob),
+                s(&[s(b"rsa-sha2-256"), s(&sig)].concat())].concat();
+            UserauthRequest::parse(&payload).unwrap().proves(&sid)
+        };
+        assert_eq!(request(b"user", &a2, fn_sign_userauth_a2), SigCheck::Valid);
+        assert_eq!(request(b"usere", &e, fn_sign_userauth_e), SigCheck::Valid);
+        assert_eq!(request(b"user", &a2, fn_sign_userauth_e), SigCheck::Invalid, "E's signature on A′'s blob");
+        let h = ExchangeHash::new(vec![7u8; 32]);
+        let sig = [s(b"rsa-sha2-256"), s(&fn_sign_exchange_hash_d(&h).unwrap().0)].concat();
+        assert_eq!(verify(&d, &sig, &h.0), SigCheck::Valid);
+        assert_eq!(verify(&host_a, &sig, &h.0), SigCheck::Invalid);
     }
 
     /// A signature of another algorithm than the name the request gives still proves the identity (the
