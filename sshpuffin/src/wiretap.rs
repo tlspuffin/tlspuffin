@@ -255,6 +255,9 @@ pub struct WireLog {
     /// The session was delivered in exact order (`crate::put::set_exact_order`): one byte at a time,
     /// settled before each, so each tick's output follows the tick's input.
     exact_order: bool,
+    /// A client's pinned host key (`crate::put::set_intended_server`, Phase 5): the public-key
+    /// blob it trusts, for HA2. `None` in owned mode.
+    pin: Option<Vec<u8>>,
     /// Signature verifications already done on this log, keyed by the length-prefixed (key,
     /// signature, data): the oracle runs after every trace step.
     sig_cache: RefCell<HashMap<Vec<u8>, SigCheck>>,
@@ -277,6 +280,7 @@ impl WireLog {
             closed: false,
             settled: false,
             exact_order: false,
+            pin: None,
             sig_cache: RefCell::new(HashMap::new()),
             decrypt_cache: RefCell::new(None),
             report_cache: RefCell::new(None),
@@ -319,6 +323,16 @@ impl WireLog {
 
     /// Mark the session as settled before each delivery, and in exact order if `exact`, before
     /// anything is recorded.
+    /// The client's pinned host key, if any (HA2).
+    pub fn pin(&self) -> Option<&[u8]> {
+        self.pin.as_deref()
+    }
+
+    /// Record the client's pinned host key (its public-key blob), before anything is recorded.
+    pub fn set_pin(&mut self, blob: Vec<u8>) {
+        self.pin = Some(blob);
+    }
+
     pub fn mark_settled(&mut self, exact: bool) {
         debug_assert!(self.events.is_empty());
         self.settled = true;
@@ -427,6 +441,7 @@ impl PartialEq for WireTap {
         a.role == b.role
             && a.settled == b.settled
             && a.exact_order == b.exact_order
+            && a.pin == b.pin
             && a.events == b.events
             && a.keys == b.keys
             && a.bad_keys == b.bad_keys

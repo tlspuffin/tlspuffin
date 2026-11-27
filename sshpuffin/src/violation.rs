@@ -4,7 +4,7 @@ use puffin::claims::{Claim, SecurityViolationPolicy};
 
 use crate::claim::SshClaim;
 use crate::acknowledged::acknowledged;
-use crate::wire_oracle::{monitor, monitor_cached, transport_integrity, Identity, IDENTITY};
+use crate::wire_oracle::{authentication_agreement, monitor, monitor_cached, transport_integrity, Identity, IDENTITY};
 
 /// Single-PUT security oracle of sshpuffin: the entity-authentication invariants.
 ///
@@ -88,6 +88,10 @@ pub fn approach2(claims: &[SshClaim]) -> Option<&'static str> {
     for (i, a) in taps.iter().enumerate() {
         for b in &taps[i + 1..] {
             if let Some(f) = transport_integrity(&a.log(), &b.log()) {
+                return Some(f.violation);
+            }
+            // HA3, UA3 (Phase 5.7)
+            if let Some(f) = authentication_agreement(&a.log(), &b.log()) {
                 return Some(f.violation);
             }
         }

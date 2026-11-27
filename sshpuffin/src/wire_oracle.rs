@@ -17,11 +17,13 @@
 //! | UA4 | a server answering USERAUTH_SUCCESS to a publickey request whose algorithm name is not its signature's accepted an algorithm it does not support (RFC 4252 §7: it must reject the request). The signature, over the name as sent, still proves the identity (R3) | "Credential algorithm mismatch accepted" |
 //! | SM5 | a client sending a positive connection-protocol message (O3) got a USERAUTH_SUCCESS answering one of its own outstanding requests, under keys | "Authentication success unjustified" |
 //! | HA1 | a client committing to a key exchange (its first service, user-auth or connection message under its keys, O4) was delivered, *before* that, a KEX reply of that exchange whose H (recomputed from the wire) is the library's and whose signature verifies under its host key | "Host authentication unjustified" |
+//! | HA2 | a client pinned to a host key (`crate::put::set_intended_server`, Phase 5) commits only to a key exchange whose reply, the one HA1 accepted, carries that key | "Untrusted host key accepted" |
 //! | HA1 (transcript) | where no delivered reply gives the library's H but one's signature verifies over the library's H itself, the library and the signer agree on an H the wire does not give: the library hashed something the wire did not carry, or reads the transcript otherwise than the oracle (R5) | "Exchange hash not reproducible" |
 //! | FR1 | a PUT going on (any output but DISCONNECT) after an input the tap could not read for what it is: a frame it cannot cut, a sealed packet whose MAC or AEAD tag does not verify, or one that decrypts to a malformed frame. The inputs after it are unknown: the beliefs that depend on them are inconclusive (R6) | "Unauthenticated input accepted" / "Malformed input accepted" |
 //! | SEC1 | a client sends a credential (O5) only under keys, and only where HA1 held for the key exchange it is sealed under | "Credential leak" |
 //! | SM6 | under strict KEX (both first KEXINITs announce it; OpenSSH `PROTOCOL`), the initial KEX carries only each side's KEXINIT (first), the negotiated method's messages of that side (and the guessed packet a KEXINIT announces, RFC 4253 §7.1), and NEWKEYS. A PUT sending another message (one SM1 allows) breaks it, except an UNIMPLEMENTED answering a breach. After a breach is delivered, the PUT must end the session by the peer's NEWKEYS, and must not go beyond the key exchange before that (user decision D1, 2026-11-26: libssh ends it at NEWKEYS, which is as safe). (The sequence-number reset is the tap's: a PUT that does not reset fails to decrypt.) | "Out-of-order message sent" / "Out-of-order message accepted" |
 //! | SM7 | two-party: for two PUTs of one session (the same session id), the packets each accepted under a key exchange's keys are, in order, a prefix of those its peer sent under them (RFC 4253 §6.4; the Terrapin prefix truncation breaks it) | "Transport integrity violation" |
+//! | HA3, UA3 | two-party: for two PUTs of one session (as SM7 pairs them), every key exchange the client commits under is one the server computed (the same H and K, HA3); every identity the server authenticated is one the client requested there, and the request the client saw answered by USERAUTH_SUCCESS is one the server authenticated (UA3, the rogue-session class). Within one paired session the attacker never knows K, so a disagreement is an integrity failure in either mode (plan §5.1, §5.2; Phase 5.7) | "Authentication disagreement" |
 //! | ORD | the order of a tick is not known and decides: one possible order breaks a rule and another explains the tick, or two that explain it leave different states (see "Order within a tick") | "Ambiguous order" |
 //!
 //! **Classes.** [`Finding::class`] tells a security property (entity authentication, secrecy,
@@ -101,6 +103,10 @@ pub const ALGORITHM_MISMATCH: &str = "Credential algorithm mismatch accepted";
 pub const AMBIGUOUS: &str = "Ambiguous order";
 /// Two PUTs of one session: one accepted a packet its peer did not send there (SM7).
 pub const TRANSPORT: &str = "Transport integrity violation";
+/// HA3, UA3 (Phase 5.7): the two ends of one session disagree on its key exchange or identity.
+pub const DISAGREEMENT: &str = "Authentication disagreement";
+/// HA2 (Phase 5): a client pinned to a host key committed to a key exchange under another one.
+pub const UNTRUSTED_HOST: &str = "Untrusted host key accepted";
 /// HA1, R5: the library and the signer agree on an H the wire does not give.
 pub const TRANSCRIPT: &str = "Exchange hash not reproducible";
 /// FR1, R6: the PUT went on after a sealed input whose MAC or AEAD tag does not verify.
@@ -338,6 +344,12 @@ fn server_kex_messages(ctx: &Ctx, epoch: usize, before: usize) -> usize {
             .filter(|p| p.dir == Dir::In && p.epoch == epoch - 1 && p.event < before && kex(&p.payload))
             .count()
     }
+}
+
+/// The first 8 bytes of SHA-256, in hex, to name a key in a detail.
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data).iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
 fn method_name(sk: &StrictKex) -> String {
@@ -858,7 +870,14 @@ impl State {
         }
     }
 
-    fn host_check(&self, ctx: &Ctx, epoch: usize, before: usize) -> HostCheck {
+    /// HA1's decision, and the host key of the reply it accepted (for HA2).
+    fn host_check(&self, ctx: &Ctx, epoch: usize, before: usize) -> (HostCheck, Option<Vec<u8>>) {
+        let mut key = None;
+        let check = self.host_check_with(ctx, epoch, before, &mut key);
+        (check, key)
+    }
+
+    fn host_check_with(&self, ctx: &Ctx, epoch: usize, before: usize, key: &mut Option<Vec<u8>>) -> HostCheck {
         let c = match kex_candidates(ctx.log, ctx.decrypted, epoch, before) {
             Ok(c) => c,
             // decided without the method's transcript: no key-exchange message came from the server
@@ -877,7 +896,10 @@ impl State {
         }
         if let Some(p) = c.matching() {
             return match ctx.log.verify_cached(&p.host_key, &p.signature, &p.h) {
-                SigCheck::Valid => HostCheck::Valid,
+                SigCheck::Valid => {
+                    *key = Some(p.host_key.clone());
+                    HostCheck::Valid
+                }
                 SigCheck::Invalid => HostCheck::Failed(format!("KEX {epoch}: the reply's signature does not verify over H")),
                 SigCheck::Unsupported => {
                     HostCheck::Undecided(format!("KEX {epoch}: a host key or signature type not verified here"))
@@ -886,7 +908,8 @@ impl State {
         }
         // No delivered pair gives the library's H. If a delivered reply's signature verifies over the
         // library's H itself, the library and the signer agree on an H the wire does not give (R5).
-        if c.pairs.iter().any(|p| ctx.log.verify_cached(&p.host_key, &p.signature, &c.library_h) == SigCheck::Valid) {
+        if let Some(p) = c.pairs.iter().find(|p| ctx.log.verify_cached(&p.host_key, &p.signature, &c.library_h) == SigCheck::Valid) {
+            *key = Some(p.host_key.clone());
             return HostCheck::NotReproducible(format!(
                 "KEX {epoch}: a delivered reply's signature verifies over the library's H, which no delivered init \
                  and reply give: the library hashed something the wire did not carry, or reads it otherwise"
@@ -913,7 +936,18 @@ impl State {
                 self.host_checked.resize(epoch + 1, None);
             }
             if self.host_checked[epoch].is_none() {
-                let check = self.host_check(ctx, epoch, m.event);
+                let (check, host_key) = self.host_check(ctx, epoch, m.event);
+                // HA2: the key HA1 accepted is the client's pinned one
+                if let (Some(pin), Some(k)) = (ctx.log.pin(), &host_key) {
+                    if k.as_slice() != pin {
+                        let detail = format!(
+                            "KEX {epoch}: the client commits under a host key ({} bytes, SHA-256 {}) that is not its pinned one",
+                            k.len(),
+                            sha256_hex(k)
+                        );
+                        self.flag(ctx, m, "HA2", UNTRUSTED_HOST, detail, true);
+                    }
+                }
                 match &check {
                     HostCheck::Valid => {}
                     HostCheck::Failed(why) => self.flag(ctx, m, "HA1", HOST_AUTH, why.clone(), true),
@@ -1248,6 +1282,79 @@ pub fn monitor_cached(log: &WireLog) -> Report {
     let (report, cacheable) = monitor_and_cacheable(log);
     *log.report_cache.borrow_mut() = cacheable.then(|| (key.0, key.1, report.clone()));
     report
+}
+
+/// HA3 and UA3, for two agents' wire logs that are the two ends of one session (opposite roles, the
+/// same session id), as [`transport_integrity`] pairs them. See the table of the module docs. `None`
+/// for logs of different sessions.
+pub fn authentication_agreement(a: &WireLog, b: &WireLog) -> Option<Finding> {
+    if a.role() == b.role() {
+        return None;
+    }
+    let (client, server) = if a.role() == Role::Client { (a, b) } else { (b, a) };
+    if client.keys().first()?.session_id != server.keys().first()?.session_id {
+        return None;
+    }
+    let (dc, ds) = (decrypt_cached(client), decrypt_cached(server));
+    let first_type = |p: &Opened| p.payload.first().copied().unwrap_or(0);
+    // HA3: every key exchange the client committed under, the server computed
+    for (e, key) in client.keys().iter().enumerate() {
+        let commit = dc.packets.iter().find(|p| p.dir == Dir::Out && p.epoch == e && commits(first_type(p)));
+        if let Some(p) = commit {
+            if !server.keys().iter().any(|k| k.h == key.h && k.k == key.k) {
+                return Some(Finding {
+                    rule: "HA3",
+                    violation: DISAGREEMENT,
+                    event: p.event,
+                    msg_type: first_type(p),
+                    detail: format!(
+                        "the client committed under KEX {e}, whose H and K no key exchange of the server of \
+                         this session gives (the server's log)"
+                    ),
+                });
+            }
+        }
+    }
+    // UA3: the identities the server authenticated, against the client's requests
+    let identity = |r: &UserauthRequest| Identity { user: r.user.clone(), method: r.method.clone(), key_fp: r.key_fingerprint() };
+    let requests: Vec<(usize, Identity)> = dc
+        .packets
+        .iter()
+        .filter(|p| p.dir == Dir::Out && first_type(p) == USERAUTH_REQUEST)
+        .filter_map(|p| UserauthRequest::parse(&p.payload).map(|r| (p.event, identity(&r))))
+        .collect();
+    let justified = monitor(server).justified;
+    let success_at = ds.packets.iter().find(|p| p.dir == Dir::Out && first_type(p) == USERAUTH_SUCCESS).map(|p| p.event);
+    let show = |i: &Identity| format!("{}, {}", String::from_utf8_lossy(&i.user), String::from_utf8_lossy(&i.method));
+    for id in &justified {
+        if !requests.iter().any(|(_, r)| r == id) {
+            return Some(Finding {
+                rule: "UA3",
+                violation: DISAGREEMENT,
+                event: success_at.unwrap_or(0),
+                msg_type: USERAUTH_SUCCESS,
+                detail: format!("the server authenticated ({}), which the client of this session did not request (the server's log)", show(id)),
+            });
+        }
+    }
+    // the client's view: the request its USERAUTH_SUCCESS answers is an identity the server authenticated
+    if let Some(p) = dc.packets.iter().find(|p| p.dir == Dir::In && first_type(p) == USERAUTH_SUCCESS) {
+        if let Some((_, believed)) = requests.iter().filter(|(event, _)| *event < p.event).last() {
+            if !justified.contains(believed) {
+                return Some(Finding {
+                    rule: "UA3",
+                    violation: DISAGREEMENT,
+                    event: p.event,
+                    msg_type: USERAUTH_SUCCESS,
+                    detail: format!(
+                        "the client believes it logged in as ({}), which the server of this session did not authenticate",
+                        show(believed)
+                    ),
+                });
+            }
+        }
+    }
+    None
 }
 
 /// SM7, for two agents' wire logs: if they are the two ends of one session (opposite roles, the same

@@ -11,6 +11,7 @@
 
 use puffin::algebra::dynamic_function::FunctionAttributes;
 pub mod deframe;
+pub mod identities;
 pub(crate) mod differential;
 pub mod message;
 pub mod seeds;
@@ -136,6 +137,10 @@ define_signature!(
     fn_username_c
     fn_password_b
     fn_password_c
+    // Phase 5 identities (plan §3): `no_mutate` in this, owned-mode, signature, so that owned-mode
+    // generation is unchanged; the withheld signature (`crate::protocol`) opens the attacker's.
+    fn_username_e [no_mutate]
+    fn_password_e [no_mutate]
     fn_u32_7
     fn_u32_8
     fn_u32_9
@@ -332,6 +337,8 @@ define_signature!(
     fn_algo_aes256_gcm
     fn_server_rsa_pubkey
     fn_server_rsa_pubkey_bytes
+    fn_server_d_rsa_pubkey [no_mutate] // host key D (plan §3), see fn_username_e
+    fn_server_d_rsa_pubkey_bytes [no_mutate]
     // Signs the exchange hash with the embedded server host key (server-attacker
     // seeds). `no_mutate`: it embeds a specific host private key and has no
     // ReplaceMatch sibling, so the fuzzer must never introduce it anywhere (root,
@@ -339,10 +346,13 @@ define_signature!(
     // only. (The userauth signers below keep `no_gen`: a/b/c ARE ReplaceMatch
     // siblings, so swapping identities is a meaningful credential-confusion mutation.)
     fn_sign_exchange_hash [opaque] [no_mutate] // RSA signature
+    fn_sign_exchange_hash_d [opaque] [no_mutate] // RSA signature, host key D
     fn_rsa_sha2_256_signature
     fn_client_a_pubkey_blob
     fn_client_b_pubkey_blob
     fn_client_c_pubkey_blob
+    fn_client_a2_pubkey_blob [no_mutate] // identities A′ and E (plan §3), see fn_username_e
+    fn_client_e_pubkey_blob [no_mutate]
     // Sign a USERAUTH_REQUEST for client identity A / B / C with that identity's
     // private key. `no_gen`: each needs its matching key and the session's
     // exchange hash, so the zoo does not root-generate them, but they stay
@@ -350,6 +360,8 @@ define_signature!(
     fn_sign_userauth [opaque] [no_gen] // RSA signature
     fn_sign_userauth_b [opaque] [no_gen] // RSA signature
     fn_sign_userauth_c [opaque] [no_gen] // RSA signature
+    fn_sign_userauth_a2 [opaque] [no_mutate] // RSA signature, identity A′
+    fn_sign_userauth_e [opaque] [no_mutate] // RSA signature, identity E
     fn_userauth_algo_rsa_sha2_256
     fn_publickey_auth_data [opaque] // a length prefix before each field, see the legend
     fn_publickey_query_data [opaque] // a length prefix before each field, see the legend

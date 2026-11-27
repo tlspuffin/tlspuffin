@@ -225,8 +225,13 @@ impl ProtocolTypes for SshProtocolTypes {
     type Matcher = SshQueryMatcher;
     type PUTConfig = SshDescriptorConfig;
 
+    /// Owned mode's signature, or withheld mode's (`SSHPUFFIN_WITHHELD=1`, `crate::ssh::identities`).
     fn signature() -> &'static Signature<Self> {
-        &SSH_SIGNATURE
+        if crate::ssh::identities::withheld() {
+            &crate::ssh::identities::SSH_SIGNATURE_WITHHELD
+        } else {
+            &SSH_SIGNATURE
+        }
     }
 
     fn differential_fuzzing_whitelist() -> Option<Vec<std::any::TypeId>> {

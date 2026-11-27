@@ -304,6 +304,93 @@ pub fn set_exact_order(on: bool) {
     EXACT_ORDER.store(if on { 1 } else { 2 }, Ordering::SeqCst);
 }
 
+/// Host-key pinning of client PUTs (plan §3, Phase 5): which host key a client trusts. Off (owned
+/// mode: a client accepts any host key) unless `SSHPUFFIN_INTENDED_SERVER=A` or `=D`, or set by
+/// [`set_intended_server`]. It is a setting of the process, applied to every client agent, not a
+/// field of the agent descriptor: that would change the serialized form of every existing trace
+/// (postcard). 0 unread, 1 off, 2 A, 3 D.
+static INTENDED_SERVER: AtomicU8 = AtomicU8::new(0);
+
+/// A host identity a client can be pinned to (plan §3): H_A, the servers' key, or H_D, the
+/// attacker's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostId {
+    A,
+    D,
+}
+
+/// The host key client PUTs are pinned to, if any (see [`INTENDED_SERVER`]).
+pub fn intended_server() -> Option<HostId> {
+    let code = match INTENDED_SERVER.load(Ordering::SeqCst) {
+        0 => {
+            let code = match std::env::var("SSHPUFFIN_INTENDED_SERVER").as_deref() {
+                Ok("A") => 2,
+                Ok("D") => 3,
+                _ => 1,
+            };
+            INTENDED_SERVER.store(code, Ordering::SeqCst);
+            code
+        }
+        c => c,
+    };
+    match code {
+        2 => Some(HostId::A),
+        3 => Some(HostId::D),
+        _ => None,
+    }
+}
+
+/// For tests: pin new client agents to `pin`, or not (see [`INTENDED_SERVER`]).
+pub fn set_intended_server(pin: Option<HostId>) {
+    INTENDED_SERVER.store(
+        match pin {
+            None => 1,
+            Some(HostId::A) => 2,
+            Some(HostId::D) => 3,
+        },
+        Ordering::SeqCst,
+    );
+}
+
+/// The public-key blob of host identity `id`.
+pub fn host_key_blob(id: HostId) -> Vec<u8> {
+    use crate::ssh::fn_impl::fn_crypto::{fn_server_d_rsa_pubkey_bytes, fn_server_rsa_pubkey_bytes};
+    let k_s = match id {
+        HostId::A => fn_server_rsa_pubkey_bytes(),
+        HostId::D => fn_server_d_rsa_pubkey_bytes(),
+    }
+    .expect("embedded host key");
+    k_s.0[4..].to_vec() // without K_S's outer length
+}
+
+/// A known_hosts file pinning `id` for the host name the libssh client harness uses
+/// ("puffin-dummy"), written once per process and pin.
+fn known_hosts_file(id: HostId) -> &'static std::ffi::CStr {
+    use std::sync::OnceLock;
+    static FILES: [OnceLock<std::ffi::CString>; 2] = [OnceLock::new(), OnceLock::new()];
+    let i = id as usize;
+    FILES[i].get_or_init(|| {
+        let path = std::env::temp_dir().join(format!("puffin-known-hosts-{}-{id:?}", std::process::id()));
+        let line = format!("puffin-dummy ssh-rsa {}\n", base64(&host_key_blob(id)));
+        std::fs::write(&path, line).expect("known_hosts file");
+        std::ffi::CString::new(path.to_string_lossy().into_owned()).unwrap()
+    })
+}
+
+/// Standard base64 (RFC 4648 §4), for the known_hosts line.
+fn base64(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (k, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            out.push(if k <= chunk.len() { A[(n >> shift) as usize & 63] as char } else { '=' });
+        }
+    }
+    out
+}
+
 /// Start a session's wire log and claim it for `agent_name`.
 fn claim_new_tap(claims: &GlobalClaimList<SshClaim>, agent_name: AgentName, role: Role) -> WireTap {
     let tap = WireTap::new(role);
@@ -311,6 +398,10 @@ fn claim_new_tap(claims: &GlobalClaimList<SshClaim>, agent_name: AgentName, role
     if tap_on() && OUTPUT_DRAIN.load(Ordering::SeqCst) {
         let exact = exact_order_on();
         tap.record(|log| log.mark_settled(exact));
+    }
+    // the client's pinned host key, for HA2 (Phase 5)
+    if let (Role::Client, Some(id)) = (role, intended_server()) {
+        tap.record(|log| log.set_pin(host_key_blob(id)));
     }
     claims
         .deref_borrow_mut()
@@ -340,6 +431,12 @@ impl CAgent {
         let server_sig_algs_c = as_cstring(&cfg.server_sig_algs);
         let as_ptr =
             |c: &Option<std::ffi::CString>| c.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+        // host-key pinning, clients only (Phase 5); the blob lives until create() returns
+        let pin = match cfg.typ {
+            AgentType::Client => intended_server(),
+            AgentType::Server => None,
+        };
+        let pin_blob = pin.map(host_key_blob).unwrap_or_default();
 
         let c_descriptor = SSH_AGENT_DESCRIPTOR {
             name: descriptor.name.into(),
@@ -352,6 +449,9 @@ impl CAgent {
             macs: as_ptr(&macs_c),
             hostkey_algos: as_ptr(&hostkey_c),
             server_sig_algs: as_ptr(&server_sig_algs_c),
+            known_hosts: pin.map_or(std::ptr::null(), |id| known_hosts_file(id).as_ptr()),
+            host_key_pin: if pin_blob.is_empty() { std::ptr::null() } else { pin_blob.as_ptr() },
+            host_key_pin_len: pin_blob.len(),
         };
 
         let c_agent = unsafe { (put.interface.create.unwrap())(&c_descriptor as *const _) };
@@ -727,5 +827,15 @@ impl<'a> Read for OutReader<'a> {
         buf[..n].copy_from_slice(&self.pending[..n]);
         self.pending.drain(..n);
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    #[test]
+    fn base64_is_rfc_4648() {
+        for (raw, b64) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {
+            assert_eq!(super::base64(raw.as_bytes()), b64);
+        }
     }
 }

@@ -7,10 +7,15 @@
  * allow-list, a cross-vendor accept/reject asymmetry becomes a detectable
  * differential finding (no claims / security oracle needed).
  *
- * The three client identities live in the Rust mapper (fn_crypto.rs):
- *   A = user "user",  key A (== server host key), password "test"   -> AUTHORIZED
- *   B = user "userb", key B (RSA-3072),           password "testb"  -> AUTHORIZED
- *   C = user "userc", key C (RSA-3072),           password "testc"  -> NOT listed
+ * The client identities live in the Rust mapper (fn_crypto.rs):
+ *   A  = user "user",  key A (== server host key), password "test"   -> AUTHORIZED
+ *   A' = user "user",  key A' (RSA-3072, user's own key)            -> AUTHORIZED
+ *   B  = user "userb", key B (RSA-3072),           password "testb"  -> AUTHORIZED
+ *   C  = user "userc", key C (RSA-3072),           password "testc"  -> NOT listed
+ *   E  = user "usere", key E (RSA-3072),           password "teste"  -> AUTHORIZED
+ * A' and E come with the identity model (hunt/ENTITY-AUTH-GENERALISATION-PLAN.md §3): A' splits
+ * user's key from the host key, E is an account of the attacker's own. Host key D (the attacker's
+ * host key) is no user credential and is not listed.
  *
  * A publickey login is authorized iff (username, sha256(pubkey-blob)) is an
  * entry below. Both harnesses compute sha256 over the SAME on-the-wire public
@@ -50,6 +55,14 @@ static const SshAuthorizedKey SSH_AUTHORIZED_KEYS[] = {
     {"userb", {0x23, 0x8c, 0x19, 0xea, 0x25, 0xb8, 0xb9, 0xc1, 0xec, 0x15, 0xbc,
                0xd5, 0xf9, 0x10, 0xc0, 0x49, 0xc1, 0x3c, 0x52, 0x6b, 0x4d, 0x4b,
                0x64, 0x1c, 0xaf, 0xce, 0x63, 0x55, 0xc6, 0xb2, 0x3b, 0x0a}},
+    /* identity A' — user "user", key A' (RSA-3072, separate from the host key) */
+    {"user", {0x38, 0x45, 0x1a, 0x7f, 0x51, 0x93, 0xc1, 0x9f, 0x14, 0x7a, 0x4f,
+              0x9b, 0x80, 0x4b, 0x64, 0xf1, 0x69, 0xc5, 0x5e, 0xa2, 0x64, 0xe1,
+              0x2c, 0x16, 0x74, 0xfb, 0xd5, 0xfa, 0xdb, 0x69, 0x04, 0x57}},
+    /* identity E — user "usere", key E (RSA-3072), the attacker's own account */
+    {"usere", {0x10, 0xed, 0x5c, 0xed, 0xca, 0x3c, 0xf8, 0x67, 0xd1, 0x37, 0x69,
+              0x3b, 0x6f, 0x8c, 0x25, 0x12, 0x4f, 0x95, 0xf1, 0x45, 0x16, 0xc7,
+              0xdc, 0x96, 0x62, 0xc2, 0xf4, 0x8e, 0xc1, 0x95, 0x3a, 0xe9}},
     /* identity C (user "userc", key C) is deliberately NOT authorized. */
 };
 
@@ -57,7 +70,32 @@ static const SshAuthorizedKey SSH_AUTHORIZED_KEYS[] = {
 static const SshAuthorizedPassword SSH_AUTHORIZED_PW[] = {
     {"user", "test"},
     {"userb", "testb"},
+    {"usere", "teste"},
     /* identity C's password "testc" is deliberately NOT authorized. */
+};
+
+/*
+ * Who holds each identity's secret (hunt/ENTITY-AUTH-GENERALISATION-PLAN.md §3), per mode: owned
+ * mode, the default, and withheld mode (SSHPUFFIN_WITHHELD=1). Holders, comma-separated:
+ * "attacker" (the trace), "server" and "client" (the honest PUTs). H_ are host keys, U_ users.
+ * The harnesses do not use this table. sshpuffin reads it (wire_auth::IDENTITIES): in withheld mode
+ * the signature drops the mapper symbols of every identity whose secret the attacker does not hold
+ * (ssh/identities.rs), so that this one table decides the mode.
+ */
+typedef struct
+{
+    const char *id;
+    const char *owned;
+    const char *withheld;
+} SshIdentityOwnership;
+
+__attribute__((unused)) static const SshIdentityOwnership SSH_IDENTITIES[] = {
+    {"H_A", "attacker,server", "server"}, /* host key A, today's SERVER_KEY */
+    {"H_D", "attacker", "attacker"},      /* host key D */
+    {"U_A", "attacker", "client"},        /* user "user": key A' (and A in owned mode), "test" */
+    {"U_B", "attacker", "client"},        /* user "userb": key B, "testb" */
+    {"U_C", "attacker", "attacker"},      /* user "userc": key C, "testc" (not authorized) */
+    {"U_E", "attacker", "attacker"},      /* user "usere": key E, "teste" (the attacker's account) */
 };
 
 /* True iff (user, fp) is an authorized publickey pairing. */
