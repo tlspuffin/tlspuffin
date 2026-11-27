@@ -817,14 +817,14 @@ two 12 h no-bit campaigns, libssh 0.12.2 and wolfSSH 1.6.0 (the latter with `ACK
 single-PUT binaries from the freeze commit `47b70263e`.
 
 **Phase 5 tasks** (in order; each with tests and a commit):
-- [ ] 5.1 **Key material.**
+- [x] 5.1 **Key material.**
   - New RSA-3072 OpenSSH keys, embedded in `ssh/fn_crypto.rs`: H_D (a host key the attacker holds),
     A′ (user `user`'s own key, separate from the host key A) and E (a new authorized user `usere`, the
     attacker's own account).
   - Their mapper symbols (public blobs, signing) and fingerprints in `ssh_authorized_creds.h`: A′ for
     `user` and E for `usere` are authorized.
   - Owned mode keeps today's grants, A for `user` included, so that it stays bit-identical.
-- [ ] 5.2 **One source of truth for ownership.** An ownership table (identity, kind, secret holders per
+- [x] 5.2 **One source of truth for ownership.** An ownership table (identity, kind, secret holders per
   mode, trusted by) as C data in `ssh_authorized_creds.h`, which the harnesses ignore and `wire_auth`
   parses with its tokenizer. No code generation.
 - [ ] 5.3 **Pinning in both harnesses**, through the libraries' own paths, only when the client
@@ -832,7 +832,7 @@ single-PUT binaries from the freeze commit `47b70263e`.
   - libssh: a generated `known_hosts` and `ssh_session_is_known_server` after the KEX.
   - wolfSSH: the public-key-check callback against the pin.
   - The pin reaches the C descriptor.
-- [ ] 5.4 **Withheld mode.** `SSHPUFFIN_WITHHELD=1` makes `SshProtocolTypes::signature()` return
+- [x] 5.4 **Withheld mode.** `SSHPUFFIN_WITHHELD=1` makes `SshProtocolTypes::signature()` return
   `SSH_SIGNATURE` without the symbols that use H_A's, U_A's or U_B's secrets (signing, the passwords).
   It is built from `Signature::functions` / `attrs_by_name`, sshpuffin only. The withheld set is listed
   in one place, with a test that no seed of the withheld corpus uses it.
@@ -853,3 +853,25 @@ single-PUT binaries from the freeze commit `47b70263e`.
   - Owned mode bit-identical on every seed and the catalogue (knowledge and claims compared).
   - Withheld mode: the 5.5 seeds behave as stated.
   - Stage 3: HA3/UA3 on the two-party seeds; `seed_terrapin_s2c` stays SM7's.
+
+### 2026-11-27 (cont.), Phase 5.2 and 5.4: the ownership table and withheld mode
+
+- **5.2:** `SSH_IDENTITIES` in `ssh_authorized_creds.h` (id, holders in owned mode, holders in
+  withheld mode), parsed by `wire_auth::IDENTITIES`. The harnesses ignore it (`__attribute__((unused))`).
+- **5.4:** `ssh/identities.rs`.
+  - `SECRET_SYMBOLS` maps each identity to the mapper symbols that use its secret.
+  - `withheld_signature()` is `SSH_SIGNATURE` without the symbols of every identity whose secret the
+    attacker does not hold in withheld mode: H_A, U_A, U_B, i.e. `fn_sign_exchange_hash`,
+    `fn_sign_userauth`, `fn_sign_userauth_a2`, `fn_sign_userauth_b`, `fn_password`, `fn_password_b`.
+  - It also opens the attacker's Phase-5 symbols (D, E, A′'s public blob).
+  - `SshProtocolTypes::signature()` returns it under `SSHPUFFIN_WITHHELD=1`.
+  - Gotcha: puffin names symbols by their full path (`std::any::type_name`); the tables use bare names
+    (`identities::bare`).
+- **Tests:**
+  - The tables agree: every identity has symbols, every symbol is the signature's, and no signer or
+    identity password is left out.
+  - Withheld mode drops exactly those six and opens the attacker's.
+  - lib 116.
+- **The freeze is stale.** `47b70263e` recorded `ssh_authorized_creds.h`, which 5.1 and 5.2 changed:
+  A′ and E were granted, and the table added. Make a new freeze before any held-out run.
+- **Next:** 5.3 (pinning in both harnesses), then 5.6 (HA2), 5.5 (seeds), 5.7 (HA3/UA3), 5.8 (exit).

@@ -46,6 +46,34 @@ impl Authorized {
     }
 }
 
+/// Who holds an identity's secret, per mode (plan §3), from the header's `SSH_IDENTITIES`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ownership {
+    /// `H_A`, `H_D` (host keys), `U_A` … `U_E` (users).
+    pub id: String,
+    /// The holders in owned mode, the default: "attacker", "server", "client".
+    pub owned: Vec<String>,
+    /// The holders in withheld mode.
+    pub withheld: Vec<String>,
+}
+
+/// The header's ownership table; `None` if it does not parse.
+pub static IDENTITIES: Lazy<Option<Vec<Ownership>>> = Lazy::new(|| parse_identities(CREDS_HEADER));
+
+fn parse_identities(header: &str) -> Option<Vec<Ownership>> {
+    let toks = tokenize(header)?;
+    let holders = |s: &str| s.split(',').map(str::to_string).collect::<Vec<_>>();
+    entries(initializer(&toks, "SSH_IDENTITIES")?)?
+        .into_iter()
+        .map(|e| match e {
+            [Tok::Str(id), Tok::Punct(','), Tok::Str(owned), Tok::Punct(','), Tok::Str(withheld)] => {
+                Some(Ownership { id: id.clone(), owned: holders(owned), withheld: holders(withheld) })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 // ── A small C tokenizer for the header ───────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -575,6 +603,12 @@ mod tests {
         assert!(a.password(b"user", b"test"));
         assert!(a.password(b"userb", b"testb"));
         assert!(a.password(b"usere", b"teste"));
+        // the ownership table (plan §3)
+        let ids = IDENTITIES.as_ref().expect("SSH_IDENTITIES parses");
+        let row = |id: &str| ids.iter().find(|o| o.id == id).unwrap().clone();
+        assert_eq!(ids.len(), 6);
+        assert_eq!((row("H_A").owned, row("H_A").withheld), (vec!["attacker".to_string(), "server".to_string()], vec!["server".to_string()]));
+        assert_eq!(row("U_E").withheld, vec!["attacker".to_string()]);
         assert!(!a.password(b"userc", b"testc"), "identity C is not authorized");
         assert!(!a.password(b"user", b"testb"));
     }

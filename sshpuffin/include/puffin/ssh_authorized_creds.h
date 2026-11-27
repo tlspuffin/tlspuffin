@@ -74,6 +74,30 @@ static const SshAuthorizedPassword SSH_AUTHORIZED_PW[] = {
     /* identity C's password "testc" is deliberately NOT authorized. */
 };
 
+/*
+ * Who holds each identity's secret (hunt/ENTITY-AUTH-GENERALISATION-PLAN.md §3), per mode: owned
+ * mode, the default, and withheld mode (SSHPUFFIN_WITHHELD=1). Holders, comma-separated:
+ * "attacker" (the trace), "server" and "client" (the honest PUTs). H_ are host keys, U_ users.
+ * The harnesses do not use this table. sshpuffin reads it (wire_auth::IDENTITIES): in withheld mode
+ * the signature drops the mapper symbols of every identity whose secret the attacker does not hold
+ * (ssh/identities.rs), so that this one table decides the mode.
+ */
+typedef struct
+{
+    const char *id;
+    const char *owned;
+    const char *withheld;
+} SshIdentityOwnership;
+
+__attribute__((unused)) static const SshIdentityOwnership SSH_IDENTITIES[] = {
+    {"H_A", "attacker,server", "server"}, /* host key A, today's SERVER_KEY */
+    {"H_D", "attacker", "attacker"},      /* host key D */
+    {"U_A", "attacker", "client"},        /* user "user": key A' (and A in owned mode), "test" */
+    {"U_B", "attacker", "client"},        /* user "userb": key B, "testb" */
+    {"U_C", "attacker", "attacker"},      /* user "userc": key C, "testc" (not authorized) */
+    {"U_E", "attacker", "attacker"},      /* user "usere": key E, "teste" (the attacker's account) */
+};
+
 /* True iff (user, fp) is an authorized publickey pairing. */
 static inline bool ssh_creds_key_authorized(const char *user, const uint8_t *fp, size_t fp_len)
 {
