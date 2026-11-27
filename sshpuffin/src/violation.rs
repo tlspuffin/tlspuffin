@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use puffin::claims::{Claim, SecurityViolationPolicy};
 
 use crate::claim::SshClaim;
+use crate::acknowledged::acknowledged;
 use crate::wire_oracle::{monitor, monitor_cached, transport_integrity, Identity, IDENTITY};
 
 /// Single-PUT security oracle of sshpuffin: the entity-authentication invariants.
@@ -65,11 +66,21 @@ pub fn set_wire_oracle(on: bool) {
 /// only when the oracle is blind to its proofs: its inputs undecryptable for lack of keys or support,
 /// or the accepted proof of a type not verified here.
 pub fn approach2(claims: &[SshClaim]) -> Option<&'static str> {
-    let reports: Vec<Option<crate::wire_oracle::Report>> = claims
+    let reports: Vec<Option<(crate::wiretap::Role, crate::wire_oracle::Report)>> = claims
         .iter()
-        .map(|c| c.wire_tap().map(|tap| monitor_cached(&tap.log())))
+        .map(|c| {
+            c.wire_tap().map(|tap| {
+                let log = tap.log();
+                (log.role(), monitor_cached(&log))
+            })
+        })
         .collect();
-    if let Some(f) = reports.iter().flatten().find_map(|r| r.findings.first()) {
+    // the first finding the campaign did not acknowledge (`crate::acknowledged`, user decision D2)
+    if let Some(f) = reports
+        .iter()
+        .flatten()
+        .find_map(|(role, r)| r.findings.iter().find(|f| !acknowledged(*role, f)))
+    {
         return Some(f.violation);
     }
     // SM7: every two wire logs that are the ends of one session (relayed by the attacker)
@@ -93,7 +104,7 @@ pub fn approach2(claims: &[SshClaim]) -> Option<&'static str> {
         else {
             continue;
         };
-        let report = reports[w].as_ref().unwrap();
+        let (role, report) = reports[w].as_ref().unwrap();
         if report.in_blind || report.unsupported_proof {
             continue;
         }
@@ -113,7 +124,7 @@ pub fn approach2(claims: &[SshClaim]) -> Option<&'static str> {
         // The cached report may predate the proof (a claim can come with no new output):
         // recompute before flagging, and report a finding the recomputation shows first.
         let fresh = monitor(&claims[w].wire_tap().unwrap().log());
-        if let Some(f) = fresh.findings.first() {
+        if let Some(f) = fresh.findings.iter().find(|f| !acknowledged(*role, f)) {
             return Some(f.violation);
         }
         if !(fresh.in_blind || fresh.unsupported_proof) && !fresh.justified.iter().any(names) {

@@ -1,0 +1,44 @@
+# Acknowledged findings (user decision D2, 2026-11-27; sshpuffin/src/acknowledged.rs): triaged real
+# findings that no longer stop a trace in the campaigns that load this list
+# (SSHPUFFIN_ACKNOWLEDGED, tools/general/campaign.sh ACK=...).
+#
+# Fields, tab-separated: PUT prefix, role, rule, message type, a fixed piece of the detail.
+#
+# wolfSSH 1.6.0, from every finding on the four wire-oracle campaigns of 2026-11-26 (31,124 objectives,
+# experiments/wire-oracle-refinement-2026-11-26). Two root causes:
+# - SM1/SM2: wolfSSH sends non-KEX messages inside its own rekey window, and answers messages delivered in
+#   the peer's (RFC 4253 §7.1);
+# - SM5: its client takes a USERAUTH_SUCCESS that answers none of its own requests.
+# Only rekey windows: an initial-KEX window violation is not acknowledged. Neither are UA1, SEC1, HA1 or
+# any other security rule, which stay judged on these sessions.
+wolfssh160	Client	SM1	50	sent during the rekey
+wolfssh160	Client	SM1	82	sent during the rekey
+wolfssh160	Client	SM1	90	sent during the rekey
+wolfssh160	Client	SM1	92	sent during the rekey
+wolfssh160	Client	SM1	96	sent during the rekey
+wolfssh160	Client	SM1	97	sent during the rekey
+wolfssh160	Client	SM1	98	sent during the rekey
+wolfssh160	Client	SM1	100	sent during the rekey
+wolfssh160	Server	SM1	6	sent during the rekey
+wolfssh160	Server	SM1	51	sent during the rekey
+wolfssh160	Server	SM1	52	sent during the rekey
+wolfssh160	Server	SM1	60	sent during the rekey
+wolfssh160	Server	SM1	81	sent during the rekey
+wolfssh160	Server	SM1	82	sent during the rekey
+wolfssh160	Server	SM1	91	sent during the rekey
+wolfssh160	Server	SM1	92	sent during the rekey
+wolfssh160	Server	SM1	96	sent during the rekey
+wolfssh160	Server	SM1	97	sent during the rekey
+wolfssh160	Server	SM1	99	sent during the rekey
+wolfssh160	Server	SM1	100	sent during the rekey
+wolfssh160	Server	SM2	52	answers the type 50 delivered
+wolfssh160	Server	SM2	60	answers the type 50 delivered
+wolfssh160	Server	SM2	81	answers the type 80 delivered
+wolfssh160	Server	SM2	91	answers the type 90 delivered
+wolfssh160	Server	SM2	99	answers the type 98 delivered
+wolfssh160	Client	SM5	90	without a USERAUTH_SUCCESS answering its own request
+wolfssh160	Client	SM5	93	without a USERAUTH_SUCCESS answering its own request
+wolfssh160	Client	SM5	96	without a USERAUTH_SUCCESS answering its own request
+wolfssh160	Client	SM5	97	without a USERAUTH_SUCCESS answering its own request
+wolfssh160	Client	SM5	98	without a USERAUTH_SUCCESS answering its own request
+wolfssh160	Client	SM5	99	without a USERAUTH_SUCCESS answering its own request

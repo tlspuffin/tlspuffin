@@ -15,6 +15,7 @@ latest = "0.12.2" # the newest release (a vendor's versions need not sort by the
 [versions]
 "0.8.3" = {}
 "0.8.4" = {}  # fixes CVE-2018-10933 (the fixed control of the held-out set, hunt/ENTITY-AUTH-GENERALISATION-PLAN.md §7.2)
+"0.9.5" = {} # last release affected by CVE-2021-3634 (fixed in 0.9.6)
 "0.10.4" = {}
 "0.10.6" = {} # fixes CVE-2023-48795 (Terrapin) with strict KEX: the held-out set's fixed control
 "0.11.4" = {}

@@ -1,0 +1,146 @@
+//! Acknowledged findings: user decision D2 of 2026-11-27 (`hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md`
+//! §5 and §8).
+//!
+//! A violation stops the trace and keeps the input out of the corpus (the response's §2). So a
+//! finding already triaged as real, that fires on a common state, hides everything behind it. Per
+//! campaign, the exact signatures of such findings can be acknowledged:
+//! - the policy no longer reports them, and a later finding of the trace that is not acknowledged
+//!   still fires;
+//! - the monitor's report keeps them, so triage tools still see them;
+//! - they are counted in the log: the first check that skips each signature, then every 10,000th
+//!   (the policy checks after every step, so these are checks, not traces).
+//!
+//! **The list:** `SSHPUFFIN_ACKNOWLEDGED=<file>`, `#` comments, one tab-separated line per signature:
+//! `put role rule type detail`.
+//! - `put` is a prefix of the campaign's PUT name. With `SSHPUFFIN_ACKNOWLEDGED_PUT` set (the
+//!   campaign's PUT), the lines of other PUTs are left out.
+//! - `role` is `Client` or `Server`.
+//! - `type` is the finding's message type.
+//! - `detail` is a fixed piece of its detail.
+//!
+//! All must match. A different bug behind the same signature is the price, so the signatures are
+//! narrow. A list that does not parse stops the campaign at its first check (a panic), not silently.
+
+use std::sync::Mutex;
+
+use once_cell::sync::Lazy;
+
+use crate::wire_oracle::Finding;
+use crate::wiretap::Role;
+
+/// One acknowledged finding: all fields must match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signature {
+    pub role: Role,
+    pub rule: String,
+    pub msg_type: u8,
+    /// A fixed piece of the finding's detail.
+    pub detail: String,
+}
+
+impl Signature {
+    pub fn matches(&self, role: Role, f: &Finding) -> bool {
+        self.role == role && self.rule == f.rule && self.msg_type == f.msg_type && f.detail.contains(&self.detail)
+    }
+}
+
+/// Parse a list, keeping the lines whose PUT prefix `put` starts with (all of them for `None`).
+pub fn parse(text: &str, put: Option<&str>) -> Result<Vec<Signature>, String> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let n = i + 1;
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.trim_end_matches(['\r', '\n']).split('\t').collect();
+        let [prefix, role, rule, msg_type, detail] = cols[..] else {
+            return Err(format!("line {n}: 5 tab-separated fields expected, {} found", cols.len()));
+        };
+        let role = match role {
+            "Client" => Role::Client,
+            "Server" => Role::Server,
+            other => return Err(format!("line {n}: role {other:?}, not Client or Server")),
+        };
+        let msg_type: u8 = msg_type.parse().map_err(|_| format!("line {n}: type {msg_type:?}"))?;
+        if prefix.is_empty() || rule.is_empty() || detail.is_empty() {
+            return Err(format!("line {n}: an empty PUT, rule or detail"));
+        }
+        if put.is_none_or(|p| p.starts_with(prefix)) {
+            out.push(Signature { role, rule: rule.to_string(), msg_type, detail: detail.to_string() });
+        }
+    }
+    Ok(out)
+}
+
+static LIST: Lazy<Vec<Signature>> = Lazy::new(|| {
+    let Ok(path) = std::env::var("SSHPUFFIN_ACKNOWLEDGED") else {
+        return Vec::new();
+    };
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("SSHPUFFIN_ACKNOWLEDGED={path}: {e}"));
+    let put = std::env::var("SSHPUFFIN_ACKNOWLEDGED_PUT").ok();
+    let list = parse(&text, put.as_deref()).unwrap_or_else(|e| panic!("SSHPUFFIN_ACKNOWLEDGED={path}: {e}"));
+    log::info!("acknowledged findings: {} signatures from {path} (PUT {put:?})", list.len());
+    list
+});
+
+static CHECKS: Lazy<Mutex<Vec<u64>>> = Lazy::new(|| Mutex::new(vec![0; LIST.len()]));
+
+/// Whether finding `f`, raised on a wire log of `role`, is acknowledged by the campaign's list; the
+/// check is counted, and logged the first time and every 10,000th.
+pub fn acknowledged(role: Role, f: &Finding) -> bool {
+    acknowledged_in(&LIST, &CHECKS, role, f)
+}
+
+fn acknowledged_in(list: &[Signature], checks: &Mutex<Vec<u64>>, role: Role, f: &Finding) -> bool {
+    let Some(i) = list.iter().position(|s| s.matches(role, f)) else {
+        return false;
+    };
+    let mut checks = checks.lock().unwrap();
+    checks[i] += 1;
+    if checks[i] == 1 || checks[i] % 10_000 == 0 {
+        log::info!("acknowledged ({} checks): {role:?} {} type {}: {}", checks[i], f.rule, f.msg_type, f.detail);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finding(rule: &'static str, msg_type: u8, detail: &str) -> Finding {
+        Finding { rule, violation: "x", event: 0, msg_type, detail: detail.into() }
+    }
+
+    #[test]
+    fn signatures_are_narrow() {
+        let text = "# a comment\nwolfssh\tServer\tSM1\t51\tsent during the rekey\nlibssh\tServer\tUA6\t52\tthe password-change request\n";
+        let list = parse(text, Some("wolfssh160-asan")).unwrap();
+        assert_eq!(list.len(), 1, "the libssh line is left out");
+        let checks = Mutex::new(vec![0; list.len()]);
+        let ack = |role, f: &Finding| acknowledged_in(&list, &checks, role, f);
+        assert!(ack(Role::Server, &finding("SM1", 51, "type 51 sent during the rekey")));
+        // another role, rule, type, or detail: not acknowledged
+        assert!(!ack(Role::Client, &finding("SM1", 51, "type 51 sent during the rekey")));
+        assert!(!ack(Role::Server, &finding("SM2", 51, "type 51 sent during the rekey")));
+        assert!(!ack(Role::Server, &finding("SM1", 52, "type 52 sent during the rekey")));
+        assert!(!ack(Role::Server, &finding("SM1", 51, "type 51 sent during the KEX")));
+        assert_eq!(checks.lock().unwrap()[0], 1);
+        assert_eq!(parse(text, None).unwrap().len(), 2);
+        // malformed lists are refused
+        assert!(parse("wolfssh\tServer\tSM1\t51", None).is_err());
+        assert!(parse("wolfssh\tPeer\tSM1\t51\tx", None).is_err());
+        assert!(parse("wolfssh\tServer\tSM1\t300\tx", None).is_err());
+        assert!(parse("wolfssh\tServer\tSM1\t51\t", None).is_err());
+    }
+
+    /// The registered list (`tools/general/acknowledged.tsv`) parses, and holds no rule of the
+    /// security class: only conformance rules and SM5, as registered for D2.
+    #[test]
+    fn the_registered_list_parses() {
+        let list = parse(include_str!("../../tools/general/acknowledged.tsv"), None).unwrap();
+        assert!(!list.is_empty());
+        for s in &list {
+            assert!(matches!(s.rule.as_str(), "SM1" | "SM2" | "SM5"), "{s:?}");
+        }
+    }
+}
