@@ -827,7 +827,7 @@ single-PUT binaries from the freeze commit `47b70263e`.
 - [x] 5.2 **One source of truth for ownership.** An ownership table (identity, kind, secret holders per
   mode, trusted by) as C data in `ssh_authorized_creds.h`, which the harnesses ignore and `wire_auth`
   parses with its tokenizer. No code generation.
-- [ ] 5.3 **Pinning in both harnesses**, through the libraries' own paths, only when the client
+- [x] 5.3 **Pinning in both harnesses**, through the libraries' own paths, only when the client
   descriptor sets `intended_server` (A or D). Without it, owned mode is unchanged.
   - libssh: a generated `known_hosts` and `ssh_session_is_known_server` after the KEX.
   - wolfSSH: the public-key-check callback against the pin.
@@ -875,3 +875,26 @@ single-PUT binaries from the freeze commit `47b70263e`.
 - **The freeze is stale.** `47b70263e` recorded `ssh_authorized_creds.h`, which 5.1 and 5.2 changed:
   A′ and E were granted, and the table added. Make a new freeze before any held-out run.
 - **Next:** 5.3 (pinning in both harnesses), then 5.6 (HA2), 5.5 (seeds), 5.7 (HA3/UA3), 5.8 (exit).
+
+### 2026-11-27 (cont.), Phase 5.3: host-key pinning in both harnesses
+
+- **A deviation from the plan:** the pin is no field of the agent descriptor. Traces are serialized
+  with postcard, which is not self-describing, so a new descriptor field would make every existing
+  trace, corpus and objective unreadable.
+  - It is a process setting instead: `SSHPUFFIN_INTENDED_SERVER=A|D`, or `put::set_intended_server`
+    for tests, applied to every client agent. Off by default: owned mode is unchanged.
+  - Withheld-mode campaigns set it per campaign: D for server-attacker corpora, A for relay/MITM ones.
+- **The descriptor** (`ssh.h`) gains `known_hosts` and `host_key_pin`(`_len`); the harnesses copy what
+  they keep.
+  - libssh: `SSH_OPTIONS_KNOWNHOSTS` (and the global one, from 0.9), then
+    `ssh_session_is_known_server` right after `ssh_connect` reports the KEX done. Anything but
+    `SSH_KNOWN_HOSTS_OK` ends the client's part before user authentication.
+  - wolfSSH: the public-key-check callback, which runs after the signature check in
+    `DoKexDhReply`, compares the pin.
+- **`tests/pinning.rs`** runs `seed_server_attacker_session_aesgcm` (host key A) on every client PUT.
+  - Pinned to A, the client sends exactly what it sends unpinned.
+  - Pinned to D: libssh stops after the KEX (`[20, 30, 21]`), wolfSSH 1.6.0 sends a DISCONNECT
+    (`[20, 30, 1]`), wolfSSH ≤ 1.5.0 stops before NEWKEYS (`[20, 30]`).
+  - libssh 0.8.3 does not key with this AES-GCM seed: skipped.
+- **Tests:** lib 117, catalogue 31, determinism 2, pinning 1, wire_oracle_audit 26, wiretap 6.
+- **Next:** 5.6, HA2 in the wire oracle (the tap records the pin), then 5.5, the D seeds.
