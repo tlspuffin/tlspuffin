@@ -69,7 +69,13 @@ where
         _: &OT,
         _: &ExitKind,
     ) -> Result<bool, Error> {
-        if OBJECTIVE_TRIGGERED.get() {
+        // Consumed: the flag belongs to the execution the harness just ran. LibAFL also evaluates
+        // the testcases another client sends without executing them (the sender's observers are
+        // reused when the event configurations match, as the launcher's do): read with `get`, such
+        // a testcase took the flag of the receiver's own last execution, and became a spurious,
+        // non-reproducing objective after each violation (13 of 27,394 objectives of a wolfSSH
+        // campaign).
+        if OBJECTIVE_TRIGGERED.replace(false) {
             match OBJECTIVE_HASH.get() {
                 Some(hash) => {
                     let current_idx = state.corpus().current();
