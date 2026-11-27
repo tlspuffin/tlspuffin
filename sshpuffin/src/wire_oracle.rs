@@ -549,8 +549,10 @@ struct State {
     report: Report,
     out_window: Window,
     in_window: Window,
-    /// The last delivered message of each request type, and the rule its delivery broke, if any.
-    last_request: [(Option<usize>, Option<&'static str>); 256],
+    /// The last delivered message of each request type, the rule its delivery broke, if any, and for
+    /// SM2 the window it was delivered in (" during the rekey", " during the KEX"; empty otherwise),
+    /// for the detail: acknowledgment lists tell a rekey's windows from the initial key exchange's.
+    last_request: [(Option<usize>, Option<&'static str>, &'static str); 256],
     /// Delivered requests of each type not answered yet: an answer with none is impossible in an
     /// interleaving.
     outstanding: [u16; 256],
@@ -585,7 +587,7 @@ impl State {
             report: Report::default(),
             out_window: Window::initial(),
             in_window: Window::initial(),
-            last_request: [(None, None); 256],
+            last_request: [(None, None, ""); 256],
             outstanding: [0; 256],
             impossible: false,
             sent_success: false,
@@ -638,7 +640,12 @@ impl State {
             None
         };
         let rule = if in_window { Some("SM2") } else { other };
-        self.last_request[t as usize] = (Some(m.event), rule);
+        let window = match (in_window, self.in_window.rekey) {
+            (true, true) => " during the rekey",
+            (true, false) => " during the KEX",
+            (false, _) => "",
+        };
+        self.last_request[t as usize] = (Some(m.event), rule, window);
         // SM6: in the initial strict KEX, a message the method does not expect from the peer (those SM2
         // judges included: strict KEX must end the session on them too), and the peer's NEWKEYS after
         // one, the deadline
@@ -784,11 +791,11 @@ impl State {
             } else {
                 self.outstanding[q] -= 1;
             }
-            if let (Some(at), Some(rule)) = self.last_request[q] {
-                let detail = format!("type {t} answers the type {q} delivered at event {at} ({rule})");
+            if let (Some(at), Some(rule), window) = self.last_request[q] {
+                let detail = format!("type {t} answers the type {q} delivered{window} at event {at} ({rule})");
                 self.flag(ctx, m, rule, ACCEPTED, detail, true);
             }
-            self.last_request[q] = (None, None);
+            self.last_request[q] = (None, None, "");
         }
         match role {
             Role::Server => self.server_output(ctx, m, t),
