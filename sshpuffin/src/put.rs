@@ -276,7 +276,7 @@ pub fn set_output_drain(on: bool) {
 /// mode to replay a trace in, not to fuzz in.
 static EXACT_ORDER: AtomicU8 = AtomicU8::new(0);
 
-/// The most progress calls `CAgent::settle` makes before one byte.
+/// The most progress calls `CAgent::settle` makes before one delivery (or one byte, in exact order).
 pub const MAX_SETTLE: usize = 16;
 
 /// The most bytes of one session delivered one at a time in exact order: past it, the rest goes as
@@ -659,16 +659,30 @@ impl CAgent {
         delivered.len() == bytes.len()
     }
 
-    /// Progress until a tick emits nothing, so that the PUT is waiting for input when it is given
-    /// some (`WireLog::settled`). False if a tick failed. A PUT still emitting after [`MAX_SETTLE`]
-    /// ticks is not settled: its log loses the mark.
+    /// The bytes delivered to the PUT that it has not read yet, if the harness tells
+    /// (`unread_inbound` in `ssh.h`).
+    fn unread_inbound(&self) -> Option<usize> {
+        let unread = self.put.interface.unread_inbound?;
+        Some(unsafe { unread(self.c_agent) })
+    }
+
+    /// Progress until a tick emits nothing and reads nothing, so that the PUT is waiting for input
+    /// when it is given some (`WireLog::settled`). A tick that emits nothing may still be reading:
+    /// libssh reads 4 KiB per poll and the harness bounds its polls per tick, so a delivery over
+    /// 32 KiB to 64 KiB takes several ticks, and the PUT's answer to it would otherwise follow the next
+    /// delivery. False if a tick failed. A PUT still emitting or reading after [`MAX_SETTLE`] ticks is
+    /// not settled: its log loses the mark.
     fn settle(&mut self) -> bool {
+        let mut unread = self.unread_inbound();
         for _ in 0..MAX_SETTLE {
             let before = self.tap.log().output_events();
             if self.progress().is_err() {
                 return false;
             }
-            if self.tap.log().output_events() == before {
+            let now = self.unread_inbound();
+            let reading = matches!((unread, now), (Some(u), Some(n)) if n < u);
+            unread = now;
+            if self.tap.log().output_events() == before && !reading {
                 return true;
             }
         }

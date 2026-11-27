@@ -988,3 +988,24 @@ single-PUT binaries from the freeze commit `47b70263e`.
   - the single-PUT withheld-mode HA3/UA3 cases, which HA1/UA1 cover.
 - **The freeze is stale** (`47b70263e`): HA2, HA3, UA3 and the header changed the oracle. Make a new
   freeze before any held-out run (on hold, per the user).
+
+### 2026-11-27 (cont.), the campaigns' first triage and R9 (settling waits for the PUT to read)
+
+- **The 3 FR1 are a harness false positive.**
+  - The CHANNEL_OPEN_FAILURE answers a 131,124-byte CHANNEL_OPEN delivered at event 27.
+  - libssh reads 4 KiB per poll, and the harness polls 16 times per tick (8 calls in the KEX state).
+  - `settle` stopped at the first silent tick, so the next delivery went in with 52 bytes unread, and
+    the answer followed it.
+  - libssh rejects the bad packet one tick later, silently.
+- **R9.**
+  - `unread_inbound` in `ssh.h`: `FIONREAD` on the PUT's end of the socketpair, in both harnesses.
+  - `settle` stops only at a tick that emits nothing and reads nothing.
+  - The dump of `order_ambiguity` now prints the ticks and the sealed byte counts.
+- **Tests:**
+  - the 3 objectives replay clean; the 37,939-objective snapshot has 0 differences;
+  - `tests/settle.rs` with its positive control (the old criterion fails on libssh 0.12.2);
+  - lib 117, wire_oracle_audit 28, wiretap 6, determinism 2, catalogue 31, pinning 2, settle 1,
+    traces 13/16 (the 3 pre-existing failures).
+- **Cost:** one more tick for a settle in which the PUT read input, so in exact order, two ticks per
+  byte instead of one.
+- **The running libssh campaign predates R9:** restarting it is the user's call.

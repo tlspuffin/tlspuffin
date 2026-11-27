@@ -441,3 +441,43 @@ CVE-2024-2873, SM7 for Terrapin) are untouched by R1–R7:
 - **Catalogue:** the CVE-2023-1667 and CVE-2021-3634 entries of the two `-ddyf` branches outside this
   stack were cherry-picked. Catalogue 31/31.
 - **Held-out witnesses and runs: on hold, per the user.**
+
+## 9. The 2026-11-27 campaigns, first triage (14:05 UTC), and R9
+
+The refined oracle has run since 12:54 UTC, without bit-level mutations, on two single-PUT
+campaigns: libssh 0.12.2, and wolfSSH 1.6.0 with the D2 signatures. At 14:05, wolfSSH had 0
+objectives and libssh 16. The 15 copied are:
+
+| class | count | disposition |
+|---|---|---|
+| FR1 on a client: an UNIMPLEMENTED after a packet the tap cannot frame (`packet_length` 4) | 1 | known libssh class (RFC 4253 §6); upstream report pending your go |
+| FR1 on the server: a CHANNEL_OPEN_FAILURE after a delivery that does not authenticate | 3 | **a harness false positive, fixed (R9)** |
+
+**R9, settling waits for the PUT to read.**
+- **What happened.** The CHANNEL_OPEN_FAILURE answers a 131,124-byte CHANNEL_OPEN (recipient channel 0)
+  delivered at event 27. libssh reads at most 4,096 bytes per poll (`MAX_BUF_SIZE`, `socket.c`), and
+  the harness polls at most 16 times per tick. That is 64 KiB per tick, and 32 KiB in the KEX state
+  (8 calls).
+- **Why settling missed it.** Two silent ticks read 2 × 65,536 bytes. `CAgent::settle` stopped at the
+  first silent tick, so the next delivery (event 30, 65,572 bytes) went in with 52 bytes of the
+  CHANNEL_OPEN still unread. The answer followed it, and FR1 read it as the PUT going on after a packet
+  that does not authenticate.
+- **libssh did nothing wrong.** Its tag check of the event-30 packet came one tick later, with no output
+  after it.
+- **The fix.**
+  - A harness query, `unread_inbound` in `ssh.h`: `FIONREAD` on the PUT's end of the socketpair, in both
+    harnesses.
+  - `settle` stops only at a tick that emits nothing and reads nothing.
+  - This also covers wolfSSH's 32-packet cap per tick in the session state.
+  - None of it touches puffin core.
+- **Verification:**
+  - The three objectives replay clean: the answer precedes the next delivery, and libssh stops silently
+    at the bad tag.
+  - The 37,939-objective snapshot: 0 verdict differences.
+  - New test `tests/settle.rs`: 2,048 IGNOREs (96 KiB) before the KEXINIT and KEX_ECDH_INIT in one
+    delivery. The reply must precede the next delivery, NEWKEYS. With the old criterion (positive
+    control), libssh 0.12.2's reply follows it.
+  - All suites unchanged.
+- **Consequence for the running libssh campaign:** its binary predates R9, so it can produce this class
+  again until it is restarted. Treat any server FR1 "does not authenticate" objective that follows a
+  delivery over 32 KiB as R9's class.
