@@ -83,7 +83,7 @@ Each phase is sized for 1–5 Pro usage windows and ends with its exit criteria 
 | 2 | **Keys and decryption** (§4.2): keylog instrument (K, H, names at the KDF call) for libssh and wolfSSH; Rust KDF; the tap decrypts both directions with its own sequence numbers | 100 % of honest packets decrypt on all builds; recomputed H = claimed session id; 0 inconclusive on seeds | 3–5 | **done** (journal 2026-11-25) |
 | 3 | **Single-agent properties** (§4.3, §5.1–§5.4): drain outbound at `progress` (byte-identical knowledge), output-implied beliefs O1–O5, acceptance inference, HA1, UA0–UA2, SEC1, SM1–SM5 (SM6 deferred to Phase 4); into `SshSecurityViolationPolicy` after approach 1, with distinct strings | 0 violations on seeds × builds (incl. rejected logins); dev witnesses fire; agreement matrix with approach 1 | 4–6 | **done** (journal 2026-11-26) |
 | 4 | **Two-party SM7 and the held-out Tier R** (§5.4, §7.2): Terrapin check; libssh 0.8.3 CTR witness for CVE-2018-10933; wolfSSH 1.4.16 preset and witness for CVE-2024-2873; Terrapin on libssh 0.10.4; message-class sweep (§7.3) | pre-registered predictions checked; first recall table approach 1 vs 2; sweep numbers | 3–5 | **in progress**: SM6, SM7, the held-out builds and the refinement R1–R7 are done (`WIRE-ORACLE-REFINEMENT-RESPONSE.md` §7); next: D2, then the freeze and the held-out runs |
-| 5 | **Identity model** (§3, §5.1 HA2/HA3, §5.2 UA3): withheld mode, new keys D/A′/E, pinning in both harnesses | the plan's Stage-0 and Stage-3 exit criteria | 3–5 | todo |
+| 5 | **Identity model** (§3, §5.1 HA2/HA3, §5.2 UA3): withheld mode, new keys D/A′/E, pinning in both harnesses | the plan's Stage-0 and Stage-3 exit criteria | 3–5 | **done** (journal 2026-11-27; left: the full withheld corpus) |
 | 6 | **Full evaluation** (§7.3, §7.4): paired library mutants, organic campaigns, precision runs, report | the §7 tables filled in | 4–7 | todo |
 | 7 | optional: fault injection (Tier F), Dropbear (Tier S) | — | 10–19 | not planned |
 
@@ -849,7 +849,7 @@ single-PUT binaries from the freeze commit `47b70263e`.
   - UA3: a server that authenticated an honest U needs an honest client that sent that request in the
     same session and believes it logged in as U.
   - Injectivity: no H committed twice in a trace.
-- [ ] 5.8 **Exit criteria.**
+- [x] 5.8 **Exit criteria.**
   - Owned mode bit-identical on every seed and the catalogue (knowledge and claims compared).
   - Withheld mode: the 5.5 seeds behave as stated.
   - Stage 3: HA3/UA3 on the two-party seeds; `seed_terrapin_s2c` stays SM7's.
@@ -960,3 +960,31 @@ single-PUT binaries from the freeze commit `47b70263e`.
     3 pre-existing failures).
 - **Next:** 5.8, the exit check: owned mode unchanged on the 37,939-objective snapshot (the corpus index
   against the post-R7 one), then the phase summary.
+
+### 2026-11-27 (cont.), Phase 5.8: the exit criteria, Phase 5 done
+
+- **Owned mode unchanged.**
+  - The corpus index of the 37,939-objective snapshot with the Phase-5 oracle, compared trace by trace
+    with the post-R7 one: 0 differences in the monitor's findings, the policy's verdict or the
+    two-party pairing, on all four corpora.
+  - That includes the 223 paired sessions (210 libssh no-bit, 13 bit), where HA3 and UA3 now run and
+    stay silent.
+  - Also: catalogue 31/31, the seeds × builds of `wiretap`, determinism 2/2, and pinned to A = unpinned
+    (`pinning`).
+- **Withheld mode** (Stage 0):
+  - the D server-attacker seed completes on every client pinned to D (libssh 0.8.3: no AES-GCM);
+  - a client pinned to A refuses D on every build;
+  - the D seed uses no withheld symbol.
+- **Two-party** (Stage 3):
+  - HA3 and UA3 fire on the sealed negatives;
+  - the honest relays stay silent on every build;
+  - `seed_terrapin_s2c` stays SM7's.
+- **The new violation strings, all of plan §9's planned ones:** "Untrusted host key accepted" (HA2) and
+  "Authentication disagreement" (HA3, UA3). "Transport integrity violation" (SM7) is from Phase 4.
+- **Left, for withheld campaigns:**
+  - the full withheld corpus: the other server-attacker seeds in D form, and client-attacker seeds that
+    authenticate as E;
+  - `campaign.sh` settings for `SSHPUFFIN_WITHHELD=1` and `SSHPUFFIN_INTENDED_SERVER`;
+  - the single-PUT withheld-mode HA3/UA3 cases, which HA1/UA1 cover.
+- **The freeze is stale** (`47b70263e`): HA2, HA3, UA3 and the header changed the oracle. Make a new
+  freeze before any held-out run (on hold, per the user).
