@@ -34,9 +34,10 @@ use sshpuffin::ssh::seeds::{
 use sshpuffin::violation::{set_wire_oracle, SshSecurityViolationPolicy};
 use sshpuffin::wire_auth::{verify, SigCheck, UserauthRequest};
 use sshpuffin::wire_crypto::{decrypt, exchange_hashes, negotiate, strict_kex, HashCheck, Kexinit, Tail};
+use sshpuffin::wire_oracle::authentication_agreement;
 use sshpuffin::wire_oracle::{
     monitor, monitor_cached, Class, Report, ACCEPTED, ALGORITHM_MISMATCH, AMBIGUOUS, AUTH_SUCCESS, CREDENTIAL_LEAK,
-    HOST_AUTH, IDENTITY, SENT, TRANSCRIPT, UNAUTHENTIC, UNTRUSTED_HOST, USER_AUTH,
+    HOST_AUTH, IDENTITY, SENT, TRANSCRIPT, UNAUTHENTIC, UNTRUSTED_HOST, USER_AUTH, DISAGREEMENT,
 };
 use sshpuffin::wiretap::{Dir, Role, WireEvent, WireLog, WireTap};
 
@@ -166,6 +167,8 @@ struct Opts<'a> {
     settled: bool,
     /// The server identification string the library and the signer hash, if not the wire's (R5).
     hashed_v_s: Option<&'a [u8]>,
+    /// The shared secret K the library records, if not the one the session computed (HA3).
+    recorded_shared: Option<&'a [u8]>,
 }
 
 /// Build an honest initial KEX on a WireLog with real RSA host key & signature.
@@ -259,7 +262,7 @@ impl SealedSession {
         if !omit_kex_reply {
             feed_s2c(&mut log, role, &plain_pkt(&kex_reply));
         }
-        log.record_keys(&make_key_record(&shared, &h, &h));
+        log.record_keys(&make_key_record(o.recorded_shared.unwrap_or(&shared), &h, &h));
         if put_newkeys_first {
             log.record_outbound(&plain_pkt(&[21]));
             log.record_inbound(&plain_pkt(&[21]));
@@ -1562,4 +1565,30 @@ fn ha2_wants_the_pinned_host_key() {
         let f: Vec<_> = r.findings.iter().map(|f| (f.rule, f.violation, f.class())).collect();
         assert_eq!(f, expected, "pin {pin:?}: {r:?}");
     }
+}
+
+/// HA3 and UA3 (Phase 5.7), on two sealed logs of one session (the same keys, so the same session id).
+/// The honest case agrees. UA3: the server authenticated `userb` while the client asked for, and
+/// believes it got, `user`. HA3: the server recorded another K for the key exchange the client
+/// committed under.
+#[test]
+fn ha3_and_ua3_want_the_two_ends_to_agree() {
+    let service = [vec![5u8], ssh_str(b"ssh-userauth")].concat();
+    let pair = |server_request: Vec<u8>, recorded: Option<&[u8]>| {
+        let mut c = SealedSession::new(Role::Client, false, false, false);
+        let mut s = SealedSession::build(Role::Server, Opts { recorded_shared: recorded, ..Default::default() });
+        c.send_c2s(&service);
+        c.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+        c.send_s2c(&[52]);
+        s.send_c2s(&service);
+        s.send_c2s(&server_request);
+        s.send_s2c(&[52]);
+        authentication_agreement(&c.log, &s.log).map(|f| (f.rule, f.violation, f.detail))
+    };
+    assert_eq!(pair(userauth_pw(b"user", b"ssh-connection", 0, b"test"), None), None, "the honest session agrees");
+    let ua3 = pair(userauth_pw(b"userb", b"ssh-connection", 0, b"testb"), None).expect("UA3");
+    assert_eq!((ua3.0, ua3.1), ("UA3", DISAGREEMENT), "{ua3:?}");
+    assert!(ua3.2.contains("userb"), "{ua3:?}");
+    let ha3 = pair(userauth_pw(b"user", b"ssh-connection", 0, b"test"), Some(&[0x43u8; 32])).expect("HA3");
+    assert_eq!((ha3.0, ha3.1), ("HA3", DISAGREEMENT), "{ha3:?}");
 }

@@ -844,7 +844,7 @@ single-PUT binaries from the freeze commit `47b70263e`.
 - [x] 5.6 **HA2 in the wire oracle,** "Untrusted host key accepted". The tap records the client's pin
   (from the descriptor, at `claim_new_tap`). At the commitment, the host key of the reply that
   justified HA1 must be the pin. No pin, no HA2 (owned mode).
-- [ ] 5.7 **HA3 and UA3** (two-party, withheld mode), "Authentication disagreement".
+- [x] 5.7 **HA3 and UA3** (two-party, withheld mode), "Authentication disagreement".
   - HA3: a commit to H_A needs an honest server with `session_id` = H_X that emitted the signature.
   - UA3: a server that authenticated an honest U needs an honest client that sent that request in the
     same session and believes it logged in as U.
@@ -934,3 +934,29 @@ single-PUT binaries from the freeze commit `47b70263e`.
     authenticate as E (the attacker's own account), since U_A's and U_B's secrets are withheld;
   - its runner: `SSHPUFFIN_WITHHELD=1` and `SSHPUFFIN_INTENDED_SERVER=D` in `campaign.sh`.
 - **Next:** 5.7, HA3 and UA3 (two-party agreement, withheld mode), then 5.8, the exit criteria.
+
+### 2026-11-27 (cont.), Phase 5.7: HA3 and UA3, "Authentication disagreement"
+
+- **`wire_oracle::authentication_agreement(a, b)`,** for two logs that are the two ends of one session,
+  paired as SM7 does (opposite roles, the same session id). The policy runs it after SM7 on every pair
+  of taps.
+  - HA3: every key exchange the client committed under (O4) has a server key record with the same H and
+    K.
+  - UA3, the server's side: every identity the server authenticated (UA1's justified requests) is one
+    the client requested in this session.
+  - UA3, the client's side: the request its USERAUTH_SUCCESS answers is one the server authenticated:
+    the rogue-session class.
+- **In both modes,** not only in withheld mode as the plan said. Within one paired session the attacker
+  never knows the PUTs' shared secret, so a disagreement is an integrity failure either way.
+- **Not implemented:** the single-PUT withheld-mode cases of the plan, a commit to H_A or a proof of U_A
+  with no honest peer in the trace. HA1 and UA1 already cover them in withheld mode: the attacker cannot
+  produce those signatures.
+- **Tests:**
+  - `wire_oracle_audit::ha3_and_ua3_want_the_two_ends_to_agree`, sealed: the honest pair agrees; UA3 on
+    an identity substitution (`userb` authenticated, `user` asked); HA3 on another recorded K.
+  - The honest two-party relays of `wiretap` keep the whole policy silent on every build.
+  - `seed_terrapin_s2c` stays SM7's (`traces`).
+  - lib 117, wire_oracle_audit 28, wiretap 6, catalogue 31, determinism 2, pinning 2, traces 13/16 (the
+    3 pre-existing failures).
+- **Next:** 5.8, the exit check: owned mode unchanged on the 37,939-objective snapshot (the corpus index
+  against the post-R7 one), then the phase summary.
