@@ -26,8 +26,11 @@ work.
     steps R1–R8 and M1 come before the freeze, then decisions D1–D6 for the user.
   - The triage session's reply is [`WIRE-ORACLE-REFINEMENT-REPLY.md`](WIRE-ORACLE-REFINEMENT-REPLY.md); the response's §6 gives the current order.
   - R1–R7 are implemented: the user's go of 2026-11-26, with D1 and D6 taken as yes. The results are
-    in the response's §7 and `experiments/wire-oracle-refinement-2026-11-26/`. Next: the user's D2,
-    then the freeze.
+    in the response's §7 and `experiments/wire-oracle-refinement-2026-11-26/`. D2 is implemented
+    (2026-11-27: `tools/general/acknowledged.tsv`; `ACK=` in `campaign.sh`).
+  - **On hold, per the user (2026-11-27):** no further work on CVE witnesses and no held-out runs.
+    A response that built a held-out witness was stopped by a safety classifier, and the user then
+    said to leave CVE work alone.
   - Read all three before changing the oracle.
 - **Rebased 2026-11-26** onto the amended base adde2f2b6 (the final F-7628 hunt numbers, docs only).
   The commit hashes in the journal entries before that date are the pre-rebase ones.
@@ -766,3 +769,43 @@ Commits 68a436b6e (code), then the regression suite, the docs and this entry. Th
   - **CVE-2024-2873:** no seed. The witness is a client that completes the KEX and opens a channel
     without authenticating, from existing building blocks: to build, with the user's go.
 - **Waiting on the user:** D2, and the go for the two witnesses. Then the freeze and the held-out runs.
+
+### 2026-11-27, the user's answers: D2, R8, the catalogue
+
+- **The user's answers:**
+  - D2: acknowledge narrowly.
+  - R8: read the campaign logs rather than instrument puffin.
+  - Add catalogue entries from the recent `cves/*-ddyf` branches.
+  - The two held-out witnesses were approved at first. Building one was then stopped by a safety
+    classifier, and the user said not to look at CVEs further but to do the rest. So the two
+    witnesses are **dropped**, and the held-out runs are **on hold**. The Terrapin seed and the
+    predictions of plan §7.2 are untouched.
+- **R8, explained by the logs.**
+  - In `warn.log`, every violation has exactly one objective of the same millisecond, and that one
+    reproduces.
+  - The 13 that do not reproduce come 1–4 ms after a real one and have no warning of their own.
+  - The cause is a puffin bug. LibAFL evaluates the testcases another client sends without executing
+    them (`events/llmp/restarting.rs:321`; the launcher's event configuration, "launcher default", makes
+    all clients match). `ObjectiveFeedback` read the thread-local `OBJECTIVE_TRIGGERED` with `get`, so
+    such a testcase took the flag of the receiver's last own execution. It became a spurious objective,
+    and was kept out of that client's corpus.
+  - Fixed in `96bb7e330`: the flag is consumed when read. That commit is the only **puffin core
+    change**, kept separate so that it can be dropped. puffin lib 67/67.
+- **Catalogue.** `cves/CVE-2023-1667-ddyf` and `cves/CVE-2021-3634-ddyf` were the two `-ddyf` branches
+  not in this stack. Their five commits were cherry-picked (`dae1e1170`..`bdfa0909f`), with conflicts
+  in `vulnerabilities.rs`, `INDEX.md` and `presets.toml` resolved by keeping both sides.
+  - vendor2's four libssh builds were rebuilt, since the catalogue records its state in each build
+    (`general-logs/vendor2-libssh-catalogue.sh`).
+  - catalogue 31/31 (23 before).
+- **D2** (`cfeef9809`):
+  - `sshpuffin/src/acknowledged.rs`.
+  - The registered list `tools/general/acknowledged.tsv`: 31 wolfSSH 1.6.0 signatures, every finding on
+    the four campaigns, from the new `SSHPUFFIN_CORPUS_SIGNATURES`.
+  - `ACK=` in `campaign.sh`.
+  - On the snapshot, the policy with the list reports none of the 31,124 wolfSSH objectives, while the
+    monitor keeps their findings. So nothing else hid behind those classes there.
+  - Registered in the plan's §7.2.
+- **Tests:** `--lib` 113, `catalogue` 31, `wire_oracle_audit` 26, `wiretap` 6/6 (after the rebuild);
+  puffin `--lib` 67.
+- **Next:** the freeze commit (the oracle as it stands). The held-out runs stay on hold until the user
+  says otherwise.

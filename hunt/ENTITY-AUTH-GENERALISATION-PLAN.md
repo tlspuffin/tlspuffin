@@ -425,6 +425,16 @@ to several Tier-S bugs, but its encodings transfer to none: each would need new 
 Candidate to verify before adding: the libssh strict-KEX DHGEX violation Bäumer et al. report on 0.11.1
 (fix status unknown).
 
+**Acknowledged findings** (user decision D2, 2026-11-27):
+- A campaign may load a list of exact signatures of triaged real findings: PUT prefix, role, rule,
+  message type, a fixed piece of the detail (`tools/general/acknowledged.tsv`,
+  `sshpuffin/src/acknowledged.rs`).
+- They are counted but stop no trace; every other finding still does.
+- The registered list holds 31 signatures of wolfSSH 1.6.0 only: the rekey-window SM1/SM2 and the
+  client's SM5. These are all the findings of the 2026-11-26 campaigns.
+- A list for another build is derived from development builds only, and registered here before any
+  held-out run on it.
+
 ### 7.3 Metrics
 
 - **Two-sided witness recall** per oracle and bug: fires on the vulnerable build and stays silent on

@@ -425,3 +425,19 @@ CVE-2024-2873, SM7 for Terrapin) are untouched by R1–R7:
 3. Your call on reporting upstream:
    - the `packet_length` 4 acceptance;
    - the wolfSSH rekey-window sending.
+
+---
+
+## 8. After the user's answers (2026-11-27)
+
+- **D2, implemented:** acknowledged findings, per campaign, exact signatures
+  (`sshpuffin/src/acknowledged.rs`, `tools/general/acknowledged.tsv`, `ACK=` in `campaign.sh`).
+  - The registered list holds 31 wolfSSH 1.6.0 signatures: SM1/SM2 inside rekey windows, the client's
+    SM5. No security rule.
+  - With it, the policy reports none of the 31,124 wolfSSH objectives of the snapshot. The monitor
+    still reports their findings, so triage sees them.
+- **R8, explained:** a puffin bug. LibAFL evaluates other clients' testcases without executing them,
+  and the objective flag was stale. Fixed in a separate puffin commit; see the work log.
+- **Catalogue:** the CVE-2023-1667 and CVE-2021-3634 entries of the two `-ddyf` branches outside this
+  stack were cherry-picked. Catalogue 31/31.
+- **Held-out witnesses and runs: on hold, per the user.**
