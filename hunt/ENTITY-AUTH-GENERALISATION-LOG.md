@@ -841,7 +841,7 @@ single-PUT binaries from the freeze commit `47b70263e`.
     build in withheld mode.
   - The negative control for HA2: a client pinned to A, presented D, is rejected by every correct
     client.
-- [ ] 5.6 **HA2 in the wire oracle,** "Untrusted host key accepted". The tap records the client's pin
+- [x] 5.6 **HA2 in the wire oracle,** "Untrusted host key accepted". The tap records the client's pin
   (from the descriptor, at `claim_new_tap`). At the commitment, the host key of the reply that
   justified HA1 must be the pin. No pin, no HA2 (owned mode).
 - [ ] 5.7 **HA3 and UA3** (two-party, withheld mode), "Authentication disagreement".
@@ -898,3 +898,19 @@ single-PUT binaries from the freeze commit `47b70263e`.
   - libssh 0.8.3 does not key with this AES-GCM seed: skipped.
 - **Tests:** lib 117, catalogue 31, determinism 2, pinning 1, wire_oracle_audit 26, wiretap 6.
 - **Next:** 5.6, HA2 in the wire oracle (the tap records the pin), then 5.5, the D seeds.
+
+### 2026-11-27 (cont.), Phase 5.6: HA2, "Untrusted host key accepted"
+
+- **The tap records the client's pin.** `WireLog::pin` is set by `claim_new_tap` for client sessions
+  when a pin is active, and compared in `WireTap`'s equality.
+- **HA2.** At the client's first commitment under each key exchange, the host key of the reply HA1
+  accepted (or the reply whose signature verifies over the library's H) must be the pin. Otherwise:
+  "Untrusted host key accepted", Security class. The detail names the key by its SHA-256. No pin, no HA2.
+- **Tests:**
+  - `wire_oracle_audit::ha2_wants_the_pinned_host_key`, sealed: pinned to D and signed by A, it fires;
+    pinned to A or unpinned, it does not.
+  - `tests/pinning.rs` now also asserts that the oracle has no finding on every real client pinned to A
+    or to D, and that the tap records the pin. A correct client never commits under an unpinned key, so
+    HA2 stays silent on correct libraries by construction.
+  - lib 117, wire_oracle_audit 27, pinning 1, catalogue 31, wiretap 6, determinism 2.
+- **Next:** 5.5, the D seeds and the withheld corpus check, then 5.7 (HA3/UA3).

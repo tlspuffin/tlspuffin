@@ -399,6 +399,10 @@ fn claim_new_tap(claims: &GlobalClaimList<SshClaim>, agent_name: AgentName, role
         let exact = exact_order_on();
         tap.record(|log| log.mark_settled(exact));
     }
+    // the client's pinned host key, for HA2 (Phase 5)
+    if let (Role::Client, Some(id)) = (role, intended_server()) {
+        tap.record(|log| log.set_pin(host_key_blob(id)));
+    }
     claims
         .deref_borrow_mut()
         .claim_sized(SshClaim::wire(agent_name, tap.clone()));

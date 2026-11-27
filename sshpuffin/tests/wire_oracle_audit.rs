@@ -36,7 +36,7 @@ use sshpuffin::wire_auth::{verify, SigCheck, UserauthRequest};
 use sshpuffin::wire_crypto::{decrypt, exchange_hashes, negotiate, strict_kex, HashCheck, Kexinit, Tail};
 use sshpuffin::wire_oracle::{
     monitor, monitor_cached, Class, Report, ACCEPTED, ALGORITHM_MISMATCH, AMBIGUOUS, AUTH_SUCCESS, CREDENTIAL_LEAK,
-    HOST_AUTH, IDENTITY, SENT, TRANSCRIPT, UNAUTHENTIC, USER_AUTH,
+    HOST_AUTH, IDENTITY, SENT, TRANSCRIPT, UNAUTHENTIC, UNTRUSTED_HOST, USER_AUTH,
 };
 use sshpuffin::wiretap::{Dir, Role, WireEvent, WireLog, WireTap};
 
@@ -1544,4 +1544,22 @@ fn fr1_a_put_going_on_after_an_unauthenticated_input() {
     s.send_s2c(&[2, 0, 0, 0, 0]);
     s.send_c2s(&[vec![5u8], ssh_str(b"ssh-userauth")].concat());
     assert_eq!(monitor(&s.log).findings, vec![]);
+}
+
+/// HA2 (Phase 5): a client pinned to host key D that commits to a key exchange signed by host key A
+/// accepted an untrusted host key; pinned to A, or not pinned (owned mode), it did not.
+#[test]
+fn ha2_wants_the_pinned_host_key() {
+    use sshpuffin::put::{host_key_blob, HostId};
+    let service = [vec![5u8], ssh_str(b"ssh-userauth")].concat();
+    for (pin, expected) in [(Some(HostId::D), vec![("HA2", UNTRUSTED_HOST, Class::Security)]), (Some(HostId::A), vec![]), (None, vec![])] {
+        let mut s = SealedSession::new(Role::Client, false, false, false);
+        if let Some(id) = pin {
+            s.log.set_pin(host_key_blob(id));
+        }
+        s.send_c2s(&service);
+        let r = monitor(&s.log);
+        let f: Vec<_> = r.findings.iter().map(|f| (f.rule, f.violation, f.class())).collect();
+        assert_eq!(f, expected, "pin {pin:?}: {r:?}");
+    }
 }

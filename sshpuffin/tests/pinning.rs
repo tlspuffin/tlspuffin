@@ -36,6 +36,10 @@ fn client_outputs(put: &str, pin: Option<HostId>) -> Vec<u8> {
     };
     let tap = (*inner).as_any().downcast_ref::<WireTap>().cloned().unwrap();
     let log = tap.log();
+    // no finding on the session, HA2 included: a correct client never commits under an unpinned key
+    let r = sshpuffin::wire_oracle::monitor(&log);
+    assert!(r.findings.is_empty(), "{put} pinned {pin:?}: {:?}", r.findings);
+    assert_eq!(log.pin().is_some(), pin.is_some(), "{put}: the tap records the pin");
     timeline(&log, &decrypt(&log)).iter().filter(|m| m.dir == Dir::Out).filter_map(|m| m.payload.first().copied()).collect()
 }
 

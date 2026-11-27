@@ -17,6 +17,7 @@
 //! | UA4 | a server answering USERAUTH_SUCCESS to a publickey request whose algorithm name is not its signature's accepted an algorithm it does not support (RFC 4252 §7: it must reject the request). The signature, over the name as sent, still proves the identity (R3) | "Credential algorithm mismatch accepted" |
 //! | SM5 | a client sending a positive connection-protocol message (O3) got a USERAUTH_SUCCESS answering one of its own outstanding requests, under keys | "Authentication success unjustified" |
 //! | HA1 | a client committing to a key exchange (its first service, user-auth or connection message under its keys, O4) was delivered, *before* that, a KEX reply of that exchange whose H (recomputed from the wire) is the library's and whose signature verifies under its host key | "Host authentication unjustified" |
+//! | HA2 | a client pinned to a host key (`crate::put::set_intended_server`, Phase 5) commits only to a key exchange whose reply, the one HA1 accepted, carries that key | "Untrusted host key accepted" |
 //! | HA1 (transcript) | where no delivered reply gives the library's H but one's signature verifies over the library's H itself, the library and the signer agree on an H the wire does not give: the library hashed something the wire did not carry, or reads the transcript otherwise than the oracle (R5) | "Exchange hash not reproducible" |
 //! | FR1 | a PUT going on (any output but DISCONNECT) after an input the tap could not read for what it is: a frame it cannot cut, a sealed packet whose MAC or AEAD tag does not verify, or one that decrypts to a malformed frame. The inputs after it are unknown: the beliefs that depend on them are inconclusive (R6) | "Unauthenticated input accepted" / "Malformed input accepted" |
 //! | SEC1 | a client sends a credential (O5) only under keys, and only where HA1 held for the key exchange it is sealed under | "Credential leak" |
@@ -101,6 +102,8 @@ pub const ALGORITHM_MISMATCH: &str = "Credential algorithm mismatch accepted";
 pub const AMBIGUOUS: &str = "Ambiguous order";
 /// Two PUTs of one session: one accepted a packet its peer did not send there (SM7).
 pub const TRANSPORT: &str = "Transport integrity violation";
+/// HA2 (Phase 5): a client pinned to a host key committed to a key exchange under another one.
+pub const UNTRUSTED_HOST: &str = "Untrusted host key accepted";
 /// HA1, R5: the library and the signer agree on an H the wire does not give.
 pub const TRANSCRIPT: &str = "Exchange hash not reproducible";
 /// FR1, R6: the PUT went on after a sealed input whose MAC or AEAD tag does not verify.
@@ -338,6 +341,12 @@ fn server_kex_messages(ctx: &Ctx, epoch: usize, before: usize) -> usize {
             .filter(|p| p.dir == Dir::In && p.epoch == epoch - 1 && p.event < before && kex(&p.payload))
             .count()
     }
+}
+
+/// The first 8 bytes of SHA-256, in hex, to name a key in a detail.
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data).iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
 fn method_name(sk: &StrictKex) -> String {
@@ -858,7 +867,14 @@ impl State {
         }
     }
 
-    fn host_check(&self, ctx: &Ctx, epoch: usize, before: usize) -> HostCheck {
+    /// HA1's decision, and the host key of the reply it accepted (for HA2).
+    fn host_check(&self, ctx: &Ctx, epoch: usize, before: usize) -> (HostCheck, Option<Vec<u8>>) {
+        let mut key = None;
+        let check = self.host_check_with(ctx, epoch, before, &mut key);
+        (check, key)
+    }
+
+    fn host_check_with(&self, ctx: &Ctx, epoch: usize, before: usize, key: &mut Option<Vec<u8>>) -> HostCheck {
         let c = match kex_candidates(ctx.log, ctx.decrypted, epoch, before) {
             Ok(c) => c,
             // decided without the method's transcript: no key-exchange message came from the server
@@ -877,7 +893,10 @@ impl State {
         }
         if let Some(p) = c.matching() {
             return match ctx.log.verify_cached(&p.host_key, &p.signature, &p.h) {
-                SigCheck::Valid => HostCheck::Valid,
+                SigCheck::Valid => {
+                    *key = Some(p.host_key.clone());
+                    HostCheck::Valid
+                }
                 SigCheck::Invalid => HostCheck::Failed(format!("KEX {epoch}: the reply's signature does not verify over H")),
                 SigCheck::Unsupported => {
                     HostCheck::Undecided(format!("KEX {epoch}: a host key or signature type not verified here"))
@@ -886,7 +905,8 @@ impl State {
         }
         // No delivered pair gives the library's H. If a delivered reply's signature verifies over the
         // library's H itself, the library and the signer agree on an H the wire does not give (R5).
-        if c.pairs.iter().any(|p| ctx.log.verify_cached(&p.host_key, &p.signature, &c.library_h) == SigCheck::Valid) {
+        if let Some(p) = c.pairs.iter().find(|p| ctx.log.verify_cached(&p.host_key, &p.signature, &c.library_h) == SigCheck::Valid) {
+            *key = Some(p.host_key.clone());
             return HostCheck::NotReproducible(format!(
                 "KEX {epoch}: a delivered reply's signature verifies over the library's H, which no delivered init \
                  and reply give: the library hashed something the wire did not carry, or reads it otherwise"
@@ -913,7 +933,18 @@ impl State {
                 self.host_checked.resize(epoch + 1, None);
             }
             if self.host_checked[epoch].is_none() {
-                let check = self.host_check(ctx, epoch, m.event);
+                let (check, host_key) = self.host_check(ctx, epoch, m.event);
+                // HA2: the key HA1 accepted is the client's pinned one
+                if let (Some(pin), Some(k)) = (ctx.log.pin(), &host_key) {
+                    if k.as_slice() != pin {
+                        let detail = format!(
+                            "KEX {epoch}: the client commits under a host key ({} bytes, SHA-256 {}) that is not its pinned one",
+                            k.len(),
+                            sha256_hex(k)
+                        );
+                        self.flag(ctx, m, "HA2", UNTRUSTED_HOST, detail, true);
+                    }
+                }
                 match &check {
                     HostCheck::Valid => {}
                     HostCheck::Failed(why) => self.flag(ctx, m, "HA1", HOST_AUTH, why.clone(), true),
