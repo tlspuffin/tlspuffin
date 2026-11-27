@@ -22,6 +22,8 @@
 //!   verdict on them ("-", "pair", or "pair+finding"); the classes of the monitor's findings
 //!   (`Finding::class`: "Security", "Conformance", both, or "-").
 //! - `SSHPUFFIN_CORPUS_NO_EXACT=1`: no exact-order replays.
+//! - `SSHPUFFIN_CORPUS_SIGNATURES=<file>`: one line per finding of every trace: role, rule, message
+//!   type and detail (tab-separated), for acknowledgment lists (`sshpuffin::acknowledged`).
 //! - `SSHPUFFIN_CORPUS_RESEED=1`: reseed every PUT factory before each execution, as the fuzzer does.
 
 use std::collections::BTreeMap;
@@ -205,6 +207,16 @@ fn corpus_order_ambiguity() {
         traces_multi += any_multi as usize;
         let verdict = verdict_of(&ctx, &trace);
         let flagged = !verdict.is_empty();
+        if let Ok(file) = std::env::var("SSHPUFFIN_CORPUS_SIGNATURES") {
+            use std::io::Write;
+            let mut out = String::new();
+            for (tap, r) in reports(&ctx, &trace) {
+                for f in &r.findings {
+                    out += &format!("{:?}\t{}\t{}\t{}\n", tap.log().role(), f.rule, f.msg_type, f.detail.replace(['\t', '\n'], " "));
+                }
+            }
+            std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap().write_all(out.as_bytes()).unwrap();
+        }
         if let Some(index) = &index_path {
             use std::io::Write;
             let rs = reports(&ctx, &trace);

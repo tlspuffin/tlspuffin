@@ -9,10 +9,21 @@
 # Replay them with tools/general/replay.sh. Check the cores first
 # (`ps -eo psr,pcpu,args --sort=-pcpu | head`): the user's long evaluations sit on high cores.
 # SSHPUFFIN_WIRE_ORACLE=0 runs approach 1 alone.
+#
+# ACK=<list> (e.g. tools/general/acknowledged.tsv) acknowledges the list's findings for this PUT: they
+# are counted in the log but do not stop traces (sshpuffin/src/acknowledged.rs, user decision D2).
 set -euo pipefail
 bin=$(realpath "$1"); put=$2; cores=$3; port=$4; hours=$5; title=$6; corpus=${7:-with-divergent}
 log=campaign-$title.log
-nohup timeout $((hours * 3600)) env ASAN_OPTIONS=abort_on_error=1:detect_leaks=0 \
-  "$bin" -T "$put" -c "$cores" -p "$port" experiment -t "$title" \
-  -d "wire oracle + approach 1, single-PUT $put, ${hours} h, $(basename "$bin")" -c "$corpus" > "$log" 2>&1 &
+ack_env=()
+desc="wire oracle + approach 1, single-PUT $put, ${hours} h, $(basename "$bin")"
+if [ -n "${ACK:-}" ]; then
+  ack=$(realpath "$ACK")
+  n=$(grep -v '^#' "$ack" | awk -F'\t' -v p="$put" 'NF == 5 && index(p, $1) == 1' | wc -l)
+  echo "acknowledged: $n signatures of $ack apply to $put"
+  ack_env=(SSHPUFFIN_ACKNOWLEDGED="$ack" SSHPUFFIN_ACKNOWLEDGED_PUT="$put")
+  desc="$desc, $n acknowledged signatures ($(basename "$ack"))"
+fi
+nohup timeout $((hours * 3600)) env ASAN_OPTIONS=abort_on_error=1:detect_leaks=0 "${ack_env[@]}" \
+  "$bin" -T "$put" -c "$cores" -p "$port" experiment -t "$title" -d "$desc" -c "$corpus" > "$log" 2>&1 &
 echo "started $title (pid $!), log $log"
