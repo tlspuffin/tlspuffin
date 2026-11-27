@@ -2,6 +2,7 @@
 //! C harnesses of the SSH PUTs (libssh, wolfSSH) and the differential hooks.
 //! The `sshpuffin` binary (`main.rs`) is the fuzzer's command line on top of it.
 
+pub mod acknowledged;
 pub mod claim;
 pub mod protocol;
 pub mod put;
