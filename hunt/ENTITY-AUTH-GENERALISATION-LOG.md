@@ -1139,3 +1139,42 @@ single-PUT binaries from the freeze commit `47b70263e`.
     corpora of the PUT (2,169 libssh traces, 2,426 wolfSSH).
   - Run directories, seeds included: `campaign-runs/2026-11-28-r10-bit/`.
   - What is left to do: `hunt/PLAN-2026-11-28.md`.
+
+### 2026-11-28, Phase 5's withheld campaigns: the corpus, its runner, and the first runs (plan item B)
+
+- **The `withheld` corpus** (`seeds::build_withheld_corpus`, in `corpus_registry`).
+  - It holds the attacker seeds of `with-divergent` (19), each rewritten symbol for symbol
+    (`identities::rewrite`; every image has the shape of what it replaces):
+    - server-attacker seeds present and sign with host key D (`HOST_D`);
+    - client-attacker seeds log in as E where they logged in as A or B (`AS_E`), since the servers
+      authorize E as they do A and B;
+    - the impersonation seed claims user A with E's key instead of B's (`KEY_E`).
+  - The two-party relays stay out. Their client meets the honest host key A, so they need a campaign of
+    their own, pinned to A.
+- **Tests:**
+  - `the_withheld_corpus_uses_no_withheld_symbol`;
+  - `the_withheld_forms_are_well_typed_and_host_d_gives_the_d_seed`: `HOST_D` gives Phase 5.5's D seed;
+  - `tests/withheld.rs`: on all 11 PUTs, each withheld seed sends the same message types and has the
+    same findings as its owned form (209 pairs). E logs in and a client pinned to D authenticates on
+    every build but libssh 0.8.3 (no AES-GCM), and the impersonation never logs in.
+- **The runner:** `campaign.sh WITHHELD=1`.
+  - It sets `SSHPUFFIN_WITHHELD=1`, requires the `withheld` corpus (or seeds of a withheld run), and
+    pins clients to `INTENDED_SERVER` (default D).
+  - `INTENDED_SERVER=A|D` also works alone.
+- **A bug the first runs found, fixed (`7098bd88b`).**
+  - `campaign.sh` starts the fuzzer from nix-shell, which removes its own TMPDIR when it exits. Every
+    pinned client then panicked writing its known_hosts file there, and each panic was an objective:
+    2,104 in 30 seconds.
+  - The tests run inside nix-shell, so they could not see it.
+  - Now the file falls back to /tmp, and the campaign runs with `TMPDIR=/tmp`.
+  - The two invalid experiment directories (`2026-11-28--*-4c_withheld_*--15-59-1*`) carry
+    `INVALID-DO-NOT-TRIAGE.txt`.
+- **Running since 16:05, 12 hours, DY mutations only:**
+  - `_withheld_l0122` (libssh 0.12.2, cores 40–43) and `_withheld_w160` (wolfSSH 1.6.0, cores 44–47);
+  - with the four owned ±bit runs on cores 8–39, that is the 40-core cap;
+  - run directories: `campaign-runs/2026-11-28-withheld/<run>/`, with `REPLAY.txt`. Their objectives
+    replay as found only with `SSHPUFFIN_WITHHELD=1 SSHPUFFIN_INTENDED_SERVER=D`.
+- **Left:**
+  - a relay corpus pinned to A, for HA3/UA3 under withheld mode;
+  - the single-PUT withheld HA3/UA3 cases, which HA1/UA1 cover;
+  - the re-freeze before any held-out run (on hold).
