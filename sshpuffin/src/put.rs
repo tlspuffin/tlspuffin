@@ -413,11 +413,22 @@ fn known_hosts_file(id: HostId) -> &'static std::ffi::CStr {
     static FILES: [OnceLock<std::ffi::CString>; 2] = [OnceLock::new(), OnceLock::new()];
     let i = id as usize;
     FILES[i].get_or_init(|| {
-        let path = std::env::temp_dir().join(format!("puffin-known-hosts-{}-{id:?}", std::process::id()));
+        let path = existing_or_tmp(std::env::temp_dir()).join(format!("puffin-known-hosts-{}-{id:?}", std::process::id()));
         let line = format!("puffin-dummy ssh-rsa {}\n", base64(&host_key_blob(id)));
         std::fs::write(&path, line).expect("known_hosts file");
         std::ffi::CString::new(path.to_string_lossy().into_owned()).unwrap()
     })
+}
+
+/// `dir` if it exists, else `/tmp`. A campaign started from nix-shell (`tools/general/campaign.sh`)
+/// inherits a TMPDIR that nix-shell removes when it exits: on 2026-11-28 the first withheld-mode
+/// campaigns panicked on the known_hosts file of every pinned client, each panic an objective.
+fn existing_or_tmp(dir: std::path::PathBuf) -> std::path::PathBuf {
+    if dir.is_dir() {
+        dir
+    } else {
+        std::path::PathBuf::from("/tmp")
+    }
 }
 
 /// Standard base64 (RFC 4648 §4), for the known_hosts line.
@@ -884,6 +895,24 @@ impl<'a> Read for OutReader<'a> {
         buf[..n].copy_from_slice(&self.pending[..n]);
         self.pending.drain(..n);
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod known_hosts_tests {
+    use super::*;
+
+    /// A TMPDIR that is gone falls back to /tmp, and the known_hosts file is written there.
+    #[test]
+    fn a_missing_temporary_directory_falls_back_to_tmp() {
+        let gone = std::path::PathBuf::from("/nonexistent/nix-shell-gone");
+        assert_eq!(existing_or_tmp(gone), std::path::PathBuf::from("/tmp"));
+        let here = std::env::temp_dir();
+        if here.is_dir() {
+            assert_eq!(existing_or_tmp(here.clone()), here);
+        }
+        let path = known_hosts_file(HostId::D).to_str().unwrap().to_string();
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("puffin-dummy ssh-rsa "), "{path}");
     }
 }
 
