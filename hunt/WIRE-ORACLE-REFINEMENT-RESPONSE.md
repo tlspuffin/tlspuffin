@@ -543,3 +543,37 @@ objectives and libssh 16. The 15 copied are:
     traces 13/16 (the 3 pre-existing failures).
 - **So the 12 hours found nothing new** on libssh 0.12.2 or wolfSSH 1.6.0. They were cut, though, at
   each ORD (about 3,300 traces), and the campaigns ran on binaries without R9b.
+
+## 12. R10: the tap frames a `packet_length` of 4 (2026-11-28)
+
+- **What the triage session proposed.** Its catalogue
+  (`campaign-runs/2026-11-27-r9/triage/CATALOGUE-2026-11-28-audit-session.md`) leaves one real class on
+  the latest builds: 80 FR1 "cannot be framed", detail `packet_length 4, padding_length 0` (libssh
+  0.12.2, server and client). It proposed acknowledging it for the relaunch, so that it stops cutting
+  traces.
+- **Why not the list.** This FR1 is the tap losing the inbound direction. Its detail ends "the inputs
+  after it are not known", and every belief after it is inconclusive. An acknowledged trace would run on
+  unjudged and enter the corpus with its blind spot, which its descendants inherit.
+- **R10.**
+  - The cleartext framer (`wiretap.rs`) refused any `packet_length` below 5. It now frames one from 4.
+  - From 4 on, the packet fills the 8-byte first block that a PUT reads in the clear (RFC 4253 §6). The
+    frame is then the same however the PUT reads it.
+  - The sealed path already framed such packets, and R6 did the same for a padding below four.
+  - Below 4, or with no message number, the input stays unframed and is FR1 as before.
+- **What it changes.**
+  - libssh's UNIMPLEMENTED for the 3-byte payload's unknown type now reads as the answer it is. The class
+    no longer makes an objective, and the oracle keeps judging what follows it.
+  - The oracle no longer reports that libssh accepts such a packet, as it has not reported a short
+    padding since R6. The class stays in the triage catalogue, and its upstream report is unaffected.
+  - A framing-conformance check on both paths (length, padding, block multiple) would be a new rule. It
+    is not part of R10.
+- **Verification.**
+  - the 37,939-trace snapshot, against R9b: 1 trace differs, the 2026-11-26 libssh client FR1 after
+    a `packet_length` 4 packet (the one FR1 of §7's libssh 0.12.2 row), which now has no finding. Nothing else changes;
+  - lib 122 (`a_short_packet_is_framed`), wire_oracle_audit 28, catalogue 31, wiretap 6, settle 1,
+    determinism 2, pinning 2, traces 13/16 (the 3 pre-existing failures).
+- **The relaunch.**
+  - four campaigns at R10, 12 hours, cores 8–39, single-PUT ASan binaries;
+  - `_r10_l0122` and `_r10_w160` resume from the corpora of `_r9_l0122` and `_r9_w160` (58,566 and
+    69,098 traces). `_r10_l0122b` and `_r10_w160b` start fresh;
+  - run directories: `campaign-runs/2026-11-28-r10/`.
