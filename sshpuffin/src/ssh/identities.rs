@@ -133,6 +133,81 @@ pub fn symbols_of(trace: &puffin::trace::Trace<SshProtocolTypes>) -> Vec<&'stati
     out
 }
 
+/// The withheld forms of the owned seeds (Phase 5): the same trace with the symbols of the honest
+/// identities replaced by the attacker's own, so that a withheld campaign starts from sessions that
+/// complete. A client-attacker seed logs in as E (the attacker's account) where it logged in as A or B:
+/// user name, password, key and signer.
+pub const AS_E: &[(&str, &str)] = &[
+    ("fn_username", "fn_username_e"),
+    ("fn_password", "fn_password_e"),
+    ("fn_sign_userauth", "fn_sign_userauth_e"),
+    ("fn_client_a_pubkey_blob", "fn_client_e_pubkey_blob"),
+    ("fn_username_b", "fn_username_e"),
+    ("fn_password_b", "fn_password_e"),
+    ("fn_sign_userauth_b", "fn_sign_userauth_e"),
+    ("fn_client_b_pubkey_blob", "fn_client_e_pubkey_blob"),
+];
+
+/// A seed that claims an identity with someone else's key keeps its claim, and presents E's key
+/// instead: the attacker's own key for user A, which a correct server refuses.
+pub const KEY_E: &[(&str, &str)] = &[
+    ("fn_sign_userauth_b", "fn_sign_userauth_e"),
+    ("fn_client_b_pubkey_blob", "fn_client_e_pubkey_blob"),
+];
+
+/// A server-attacker seed presents host key D (the attacker's own) where it presented A, and signs
+/// the exchange hash with it: what a client pinned to D (`SSHPUFFIN_INTENDED_SERVER=D`) trusts.
+pub const HOST_D: &[(&str, &str)] = &[
+    ("fn_server_rsa_pubkey", "fn_server_d_rsa_pubkey"),
+    ("fn_server_rsa_pubkey_bytes", "fn_server_d_rsa_pubkey_bytes"),
+    ("fn_sign_exchange_hash", "fn_sign_exchange_hash_d"),
+];
+
+/// `trace` with every application of a symbol of `map` replaced by its image, in its recipes and
+/// precomputations, prior traces included. An image has the shape of what it replaces (it panics
+/// otherwise): the trace stays well typed, and runs as before but for the identity.
+pub fn rewrite(
+    trace: &puffin::trace::Trace<SshProtocolTypes>,
+    map: &[(&str, &str)],
+) -> puffin::trace::Trace<SshProtocolTypes> {
+    use puffin::algebra::atoms::Function;
+    use puffin::algebra::{DYTerm, Term};
+    use puffin::trace::Action;
+    fn walk(t: &mut Term<SshProtocolTypes>, map: &[(&str, &str)]) {
+        if let DYTerm::Application(f, args) = &mut t.term {
+            if let Some((_, to)) = map.iter().find(|(from, _)| *from == bare(f.name())) {
+                let full = full_name(&SSH_SIGNATURE, to).unwrap_or_else(|| panic!("{to} is no symbol"));
+                let (shape, dynamic_fn) = &SSH_SIGNATURE.functions_by_name[full];
+                assert!(
+                    shape.argument_types == f.shape().argument_types && shape.return_type == f.shape().return_type,
+                    "{to} has not the shape of {}",
+                    f.name()
+                );
+                *f = Function::new(shape.clone(), dynamic_fn.clone_box());
+            }
+            for a in args {
+                walk(a, map);
+            }
+        }
+    }
+    fn trace_walk(t: &mut puffin::trace::Trace<SshProtocolTypes>, map: &[(&str, &str)]) {
+        for prior in &mut t.prior_traces {
+            trace_walk(prior, map);
+        }
+        for step in &mut t.steps {
+            if let Action::Input(input) = &mut step.action {
+                walk(&mut input.recipe, map);
+                for p in &mut input.precomputations {
+                    walk(&mut p.recipe, map);
+                }
+            }
+        }
+    }
+    let mut out = trace.clone();
+    trace_walk(&mut out, map);
+    out
+}
+
 /// [`withheld_signature`], built once.
 pub static SSH_SIGNATURE_WITHHELD: Lazy<Signature<SshProtocolTypes>> = Lazy::new(withheld_signature);
 
@@ -160,6 +235,20 @@ mod tests {
             let password = name == "fn_password" || (name.starts_with("fn_password_") && name.len() == "fn_password_b".len());
             assert!(!(signer || password) || listed.contains(&name), "{name} uses a secret: list it in SECRET_SYMBOLS");
         }
+    }
+
+    /// The rewrite maps name symbols of the signature, of the same shape, and HOST_D turns the owned
+    /// server-attacker session seed into the D seed of Phase 5.5, symbol for symbol.
+    #[test]
+    fn the_withheld_forms_are_well_typed_and_host_d_gives_the_d_seed() {
+        for (from, to) in AS_E.iter().chain(KEY_E).chain(HOST_D) {
+            let (a, b) = (full_name(&SSH_SIGNATURE, from).unwrap(), full_name(&SSH_SIGNATURE, to).unwrap());
+            let (sa, sb) = (&SSH_SIGNATURE.functions_by_name[a].0, &SSH_SIGNATURE.functions_by_name[b].0);
+            assert!(sa.argument_types == sb.argument_types && sa.return_type == sb.return_type, "{from} -> {to}");
+        }
+        let client = puffin::agent::AgentName::first();
+        let d = rewrite(&crate::ssh::seeds::seed_server_attacker_session_aesgcm(client), HOST_D);
+        assert_eq!(symbols_of(&d), symbols_of(&crate::ssh::seeds::seed_server_attacker_session_aesgcm_d(client)));
     }
 
     #[test]

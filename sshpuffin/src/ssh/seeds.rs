@@ -37,6 +37,43 @@ pub fn create_with_divergent_corpus(
     corpus
 }
 
+/// The `withheld` corpus (Phase 5), for withheld-mode campaigns (`campaign.sh WITHHELD=1`:
+/// `SSHPUFFIN_WITHHELD=1`, `SSHPUFFIN_INTENDED_SERVER=D`): the attacker seeds of `with-divergent` in
+/// their withheld forms (`identities::rewrite`), which use none of the honest identities' secrets.
+pub fn create_withheld_corpus(
+    _put: &dyn puffin::put_registry::Factory<SshProtocolBehavior>,
+) -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
+    build_withheld_corpus()
+}
+
+/// Factory-free builder of the `withheld` corpus (see [`create_withheld_corpus`]).
+/// - A server-attacker seed presents and signs with host key D (`HOST_D`): a client pinned to D
+///   goes on as an unpinned one does with A.
+/// - A client-attacker seed logs in as E (`AS_E`), whom the servers authorize as they do A and B.
+///   The one that claims user A with B's key claims it with E's (`KEY_E`): refused, as before.
+/// - The two-party relays are left out: their client meets the honest host key A, so they need a
+///   campaign of their own, pinned to A (`SSHPUFFIN_INTENDED_SERVER=A`).
+pub fn build_withheld_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
+    use crate::ssh::identities::{rewrite, AS_E, HOST_D, KEY_E};
+    build_corpus()
+        .into_iter()
+        .chain(divergent_seeds())
+        .filter_map(|(trace, name)| {
+            let (map, suffix): (&[(&str, &str)], &str) = if name.starts_with("seed_server_attacker") {
+                (HOST_D, "_d")
+            } else if name == "seed_client_attacker_impersonate_a_with_b" {
+                (KEY_E, "_key_e")
+            } else if name.starts_with("seed_client_attacker") {
+                (AS_E, "_e")
+            } else {
+                return None;
+            };
+            let name: &'static str = Box::leak(format!("{name}{suffix}").into_boxed_str());
+            Some((rewrite(&trace, map), name))
+        })
+        .collect()
+}
+
 /// Factory-free builder of the DIFFERENTIAL (0-diff-required) corpus (see
 /// [`create_corpus`]).
 pub fn build_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
@@ -254,7 +291,7 @@ pub fn build_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
 /// stack at a time, an injected rekey, the incomplete-rekey window (RFC 4253 §7.1) and
 /// an honest relay between two real stacks. Promote a seed to the differential corpus
 /// once its divergence class is bucketed.
-fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
+pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
     let client = AgentName::first();
     let server = client.next();
     vec![
@@ -4451,5 +4488,34 @@ mod tests {
             AgentType::Client,
             "server-attacker PUT must be the CLIENT role"
         );
+    }
+
+    /// The `withheld` corpus holds every attacker seed of `with-divergent`, in its withheld form, and
+    /// none of them uses a withheld symbol (Phase 5.4's check, on the whole corpus). The E forms log in
+    /// as E, the impersonation keeps its claim to A with E's key, and the D forms sign with D.
+    #[test]
+    fn the_withheld_corpus_uses_no_withheld_symbol() {
+        use crate::ssh::identities::{symbols_of, withheld_symbols};
+        let withheld = withheld_symbols();
+        let attacker_seeds = build_corpus()
+            .into_iter()
+            .chain(divergent_seeds())
+            .filter(|(_, n)| n.starts_with("seed_server_attacker") || n.starts_with("seed_client_attacker"))
+            .count();
+        let corpus = build_withheld_corpus();
+        assert_eq!(corpus.len(), attacker_seeds);
+        for (trace, name) in &corpus {
+            let used = symbols_of(trace);
+            let leaked: Vec<_> = used.iter().filter(|s| withheld.contains(s)).collect();
+            assert!(leaked.is_empty(), "{name} uses withheld symbols: {leaked:?}");
+            if name.ends_with("_d") {
+                assert!(used.contains(&"fn_sign_exchange_hash_d"), "{name}: {used:?}");
+            } else if name.ends_with("_key_e") {
+                assert!(used.contains(&"fn_username") && used.contains(&"fn_sign_userauth_e"), "{name}: {used:?}");
+            } else {
+                assert!(name.ends_with("_e") && !used.contains(&"fn_username"), "{name}: {used:?}");
+            }
+        }
+        assert!(corpus.iter().any(|(_, n)| n.ends_with("_d")) && corpus.iter().any(|(_, n)| n.ends_with("_key_e")));
     }
 }
