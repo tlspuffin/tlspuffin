@@ -276,8 +276,51 @@ pub fn set_output_drain(on: bool) {
 /// mode to replay a trace in, not to fuzz in.
 static EXACT_ORDER: AtomicU8 = AtomicU8::new(0);
 
-/// The most progress calls `CAgent::settle` makes before one delivery (or one byte, in exact order).
+/// The most ticks of one settle (`CAgent::settle`, before a delivery, or a byte in exact order) that
+/// emit output and read no input: a PUT still emitting after them is not settled. A tick that reads
+/// input does not count: what is unread only shrinks, so those ticks are bounded by it. The libssh
+/// client reads 4 KiB per tick while it waits for a channel reply, so a 64 KiB delivery takes 16
+/// ticks, and a cap on all ticks made such a session lose its mark, and every tick its order.
 pub const MAX_SETTLE: usize = 16;
+
+/// The most ticks of one settle in all, a guard: a PUT still busy after them is not settled.
+pub const MAX_SETTLE_TICKS: usize = 4096;
+
+/// The decision of `CAgent::settle` after each tick, apart from the PUT.
+#[derive(Debug)]
+pub struct Settling {
+    /// The bytes delivered and not read yet, after the last tick, if the harness tells.
+    unread: Option<usize>,
+    /// Ticks that emitted output and read nothing.
+    emitting: usize,
+    ticks: usize,
+}
+
+impl Settling {
+    /// Before the first tick, `unread` bytes not read yet.
+    pub fn new(unread: Option<usize>) -> Self {
+        Settling { unread, emitting: 0, ticks: 0 }
+    }
+
+    /// After a tick that `emitted` output or not and left `unread` bytes: `Some(true)` the PUT is
+    /// settled (the tick emitted nothing and read nothing), `Some(false)` it is not and settling gives
+    /// up, `None` tick again.
+    pub fn after_tick(&mut self, emitted: bool, unread: Option<usize>) -> Option<bool> {
+        let reading = matches!((self.unread, unread), (Some(u), Some(n)) if n < u);
+        self.unread = unread;
+        self.ticks += 1;
+        if !emitted && !reading {
+            return Some(true);
+        }
+        if !reading {
+            self.emitting += 1;
+        }
+        if self.emitting >= MAX_SETTLE || self.ticks >= MAX_SETTLE_TICKS {
+            return Some(false);
+        }
+        None
+    }
+}
 
 /// The most bytes of one session delivered one at a time in exact order: past it, the rest goes as
 /// usual (settled before each delivery) and the log loses the exact mark, so the wire oracle searches
@@ -668,22 +711,22 @@ impl CAgent {
 
     /// Progress until a tick emits nothing and reads nothing, so that the PUT is waiting for input
     /// when it is given some (`WireLog::settled`). A tick that emits nothing may still be reading:
-    /// libssh reads 4 KiB per poll and the harness bounds its polls per tick, so a delivery over
-    /// 32 KiB to 64 KiB takes several ticks, and the PUT's answer to it would otherwise follow the next
-    /// delivery. False if a tick failed. A PUT still emitting or reading after [`MAX_SETTLE`] ticks is
-    /// not settled: its log loses the mark.
+    /// libssh reads 4 KiB per poll and the harness bounds its polls per tick, so a large delivery
+    /// takes several ticks, and the PUT's answer to it would otherwise follow the next delivery.
+    /// False if a tick failed. A PUT that settling gives up on ([`Settling`]) is not settled: its log
+    /// loses the mark.
     fn settle(&mut self) -> bool {
-        let mut unread = self.unread_inbound();
-        for _ in 0..MAX_SETTLE {
+        let mut settling = Settling::new(self.unread_inbound());
+        loop {
             let before = self.tap.log().output_events();
             if self.progress().is_err() {
                 return false;
             }
-            let now = self.unread_inbound();
-            let reading = matches!((unread, now), (Some(u), Some(n)) if n < u);
-            unread = now;
-            if self.tap.log().output_events() == before && !reading {
-                return true;
+            let emitted = self.tap.log().output_events() != before;
+            match settling.after_tick(emitted, self.unread_inbound()) {
+                Some(true) => return true,
+                Some(false) => break,
+                None => {}
             }
         }
         self.tap.record(|log| log.unsettle());
@@ -841,6 +884,47 @@ impl<'a> Read for OutReader<'a> {
         buf[..n].copy_from_slice(&self.pending[..n]);
         self.pending.drain(..n);
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::{Settling, MAX_SETTLE, MAX_SETTLE_TICKS};
+
+    /// The number of ticks until settling decides, and its decision, for ticks that emit (or not) and
+    /// leave the given unread counts.
+    fn run(start: Option<usize>, ticks: impl IntoIterator<Item = (bool, Option<usize>)>) -> (usize, Option<bool>) {
+        let mut s = Settling::new(start);
+        for (i, (emitted, unread)) in ticks.into_iter().enumerate() {
+            if let Some(d) = s.after_tick(emitted, unread) {
+                return (i + 1, Some(d));
+            }
+        }
+        (0, None)
+    }
+
+    #[test]
+    fn a_quiet_tick_settles() {
+        assert_eq!(run(Some(0), [(false, Some(0))]), (1, Some(true)));
+        assert_eq!(run(None, [(false, None)]), (1, Some(true)), "a harness that does not tell");
+    }
+
+    /// The libssh client in its channel state: 65,572 bytes, 4 KiB per silent tick, are 17 reading
+    /// ticks, then a quiet one. The cap on all ticks made such a session lose its mark.
+    #[test]
+    fn reading_ticks_do_not_count() {
+        let unread = |i: usize| Some(65_572usize.saturating_sub(4096 * (i + 1)));
+        let ticks = (0..17).map(|i| (false, unread(i))).chain([(true, Some(0)), (false, Some(0))]);
+        assert_eq!(run(Some(65_572), ticks), (19, Some(true)));
+    }
+
+    #[test]
+    fn a_put_that_keeps_emitting_is_not_settled() {
+        assert_eq!(run(Some(0), std::iter::repeat((true, Some(0)))), (MAX_SETTLE, Some(false)));
+        assert_eq!(run(None, std::iter::repeat((true, None))), (MAX_SETTLE, Some(false)));
+        // ticks that read are bounded by the guard alone
+        let reading = (0..).map(|i: usize| (true, Some(usize::MAX - 1 - i)));
+        assert_eq!(run(Some(usize::MAX), reading), (MAX_SETTLE_TICKS, Some(false)));
     }
 }
 

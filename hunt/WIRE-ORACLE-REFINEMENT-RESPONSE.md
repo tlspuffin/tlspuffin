@@ -516,3 +516,30 @@ objectives and libssh 16. The 15 copied are:
   findings. The list also gained a wolfSSH 1.5.0 block, unused now.
 - **The first objective of the R9 runs:** `_r9_l0122` has 1, FR1 on a `packet_length` 4 packet (the
   known class).
+
+## 11. Results of the R9 campaigns (2026-11-28), and R9b
+
+- **The four campaigns ran their 12 hours** (to about 03:30 UTC on 11-28):
+  - `_r9_l0122`: 2,005 objectives;
+  - `_r9_l0122b`: 1,386;
+  - `_r9_w160`: 3;
+  - `_r9_w160b`: 0.
+- **3,311 of the libssh objectives (1,928 and 1,383) were client ORD,** a side effect of R9.
+  - The libssh client reads 4 KiB per tick while it waits for its channel reply.
+  - R9's `settle` counted every tick, reading ones included, against `MAX_SETTLE` (16). A later
+    delivery of 64 KiB or more needed 17 ticks, so settling gave up and the log lost its mark.
+  - The mark is the log's. So the oracle stopped trusting the order of every earlier tick too, including
+    the settled authentication tick, where the order output-then-input breaks SM5.
+- **R9b.** `Settling` (`put.rs`) counts against `MAX_SETTLE` only the ticks that emit
+  output and read nothing. Reading ticks are bounded by the unread input, and by a guard of 4,096 ticks.
+  Unit tests: `settle_tests`.
+- **D2.** Two wolfSSH 1.6.0 client signatures, from the 3 `_r9_w160` objectives (the same rekey root
+  cause): SM1 type 99, and SM2 99 answering 98, during the rekey.
+- **Verification:**
+  - the 3,394 objectives replay with no finding except the known class: 80 FR1 on a `packet_length` 4
+    packet (61 server, 19 client);
+  - the 37,939-objective snapshot: 0 differences;
+  - lib 121, settle 1, wire_oracle_audit 28, wiretap 6, determinism 2, catalogue 31, pinning 2,
+    traces 13/16 (the 3 pre-existing failures).
+- **So the 12 hours found nothing new** on libssh 0.12.2 or wolfSSH 1.6.0. They were cut, though, at
+  each ORD (about 3,300 traces), and the campaigns ran on binaries without R9b.
