@@ -1124,7 +1124,18 @@ single-PUT binaries from the freeze commit `47b70263e`.
     wire_oracle_audit 28, catalogue 31, wiretap 6, settle 1,
     determinism 2, pinning 2, traces 13/16 (the 3 pre-existing failures).
 - **The relaunch.**
-  - four campaigns at R10, 12 hours, cores 8–39, single-PUT ASan binaries;
-  - `_r10_l0122` and `_r10_w160` resume from the corpora of `_r9_l0122` and `_r9_w160` (58,566 and
-    69,098 traces). `_r10_l0122b` and `_r10_w160b` start fresh;
-  - run directories: `campaign-runs/2026-11-28-r10/`.
+  - **A first set, stopped:** four campaigns at R10, launched at 15:12 and stopped after 25 minutes with
+    no objective (`campaign-runs/2026-11-28-r10/`). They were superseded by the set below.
+    - Their two resumed runs had grown to 760,170 and 648,194 corpus files. Each client imports
+      `./seeds` and writes its own copy: the R9 libssh corpus they resumed from was 58,566 files, but
+      only 1,108 traces by the hash in the file name.
+  - **Running since 15:29, 12 hours:** four campaigns at `6d2c6b1bb`, on cores 8–39, with single-PUT
+    ASan binaries, one per PUT and bit-level setting:
+    - `_r10_l0122_nobit`, `_r10_l0122_bit` (libssh 0.12.2);
+    - `_r10_w160_nobit`, `_r10_w160_bit` (wolfSSH 1.6.0).
+  - The bit-level runs use `BIT=1` (`--with-bit`), at the user's request. That reverses D5 for this
+    round.
+  - **The seeds:** both runs of a PUT resume from the same set, one file per trace hash from both R9
+    corpora of the PUT (2,169 libssh traces, 2,426 wolfSSH).
+  - Run directories, seeds included: `campaign-runs/2026-11-28-r10-bit/`.
+  - What is left to do: `hunt/PLAN-2026-11-28.md`.
