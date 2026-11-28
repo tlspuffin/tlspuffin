@@ -1584,6 +1584,44 @@ mod tests {
         assert!(!log.events().iter().any(|e| matches!(e, WireEvent::Unframed { .. })));
     }
 
+    /// R10: a packet_length below RFC 4253 §6's minimum is framed too, down to the 8-byte first block
+    /// a PUT reads in the clear, as long as it holds a message number. libssh accepts a packet_length
+    /// of 4 (padding 0, a 3-byte payload) and answers its unknown type with an UNIMPLEMENTED: the
+    /// oracle reads that as the answer it is, and the inputs after it stay known (the 80 FR1 of the
+    /// 2026-11-27 R9 libssh campaigns, "a binary packet the tap cannot frame: packet_length 4,
+    /// padding_length 0", each of which blinded the rest of its session).
+    #[test]
+    fn a_short_packet_is_framed() {
+        let mut log = log_of(Role::Server, &[]);
+        let mut short = vec![0, 0, 0, 4, 0, 191, 1, 2]; // an unknown type: packet_length 4, padding 0
+        short.extend(test_packet(&[2, 0, 0, 0, 0])); // IGNORE, sequence number 1
+        log.record_inbound(&short);
+        let plain: Vec<_> = log.events().iter().filter_map(|e| match e {
+            WireEvent::Plain { dir: Dir::In, seq, payload } => Some((*seq, payload.clone())),
+            _ => None,
+        }).collect();
+        assert_eq!(plain, vec![(0, vec![191, 1, 2]), (1, vec![2, 0, 0, 0, 0])]);
+        log.record_outbound(&test_packet(&[UNIMPLEMENTED, 0, 0, 0, 0])); // answers sequence number 0
+        let r = monitor(&log);
+        assert!(r.findings.is_empty(), "{r:?}");
+        assert!(!r.in_blind, "{r:?}");
+        // a padding of 2 leaves one byte, the message number
+        let mut log = log_of(Role::Server, &[]);
+        log.record_inbound(&[0, 0, 0, 4, 2, 191, 0, 0]);
+        log.record_inbound(&test_packet(&[2, 0, 0, 0, 0]));
+        assert!(!log.events().iter().any(|e| matches!(e, WireEvent::Unframed { .. })), "{:?}", log.events());
+        // what holds no message number, or is shorter than the first block, is still unframed, and
+        // still FR1 when the PUT goes on after it
+        for bytes in [vec![0, 0, 0, 4, 3, 191, 1, 2], vec![0, 0, 0, 3, 0, 191, 1], vec![0, 0, 0, 2, 0, 191], vec![0, 0, 0, 1, 0], vec![0, 0, 0, 0]] {
+            let mut log = log_of(Role::Server, &[]);
+            log.record_inbound(&bytes);
+            log.record_inbound(&test_packet(&[2, 0, 0, 0, 0]));
+            log.record_outbound(&test_packet(&[USERAUTH_SUCCESS]));
+            assert!(log.events().iter().any(|e| matches!(e, WireEvent::Unframed { .. })), "{bytes:?}");
+            assert!(rules(&log).contains(&"FR1"), "{bytes:?}: {:?}", monitor(&log));
+        }
+    }
+
     /// Inputs sealed under keys the tap does not have blind the beliefs that depend on them.
     #[test]
     fn inputs_without_keys_make_the_beliefs_after_them_inconclusive() {

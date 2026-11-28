@@ -196,7 +196,13 @@ impl DirState {
                         return;
                     };
                     let packet_length = u32::from_be_bytes(len.try_into().unwrap()) as usize;
-                    if !(5..=MAX_PACKET).contains(&packet_length) {
+                    // a packet_length below RFC 4253 §6's minimum (a 16-byte packet: 12) is framed as
+                    // long as the packet fills the 8-byte first block a PUT reads in the clear (§6),
+                    // the frame then being the same however the PUT reads it: libssh accepts a
+                    // packet_length of 4, and refusing it lost the whole direction (R10). Below 4 the
+                    // first block reaches into the next packet: the tap cannot know which frame the
+                    // PUT cuts
+                    if !(4..=MAX_PACKET).contains(&packet_length) {
                         return self.unframe(dir, events);
                     }
                     if self.pending.len() < 4 + packet_length {
