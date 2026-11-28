@@ -1088,17 +1088,40 @@ single-PUT binaries from the freeze commit `47b70263e`.
     frame is then the same however the PUT reads it.
   - The sealed path already framed such packets, and R6 did the same for a padding below four.
   - Below 4, or with no message number, the input stays unframed and is FR1 as before.
-- **What it changes.**
-  - libssh's UNIMPLEMENTED for the 3-byte payload's unknown type now reads as the answer it is. The class
-    no longer makes an objective, and the oracle keeps judging what follows it.
-  - The oracle no longer reports that libssh accepts such a packet, as it has not reported a short
-    padding since R6. The class stays in the triage catalogue, and its upstream report is unaffected.
-  - A framing-conformance check on both paths (length, padding, block multiple) would be a new rule. It
-    is not part of R10.
+- **What it changes.** libssh's UNIMPLEMENTED for the 3-byte payload's unknown type now reads as the
+  answer it is. The class no longer makes an objective, and the oracle keeps judging what follows it.
+- **The cost: by default, the oracle does not detect this class any more.**
+  - A PUT that accepts a cleartext packet below RFC 4253 §6's minimums is no longer reported: neither
+    a `packet_length` below 5 (R10) nor a padding below 4 (R6, since 2026-11-26).
+  - This affects libssh 0.12.2 today. It would equally hide another PUT or version that accepts such
+    packets, including a libssh regression after a fix.
+  - The class stays in the triage catalogue, and its upstream report (pending) is unaffected.
+- **The way back: strict framing.** One switch restores the framing before R6 and R10 (a
+  `packet_length` from 5, a padding of at least 4). Then a PUT that goes on after such a packet is FR1
+  "cannot be framed" again, with the oracle blind after it, as before.
+  - **At run time:** `SSHPUFFIN_STRICT_FRAMING=1` (`0` forces it off). For a campaign:
+    `STRICT_FRAMING=1 tools/general/campaign.sh ...`.
+  - **For good:** `STRICT_FRAMING_DEFAULT = true` in `sshpuffin/src/wiretap.rs`, where
+    `MIN_PACKET_LENGTH`'s comment documents all of this.
+  - **The test that keeps the way back working:** `strict_framing_reports_the_short_packets_again`
+    (`wire_oracle.rs`): under strict framing, both classes are FR1 again; by default, neither is.
+  - **When:**
+    - to check a vendor fix: replay the R9 objectives whose finding says `packet_length 4` (listed in
+      `campaign-runs/2026-11-27-r9/triage/*.tsv`; the traces are in the `_r9_l0122` and `_r9_l0122b`
+      `objective/` directories) with `SSHPUFFIN_STRICT_FRAMING=1`, on the fixed build. No FR1 means
+      the fix holds;
+    - once libssh rejects the short packets: make strict framing the default, so that a regression,
+      or another PUT with the deviation, is caught.
+  - Strict framing gets the old blindness back with the detection: while a PUT under test still
+    accepts the packets, its traces stop at them.
+- **Not part of R10:** a framing-conformance rule on both the clear and the sealed paths (length,
+  padding, block multiple), which would report the acceptance without blinding the oracle, and could
+  then be acknowledged per PUT. It is a new rule: see `hunt/PLAN-2026-11-28.md`.
 - **Verification.**
   - the 37,939-trace snapshot, against R9b: 1 trace differs, the 2026-11-26 libssh client FR1 after
     a `packet_length` 4 packet (the one FR1 of §7's libssh 0.12.2 row), which now has no finding. Nothing else changes;
-  - lib 122 (`a_short_packet_is_framed`), wire_oracle_audit 28, catalogue 31, wiretap 6, settle 1,
+  - lib 123 (`a_short_packet_is_framed`, `strict_framing_reports_the_short_packets_again`),
+    wire_oracle_audit 28, catalogue 31, wiretap 6, settle 1,
     determinism 2, pinning 2, traces 13/16 (the 3 pre-existing failures).
 - **The relaunch.**
   - four campaigns at R10, 12 hours, cores 8–39, single-PUT ASan binaries;

@@ -1622,6 +1622,40 @@ mod tests {
         }
     }
 
+    /// The way back from R10 and R6 (`wiretap::MIN_PACKET_LENGTH`): under strict framing, a PUT that
+    /// goes on after a packet below RFC 4253 §6's minimums is FR1 again, as before them. By default the
+    /// packet is framed, and nothing is reported. The two packets are the classes that R10 and R6 frame:
+    /// libssh's `packet_length` 4 (the 80 R9 objectives) and the padding of 1 of the two UA2 witnesses.
+    #[test]
+    fn strict_framing_reports_the_short_packets_again() {
+        let run = |strict: bool, bytes: &[u8]| {
+            let mut log = WireLog::new(Role::Server).with_strict_framing(strict);
+            log.record_outbound(b"SSH-2.0-put\r\n");
+            log.record_inbound(b"SSH-2.0-peer\r\n");
+            log.record_inbound(bytes);
+            log.record_outbound(&test_packet(&[UNIMPLEMENTED, 0, 0, 0, 0]));
+            assert_eq!(log.strict_framing(), strict);
+            monitor(&log)
+        };
+        for (bytes, detail) in [
+            (vec![0, 0, 0, 4, 0, 191, 1, 2], "packet_length 4, padding_length 0"),
+            (vec![0, 0, 0, 7, 1, 2, 0, 0, 0, 0, 0], "packet_length 7, padding_length 1"),
+        ] {
+            let r = run(true, &bytes);
+            let fr1: Vec<_> = r.findings.iter().filter(|f| f.rule == "FR1").collect();
+            assert_eq!(fr1.len(), 1, "{detail}: {r:?}");
+            assert_eq!(fr1[0].violation, MALFORMED, "{detail}: {r:?}");
+            assert!(fr1[0].detail.contains(detail), "{detail}: {r:?}");
+            assert!(r.in_blind, "{detail}: {r:?}");
+            let r = run(false, &bytes);
+            assert!(r.findings.iter().all(|f| f.rule != "FR1"), "{detail}: {r:?}");
+            assert!(!r.in_blind, "{detail}: {r:?}");
+        }
+        // a packet within both bounds is framed either way
+        let r = run(true, &test_packet(&[191, 1, 2]));
+        assert!(r.findings.iter().all(|f| f.rule != "FR1") && !r.in_blind, "{r:?}");
+    }
+
     /// Inputs sealed under keys the tap does not have blind the beliefs that depend on them.
     #[test]
     fn inputs_without_keys_make_the_beliefs_after_them_inconclusive() {

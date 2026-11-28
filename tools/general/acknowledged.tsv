@@ -4,6 +4,11 @@
 #
 # Fields, tab-separated: PUT prefix, role, rule, message type, a fixed piece of the detail.
 #
+# Not in this list, and not reported at all by default: a PUT that accepts a cleartext packet below
+# RFC 4253 §6's minimums (a packet_length below 5, R10; a padding below 4, R6). libssh 0.12.2 does. The
+# tap frames such packets instead of losing the direction; SSHPUFFIN_STRICT_FRAMING=1 (campaign.sh
+# STRICT_FRAMING=1) reports them again as FR1. See hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md §12.
+#
 # wolfSSH 1.6.0, from every finding on the four wire-oracle campaigns of 2026-11-26 (31,124 objectives,
 # experiments/wire-oracle-refinement-2026-11-26). Two root causes:
 # - SM1/SM2: wolfSSH sends non-KEX messages inside its own rekey window, and answers messages delivered in

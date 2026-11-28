@@ -14,6 +14,12 @@
 # are counted in the log but do not stop traces (sshpuffin/src/acknowledged.rs, user decision D2). Give
 # each campaign its own copy of the list: a client that restarts reads the file again.
 #
+# BIT=1 adds puffin's bit-level mutations (--with-bit; the experiment's name then carries _with-bit).
+#
+# STRICT_FRAMING=1 runs the wire tap with strict framing (SSHPUFFIN_STRICT_FRAMING=1, see
+# MIN_PACKET_LENGTH in sshpuffin/src/wiretap.rs): a PUT that goes on after a cleartext packet below
+# RFC 4253 §6's minimums is FR1 again, as before R6 and R10. Off by default: libssh accepts them.
+#
 # [corpus] is a corpus list (default with-divergent), or `seeds` to resume from the traces in ./seeds
 # (puffin imports them when no list is given): run from a directory holding them, with experiments/
 # linked to the shared one.
@@ -22,6 +28,7 @@ bin=$(realpath "$1"); put=$2; cores=$3; port=$4; hours=$5; title=$6; corpus=${7:
 log=campaign-$title.log
 corpus_args=(-c "$corpus")
 ack_env=()
+bit_args=()
 desc="wire oracle + approach 1, single-PUT $put, ${hours} h, $(basename "$bin")"
 if [ -n "${ACK:-}" ]; then
   ack=$(realpath "$ACK")
@@ -30,11 +37,19 @@ if [ -n "${ACK:-}" ]; then
   ack_env=(SSHPUFFIN_ACKNOWLEDGED="$ack" SSHPUFFIN_ACKNOWLEDGED_PUT="$put")
   desc="$desc, $n acknowledged signatures ($(basename "$ack"))"
 fi
+if [ "${BIT:-0}" = 1 ]; then
+  bit_args=(--with-bit)
+  desc="$desc, bit-level mutations"
+fi
+if [ "${STRICT_FRAMING:-0}" = 1 ]; then
+  ack_env+=(SSHPUFFIN_STRICT_FRAMING=1)
+  desc="$desc, strict framing"
+fi
 if [ "$corpus" = seeds ]; then
   [ -d seeds ] || { echo "no ./seeds to resume from" >&2; exit 1; }
   corpus_args=()
   desc="$desc, resumed from $(find seeds -maxdepth 1 -name '*.trace' | wc -l) traces"
 fi
 nohup timeout $((hours * 3600)) env ASAN_OPTIONS=abort_on_error=1:detect_leaks=0 "${ack_env[@]}" \
-  "$bin" -T "$put" -c "$cores" -p "$port" experiment -t "$title" -d "$desc" "${corpus_args[@]}" > "$log" 2>&1 &
+  "$bin" "${bit_args[@]}" -T "$put" -c "$cores" -p "$port" experiment -t "$title" -d "$desc" "${corpus_args[@]}" > "$log" 2>&1 &
 echo "started $title (pid $!), log $log"
