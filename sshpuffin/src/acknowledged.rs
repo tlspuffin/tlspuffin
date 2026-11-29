@@ -133,14 +133,29 @@ mod tests {
         assert!(parse("wolfssh\tServer\tSM1\t51\t", None).is_err());
     }
 
+    /// The registered SM2 signatures are a rekey's: an answer to a message delivered during the
+    /// initial key exchange is not acknowledged (D2 acknowledges only rekey windows).
+    #[test]
+    fn registered_sm2_signatures_are_rekey_windows_only() {
+        let list = parse(include_str!("../../tools/general/acknowledged.tsv"), Some("wolfssh160-asan")).unwrap();
+        let checks = Mutex::new(vec![0; list.len()]);
+        let ack = |f: &Finding| acknowledged_in(&list, &checks, Role::Server, f);
+        assert!(ack(&finding("SM2", 52, "type 52 answers the type 50 delivered during the rekey at event 26 (SM2)")));
+        assert!(!ack(&finding("SM2", 52, "type 52 answers the type 50 delivered during the KEX at event 26 (SM2)")));
+        let all = parse(include_str!("../../tools/general/acknowledged.tsv"), None).unwrap();
+        assert!(all.iter().filter(|s| s.rule == "SM2").all(|s| s.detail.ends_with("during the rekey")), "{all:?}");
+        assert!(all.iter().filter(|s| s.rule == "SM1").all(|s| s.detail.ends_with("during the rekey")), "{all:?}");
+    }
+
     /// The registered list (`tools/general/acknowledged.tsv`) parses, and holds no rule of the
-    /// security class: only conformance rules and SM5, as registered for D2.
+    /// security class: only conformance rules (SM1, SM2, UA4: `Finding::class`) and SM5, as
+    /// registered for D2.
     #[test]
     fn the_registered_list_parses() {
         let list = parse(include_str!("../../tools/general/acknowledged.tsv"), None).unwrap();
         assert!(!list.is_empty());
         for s in &list {
-            assert!(matches!(s.rule.as_str(), "SM1" | "SM2" | "SM5"), "{s:?}");
+            assert!(matches!(s.rule.as_str(), "SM1" | "SM2" | "SM5" | "UA4"), "{s:?}");
         }
     }
 }

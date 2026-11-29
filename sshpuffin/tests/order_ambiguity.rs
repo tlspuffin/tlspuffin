@@ -312,6 +312,9 @@ fn dump_trace() {
                 WireEvent::Banner { dir, line } => eprintln!("  event {i:3} {dir:?} banner {:?}", String::from_utf8_lossy(&line[..line.len().min(80)])),
                 WireEvent::Unframed { dir, bytes } => eprintln!("  event {i:3} {dir:?} UNFRAMED {} bytes: {}", bytes.len(), show(bytes)),
                 WireEvent::Closed { .. } => eprintln!("  event {i:3} closed {e:?}"),
+                WireEvent::Sealed { dir, bytes } => eprintln!("  event {i:3} {dir:?} sealed bytes {}", bytes.len()),
+                WireEvent::Tick => eprintln!("  event {i:3} tick"),
+                WireEvent::Keys(k) => eprintln!("  event {i:3} keys {k}"),
                 _ => {}
             }
         }
