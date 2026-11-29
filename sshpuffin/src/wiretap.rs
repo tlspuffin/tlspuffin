@@ -40,6 +40,38 @@ const MAX_LINE: usize = 1024;
 /// larger ones; anything above this is treated as a malformed stream.
 const MAX_PACKET: usize = 256 * 1024;
 
+/// What the cleartext framer gives up, and the way back (`hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md`
+/// §12). RFC 4253 §6 asks for a packet of at least 16 bytes (a packet_length of 12) and at least
+/// four bytes of padding. libssh accepts less of both. A tap that refuses such a packet loses the
+/// rest of the direction, so the tap frames it, down to a packet_length of 4 (R10) and a padding of 0
+/// (R6). **The cost: the oracle does not report that a PUT accepts such a packet.**
+///
+/// Strict framing (`SSHPUFFIN_STRICT_FRAMING=1`, or [`WireLog::with_strict_framing`]) brings back the
+/// framing before R6 and R10: a packet_length from 5 and a padding of at least 4. A PUT that goes on
+/// after a packet below either bound is then FR1 "cannot be framed" again, and the oracle is blind
+/// after it. Use strict framing to check a vendor fix, or to watch for the deviation again once the
+/// vendor rejects such packets: for good, make [`STRICT_FRAMING_DEFAULT`] `true`.
+const MIN_PACKET_LENGTH: usize = 4;
+/// The smallest padding the cleartext framer accepts (R6).
+const MIN_PADDING: usize = 0;
+/// The bounds of strict framing: those before R10 and R6.
+const STRICT_MIN_PACKET_LENGTH: usize = 5;
+const STRICT_MIN_PADDING: usize = 4;
+/// Strict framing when `SSHPUFFIN_STRICT_FRAMING` is not set: `false` while libssh accepts the short
+/// packets (the upstream report is pending, 2026-11-28).
+pub const STRICT_FRAMING_DEFAULT: bool = false;
+
+/// Whether wire logs frame strictly (see [`MIN_PACKET_LENGTH`]): `SSHPUFFIN_STRICT_FRAMING=1` or `0`,
+/// else [`STRICT_FRAMING_DEFAULT`]. Read once per process.
+pub fn strict_framing() -> bool {
+    static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STRICT.get_or_init(|| match std::env::var("SSHPUFFIN_STRICT_FRAMING").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => STRICT_FRAMING_DEFAULT,
+    })
+}
+
 /// Which way the bytes went, seen from the PUT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dir {
@@ -152,6 +184,8 @@ struct DirState {
     pending: Vec<u8>,
     /// The sequence number of the next packet (RFC 4253 §6.4).
     seq: u32,
+    /// Strict framing (see [`MIN_PACKET_LENGTH`]).
+    strict: bool,
 }
 
 impl DirState {
@@ -196,7 +230,18 @@ impl DirState {
                         return;
                     };
                     let packet_length = u32::from_be_bytes(len.try_into().unwrap()) as usize;
-                    if !(5..=MAX_PACKET).contains(&packet_length) {
+                    let (min_length, min_padding) = if self.strict {
+                        (STRICT_MIN_PACKET_LENGTH, STRICT_MIN_PADDING)
+                    } else {
+                        (MIN_PACKET_LENGTH, MIN_PADDING)
+                    };
+                    // a packet_length below RFC 4253 §6's minimum (a 16-byte packet: 12) is framed as
+                    // long as the packet fills the 8-byte first block a PUT reads in the clear (§6),
+                    // the frame then being the same however the PUT reads it: libssh accepts a
+                    // packet_length of 4, and refusing it lost the whole direction (R10; its cost and
+                    // strict framing: MIN_PACKET_LENGTH). Below 4 the first block reaches into the
+                    // next packet: the tap cannot know which frame the PUT cuts
+                    if !(min_length..=MAX_PACKET).contains(&packet_length) {
                         return self.unframe(dir, events);
                     }
                     if self.pending.len() < 4 + packet_length {
@@ -206,8 +251,8 @@ impl DirState {
                     // a payload (its message number) is needed. A padding below RFC 4253 §6's minimum
                     // of four leaves the frame unambiguous: it is framed, as the sealed path does
                     // (`wire_crypto`), since libssh accepts it and refusing it lost the whole direction
-                    // (R6 of `hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md`)
-                    if padding + 2 > packet_length {
+                    // (R6 of `hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md`; strict framing refuses it)
+                    if padding < min_padding || padding + 2 > packet_length {
                         return self.unframe(dir, events);
                     }
                     let payload = self.pending[5..4 + packet_length - padding].to_vec();
@@ -274,8 +319,8 @@ impl WireLog {
             events: Vec::new(),
             keys: Vec::new(),
             bad_keys: 0,
-            dir_in: DirState::default(),
-            dir_out: DirState::default(),
+            dir_in: DirState { strict: strict_framing(), ..DirState::default() },
+            dir_out: DirState { strict: strict_framing(), ..DirState::default() },
             out_events: 0,
             closed: false,
             settled: false,
@@ -285,6 +330,20 @@ impl WireLog {
             decrypt_cache: RefCell::new(None),
             report_cache: RefCell::new(None),
         }
+    }
+
+    /// This log with strict framing on or off (see [`MIN_PACKET_LENGTH`]), whatever
+    /// `SSHPUFFIN_STRICT_FRAMING` says. Only before any bytes are recorded.
+    pub fn with_strict_framing(mut self, strict: bool) -> Self {
+        assert!(self.events.is_empty(), "the framing is chosen before any bytes are recorded");
+        self.dir_in.strict = strict;
+        self.dir_out.strict = strict;
+        self
+    }
+
+    /// Whether this log frames strictly (see [`MIN_PACKET_LENGTH`]).
+    pub fn strict_framing(&self) -> bool {
+        self.dir_in.strict
     }
 
     /// How many events of the PUT's output the log holds.

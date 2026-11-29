@@ -524,6 +524,8 @@ impl ProtocolBehavior for SshProtocolBehavior {
     /// `default`: the differential corpus, every seed 0-diff on the evaluated PUT pair (libssh
     /// 0.11.4, wolfSSH 1.5.0). `with-divergent`: the same plus the seeds that diverge across
     /// vendors (single-PUT fuzzing; see [`crate::ssh::seeds::create_with_divergent_corpus`]).
+    /// `withheld`: the attacker seeds of `with-divergent` in their withheld forms, for withheld-mode
+    /// campaigns (see [`crate::ssh::seeds::create_withheld_corpus`]).
     fn corpus_registry() -> Vec<(&'static str, CorpusBuilder<Self>)> {
         vec![
             ("default", crate::ssh::seeds::create_corpus),
@@ -531,6 +533,7 @@ impl ProtocolBehavior for SshProtocolBehavior {
                 "with-divergent",
                 crate::ssh::seeds::create_with_divergent_corpus,
             ),
+            ("withheld", crate::ssh::seeds::create_withheld_corpus),
         ]
     }
 

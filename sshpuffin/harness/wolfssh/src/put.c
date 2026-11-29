@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -289,10 +290,22 @@ static size_t wolfssh_take_keylog(AGENT agent, uint8_t *buf, size_t cap)
     return puffin_wolfssh_keylog_take(agent->ssh, buf, cap);
 }
 
+/* What add_inbound delivered that wolfSSH has not read yet: the receive queue of its end of the
+ * socketpair (see unread_inbound in ssh.h). */
+static size_t wolfssh_unread_inbound(AGENT agent)
+{
+    int n = 0;
+    if (agent == NULL || agent->state == PUT_STATE_ERROR || agent->put_fd < 0 ||
+        ioctl(agent->put_fd, FIONREAD, &n) < 0 || n < 0)
+        return 0;
+    return (size_t)n;
+}
+
 static const SSH_PUT_INTERFACE WOLFSSH_PUT = {
     .create = wolfssh_create,
     .rng_reseed = wolfssh_rng_reseed,
     .take_keylog = wolfssh_take_keylog,
+    .unread_inbound = wolfssh_unread_inbound,
     .agent_interface =
         {
             .destroy = wolfssh_destroy,

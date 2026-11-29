@@ -155,6 +155,16 @@ extern "C"
          */
         size_t (*const take_keylog)(AGENT agent, uint8_t *buf, size_t cap);
 
+        /*
+         * The bytes add_inbound delivered to <agent> that the library has not read yet. sshpuffin
+         * settles a PUT before each delivery by ticking until a tick emits nothing and reads nothing
+         * (src/put.rs, CAgent::settle): a library may read one delivery over several ticks (libssh
+         * reads 4 KiB per poll, and the harness bounds its polls per tick), so a tick that emits
+         * nothing may still be reading, and what the PUT answers would follow the next delivery.
+         * NULL means unknown: settling then looks at the output only.
+         */
+        size_t (*const unread_inbound)(AGENT agent);
+
         AGENT_INTERFACE agent_interface;
     } SSH_PUT_INTERFACE;
 

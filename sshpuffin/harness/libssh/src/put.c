@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -208,10 +209,22 @@ static void set_channel_callbacks(AGENT agent, ssh_channel channel);
 
 static size_t libssh_take_keylog(AGENT agent, uint8_t *buf, size_t cap);
 
+/* What add_inbound delivered that libssh has not read yet: the receive queue of its end of the
+ * socketpair (see unread_inbound in ssh.h). */
+static size_t libssh_unread_inbound(AGENT agent)
+{
+    int n = 0;
+    if (agent == NULL || agent->state == PUT_STATE_ERROR || agent->put_fd < 0 ||
+        ioctl(agent->put_fd, FIONREAD, &n) < 0 || n < 0)
+        return 0;
+    return (size_t)n;
+}
+
 static const SSH_PUT_INTERFACE LIBSSH_PUT = {
     .create = libssh_create,
     .rng_reseed = rng_reseed,
     .take_keylog = libssh_take_keylog,
+    .unread_inbound = libssh_unread_inbound,
     .agent_interface =
         {
             .destroy = libssh_destroy,

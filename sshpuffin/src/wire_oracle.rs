@@ -549,8 +549,10 @@ struct State {
     report: Report,
     out_window: Window,
     in_window: Window,
-    /// The last delivered message of each request type, and the rule its delivery broke, if any.
-    last_request: [(Option<usize>, Option<&'static str>); 256],
+    /// The last delivered message of each request type, the rule its delivery broke, if any, and for
+    /// SM2 the window it was delivered in (" during the rekey", " during the KEX"; empty otherwise),
+    /// for the detail: acknowledgment lists tell a rekey's windows from the initial key exchange's.
+    last_request: [(Option<usize>, Option<&'static str>, &'static str); 256],
     /// Delivered requests of each type not answered yet: an answer with none is impossible in an
     /// interleaving.
     outstanding: [u16; 256],
@@ -585,7 +587,7 @@ impl State {
             report: Report::default(),
             out_window: Window::initial(),
             in_window: Window::initial(),
-            last_request: [(None, None); 256],
+            last_request: [(None, None, ""); 256],
             outstanding: [0; 256],
             impossible: false,
             sent_success: false,
@@ -638,7 +640,12 @@ impl State {
             None
         };
         let rule = if in_window { Some("SM2") } else { other };
-        self.last_request[t as usize] = (Some(m.event), rule);
+        let window = match (in_window, self.in_window.rekey) {
+            (true, true) => " during the rekey",
+            (true, false) => " during the KEX",
+            (false, _) => "",
+        };
+        self.last_request[t as usize] = (Some(m.event), rule, window);
         // SM6: in the initial strict KEX, a message the method does not expect from the peer (those SM2
         // judges included: strict KEX must end the session on them too), and the peer's NEWKEYS after
         // one, the deadline
@@ -784,11 +791,11 @@ impl State {
             } else {
                 self.outstanding[q] -= 1;
             }
-            if let (Some(at), Some(rule)) = self.last_request[q] {
-                let detail = format!("type {t} answers the type {q} delivered at event {at} ({rule})");
+            if let (Some(at), Some(rule), window) = self.last_request[q] {
+                let detail = format!("type {t} answers the type {q} delivered{window} at event {at} ({rule})");
                 self.flag(ctx, m, rule, ACCEPTED, detail, true);
             }
-            self.last_request[q] = (None, None);
+            self.last_request[q] = (None, None, "");
         }
         match role {
             Role::Server => self.server_output(ctx, m, t),
@@ -1575,6 +1582,78 @@ mod tests {
         }).collect();
         assert_eq!(plain, vec![2, KEXINIT]);
         assert!(!log.events().iter().any(|e| matches!(e, WireEvent::Unframed { .. })));
+    }
+
+    /// R10: a packet_length below RFC 4253 §6's minimum is framed too, down to the 8-byte first block
+    /// a PUT reads in the clear, as long as it holds a message number. libssh accepts a packet_length
+    /// of 4 (padding 0, a 3-byte payload) and answers its unknown type with an UNIMPLEMENTED: the
+    /// oracle reads that as the answer it is, and the inputs after it stay known (the 80 FR1 of the
+    /// 2026-11-27 R9 libssh campaigns, "a binary packet the tap cannot frame: packet_length 4,
+    /// padding_length 0", each of which blinded the rest of its session).
+    #[test]
+    fn a_short_packet_is_framed() {
+        let mut log = log_of(Role::Server, &[]);
+        let mut short = vec![0, 0, 0, 4, 0, 191, 1, 2]; // an unknown type: packet_length 4, padding 0
+        short.extend(test_packet(&[2, 0, 0, 0, 0])); // IGNORE, sequence number 1
+        log.record_inbound(&short);
+        let plain: Vec<_> = log.events().iter().filter_map(|e| match e {
+            WireEvent::Plain { dir: Dir::In, seq, payload } => Some((*seq, payload.clone())),
+            _ => None,
+        }).collect();
+        assert_eq!(plain, vec![(0, vec![191, 1, 2]), (1, vec![2, 0, 0, 0, 0])]);
+        log.record_outbound(&test_packet(&[UNIMPLEMENTED, 0, 0, 0, 0])); // answers sequence number 0
+        let r = monitor(&log);
+        assert!(r.findings.is_empty(), "{r:?}");
+        assert!(!r.in_blind, "{r:?}");
+        // a padding of 2 leaves one byte, the message number
+        let mut log = log_of(Role::Server, &[]);
+        log.record_inbound(&[0, 0, 0, 4, 2, 191, 0, 0]);
+        log.record_inbound(&test_packet(&[2, 0, 0, 0, 0]));
+        assert!(!log.events().iter().any(|e| matches!(e, WireEvent::Unframed { .. })), "{:?}", log.events());
+        // what holds no message number, or is shorter than the first block, is still unframed, and
+        // still FR1 when the PUT goes on after it
+        for bytes in [vec![0, 0, 0, 4, 3, 191, 1, 2], vec![0, 0, 0, 3, 0, 191, 1], vec![0, 0, 0, 2, 0, 191], vec![0, 0, 0, 1, 0], vec![0, 0, 0, 0]] {
+            let mut log = log_of(Role::Server, &[]);
+            log.record_inbound(&bytes);
+            log.record_inbound(&test_packet(&[2, 0, 0, 0, 0]));
+            log.record_outbound(&test_packet(&[USERAUTH_SUCCESS]));
+            assert!(log.events().iter().any(|e| matches!(e, WireEvent::Unframed { .. })), "{bytes:?}");
+            assert!(rules(&log).contains(&"FR1"), "{bytes:?}: {:?}", monitor(&log));
+        }
+    }
+
+    /// The way back from R10 and R6 (`wiretap::MIN_PACKET_LENGTH`): under strict framing, a PUT that
+    /// goes on after a packet below RFC 4253 §6's minimums is FR1 again, as before them. By default the
+    /// packet is framed, and nothing is reported. The two packets are the classes that R10 and R6 frame:
+    /// libssh's `packet_length` 4 (the 80 R9 objectives) and the padding of 1 of the two UA2 witnesses.
+    #[test]
+    fn strict_framing_reports_the_short_packets_again() {
+        let run = |strict: bool, bytes: &[u8]| {
+            let mut log = WireLog::new(Role::Server).with_strict_framing(strict);
+            log.record_outbound(b"SSH-2.0-put\r\n");
+            log.record_inbound(b"SSH-2.0-peer\r\n");
+            log.record_inbound(bytes);
+            log.record_outbound(&test_packet(&[UNIMPLEMENTED, 0, 0, 0, 0]));
+            assert_eq!(log.strict_framing(), strict);
+            monitor(&log)
+        };
+        for (bytes, detail) in [
+            (vec![0, 0, 0, 4, 0, 191, 1, 2], "packet_length 4, padding_length 0"),
+            (vec![0, 0, 0, 7, 1, 2, 0, 0, 0, 0, 0], "packet_length 7, padding_length 1"),
+        ] {
+            let r = run(true, &bytes);
+            let fr1: Vec<_> = r.findings.iter().filter(|f| f.rule == "FR1").collect();
+            assert_eq!(fr1.len(), 1, "{detail}: {r:?}");
+            assert_eq!(fr1[0].violation, MALFORMED, "{detail}: {r:?}");
+            assert!(fr1[0].detail.contains(detail), "{detail}: {r:?}");
+            assert!(r.in_blind, "{detail}: {r:?}");
+            let r = run(false, &bytes);
+            assert!(r.findings.iter().all(|f| f.rule != "FR1"), "{detail}: {r:?}");
+            assert!(!r.in_blind, "{detail}: {r:?}");
+        }
+        // a packet within both bounds is framed either way
+        let r = run(true, &test_packet(&[191, 1, 2]));
+        assert!(r.findings.iter().all(|f| f.rule != "FR1") && !r.in_blind, "{r:?}");
     }
 
     /// Inputs sealed under keys the tap does not have blind the beliefs that depend on them.
