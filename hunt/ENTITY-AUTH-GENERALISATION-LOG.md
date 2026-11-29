@@ -1178,3 +1178,51 @@ single-PUT binaries from the freeze commit `47b70263e`.
   - a relay corpus pinned to A, for HA3/UA3 under withheld mode;
   - the single-PUT withheld HA3/UA3 cases, which HA1/UA1 cover;
   - the re-freeze before any held-out run (on hold).
+
+### 2026-11-29, the R10 and withheld campaigns: results, triage, D5 stands
+
+- **All six ended** by 04:06 UTC, with 0 panics. Final objective counts:
+
+  | run | objectives |
+  |---|---:|
+  | `_r10_l0122_nobit`, `_r10_w160_nobit` | 0 each |
+  | `_r10_l0122_bit` | 2,764 |
+  | `_r10_w160_bit` | 4,070 |
+  | `_withheld_l0122` | 1 |
+  | `_withheld_w160` | 0 |
+
+  The handover is `campaign-runs/HANDOVER-2026-11-28-to-audit-session.md`. The binaries were copied
+  out of the scratchpad to `campaign-runs/2026-11-28-{r10-bit,withheld}/bin/`, and each run directory
+  has a `REPLAY.txt`.
+- **The triage session's catalogue:**
+  `campaign-runs/2026-11-28-r10-bit/triage/CATALOGUE-2026-11-29-audit-session.md`, with per-objective
+  TSVs beside it and in `campaign-runs/2026-11-28-withheld/triage/`.
+  - **Nothing new**, no crash, and no `Ambiguous order` finding, so plan item E is not needed.
+  - **The bit-level arms:** none of their 6,834 objectives replays as an objective under its run's
+    acknowledgment list.
+    - libssh: 0 claims.
+    - wolfSSH: 197 claims, all D2 (rekey SM1/SM2, SM5).
+    - The rest replay clean, as errors in the PUT, or as errors in the trace's own crypto before the
+      PUT.
+    - R8's puffin fix (`96bb7e330`) is in these binaries, so this tail has another cause. It is not
+      chased: **D5 stands**, and the bit-level arms stay off.
+  - **The withheld objective,** replayed with the corpus tool in withheld mode: server FR1 at event 21.
+    It is an UNIMPLEMENTED after the input at event 19, a cleartext packet of `packet_length` 7 and
+    `padding_length` 6.
+    - That packet has an empty payload, so no message number. It is 11 bytes: below RFC 4253 §6's
+      minimum of 16, and not a multiple of 8.
+    - The tap leaves it unframed (`padding + 2 > packet_length`), as R10 intends: R10 frames from 4
+      only a packet that has a message number.
+    - So it is not a harness artifact, and not an R11. It is a second instance of the pending FR1
+      conformance class, and it involves no HA2, HA3 or UA3.
+- **The FR1 class is back in the report queue.** The triage session had withdrawn it, reading R10 as
+  "not a libssh defect". The handover corrected that: R10 fixed the tap's blindness, and libssh's
+  acceptance is unchanged. The triage session agreed and checked it in libssh's source. Its FR1 note
+  carries both instances.
+- **Item C:** the triage session agrees that a password change is a conformance class, not a bypass.
+- **Item A:** the triage session agrees with the server rule, with one binding to keep.
+  - The rule judges whether the INFO_RESPONSE was solicited: whether an INFO_REQUEST was outstanding
+    when it arrived.
+  - It does not judge whether one is outstanding at the SUCCESS. Read that way, it would flag every
+    honest keyboard-interactive login.
+- **Next** (`hunt/PLAN-2026-11-28.md`): A, then C, both on the user's go.
