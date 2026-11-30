@@ -1226,3 +1226,74 @@ single-PUT binaries from the freeze commit `47b70263e`.
   - It does not judge whether one is outstanding at the SUCCESS. Read that way, it would flag every
     honest keyboard-interactive login.
 - **Next** (`hunt/PLAN-2026-11-28.md`): A, then C, both on the user's go.
+
+### 2026-11-30, plan item A: keyboard-interactive (RFC 4256)
+
+The user's go came with the triage session's reply ("A is clear to start"). The commits:
+`d7c48c531` (oracle), `b67535911` (grammar, libssh harness, seeds, tests), and this entry.
+
+- **Before:** nothing covered the method. A 60 was always a refusal-like answer, so an honest
+  keyboard-interactive login was UA1 on a server (its USERAUTH_SUCCESS answered nothing) and SM5 on a
+  client.
+- **The oracle** (`wire_auth.rs`, `wire_oracle.rs`):
+  - A keyboard-interactive request parses as `Credential::Interactive` and proves nothing by itself.
+  - A server's 60 is an INFO_REQUEST when it answers a keyboard-interactive request, or a response
+    of the exchange. Otherwise it stays PK_OK or PASSWD_CHANGEREQ.
+  - A delivered INFO_RESPONSE (61) is queued as a request is. Its answers prove the exchange user's
+    authorized password (UA1). The exchange ends at a USERAUTH_SUCCESS or FAILURE, or at a new
+    request (RFC 4252 §5).
+  - **SM8 (servers, security).** A server acts on an INFO_RESPONSE that no INFO_REQUEST of its own
+    awaited when it arrived: it answers it with USERAUTH_SUCCESS or a further INFO_REQUEST. This is
+    the triage session's binding (2026-11-29): the rule judges the response as it arrived, not
+    whether a request is outstanding at the success. Read the other way, every honest login would
+    fire.
+  - **SM8 (clients, conformance).** A client sends an INFO_RESPONSE that answers no INFO_REQUEST of
+    an exchange it started.
+  - **UA5 (conformance).** A server answers, with anything but a failure, a response whose number of
+    answers is not its INFO_REQUEST's number of prompts (RFC 4256 §3.4 requires a failure). libssh
+    refuses such a response itself.
+  - A response's answers are credentials for SEC1.
+- **The grammar:**
+  - `fn_method_keyboard_interactive`, `fn_kbdint_auth_data`;
+  - `fn_auth_name_keyboard_interactive`, as a name-list entry;
+  - `fn_info_request_password` (60, one prompt) and `fn_info_response` (61, one answer);
+  - 61 decodes as a raw message, like 60.
+- **The libssh harness:**
+  - The server answers a keyboard-interactive request through the message API, which serves every
+    version (the callback exists only from 0.12). It asks one prompt and checks the answer against
+    the shared (user, password) allow-list.
+  - The server does not list the method in its USERAUTH_FAILURE, so the differential corpus's bytes
+    are unchanged. libssh dispatches the request anyway.
+  - The client takes keyboard-interactive only when the server lists it and not password, so every
+    existing flow is unchanged.
+- **wolfSSH:** our builds are configured without `--enable-keyboard-interactive` and refuse the
+  method. So A covers libssh only. Adding wolfSSH means a rebuild of every wolfSSH vendor build,
+  which is the user's call.
+- **Seeds** (`divergent_seeds`, so in `with-divergent`; the withheld corpus gets their E and D
+  forms):
+  - `seed_client_attacker_kbdint` and `seed_server_attacker_kbdint`: honest logins, the baseline the
+    fuzzer mutates from.
+  - No trigger seed for the libssh state the triage session audited: the fuzzer and the oracle find
+    it, or they don't.
+- **A crash found on the way, handed to triage.** `seed_client_attacker_kbdint` aborts the process on
+  `wolfssh1420-asan-fix-all`: an ASan SEGV, a call through a null pointer.
+  - wolfSSH 1.4.20 is held out, and the code session did not analyse it.
+  - The note: `campaign-runs/2026-11-30-kbdint/HANDOVER-wolfssh1420-kbdint-abort.md`.
+  - `seeds::ABORTS` records the pair, and the corpus-wide tests skip it so that their binaries finish.
+- **Tests:**
+  - wire_oracle_audit 31, with three new:
+    - `kbdint_a_server_is_judged_on_the_response_it_answers`: honest logins, one round and two;
+      refusals; UA1 controls; SM8 after a failure, without an exchange, after a new request, and
+      after a PASSWD_CHANGEREQ; UA5; an unparsable response;
+    - `kbdint_a_client_responds_only_when_asked`;
+    - `kbdint_honest_logins_pass`: libssh 0.10.4–0.12.2, silent in both roles (0.8.3 has no
+      AES-GCM); wolfSSH refuses.
+  - lib 127 (`parses_keyboard_interactive`), withheld 229 pairs, term_zoo 6, wiretap 6, catalogue
+    31, determinism 2, settle 1, pinning 2, traces 13/16 (the 3 known failures, item G).
+- **The snapshot:** 0 of the 37,939 traces differ from R10's index (findings, verdict, pairing), on
+  all four corpora.
+- **Not done:**
+  - campaigns with the new seeds, on the user's go;
+  - wolfSSH (a rebuild);
+  - a two-party keyboard-interactive session: the libssh server does not list the method, so a
+    libssh client never picks it there.
