@@ -1297,3 +1297,64 @@ The user's go came with the triage session's reply ("A is clear to start"). The 
   - wolfSSH (a rebuild);
   - a two-party keyboard-interactive session: the libssh server does not list the method, so a
     libssh client never picks it there.
+
+### 2026-11-30 (cont.), plan item C (UA6), wolfSSH with keyboard-interactive, and the campaigns
+
+The user: "Do 1 and 2 and C and then propose a prompt for the gemini auditor". 1 is campaigns with the
+new seeds, 2 is wolfSSH with keyboard-interactive.
+
+- **C, UA6 (`65111feec`).**
+  - **The rule (conformance):** a server answers a password-change request (RFC 4252 §8, the
+    boolean TRUE) with USERAUTH_SUCCESS, or with a FAILURE of partial success. Either says the
+    password was changed, and the deployment changes none.
+  - The old password still proves the identity (R3). The triage session agreed (2026-11-29) that
+    this is conformance and not a bypass.
+  - **Parsing:** `Credential::Password` carries the change flag, also when the new password is cut
+    short.
+  - **The wolfSSH harness** refuses a change request. wolfSSH shows the request to the application,
+    so granting it would be the harness's claim. (wolfSSH 1.6.0 already refused it before the
+    callback.)
+  - **libssh** cannot be refused, since its server API hides the change. It grants the old password
+    and fires UA6, acknowledged per build in `tools/general/acknowledged.tsv` (0.12.2, 0.11.4,
+    0.10.4).
+  - `seed_client_attacker_passwd_change` moved from the differential corpus to `divergent_seeds`.
+  - **The snapshot, against A:** 223 libssh traces differ, all UA6. 222 were silent and are now UA6
+    alone; 1 UA1 trace adds UA6 after it. wolfSSH is unchanged.
+  - **Not done:** judging trailing bytes; no RFC rule refuses them (R3).
+- **wolfSSH with keyboard-interactive (`d4a6b1c03`).**
+  - **puffin-build:** the wolfSSH builder passes `--enable-keyboard-interactive`.
+    `features_header.cmake` installs `include/wolfssh/puffin_features.h` with the header-affecting
+    options of the library as configured (from its Makefile), since wolfSSH keeps them in its CFLAGS
+    and the harness must agree with it on `WS_UserAuthData`.
+  - **Rebuilt:** `wolfssh160-asan` only. The older builds wait for the re-freeze, and the 1.4.20
+    build stays to reproduce the abort handed to triage.
+  - **The harness:**
+    - server: one prompt, the password, against the allow-list;
+    - `wolfSSH_SetUserAuthTypes` keeps the listed methods at publickey,password;
+    - client: every prompt is answered with the password. wolfSSH's client takes the method
+      whenever it is listed.
+  - **The test** `kbdint_honest_logins_pass`: wolfSSH 1.6.0 logs in both ways, silently.
+  - **The snapshot, against C:** 23 wolfSSH 1.6.0 traces lose an acknowledged D2 finding (13 SM5,
+    10 rekey SM1/SM2).
+    - All 23 deliver a message 60 before it (checked on each, with the corpus tool's `dump_trace`
+      on both builds).
+    - The old build answered the 60 UNIMPLEMENTED and went on. The new one reads it as an
+      INFO_REQUEST and ends the session: a server sends DISCONNECT, a client stops.
+    - libssh is unchanged.
+- **The campaigns (item 1):** four, from 13:31 UTC for 12 hours, DY mutations only (D5), at
+  `d4a6b1c03`, with 10 cores each (8–47, the 40-core cap).
+  - Run directories: `campaign-runs/2026-11-30-kbdint/<run>/`, each with its `REPLAY.txt` and its
+    copy of the acknowledgment list. The binaries are in `campaign-runs/2026-11-30-kbdint/bin/`, run
+    from there, not from the scratchpad.
+
+    | run | PUT | mode | cores | port | seeds |
+    |---|---|---|---|---|---|
+    | `_kbd_l0122` | libssh 0.12.2 | owned | 8–17 | 2900 | 2,182 from `_r10_l0122_nobit` + 22 `with-divergent` |
+    | `_kbd_w160` | wolfSSH 1.6.0 (keyboard-interactive) | owned | 18–27 | 2901 | 2,436 from `_r10_w160_nobit` + 22 |
+    | `_kbd_withheld_l0122` | libssh 0.12.2 | withheld, pinned to D | 28–37 | 2902 | 1,074 from `_withheld_l0122` + 21 `withheld` |
+    | `_kbd_withheld_w160` | wolfSSH 1.6.0 | withheld, pinned to D | 38–47 | 2903 | 1,215 from `_withheld_w160` + 21 |
+
+  - The binary's `seed` command clears `./seeds` before writing: the previous corpus's traces are
+    copied after it.
+  - At 13:32: 0 objectives and 0 panics, and the edge maps are single-PUT (libssh 13,613; wolfSSH
+    26,581).
