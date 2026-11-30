@@ -1796,6 +1796,61 @@ fn kbdint_a_client_responds_only_when_asked() {
     s.send_c2s(&info_response(&[b"test"]));
     assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
 
+    // the server ends the exchange: several INFO_REQUESTs, no response, then success. The request is
+    // answered: no SM5 (triage, 2026-11-30: 196 libssh client objectives were this)
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    for _ in 0..6 {
+        s.send_s2c(&info_request(1));
+    }
+    s.send_s2c(&[52]);
+    s.send_c2s(&[90]);
+    assert_eq!(findings(&s.log), vec![], "{:?}", monitor(&s.log));
+
+    // two rounds, then success and the channel
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    s.send_c2s(&[90]);
+    assert_eq!(findings(&s.log), vec![]);
+
+    // a FAILURE ends the exchange: a 60 after it asks nothing
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
+
+    // a new request abandons the exchange: a response after it answers nothing, and the new request
+    // takes the success
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_s2c(&[52]);
+    s.send_c2s(&[90]);
+    assert_eq!(findings(&s.log), vec![]);
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_c2s(&info_response(&[b"test"]));
+    assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
+
+    // a response is no request: a success after an unsolicited one answers none of the client's
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    s.send_c2s(&[90]);
+    assert_eq!(findings(&s.log), vec![("SM8", SENT), ("SM5", AUTH_SUCCESS)]);
+
     // the answers are a credential: sealed under a key exchange whose host authentication failed
     let mut s = SealedSession::new(Role::Client, true, false, false);
     s.send_c2s(&userauth_kbdint(b"user"));

@@ -18,7 +18,8 @@
 # type 99, and SM2 type 99 answering a 98 delivered during the rekey. Two more from the keyboard-
 # interactive campaigns of 2026-11-30 (triage, campaign-runs/2026-11-30-kbdint/triage/
 # EARLY-LOOK-2026-11-30-kbdint.md): SM1 types 51 and 61, which keyboard-interactive brings into the
-# client's rekey window.
+# client's rekey window, and the server's SM2 52 answering a 61 (an INFO_RESPONSE) delivered during the
+# rekey.
 # Only rekey windows: an initial-KEX window violation is not acknowledged. Neither are UA1, SEC1, HA1 or
 # any other security rule, which stay judged on these sessions.
 wolfssh160	Client	SM1	50	sent during the rekey
@@ -45,6 +46,7 @@ wolfssh160	Server	SM1	97	sent during the rekey
 wolfssh160	Server	SM1	99	sent during the rekey
 wolfssh160	Server	SM1	100	sent during the rekey
 wolfssh160	Server	SM2	52	answers the type 50 delivered during the rekey
+wolfssh160	Server	SM2	52	answers the type 61 delivered during the rekey
 wolfssh160	Server	SM2	60	answers the type 50 delivered during the rekey
 wolfssh160	Server	SM2	81	answers the type 80 delivered during the rekey
 wolfssh160	Server	SM2	91	answers the type 90 delivered during the rekey

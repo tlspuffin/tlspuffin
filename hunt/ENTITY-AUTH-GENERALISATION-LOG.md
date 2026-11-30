@@ -1422,3 +1422,43 @@ new seeds, 2 is wolfSSH with keyboard-interactive.
     That is open between triage and the user;
   - it names a "Server SM2 52" D2 row. The list already has the one answering a type 50; an exact
     row is asked for, for the next relaunch.
+
+## 2026-11-30 (late afternoon): the client's keyboard-interactive accounting; kbdint3
+
+- **Triage found an oracle false positive.** The 196 libssh client SM5 objectives of the 13:31 round
+  had one cause: a client got several INFO_REQUESTs, sent no response, then got USERAUTH_SUCCESS and
+  opened a channel.
+  - The client accounting counted each INFO_REQUEST as an answer to the request, and each response
+    as a new request. That assumes requests and responses alternate one for one.
+  - The SUCCESS found nothing outstanding, so SM5 fired.
+- **The fix:**
+  - The client's requests are now a queue (`client_pending`), each marked keyboard-interactive or
+    not.
+  - A keyboard-interactive request stays outstanding through the INFO_REQUESTs of its exchange. Only
+    a USERAUTH_SUCCESS or FAILURE answers it, and the server may end the exchange after any
+    INFO_REQUEST (RFC 4256 §3.4).
+  - A 60 answering another request (PK_OK, PASSWD_CHANGEREQ) answers it.
+  - A FAILURE or SUCCESS ends the exchange.
+  - A new request abandons a started exchange (RFC 4252 §5).
+  - A response is no request: a SUCCESS after an unsolicited one answers none of the client's
+    requests, and SM5 judges it.
+  - This touches the code of the Gemini audit's F-01 and F-02. Those findings themselves wait for
+    the user.
+- **Tests** (`kbdint_a_client_responds_only_when_asked`, new cases):
+  - six INFO_REQUESTs, then success and the channel: no finding;
+  - two rounds: no finding;
+  - FAILURE, then a 60 and a response: SM8;
+  - a new request abandoning the exchange: no finding, then SM8 for a response after it;
+  - an unsolicited response, then success and the channel: SM8 and SM5.
+
+  Suites: lib 127, audit 32, traces 16, wiretap 6, withheld 1.
+- **The snapshot** (37,939 traces, against the `w2` index, so the libssh guard is included): 0
+  differences. The corpora predate keyboard-interactive, and for PK_OK and PASSWD_CHANGEREQ the queue
+  does what the counter did.
+- **A third D2 row**, sent exactly by triage: `wolfssh160 Server SM2 52 answers the type 61 delivered
+  during the rekey`.
+- **The wolfSSH server SM8/UA1:** triage now agrees it is the library's, not a harness gap. Its
+  harness stays unchanged. Triage calls it a separate, low-severity wolfSSH conformance item. Any
+  report is at the user's discretion.
+- **kbdint2** was stopped at 16:32, after 7 minutes, to take the fix. kbdint3 replaces it at 8 cores
+  per run, which keeps 8 of the 40 free for development.
