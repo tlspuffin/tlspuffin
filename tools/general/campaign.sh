@@ -28,7 +28,9 @@
 #
 # [corpus] is a corpus list (default with-divergent), or `seeds` to resume from the traces in ./seeds
 # (puffin imports them when no list is given): run from a directory holding them, with experiments/
-# linked to the shared one.
+# linked to the shared one. A resume loads ./seeds alone, not the corpus list: fill it with
+# tools/general/resume_seeds.sh, which writes a corpus's seeds and then one trace per hash of earlier
+# corpora (every client keeps its own copy of each testcase).
 set -euo pipefail
 bin=$(realpath "$1"); put=$2; cores=$3; port=$4; hours=$5; title=$6; corpus=${7:-with-divergent}
 log=campaign-$title.log
