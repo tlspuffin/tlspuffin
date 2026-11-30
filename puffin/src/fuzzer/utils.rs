@@ -2,9 +2,10 @@ use std::cell::Cell;
 
 use libafl_bolts::rands::Rand;
 
-use crate::algebra::{DYTerm, Term, TermType};
+use crate::algebra::{DYTerm, Term, TermDAG, TermMut, TermRef, TermTree, TermType};
+use crate::error::Error;
 use crate::protocol::ProtocolTypes;
-use crate::trace::{Action, Step, Trace};
+use crate::trace::{Action, Trace};
 
 thread_local! {
     /// Per-stage anchor step lock. When set to `Some(k)`, every anchor drawn by
@@ -87,9 +88,8 @@ pub struct TermConstraints {
     pub no_payload_in_subterm: bool,
     // when true: only look for terms with at least one payload in sub-terms
     pub must_payload_in_subterm: bool,
-    /// when true: we do not choose terms that have a list symbol and whose parent also has a list
-    /// symbol those terms are thus "inside a list", like t in fn_append(t,t3) for t =
-    /// fn(append(t1,t2)
+    /// when true: we do not choose list terms, whose encoding is the concatenation of the
+    /// encodings of their elements
     pub not_inside_list: bool,
     /// choose term giving higher probability to deeper term
     pub weighted_depth: bool,
@@ -143,12 +143,12 @@ impl TermConstraints {
     /// Returns whether a term is not extremely large (in which case we don't even bother exploring
     /// it)
     pub fn satisfy_size_max_constraints<PT: ProtocolTypes>(&self, term: &Term<PT>) -> bool {
-        term.size() < self.max_term_size
+        TermTree::size(term) < self.max_term_size
     }
 
     /// Returns whether `term` satisfies the constraints, for a caller that already knows its size.
     ///
-    /// [`TermType::size`] is recursive, so recomputing it at every node of a term makes a traversal
+    /// [`TermTree::size`] is recursive, so recomputing it at every node of a term makes a traversal
     /// quadratic in the term size. Traversals that fold the sizes bottom-up (see
     /// [`reservoir_sample`]) pass the size in instead.
     pub fn satisfy_constraints_with_size<PT: ProtocolTypes>(
@@ -277,8 +277,8 @@ pub fn reservoir_sample<'a, R: Rand, PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool
     filter: P,
     constraints: &TermConstraints,
     rand: &mut R,
-) -> Option<(&'a Term<PT>, TracePath)> {
-    let mut reservoir: Option<(&'a Term<PT>, TracePath)> = None;
+) -> Option<(TermRef<'a, PT>, TracePath)> {
+    let mut reservoir: Option<(TermRef<'a, PT>, TracePath)> = None;
     let mut visited = 0;
     let mut path = TermPath::new();
 
@@ -297,14 +297,14 @@ pub fn reservoir_sample<'a, R: Rand, PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool
                 if !constraints.satisfy_size_max_constraints(term) {
                     log::warn!(
                         "[reservoir_sample] Skipping term because it is too large: {}",
-                        term.size()
+                        TermTree::size(term)
                     );
                     continue; // the term is too large, we don't even bother
                 }
 
                 path.clear();
                 sample_subterms(
-                    term,
+                    TermRef::from(term),
                     step_index,
                     &mut path,
                     true,
@@ -325,10 +325,10 @@ pub fn reservoir_sample<'a, R: Rand, PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool
 }
 
 /// Post-order half of [`reservoir_sample`]: offers every selectable sub-term of `term` to the
-/// reservoir and returns `term`'s [`TermType::size`].
+/// reservoir and returns `term`'s [`TermTree::size`].
 ///
 /// The size is folded bottom-up so that the whole traversal stays linear in the term size:
-/// calling [`TermType::size`] at each node instead would make it quadratic.
+/// calling [`TermTree::size`] at each node instead would make it quadratic.
 ///
 /// `selectable` says whether this node may be picked at all. It is `false` under a node the
 /// constraints forbid recursing into ([`TermConstraints::should_recurse`]); the traversal still
@@ -340,38 +340,39 @@ pub fn reservoir_sample<'a, R: Rand, PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool
 /// reservoir is actually updated.
 #[allow(clippy::too_many_arguments)]
 fn sample_subterms<'a, R: Rand, PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool>(
-    term: &'a Term<PT>,
+    term: TermRef<'a, PT>,
     step_index: StepIndex,
     path: &mut TermPath,
     selectable: bool,
     filter: &P,
     constraints: &TermConstraints,
     rand: &mut R,
-    reservoir: &mut Option<(&'a Term<PT>, TracePath)>,
+    reservoir: &mut Option<(TermRef<'a, PT>, TracePath)>,
     visited: &mut usize,
 ) -> usize {
     struct Frame<'a, PT: ProtocolTypes> {
-        term: &'a Term<PT>,
+        term: TermRef<'a, PT>,
         selectable: bool,
         children_selectable: bool,
         /// Index of the next child to descend into: the frame is visited once it reaches the
         /// number of children.
         next_child: usize,
         /// Folded size of the children visited so far, plus 1 for the node itself. Mirrors
-        /// `TermType::size`: a non-symbolic term counts as an atom, and so does a variable or a
+        /// `TermTree::size`: a non-symbolic term counts as an atom, and so does a variable or a
         /// constant.
         size: usize,
     }
 
     fn new_frame<'a, PT: ProtocolTypes>(
-        term: &'a Term<PT>,
+        term: TermRef<'a, PT>,
         selectable: bool,
         constraints: &TermConstraints,
     ) -> Frame<'a, PT> {
+        let children_selectable = selectable && constraints.should_recurse(&term);
         Frame {
             term,
             selectable,
-            children_selectable: selectable && constraints.should_recurse(term),
+            children_selectable,
             next_child: 0,
             size: 1,
         }
@@ -383,14 +384,13 @@ fn sample_subterms<'a, R: Rand, PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool>(
     while !stack.is_empty() {
         let frame = stack.last_mut().unwrap();
 
-        let subterms: &'a [Term<PT>] = match &frame.term.term {
-            DYTerm::Application(_, subterms) if frame.term.is_symbolic() => subterms,
-            _ => &[],
-        };
-
         // Descend into the next child, left to right, before visiting this node.
-        if frame.next_child < subterms.len() {
-            let child = &subterms[frame.next_child];
+        let child = if frame.term.is_symbolic() {
+            frame.term.child(frame.next_child)
+        } else {
+            None
+        };
+        if let Some(child) = child {
             let children_selectable = frame.children_selectable;
             path.push(frame.next_child);
             frame.next_child += 1;
@@ -402,8 +402,8 @@ fn sample_subterms<'a, R: Rand, PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool>(
 
         // Check constraints and user filter
         if frame.selectable
-            && constraints.satisfy_constraints_with_size(frame.term, frame.size)
-            && filter(frame.term)
+            && constraints.satisfy_constraints_with_size(&frame.term, frame.size)
+            && filter(&frame.term)
         {
             *visited += 1;
 
@@ -427,65 +427,48 @@ fn sample_subterms<'a, R: Rand, PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool>(
     root_size
 }
 
+/// Mutable access to the sub-term at `term_path`, without copy (see [`TermMut`]).
 pub fn find_term_by_term_path_mut<'a, PT: ProtocolTypes>(
     term: &'a mut Term<PT>,
     term_path: &[usize],
-) -> Option<&'a mut Term<PT>> {
-    if term_path.is_empty() {
-        return Some(term);
-    }
-    let subterm_index = term_path[0];
+) -> Option<TermMut<'a, PT>> {
+    TermMut::at_path(term, term_path)
+}
 
-    match &mut term.term {
-        DYTerm::Variable(_) => None,
-        DYTerm::Application(_, subterms) => {
-            if let Some(subterm) = subterms.get_mut(subterm_index) {
-                find_term_by_term_path_mut(subterm, &term_path[1..])
-            } else {
-                None
-            }
-        }
+/// Copies the shared nodes on the path to the sub-term at `trace_path`, its node included, so that
+/// changing it in place only changes this occurrence (see [`TermDAG::unshare`]).
+pub fn unshare_term<PT: ProtocolTypes>(
+    trace: &mut Trace<PT>,
+    trace_path: &TracePath,
+) -> Result<(), Error> {
+    let (step_index, term_path) = trace_path;
+    match trace
+        .steps
+        .get_mut(*step_index)
+        .map(|step| &mut step.action)
+    {
+        Some(Action::Input(input)) => input.recipe.unshare(term_path),
+        _ => Err(Error::Term(format!(
+            "[unshare_term] no recipe at step {step_index}"
+        ))),
     }
 }
 
 pub fn find_term_by_term_path<'a, PT: ProtocolTypes>(
     term: &'a Term<PT>,
     term_path: &[usize],
-) -> Option<&'a Term<PT>> {
-    if term_path.is_empty() {
-        return Some(term);
-    }
-
-    let subterm_index = term_path[0];
-
-    match &term.term {
-        DYTerm::Variable(_) => None,
-        DYTerm::Application(_, subterms) => {
-            if let Some(subterm) = subterms.get(subterm_index) {
-                find_term_by_term_path(subterm, &term_path[1..])
-            } else {
-                None
-            }
-        }
-    }
+) -> Option<TermRef<'a, PT>> {
+    term.get(term_path).ok()
 }
 
 pub fn find_term_mut<'a, PT: ProtocolTypes>(
     trace: &'a mut Trace<PT>,
     trace_path: &TracePath,
-) -> Option<&'a mut Term<PT>> {
+) -> Option<TermMut<'a, PT>> {
     let (step_index, term_path) = trace_path;
-
-    let step: Option<&mut Step<PT>> = trace.steps.get_mut(*step_index);
-    if let Some(step) = step {
-        match &mut step.action {
-            Action::Input(input) => {
-                find_term_by_term_path_mut(&mut input.recipe, &term_path.clone())
-            }
-            Action::Output(_) => None,
-        }
-    } else {
-        None
+    match &mut trace.steps.get_mut(*step_index)?.action {
+        Action::Input(input) => find_term_by_term_path_mut(&mut input.recipe, term_path),
+        Action::Output(_) => None,
     }
 }
 
@@ -493,17 +476,11 @@ pub fn find_term_mut<'a, PT: ProtocolTypes>(
 pub fn find_term<'a, PT: ProtocolTypes>(
     trace: &'a Trace<PT>,
     trace_path: &TracePath,
-) -> Option<&'a Term<PT>> {
+) -> Option<TermRef<'a, PT>> {
     let (step_index, term_path) = trace_path;
-
-    let step: Option<&Step<PT>> = trace.steps.get(*step_index);
-    if let Some(step) = step {
-        match &step.action {
-            Action::Input(input) => find_term_by_term_path(&input.recipe, &term_path.clone()),
-            Action::Output(_) => None,
-        }
-    } else {
-        None
+    match &trace.steps.get(*step_index)?.action {
+        Action::Input(input) => find_term_by_term_path(&input.recipe, term_path),
+        Action::Output(_) => None,
     }
 }
 
@@ -511,7 +488,7 @@ pub fn choose<'a, R: Rand, PT: ProtocolTypes>(
     trace: &'a Trace<PT>,
     constraints: &TermConstraints,
     rand: &mut R,
-) -> Option<(&'a Term<PT>, (usize, TermPath))> {
+) -> Option<(TermRef<'a, PT>, (usize, TermPath))> {
     reservoir_sample(trace, |_| true, constraints, rand)
 }
 
@@ -520,7 +497,7 @@ pub fn choose_filtered<'a, R: Rand, PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool 
     constraints: &TermConstraints,
     filter: P,
     rand: &mut R,
-) -> Option<(&'a Term<PT>, (usize, TermPath))> {
+) -> Option<(TermRef<'a, PT>, (usize, TermPath))> {
     reservoir_sample(trace, filter, constraints, rand)
 }
 
@@ -528,20 +505,17 @@ pub fn choose_mut<'a, R: Rand, PT: ProtocolTypes>(
     trace: &'a mut Trace<PT>,
     constraints: &TermConstraints,
     rand: &mut R,
-) -> Option<(&'a mut Term<PT>, (usize, TermPath))> {
-    if let Some((_, (u, path))) = reservoir_sample(trace, |_| true, constraints, rand) {
-        let t = find_term_mut(trace, &(u, path.clone()));
-        t.map(|t| (t, (u, path)))
-    } else {
-        None
-    }
+) -> Option<(TermMut<'a, PT>, (usize, TermPath))> {
+    let (u, path) = reservoir_sample(trace, |_| true, constraints, rand)?.1;
+    let t = find_term_mut(trace, &(u, path.clone()));
+    t.map(|t| (t, (u, path)))
 }
 
 pub fn choose_term<'a, R: Rand, PT: ProtocolTypes>(
     trace: &'a Trace<PT>,
     constraints: &TermConstraints,
     rand: &mut R,
-) -> Option<&'a Term<PT>> {
+) -> Option<TermRef<'a, PT>> {
     reservoir_sample(trace, |_| true, constraints, rand).map(|ret| ret.0)
 }
 
@@ -549,12 +523,9 @@ pub fn choose_term_mut<'a, R: Rand, PT: ProtocolTypes>(
     trace: &'a mut Trace<PT>,
     constraints: &TermConstraints,
     rand: &mut R,
-) -> Option<&'a mut Term<PT>> {
-    if let Some(trace_path) = choose_term_path_filtered(trace, |_| true, constraints, rand) {
-        find_term_mut(trace, &trace_path)
-    } else {
-        None
-    }
+) -> Option<TermMut<'a, PT>> {
+    let trace_path = choose_term_path_filtered(trace, |_| true, constraints, rand)?;
+    find_term_mut(trace, &trace_path)
 }
 
 pub fn choose_term_filtered_mut<'a, R: Rand, PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool + Copy>(
@@ -562,12 +533,9 @@ pub fn choose_term_filtered_mut<'a, R: Rand, PT: ProtocolTypes, P: Fn(&Term<PT>)
     filter: P,
     constraints: &TermConstraints,
     rand: &mut R,
-) -> Option<&'a mut Term<PT>> {
-    if let Some(trace_path) = choose_term_path_filtered(trace, filter, constraints, rand) {
-        find_term_mut(trace, &trace_path)
-    } else {
-        None
-    }
+) -> Option<TermMut<'a, PT>> {
+    let trace_path = choose_term_path_filtered(trace, filter, constraints, rand)?;
+    find_term_mut(trace, &trace_path)
 }
 
 pub fn choose_term_path<R: Rand, PT: ProtocolTypes>(
@@ -613,9 +581,9 @@ fn collect_subterms<PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool + Copy>(
 
     let mut size = 1;
     if term.is_symbolic() {
-        match &term.term {
+        match &*term.term() {
             DYTerm::Variable(_) => {}
-            DYTerm::Application(_, subterms) => {
+            DYTerm::Application(_, subterms) | DYTerm::List(_, subterms) => {
                 for (i, subterm) in subterms.iter().enumerate() {
                     path.push(i);
                     size += collect_subterms(
@@ -628,6 +596,19 @@ fn collect_subterms<PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool + Copy>(
                     );
                     path.pop();
                 }
+            }
+            // A deconstructor's source is its single sub-term, at index 0.
+            DYTerm::Deconstructor(_, inner, _) => {
+                path.push(0);
+                size += collect_subterms(
+                    inner,
+                    path,
+                    children_selectable,
+                    filter,
+                    constraints,
+                    result,
+                );
+                path.pop();
             }
         }
     }
@@ -670,7 +651,11 @@ mod tests {
     use libafl_bolts::rands::StdRand;
 
     use super::*;
+    use crate::agent::{AgentDescriptor, AgentName};
+    use crate::algebra::dynamic_function::TypeShape;
     use crate::algebra::test_signature::*;
+    use crate::term;
+    use crate::trace::{InputAction, Query, Step};
 
     /// Verbatim copy of the recursive `sample_subterms` this module replaced, kept as the
     /// behavioural reference for `test_sample_subterms_matches_recursive_reference`.
@@ -681,23 +666,23 @@ mod tests {
         PT: ProtocolTypes,
         P: Fn(&Term<PT>) -> bool + Copy,
     >(
-        term: &'a Term<PT>,
+        term: &Term<PT>,
         step_index: StepIndex,
         path: &mut TermPath,
         selectable: bool,
         filter: P,
         constraints: &TermConstraints,
         rand: &mut R,
-        reservoir: &mut Option<(&'a Term<PT>, TracePath)>,
+        reservoir: &mut Option<(TermRef<'a, PT>, TracePath)>,
         visited: &mut usize,
     ) -> usize {
         let children_selectable = selectable && constraints.should_recurse(term);
 
         let mut size = 1;
         if term.is_symbolic() {
-            match &term.term {
+            match &*term.term() {
                 DYTerm::Variable(_) => {}
-                DYTerm::Application(_, subterms) => {
+                DYTerm::Application(_, subterms) | DYTerm::List(_, subterms) => {
                     for (path_index, subterm) in subterms.iter().enumerate() {
                         path.push(path_index);
                         size += sample_subterms_reference(
@@ -714,13 +699,29 @@ mod tests {
                         path.pop();
                     }
                 }
+                // A deconstructor's source is its single sub-term, at index 0.
+                DYTerm::Deconstructor(_, inner, _) => {
+                    path.push(0);
+                    size += sample_subterms_reference(
+                        inner,
+                        step_index,
+                        path,
+                        children_selectable,
+                        filter,
+                        constraints,
+                        rand,
+                        reservoir,
+                        visited,
+                    );
+                    path.pop();
+                }
             }
         }
 
         if selectable && constraints.satisfy_constraints_with_size(term, size) && filter(term) {
             *visited += 1;
             if reservoir.is_none() || rand.between(1, *visited) == 1 {
-                *reservoir = Some((term, (step_index, path.clone())));
+                *reservoir = Some((TermRef::new(term), (step_index, path.clone())));
             }
         }
 
@@ -731,7 +732,63 @@ mod tests {
     /// replaced: same visit order (hence same RNG draws), same folded sizes, same paths.
     #[test_log::test]
     fn test_sample_subterms_matches_recursive_reference() {
-        let trace = setup_simple_trace();
+        assert_sample_subterms_matches_reference(&setup_simple_trace());
+        assert_sample_subterms_matches_reference(&setup_deconstructor_trace());
+    }
+
+    /// A trace exercising [`DYTerm::Deconstructor`]: at the root, nested under an application,
+    /// under another deconstructor, and beside ordinary siblings.
+    fn setup_deconstructor_trace() -> TestTrace {
+        let server = AgentName::first();
+
+        // `deconstruct<Vec<u8>>(deconstruct<Vec<u8>>(fn_make_byte_container))`: the inner
+        // deconstructor sits at path [0, 0], so a wrong path fold shows up here.
+        let deconstructor_of_deconstructor = Term::from(DYTerm::Deconstructor(
+            TypeShape::of::<Vec<u8>>(),
+            Box::new(term! { D(fn_make_byte_container, Vec<u8>) }),
+            Query {
+                source: None,
+                matcher: None,
+                counter: 0,
+                is_claim: false,
+            },
+        ));
+
+        let recipes: Vec<TestTerm> = vec![
+            // Deconstructor at the root.
+            term! { D(fn_make_byte_container, Vec<u8>) },
+            deconstructor_of_deconstructor,
+            // Deconstructors under a list and under applications, with siblings on both sides:
+            // a size folded into the wrong sibling changes the outcome here.
+            term! {
+                [
+                    (fn_renegotiation_info_extension(D(fn_make_byte_container))),
+                    fn_signature_algorithm_extension,
+                    (fn_renegotiation_info_extension(
+                        (fn_hmac256(fn_hmac256_new_key, D(fn_make_byte_pair)))
+                    ))
+                ] / Vec<ClientExtension>
+            },
+        ];
+
+        Trace {
+            prior_traces: vec![],
+            descriptors: vec![AgentDescriptor::from_name(server)],
+            steps: recipes
+                .into_iter()
+                .map(|recipe| Step {
+                    agent: server,
+                    action: Action::Input(InputAction {
+                        precomputations: vec![],
+                        recipe,
+                    }),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn assert_sample_subterms_matches_reference(trace: &TestTrace) {
         let constraints = TermConstraints::default();
 
         for seed in 0..64u64 {
@@ -743,18 +800,18 @@ mod tests {
 
                 // Record the terms offered to the reservoir, in order. `filter` runs last in the
                 // `&&` chain, so this captures exactly the nodes that passed selectable + size.
-                let new_order: RefCell<Vec<*const Term<_>>> = RefCell::new(Vec::new());
+                let new_order: RefCell<Vec<usize>> = RefCell::new(Vec::new());
                 let mut new_reservoir = None;
                 let mut new_visited = 0;
                 let mut new_path = TermPath::new();
                 let mut new_rand = StdRand::with_seed(seed);
                 let new_size = sample_subterms(
-                    term,
+                    TermRef::from(term),
                     step_index,
                     &mut new_path,
                     true,
                     &|t: &Term<_>| {
-                        new_order.borrow_mut().push(t as *const _);
+                        new_order.borrow_mut().push(t.node_id());
                         true
                     },
                     &constraints,
@@ -763,7 +820,7 @@ mod tests {
                     &mut new_visited,
                 );
 
-                let ref_order: RefCell<Vec<*const Term<_>>> = RefCell::new(Vec::new());
+                let ref_order: RefCell<Vec<usize>> = RefCell::new(Vec::new());
                 let mut ref_reservoir = None;
                 let mut ref_visited = 0;
                 let mut ref_path = TermPath::new();
@@ -774,7 +831,7 @@ mod tests {
                     &mut ref_path,
                     true,
                     |t: &Term<_>| {
-                        ref_order.borrow_mut().push(t as *const _);
+                        ref_order.borrow_mut().push(t.node_id());
                         true
                     },
                     &constraints,
@@ -786,8 +843,8 @@ mod tests {
                 assert_eq!(new_size, ref_size, "folded size differs (seed {seed})");
                 assert_eq!(
                     new_size,
-                    term.size(),
-                    "folded size differs from TermType::size"
+                    TermTree::size(term),
+                    "folded size differs from TermTree::size"
                 );
                 assert_eq!(
                     new_visited, ref_visited,
@@ -801,8 +858,8 @@ mod tests {
                 assert!(new_path.is_empty(), "path left dirty (seed {seed})");
                 assert_eq!(new_path, ref_path, "path left dirty (seed {seed})");
 
-                let new_pick = new_reservoir.map(|(t, p)| (t as *const Term<_>, p));
-                let ref_pick = ref_reservoir.map(|(t, p)| (t as *const Term<_>, p));
+                let new_pick = new_reservoir.map(|(t, p)| (t.node_id(), p));
+                let ref_pick = ref_reservoir.map(|(t, p)| (t.node_id(), p));
                 assert_eq!(
                     new_pick, ref_pick,
                     "sampled term/path differs (seed {seed})"

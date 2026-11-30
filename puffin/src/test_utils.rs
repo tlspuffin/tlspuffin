@@ -1,5 +1,4 @@
-use crate::algebra::term::TermType;
-use crate::algebra::{DYTerm, Term};
+use crate::algebra::{DYTerm, Term, TermTree};
 use crate::execution::{ExecutionStatus, ForkError};
 use crate::graphviz::write_graphviz;
 use crate::protocol::ProtocolTypes;
@@ -25,7 +24,7 @@ impl<PT: ProtocolTypes> Trace<PT> {
                 Action::Input(input) => Some(&input.recipe),
                 Action::Output(_) => None,
             })
-            .map(|term| term.size())
+            .map(|term| TermTree::size(term))
             .sum()
     }
 
@@ -43,7 +42,7 @@ impl<PT: ProtocolTypes> Term<PT> {
     pub fn count_functions_by_name(&self, find_name: &'static str) -> usize {
         let mut found = 0;
         for term in self {
-            if let DYTerm::Application(func, _) = &term.term {
+            if let DYTerm::Application(func, _) = &*term.term() {
                 if func.name() == find_name {
                     found += 1;
                 }
