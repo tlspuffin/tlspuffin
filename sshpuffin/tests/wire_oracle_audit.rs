@@ -37,7 +37,7 @@ use sshpuffin::wire_crypto::{decrypt, exchange_hashes, negotiate, strict_kex, Ha
 use sshpuffin::wire_oracle::authentication_agreement;
 use sshpuffin::wire_oracle::{
     monitor, monitor_cached, Class, Report, ACCEPTED, ALGORITHM_MISMATCH, AMBIGUOUS, AUTH_SUCCESS, CREDENTIAL_LEAK,
-    HOST_AUTH, IDENTITY, SENT, TRANSCRIPT, UNAUTHENTIC, UNTRUSTED_HOST, USER_AUTH, DISAGREEMENT,
+    HOST_AUTH, IDENTITY, RESPONSE_MISMATCH, SENT, TRANSCRIPT, UNAUTHENTIC, UNTRUSTED_HOST, USER_AUTH, DISAGREEMENT,
 };
 use sshpuffin::wiretap::{Dir, Role, WireEvent, WireLog, WireTap};
 
@@ -1591,4 +1591,211 @@ fn ha3_and_ua3_want_the_two_ends_to_agree() {
     assert!(ua3.2.contains("userb"), "{ua3:?}");
     let ha3 = pair(userauth_pw(b"user", b"ssh-connection", 0, b"test"), Some(&[0x43u8; 32])).expect("HA3");
     assert_eq!((ha3.0, ha3.1), ("HA3", DISAGREEMENT), "{ha3:?}");
+}
+
+fn userauth_kbdint(user: &[u8]) -> Vec<u8> {
+    [vec![50u8], ssh_str(user), ssh_str(b"ssh-connection"), ssh_str(b"keyboard-interactive"), ssh_str(b""), ssh_str(b"")].concat()
+}
+
+/// An INFO_REQUEST (RFC 4256 §3.2) with `prompts` password prompts.
+fn info_request(prompts: u32) -> Vec<u8> {
+    let mut p = [vec![60u8], ssh_str(b""), ssh_str(b""), ssh_str(b""), prompts.to_be_bytes().to_vec()].concat();
+    for _ in 0..prompts {
+        p.extend(ssh_str(b"Password: "));
+        p.push(0);
+    }
+    p
+}
+
+/// An INFO_RESPONSE (RFC 4256 §3.4).
+fn info_response(answers: &[&[u8]]) -> Vec<u8> {
+    let mut p = [vec![61u8], (answers.len() as u32).to_be_bytes().to_vec()].concat();
+    for a in answers {
+        p.extend(ssh_str(a));
+    }
+    p
+}
+
+fn findings(log: &WireLog) -> Vec<(&'static str, &'static str)> {
+    monitor(log).findings.iter().map(|f| (f.rule, f.violation)).collect()
+}
+
+/// Plan item A (keyboard-interactive): a server's USERAUTH_SUCCESS answers the INFO_RESPONSE, whose
+/// answers prove the identity (UA1). A server acting on a response no INFO_REQUEST of its own awaited
+/// is SM8, judged on the response as it arrived: after a solicited response no INFO_REQUEST is
+/// outstanding, and an honest login must stay silent (the binding the triage session set, 2026-11-29).
+#[test]
+fn kbdint_a_server_is_judged_on_the_response_it_answers() {
+    // honest: request, INFO_REQUEST, the password, success
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    let r = monitor(&s.log);
+    assert!(r.findings.is_empty(), "{r:?}");
+    assert_eq!(r.justified.len(), 1, "{r:?}");
+    assert_eq!(r.justified[0].method, b"keyboard-interactive");
+
+    // honest, two rounds: a further INFO_REQUEST answering a solicited response, then success
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"wrong"]));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![]);
+
+    // honest refusal of a wrong answer
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"wrong"]));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    assert_eq!(findings(&s.log), vec![]);
+
+    // a wrong answer accepted: UA1, not SM8
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"wrong"]));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![("UA1", USER_AUTH)]);
+
+    // success to the request itself, nothing asked: the request proves nothing
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![("UA1", USER_AUTH)]);
+
+    // the password of another user is not this user's
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[fn_password_b().unwrap().as_slice()]));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![("UA1", USER_AUTH)]);
+
+    // a response after the exchange ended in failure is unsolicited: acting on it is SM8 (first), and
+    // the ended exchange's identity is not proven by it (UA1)
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"wrong"]));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    let r = monitor(&s.log);
+    assert_eq!(findings(&s.log), vec![("SM8", ACCEPTED), ("UA1", USER_AUTH)], "{r:?}");
+    assert_eq!(r.findings[0].class(), Class::Security);
+
+    // ... and so is a further INFO_REQUEST answering it
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"wrong"]));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&info_request(1));
+    assert_eq!(findings(&s.log), vec![("SM8", ACCEPTED)]);
+
+    // ... but not a failure answering it
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"wrong"]));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    assert_eq!(findings(&s.log), vec![]);
+
+    // a response with no exchange at all, accepted
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![("SM8", ACCEPTED), ("UA1", USER_AUTH)]);
+
+    // a new request abandons the exchange (RFC 4252 §5): a response after it is unsolicited
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"wrong"));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![("SM8", ACCEPTED), ("UA1", USER_AUTH)]);
+
+    // a 60 answering a password request is a PASSWD_CHANGEREQ, and starts no exchange
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![("SM8", ACCEPTED), ("UA1", USER_AUTH)]);
+
+    // UA5: more responses than prompts, accepted; the password among them proves the identity
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test", b"extra"]));
+    s.send_s2c(&[52]);
+    let r = monitor(&s.log);
+    assert_eq!(findings(&s.log), vec![("UA5", RESPONSE_MISMATCH)], "{r:?}");
+    assert_eq!(r.findings[0].class(), Class::Conformance);
+
+    // a response that does not parse, accepted
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&[61, 0, 0, 0, 5]);
+    s.send_s2c(&[52]);
+    assert!(monitor(&s.log).findings.iter().any(|f| f.rule == "UA1" && f.detail.contains("does not parse")));
+}
+
+/// Plan item A, the client side: an INFO_REQUEST answering the client's keyboard-interactive request
+/// solicits one response, which the server's USERAUTH_SUCCESS then answers (no SM5); a response with
+/// no INFO_REQUEST before it is SM8, a conformance finding; its answers are credentials (SEC1).
+#[test]
+fn kbdint_a_client_responds_only_when_asked() {
+    // honest: request, INFO_REQUEST, response, success, channel open
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    s.send_c2s(&[90]);
+    let r = monitor(&s.log);
+    assert!(r.findings.is_empty(), "{r:?}");
+
+    // a response nobody asked for: after a password request's failure
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    s.send_c2s(&info_response(&[b"test"]));
+    let r = monitor(&s.log);
+    assert_eq!(findings(&s.log), vec![("SM8", SENT)], "{r:?}");
+    assert_eq!(r.findings[0].class(), Class::Conformance);
+
+    // a second response to one INFO_REQUEST
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"test"]));
+    assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
+
+    // a 60 answering a password request is no INFO_REQUEST
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
+
+    // the answers are a credential: sealed under a key exchange whose host authentication failed
+    let mut s = SealedSession::new(Role::Client, true, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    assert!(findings(&s.log).contains(&("SEC1", CREDENTIAL_LEAK)), "{:?}", monitor(&s.log));
 }
