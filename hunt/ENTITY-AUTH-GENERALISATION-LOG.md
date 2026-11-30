@@ -1406,3 +1406,19 @@ new seeds, 2 is wolfSSH with keyboard-interactive.
     vendor defects. The relaunched campaigns show whether the SM8/UA1 class on libssh is gone.
 - **Not addressed:** the Gemini audit of A and C (`campaign-runs/2026-11-30-kbdint/
   AUDIT-gemini-2026-11-30.md`). The user says it is not finished.
+- **The relaunch:** four runs from 16:25 UTC for 12 hours, at `5d7134a0f`, DY only.
+  - Run directories: `campaign-runs/2026-11-30-kbdint2/<run>/` (`REPLAY.txt`, binaries in `bin/`).
+  - Each resumes from its stopped run's corpus, one trace per hash, plus the corpus seeds
+    (`resume_seeds.sh`).
+  - Cores 8–17, 41–50, 51–60 and 61–70; ports 2904–2907. Another user's tlspuffin runs hold 25–40
+    and 73–86.
+  - At 16:28: 10 clients each, no panic.
+  - Handover: `campaign-runs/2026-11-30-kbdint2/HANDOVER-2026-11-30-relaunch.md`.
+- **Triage's reply (after the commit):**
+  - it agrees: the guard is the application's, so there is no libssh report and no acknowledgment;
+  - it confirmed the wolfSSH client entry point on its side (read-only);
+  - it also calls the wolfSSH server SM8/UA1 (25) a harness gap. The code side reads them as the
+    library's, since wolfSSH keeps and guards the exchange itself, and leaves its harness unchanged.
+    That is open between triage and the user;
+  - it names a "Server SM2 52" D2 row. The list already has the one answering a type 50; an exact
+    row is asked for, for the next relaunch.
