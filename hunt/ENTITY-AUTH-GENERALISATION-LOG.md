@@ -1358,3 +1358,51 @@ new seeds, 2 is wolfSSH with keyboard-interactive.
     copied after it.
   - At 13:32: 0 objectives and 0 panics, and the edge maps are single-PUT (libssh 13,613; wolfSSH
     26,581).
+
+## 2026-11-30 (afternoon): the campaigns stopped and relaunched, G, the new-signatures mode
+
+- **Stopped at 16:17 UTC**, 2 h 46 min into their 12 hours, with the user's leave ("kill our own old
+  campaigns and relaunch if you deem this useful").
+  - The corpora had plateaued: libssh 5,602 to 5,823 entries from 14:00 to 16:15, wolfSSH 6,554 to
+    6,736.
+  - The objectives were the classes triage had already named
+    (`campaign-runs/2026-11-30-kbdint/triage/EARLY-LOOK-2026-11-30-kbdint.md`). They are not analysed
+    here.
+  - Each run directory has a `STOPPED.txt` with its final monitor line.
+- **The libssh harness answers only a response it asked for.**
+  - On libssh's message API the application sends the INFO_REQUEST. It also keeps the exchange: the
+    user name, which a response does not carry. So it keeps whether its INFO_REQUEST awaits a
+    response too.
+  - The field is `kbdint_asked`. It is set when the harness sends an INFO_REQUEST, and cleared when
+    it answers a response and by any other authentication request: password, publickey, or one
+    reaching the message callback (none, ...).
+  - A response the harness did not ask for gets USERAUTH_FAILURE, whatever it holds (RFC 4256 §3.4).
+  - Before this, the harness had no such check. The campaigns found libssh with this harness
+    accepting a response after its exchange had ended (SM8, UA1). Triage's lean is that the libssh
+    leg is harness-shaped, and the code side's reading of the API agrees.
+  - wolfSSH sends its INFO_REQUEST itself and keeps the exchange, so its harness has nothing to keep
+    and is unchanged.
+- **Two D2 rows** from triage's early look: `wolfssh160 Client SM1 51` and `61`, "sent during the
+  rekey". Keyboard-interactive brings these types into the client's rekey window.
+- **G is done.** The three `traces` tests skip wolfSSH before 1.5.0 and say so (`without_old_wolfssh`).
+  The held-out wolfSSH 1.4.21 server:
+  - cannot negotiate the host-key algorithm under the differential's uniform config (-1051);
+  - goes on after a refused SERVICE_REQUEST;
+  - stays DONE after a DISCONNECT.
+- **The new-signatures mode** (triage's request, `campaign-runs/triage-tools/
+  REQUEST-corpus-new-signatures-mode.md`):
+  - `SSHPUFFIN_CORPUS_NEW_SIGNATURES=<file>` in the corpus tool (`tests/order_ambiguity.rs`) writes
+    the findings that `acknowledged::acknowledged` refuses, the call the campaign policy makes, in the
+    shape of `SSHPUFFIN_CORPUS_SIGNATURES`;
+  - the two-party findings (SM7, HA3, UA3) come as role `Pair`;
+  - it needs `SSHPUFFIN_ACKNOWLEDGED`, and `_PUT` defaults to `SSHPUFFIN_CORPUS_PUT`.
+  - Checked on the 22 `with-divergent` seeds on libssh 0.12.2:
+    - with the registered list, nothing is new (libssh's UA6 is acknowledged);
+    - with an empty list, the UA6 is new;
+    - with no list, the tool stops and says why.
+- **Tests:** lib 127, `wire_oracle_audit` 32 (libssh's honest keyboard-interactive logins stay
+  silent with the guard), `traces` 16/16, `wiretap` 6, `withheld` 1/1 (every pair).
+  - No test sends libssh an unsolicited response: no hand-written trigger traces for suspected
+    vendor defects. The relaunched campaigns show whether the SM8/UA1 class on libssh is gone.
+- **Not addressed:** the Gemini audit of A and C (`campaign-runs/2026-11-30-kbdint/
+  AUDIT-gemini-2026-11-30.md`). The user says it is not finished.

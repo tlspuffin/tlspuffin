@@ -167,6 +167,9 @@ struct AGENT_TYPE
     /* SERVER role: the user of the last keyboard-interactive request (libssh gives a response
      * message no user name; the application keeps it, as libssh's samplesshd-kbdint does). */
     char kbdint_user[SSH_CLAIM_STR_LEN];
+    /* SERVER role: the harness's INFO_REQUEST awaits a response. Set when it sends one; cleared when
+     * it answers a response and by any new authentication request (RFC 4252 §5, RFC 4256 §3.4). */
+    bool kbdint_asked;
 
     /* High-level server-callbacks harness state. libssh keeps pointers to these
        callback structs for the whole session lifetime, so they must live in the
@@ -582,6 +585,7 @@ static int cb_auth_pubkey(ssh_session session,
 {
     (void)session;
     AGENT agent = (AGENT)userdata;
+    agent->kbdint_asked = false; /* a new request ends a keyboard-interactive exchange */
 
     if (sig_state != SSH_PUBLICKEY_STATE_NONE && sig_state != SSH_PUBLICKEY_STATE_VALID)
         return SSH_AUTH_DENIED;
@@ -626,6 +630,7 @@ cb_auth_password(ssh_session session, const char *user, const char *password, vo
 {
     (void)session;
     AGENT agent = (AGENT)userdata;
+    agent->kbdint_asked = false; /* a new request ends a keyboard-interactive exchange */
     /* Enforce the shared (user, password) allow-list, mirroring wolfSSH. */
     size_t pw_len = password ? strlen(password) : 0;
     if (!ssh_creds_password_authorized(user, (const uint8_t *)password, pw_len))
@@ -709,6 +714,12 @@ static void cb_global_request(ssh_session session, ssh_message message, void *us
  * libssh itself refuses a response whose number of answers is not the number of prompts.
  * keyboard-interactive is not added to the methods the server lists (ssh_set_auth_methods), so its
  * USERAUTH_FAILURE bytes stay those of the differential corpus; libssh dispatches the request anyway.
+ * On this API the application sends the INFO_REQUEST, and keeps the exchange (the user above), so it
+ * also keeps whether its INFO_REQUEST awaits a response (kbdint_asked): a response it did not ask for
+ * gets USERAUTH_FAILURE, whatever it holds (RFC 4256 §3.4), as a careful application does. Before
+ * 2026-11-30 the harness had no such check, and the campaigns of 2026-11-30 found it accepting a
+ * response after its exchange had ended (SM8, UA1; triage, EARLY-LOOK-2026-11-30-kbdint.md). wolfSSH
+ * sends its INFO_REQUEST itself, and keeps the exchange: its harness has nothing to keep.
  * Return 0 = handled (we replied); 1 = USERAUTH_FAILURE (ssh_message_reply_default). */
 static int cb_auth_kbdint(ssh_session session, ssh_message message, AGENT agent)
 {
@@ -719,8 +730,12 @@ static int cb_auth_kbdint(ssh_session session, ssh_message message, AGENT agent)
         const char *prompts[] = {"Password: "};
         char echo[] = {0};
         ssh_message_auth_interactive_request(message, "", "", 1, prompts, echo);
+        agent->kbdint_asked = true;
         return 0;
     }
+    if (!agent->kbdint_asked)
+        return 1;
+    agent->kbdint_asked = false;
     if (ssh_userauth_kbdint_getnanswers(session) == 1)
     {
         const char *answer = ssh_userauth_kbdint_getanswer(session, 0);
@@ -754,6 +769,9 @@ static int cb_message(ssh_session session, ssh_message message, void *userdata)
     if (ssh_message_type(message) == SSH_REQUEST_AUTH &&
         ssh_message_subtype(message) == SSH_AUTH_METHOD_INTERACTIVE)
         return cb_auth_kbdint(session, message, agent);
+    /* another method's request (none, ...) ends a keyboard-interactive exchange */
+    if (ssh_message_type(message) == SSH_REQUEST_AUTH)
+        agent->kbdint_asked = false;
     if (ssh_message_type(message) == SSH_REQUEST_CHANNEL_OPEN &&
         ssh_message_subtype(message) == SSH_CHANNEL_DIRECT_TCPIP)
     {

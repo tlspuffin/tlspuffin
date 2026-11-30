@@ -480,6 +480,26 @@ fn break_signature(term: &mut SshTerm) {
     }
 }
 
+/// `puts` without the wolfSSH builds before 1.5.0, the held-out 1.4.20 and 1.4.21 builds (added for the
+/// CVE work after the session tests were written). As servers they behave otherwise on three of them
+/// (plan item G of hunt/PLAN-2026-11-28.md, 2026-11-30; held-out builds are on hold):
+/// - under the differential's uniform configuration they cannot negotiate the host-key algorithm
+///   (WS_MATCH_KEY_ALGO_E, as `presets.toml` notes);
+/// - wolfSSH 1.4.21 goes on after a SERVICE_REQUEST other than ssh-userauth, and after the peer's
+///   DISCONNECT once its session is DONE, where 1.5.0 and later end the session.
+/// Seen on 1.4.21, the first of them the tests reached; 1.4.20 is skipped with it. The test names the
+/// builds it skips.
+fn without_old_wolfssh(puts: Vec<String>, test: &str) -> Vec<String> {
+    let wolfssh = put_names("wolfssh");
+    let (old, kept): (Vec<_>, Vec<_>) = puts
+        .into_iter()
+        .partition(|put| wolfssh.contains(put) && library_version(put) < vec![1, 5]);
+    if !old.is_empty() {
+        eprintln!("{test}: skipped, wolfSSH before 1.5.0 behaves otherwise here (plan item G): {old:?}");
+    }
+    kept
+}
+
 /// The libssh and wolfSSH PUTs that can run the attacker seeds.
 fn libssh_and_wolfssh_puts() -> (Vec<String>, Vec<String>) {
     let wolfssh = put_names("wolfssh");
@@ -665,6 +685,7 @@ fn harnesses_decide_the_same() {
     ];
 
     let (libssh, wolfssh) = libssh_and_wolfssh_puts();
+    let wolfssh = without_old_wolfssh(wolfssh, "harnesses_decide_the_same");
     let _exec = put_exec_lock();
     let mut failures = Vec::new();
     for first in &libssh {
@@ -690,7 +711,7 @@ fn a_refused_service_ends_the_session() {
         &[(term! { fn_ssh_userauth }, term! { fn_ssh_connection })],
     );
     let _exec = put_exec_lock();
-    for put in all_puts() {
+    for put in without_old_wolfssh(all_puts(), "a_refused_service_ends_the_session") {
         let (res, ctx) = execute_on(&put, &[server], &trace);
         assert!(
             matches!(res, Err(puffin::error::Error::Put(_))),
@@ -896,7 +917,7 @@ fn a_disconnect_after_the_handshake_ends_the_session() {
         args[0] = disconnect;
     }
     let _exec = put_exec_lock();
-    for put in all_puts() {
+    for put in without_old_wolfssh(all_puts(), "a_disconnect_after_the_handshake_ends_the_session") {
         let (res, ctx) = execute_on(&put, &[server], &trace);
         assert!(
             matches!(res, Err(puffin::error::Error::Put(_))),

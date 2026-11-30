@@ -15,10 +15,15 @@
 #   the peer's (RFC 4253 §7.1);
 # - SM5: its client takes a USERAUTH_SUCCESS that answers none of its own requests.
 # Two client signatures came from the 2026-11-27 R9 campaign (3 objectives, the same root cause): SM1
-# type 99, and SM2 type 99 answering a 98 delivered during the rekey.
+# type 99, and SM2 type 99 answering a 98 delivered during the rekey. Two more from the keyboard-
+# interactive campaigns of 2026-11-30 (triage, campaign-runs/2026-11-30-kbdint/triage/
+# EARLY-LOOK-2026-11-30-kbdint.md): SM1 types 51 and 61, which keyboard-interactive brings into the
+# client's rekey window.
 # Only rekey windows: an initial-KEX window violation is not acknowledged. Neither are UA1, SEC1, HA1 or
 # any other security rule, which stay judged on these sessions.
 wolfssh160	Client	SM1	50	sent during the rekey
+wolfssh160	Client	SM1	51	sent during the rekey
+wolfssh160	Client	SM1	61	sent during the rekey
 wolfssh160	Client	SM1	82	sent during the rekey
 wolfssh160	Client	SM1	90	sent during the rekey
 wolfssh160	Client	SM1	92	sent during the rekey
