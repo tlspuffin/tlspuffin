@@ -256,6 +256,9 @@ fn corpus_seeds_run_on_every_put() {
     let mut failures = Vec::new();
     for put in all_puts() {
         for (i, (trace, name)) in seeds.iter().enumerate() {
+            if aborts(name, &put) {
+                continue; // a known crash of the PUT (`seeds::ABORTS`), triage's
+            }
             let (res, ctx) = execute_on(&put, &[client, server], trace);
             match &res {
                 Ok(()) => {}

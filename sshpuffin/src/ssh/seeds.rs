@@ -291,6 +291,23 @@ pub fn build_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
 /// stack at a time, an injected rekey, the incomplete-rekey window (RFC 4253 §7.1) and
 /// an honest relay between two real stacks. Promote a seed to the differential corpus
 /// once its divergence class is bucketed.
+/// The (seed, PUT) pairs whose execution aborts the process: a crash of the PUT under ASan
+/// (`abort_on_error`), found by running the seeds, not judged here (it is the triage session's). The
+/// tests that run every seed on every PUT skip them ([`aborts`]): an abort ends the whole test binary.
+/// A campaign on such a PUT sees the crash at once, as an objective.
+/// - `seed_client_attacker_kbdint` (and its withheld form) on wolfSSH 1.4.20: an ASan SEGV, a call
+///   through a null pointer, during the keyboard-interactive login (2026-11-30, plan item A; seen on
+///   `wolfssh1420-asan-fix-all`, the other 1.4.20 build is skipped with it). Our wolfSSH builds have
+///   no keyboard-interactive, and the harness sets no callback for it; 1.4.21 to 1.6.0 refuse the
+///   request.
+pub const ABORTS: &[(&str, &str)] = &[("seed_client_attacker_kbdint", "wolfssh1420")];
+
+/// Whether running the seed `seed` (or a form of it, by name prefix) on the PUT `put` aborts the
+/// process ([`ABORTS`]).
+pub fn aborts(seed: &str, put: &str) -> bool {
+    ABORTS.iter().any(|(s, p)| seed.starts_with(s) && put.starts_with(p))
+}
+
 pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
     let client = AgentName::first();
     let server = client.next();
@@ -350,6 +367,10 @@ pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
             seed_handshake_two_party_packet_complete(client, server),
             "seed_handshake_two_party_packet_complete",
         ),
+        // Plan item A: honest keyboard-interactive logins, one per attacker role. Divergent: our
+        // wolfSSH builds have no keyboard-interactive.
+        (seed_client_attacker_kbdint(server), "seed_client_attacker_kbdint"),
+        (seed_server_attacker_kbdint(client), "seed_server_attacker_kbdint"),
         // NOTE: the DIVERGING RFC-conformance PROBE seeds are DELIBERATELY NOT
         // registered here — they diverge BY DESIGN and are kept only as
         // callable, documented reproducers / regression fixtures (see
@@ -1656,6 +1677,73 @@ pub fn seed_client_attacker_passwd_change(server: AgentName) -> Trace<SshProtoco
             sealed_step(&keys, &svc_req),
             OutputAction::new_step(server), // SERVICE_ACCEPT
             sealed_step(&keys, &auth_req),
+            OutputAction::new_step(server), // USERAUTH_SUCCESS / FAILURE
+        ],
+        ..Default::default()
+    }
+}
+
+/// Plan item A (RFC 4256): an honest keyboard-interactive login. After the SERVICE_ACCEPT, a
+/// "keyboard-interactive" USERAUTH_REQUEST; the server's INFO_REQUEST (one prompt, the libssh
+/// harness's); the user's password as the one response; the server's USERAUTH_SUCCESS.
+///
+/// Divergent (`divergent_seeds`): our wolfSSH builds have no keyboard-interactive and refuse the
+/// request. It is the honest baseline the fuzzer mutates from (the order, the number and the content
+/// of the responses); it triggers nothing by itself.
+pub fn seed_client_attacker_kbdint(server: AgentName) -> Trace<SshProtocolTypes> {
+    let server_banner_id =
+        term! { fn_banner_id(((server, 0)[Some(SshQueryMatcher::Banner)]/RawSshMessage)) };
+    let server_kexinit = term! { (server, 0)[None]/SshMessage };
+    let server_ecdh_reply_msg = term! { (server, 1)[None]/SshMessage };
+    let server_ecdh_reply_raw =
+        term! { (server, 0)[Some(SshQueryMatcher::MsgType(31))]/RawSshMessage };
+    let server_ecdh_pub = term! { fn_server_ecdh_pubkey((@server_ecdh_reply_msg)) };
+    let server_hostkey = term! { fn_server_hostkey_raw((@server_ecdh_reply_raw)) };
+    let shared = term! { fn_ecdh_shared_secret((fn_client_ecdh_privkey), (@server_ecdh_pub)) };
+    let our_kexinit = client_kexinit_aesgcm(&term! { fn_placeholder_16bytes });
+    let i_c = term! { fn_kexinit_payload((@our_kexinit)) };
+    let i_s = term! { fn_kexinit_payload((@server_kexinit)) };
+    let exch_hash = term! {
+        fn_kex_exchange_hash(
+            (fn_puffin_id), (@server_banner_id), (@i_c), (@i_s),
+            (@server_hostkey), (fn_client_ecdh_pubkey), (@server_ecdh_pub), (@shared)
+        )
+    };
+    let keys = SealKeys::client(server, &shared, &exch_hash);
+
+    let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
+    let auth_req = term! {
+        fn_user_auth_request((fn_username), (fn_ssh_connection), (fn_method_keyboard_interactive),
+                             (fn_kbdint_auth_data))
+    };
+    let response = term! { fn_info_response((fn_password)) };
+
+    Trace {
+        prior_traces: vec![],
+        descriptors: vec![AgentDescriptor::from_config(
+            server,
+            SshDescriptorConfig {
+                typ: AgentType::Server,
+                try_reuse: false,
+                ..Default::default()
+            },
+        )],
+        steps: vec![
+            OutputAction::new_step(server),
+            InputAction::new_step(server, term! { fn_banner(fn_puffin_banner) }),
+            OutputAction::new_step(server), // KEXINIT
+            InputAction::new_step(server, term! { fn_packet((@our_kexinit)) }),
+            InputAction::new_step(
+                server,
+                term! { fn_packet((fn_kex_ecdh_init((fn_client_ecdh_pubkey)))) },
+            ),
+            OutputAction::new_step(server), // KEX_ECDH_REPLY, NEWKEYS
+            InputAction::new_step(server, term! { fn_packet((fn_new_keys)) }),
+            sealed_step(&keys, &svc_req),
+            OutputAction::new_step(server), // SERVICE_ACCEPT
+            sealed_step(&keys, &auth_req),
+            OutputAction::new_step(server), // INFO_REQUEST
+            sealed_step(&keys, &response),
             OutputAction::new_step(server), // USERAUTH_SUCCESS / FAILURE
         ],
         ..Default::default()
@@ -3235,6 +3323,80 @@ pub fn seed_server_attacker_full_aesgcm(client: AgentName) -> Trace<SshProtocolT
             OutputAction::new_step(client), // SERVICE_REQUEST
             sealed_step(&keys, &svc_accept),
             OutputAction::new_step(client), // USERAUTH_REQUEST
+            sealed_step(&keys, &auth_success),
+            OutputAction::new_step(client), // CHANNEL_OPEN
+        ],
+        ..Default::default()
+    }
+}
+
+/// Plan item A (RFC 4256), the server attacker: an honest keyboard-interactive login of the client
+/// PUT. The attacker refuses the client's "none" with a USERAUTH_FAILURE that lists only
+/// keyboard-interactive, so the client asks for it (the libssh client harness takes the password
+/// when it is listed, keyboard-interactive otherwise); it asks one prompt (INFO_REQUEST), reads
+/// nothing of the response, and grants USERAUTH_SUCCESS. The client then opens its channel.
+///
+/// Divergent (`divergent_seeds`): our wolfSSH builds have no keyboard-interactive. It is the honest
+/// baseline the fuzzer mutates from; it triggers nothing by itself.
+pub fn seed_server_attacker_kbdint(client: AgentName) -> Trace<SshProtocolTypes> {
+    let client_banner_id = term! { fn_banner_id(((client, 0)[None]/RawSshMessage)) };
+    let client_kexinit = term! { (client, 0)[None]/SshMessage };
+    let q_c = term! { (client, 0)[None]/SshBytes };
+    let our_kexinit = server_kexinit_aesgcm(&term! { fn_placeholder_16bytes });
+    let shared = term! { fn_ecdh_shared_secret((fn_client_ecdh_privkey), (@q_c)) };
+    let i_c = term! { fn_kexinit_payload((@client_kexinit)) };
+    let i_s = term! { fn_kexinit_payload((@our_kexinit)) };
+    let exch_hash = term! {
+        fn_kex_exchange_hash(
+            (@client_banner_id), (fn_puffin_id), (@i_c), (@i_s),
+            (fn_server_rsa_pubkey_bytes), (@q_c), (fn_client_ecdh_pubkey), (@shared)
+        )
+    };
+    let sig = term! { fn_sign_exchange_hash((@exch_hash)) };
+    let keys = SealKeys::server(client, &shared, &exch_hash);
+
+    let svc_accept = term! { fn_service_accept((fn_ssh_userauth)) };
+    let refuse_none = term! {
+        fn_user_auth_failure((fn_namelist_1((fn_auth_name_keyboard_interactive))), (fn_false))
+    };
+    let info_request = term! { fn_info_request_password };
+    let auth_success = term! { fn_user_auth_success };
+
+    Trace {
+        prior_traces: vec![],
+        descriptors: vec![AgentDescriptor::from_config(
+            client,
+            SshDescriptorConfig {
+                typ: AgentType::Client,
+                try_reuse: false,
+                ..Default::default()
+            },
+        )],
+        steps: vec![
+            OutputAction::new_step(client),
+            InputAction::new_step(client, term! { fn_banner(fn_puffin_banner) }),
+            OutputAction::new_step(client), // KEXINIT
+            InputAction::new_step(client, term! { fn_packet((@our_kexinit)) }),
+            OutputAction::new_step(client), // KEX_ECDH_INIT
+            InputAction::new_step(
+                client,
+                term! {
+                    fn_packet((fn_kex_ecdh_reply(
+                        (fn_server_rsa_pubkey),
+                        (fn_client_ecdh_pubkey),
+                        (fn_ssh_signature((fn_algo_rsa_sha2_256), (@sig)))
+                    )))
+                },
+            ),
+            OutputAction::new_step(client), // NEWKEYS
+            InputAction::new_step(client, term! { fn_packet((fn_new_keys)) }),
+            OutputAction::new_step(client), // SERVICE_REQUEST
+            sealed_step(&keys, &svc_accept),
+            OutputAction::new_step(client), // USERAUTH_REQUEST "none"
+            sealed_step(&keys, &refuse_none),
+            OutputAction::new_step(client), // USERAUTH_REQUEST "keyboard-interactive"
+            sealed_step(&keys, &info_request),
+            OutputAction::new_step(client), // INFO_RESPONSE
             sealed_step(&keys, &auth_success),
             OutputAction::new_step(client), // CHANNEL_OPEN
         ],

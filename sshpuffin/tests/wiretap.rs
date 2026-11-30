@@ -24,7 +24,7 @@ use sshpuffin::put::set_wire_tap;
 use sshpuffin::put_registry::{put_names, ssh_registry};
 use sshpuffin::ssh::fn_impl::*;
 use sshpuffin::ssh::seeds::{
-    create_with_divergent_corpus, seed_client_attacker_full_ctr, seed_server_attacker_session_aesgcm,
+    aborts, create_with_divergent_corpus, seed_client_attacker_full_ctr, seed_server_attacker_session_aesgcm,
 };
 use sshpuffin::ssh::vulnerabilities::{
     witness_cve_2025_11625, witness_cve_2025_14942, witness_wolfssh_f_7628,
@@ -108,6 +108,9 @@ fn seeds_pass_the_wire_oracle() {
         let (mut logs, mut events, mut proven) = (0usize, 0usize, 0usize);
         let mut notes = std::collections::BTreeMap::<String, usize>::new();
         for (trace, name) in &seeds {
+            if aborts(name, &put) {
+                continue; // a known crash of the PUT (`seeds::ABORTS`), triage's
+            }
             let (_res, approach1, ctx) = execute_on(&put, &[client, server], trace);
             if let Some(v) = approach1 {
                 failures.push(format!("{put} {name}: approach 1 fired: {v}"));
@@ -293,6 +296,9 @@ fn seeds_decrypt_completely_and_their_exchange_hashes_agree() {
         let (mut opened, mut epochs, mut agree, mut unchecked) = (0usize, 0usize, 0usize, Vec::new());
         let mut ciphers = std::collections::BTreeSet::new();
         for (trace, name) in &seeds {
+            if aborts(name, &put) {
+                continue; // a known crash of the PUT (`seeds::ABORTS`), triage's
+            }
             let (_res, _a1, ctx) = execute_on(&put, &[client, server], trace);
             for agent in [client, server] {
                 let Some(tap) = tap_of(&ctx, agent) else {

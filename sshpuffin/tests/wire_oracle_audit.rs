@@ -34,7 +34,9 @@ use sshpuffin::ssh::seeds::{
 use sshpuffin::violation::{set_wire_oracle, SshSecurityViolationPolicy};
 use sshpuffin::wire_auth::{verify, SigCheck, UserauthRequest};
 use sshpuffin::wire_crypto::{decrypt, exchange_hashes, negotiate, strict_kex, HashCheck, Kexinit, Tail};
-use sshpuffin::wire_oracle::authentication_agreement;
+use sshpuffin::wire_oracle::{authentication_agreement, timeline};
+use sshpuffin::put_registry::put_names;
+use sshpuffin::ssh::seeds::{aborts, seed_client_attacker_kbdint, seed_server_attacker_kbdint};
 use sshpuffin::wire_oracle::{
     monitor, monitor_cached, Class, Report, ACCEPTED, ALGORITHM_MISMATCH, AMBIGUOUS, AUTH_SUCCESS, CREDENTIAL_LEAK,
     HOST_AUTH, IDENTITY, RESPONSE_MISMATCH, SENT, TRANSCRIPT, UNAUTHENTIC, UNTRUSTED_HOST, USER_AUTH, DISAGREEMENT,
@@ -1798,4 +1800,58 @@ fn kbdint_a_client_responds_only_when_asked() {
     s.send_s2c(&info_request(1));
     s.send_c2s(&info_response(&[b"test"]));
     assert!(findings(&s.log).contains(&("SEC1", CREDENTIAL_LEAK)), "{:?}", monitor(&s.log));
+}
+
+/// Plan item A: the honest keyboard-interactive seeds, on every PUT. On libssh (but 0.8.3, which has no
+/// AES-GCM) the server asks one prompt and grants the password, and the client answers the prompt and
+/// opens its channel, with no finding and no policy violation (UA2 included: the claims name
+/// keyboard-interactive). Our wolfSSH builds have no keyboard-interactive: the server refuses it.
+#[test]
+fn kbdint_honest_logins_pass() {
+    let _g = lock();
+    set_wire_oracle(true);
+    let a = AgentName::first();
+    let mut failures = Vec::new();
+    for put in [put_names("libssh"), put_names("wolfssh")].concat() {
+        for (name, trace) in [
+            ("seed_client_attacker_kbdint", seed_client_attacker_kbdint(a)),
+            ("seed_server_attacker_kbdint", seed_server_attacker_kbdint(a)),
+        ] {
+            if aborts(name, &put) {
+                eprintln!("{put} {name}: skipped, a known crash of the PUT (`seeds::ABORTS`)");
+                continue;
+            }
+            let (res, ctx) = run(&put, &[a], &trace, true);
+            let Some(tap) = tap_of(&ctx, a) else {
+                failures.push(format!("{put} {name}: no wire tap"));
+                continue;
+            };
+            let log = tap.log();
+            let sent: Vec<u8> = timeline(&log, &decrypt(&log))
+                .iter()
+                .filter(|m| m.dir == Dir::Out)
+                .filter_map(|m| m.payload.first().copied())
+                .collect();
+            let r = monitor(&log);
+            let violation = matches!(res, Err(puffin::error::Error::SecurityClaim(_)));
+            eprintln!("{put} {name}: sent {sent:?}, findings {:?}, res {res:?}", r.findings);
+            let expected: &[u8] = match (put.starts_with("libssh"), name.contains("client_attacker")) {
+                _ if put.starts_with("libssh083") => &[],
+                (true, true) => &[60, 52],
+                (true, false) => &[61, 90],
+                (false, true) => &[51],
+                (false, false) => &[],
+            };
+            if !expected.iter().all(|t| sent.contains(t)) {
+                failures.push(format!("{put} {name}: sent {sent:?}, expected {expected:?} among them"));
+            }
+            if put.starts_with("libssh") && (violation || !r.findings.is_empty()) {
+                failures.push(format!("{put} {name}: {res:?}, {:?}", r.findings));
+            }
+            if put.starts_with("wolfssh") && name.contains("client_attacker") && (violation || !r.findings.is_empty()) {
+                failures.push(format!("{put} {name}: {res:?}, {:?}", r.findings));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

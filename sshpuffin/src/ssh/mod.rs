@@ -100,6 +100,9 @@ define_signature!(
     fn_method_password
     fn_method_publickey
     fn_method_none
+    fn_method_keyboard_interactive
+    fn_auth_name_keyboard_interactive
+    fn_kbdint_auth_data
     fn_username
     fn_password
     fn_channel_session
@@ -264,6 +267,8 @@ define_signature!(
     fn_user_auth_failure
     fn_user_auth_success
     fn_user_auth_banner
+    fn_info_request_password
+    fn_info_response
     fn_global_request
     fn_request_success
     fn_request_failure

@@ -16,7 +16,7 @@ use puffin::trace::{Spawner, Trace, TraceContext};
 use sshpuffin::protocol::{SshProtocolBehavior, SshProtocolTypes};
 use sshpuffin::put::{set_intended_server, HostId};
 use sshpuffin::put_registry::{put_names, ssh_registry};
-use sshpuffin::ssh::seeds::{build_corpus, build_withheld_corpus, divergent_seeds};
+use sshpuffin::ssh::seeds::{aborts, build_corpus, build_withheld_corpus, divergent_seeds};
 use sshpuffin::wire_crypto::decrypt;
 use sshpuffin::wire_oracle::{monitor, timeline};
 use sshpuffin::wiretap::{Dir, WireTap};
@@ -52,6 +52,9 @@ fn each_withheld_seed_behaves_as_its_owned_form() {
         // (USERAUTH_REQUEST, 50), on every PUT that keys these AES-GCM seeds (not libssh 0.8.3)
         let (mut e_logged_in, mut d_trusted) = (false, false);
         for (w, name) in &withheld {
+            if aborts(name, &put) {
+                continue; // a known crash of the PUT (`seeds::ABORTS`), triage's
+            }
             let (stem, pin) = match name {
                 n if n.ends_with("_key_e") => (&n[..n.len() - 6], None),
                 n if n.ends_with("_d") => (&n[..n.len() - 2], Some(HostId::D)),
