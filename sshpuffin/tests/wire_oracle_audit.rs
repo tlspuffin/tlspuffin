@@ -1805,9 +1805,11 @@ fn kbdint_a_client_responds_only_when_asked() {
 }
 
 /// Plan item A: the honest keyboard-interactive seeds, on every PUT. On libssh (but 0.8.3, which has no
-/// AES-GCM) the server asks one prompt and grants the password, and the client answers the prompt and
-/// opens its channel, with no finding and no policy violation (UA2 included: the claims name
-/// keyboard-interactive). Our wolfSSH builds have no keyboard-interactive: the server refuses it.
+/// AES-GCM) and on wolfSSH 1.6.0, built with `--enable-keyboard-interactive` since 2026-11-30, the
+/// server asks one prompt and grants the password, and the client answers the prompt and opens its
+/// channel, with no finding and no policy violation (UA2 included: the claims name
+/// keyboard-interactive). The older wolfSSH builds, made before, have no keyboard-interactive: the
+/// server refuses it.
 #[test]
 fn kbdint_honest_logins_pass() {
     let _g = lock();
@@ -1837,7 +1839,8 @@ fn kbdint_honest_logins_pass() {
             let r = monitor(&log);
             let violation = matches!(res, Err(puffin::error::Error::SecurityClaim(_)));
             eprintln!("{put} {name}: sent {sent:?}, findings {:?}, res {res:?}", r.findings);
-            let expected: &[u8] = match (put.starts_with("libssh"), name.contains("client_attacker")) {
+            let kbdint = put.starts_with("libssh") || put == "wolfssh160-asan";
+            let expected: &[u8] = match (kbdint, name.contains("client_attacker")) {
                 _ if put.starts_with("libssh083") => &[],
                 (true, true) => &[60, 52],
                 (true, false) => &[61, 90],
@@ -1847,10 +1850,10 @@ fn kbdint_honest_logins_pass() {
             if !expected.iter().all(|t| sent.contains(t)) {
                 failures.push(format!("{put} {name}: sent {sent:?}, expected {expected:?} among them"));
             }
-            if put.starts_with("libssh") && (violation || !r.findings.is_empty()) {
+            if kbdint && (violation || !r.findings.is_empty()) {
                 failures.push(format!("{put} {name}: {res:?}, {:?}", r.findings));
             }
-            if put.starts_with("wolfssh") && name.contains("client_attacker") && (violation || !r.findings.is_empty()) {
+            if !kbdint && name.contains("client_attacker") && (violation || !r.findings.is_empty()) {
                 failures.push(format!("{put} {name}: {res:?}, {:?}", r.findings));
             }
         }

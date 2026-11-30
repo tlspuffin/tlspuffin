@@ -289,9 +289,9 @@ pub fn build_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
 /// A campaign on such a PUT sees the crash at once, as an objective.
 /// - `seed_client_attacker_kbdint` (and its withheld form) on wolfSSH 1.4.20: an ASan SEGV, a call
 ///   through a null pointer, during the keyboard-interactive login (2026-11-30, plan item A; seen on
-///   `wolfssh1420-asan-fix-all`, the other 1.4.20 build is skipped with it). Our wolfSSH builds have
-///   no keyboard-interactive, and the harness sets no callback for it; 1.4.21 to 1.6.0 refuse the
-///   request.
+///   `wolfssh1420-asan-fix-all`, the other 1.4.20 build is skipped with it). That build has no
+///   keyboard-interactive, and the harness sets no callback for it; 1.4.21 and 1.5.0, built the same
+///   way, refuse the request. (wolfSSH 1.6.0 is built with keyboard-interactive since 2026-11-30.)
 pub const ABORTS: &[(&str, &str)] = &[("seed_client_attacker_kbdint", "wolfssh1420")];
 
 /// Whether running the seed `seed` (or a form of it, by name prefix) on the PUT `put` aborts the
@@ -366,8 +366,8 @@ pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
             seed_client_attacker_passwd_change(server),
             "seed_client_attacker_passwd_change",
         ),
-        // Plan item A: honest keyboard-interactive logins, one per attacker role. Divergent: our
-        // wolfSSH builds have no keyboard-interactive.
+        // Plan item A: honest keyboard-interactive logins, one per attacker role. Divergent: the
+        // wolfSSH builds made before 2026-11-30 have no keyboard-interactive.
         (seed_client_attacker_kbdint(server), "seed_client_attacker_kbdint"),
         (seed_server_attacker_kbdint(client), "seed_server_attacker_kbdint"),
         // NOTE: the DIVERGING RFC-conformance PROBE seeds are DELIBERATELY NOT
@@ -1688,8 +1688,8 @@ pub fn seed_client_attacker_passwd_change(server: AgentName) -> Trace<SshProtoco
 /// "keyboard-interactive" USERAUTH_REQUEST; the server's INFO_REQUEST (one prompt, the libssh
 /// harness's); the user's password as the one response; the server's USERAUTH_SUCCESS.
 ///
-/// Divergent (`divergent_seeds`): our wolfSSH builds have no keyboard-interactive and refuse the
-/// request. It is the honest baseline the fuzzer mutates from (the order, the number and the content
+/// Divergent (`divergent_seeds`): the wolfSSH builds made before 2026-11-30 have no
+/// keyboard-interactive and refuse the request (1.6.0 is rebuilt with it). It is the honest baseline the fuzzer mutates from (the order, the number and the content
 /// of the responses); it triggers nothing by itself.
 pub fn seed_client_attacker_kbdint(server: AgentName) -> Trace<SshProtocolTypes> {
     let server_banner_id =
@@ -3337,8 +3337,9 @@ pub fn seed_server_attacker_full_aesgcm(client: AgentName) -> Trace<SshProtocolT
 /// when it is listed, keyboard-interactive otherwise); it asks one prompt (INFO_REQUEST), reads
 /// nothing of the response, and grants USERAUTH_SUCCESS. The client then opens its channel.
 ///
-/// Divergent (`divergent_seeds`): our wolfSSH builds have no keyboard-interactive. It is the honest
-/// baseline the fuzzer mutates from; it triggers nothing by itself.
+/// Divergent (`divergent_seeds`): the wolfSSH builds made before 2026-11-30 have no
+/// keyboard-interactive (1.6.0 is rebuilt with it). It is the honest baseline the fuzzer mutates
+/// from; it triggers nothing by itself.
 pub fn seed_server_attacker_kbdint(client: AgentName) -> Trace<SshProtocolTypes> {
     let client_banner_id = term! { fn_banner_id(((client, 0)[None]/RawSshMessage)) };
     let client_kexinit = term! { (client, 0)[None]/SshMessage };

@@ -21,6 +21,14 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+/* The library's build options that change wolfSSH's declarations (WOLFSSH_KEYBOARD_INTERACTIVE adds
+ * WS_UserAuthData's `keyboard` member, and settings.h its limits): puffin-build writes them, from the
+ * configured library, into this header (vendors/wolfssh/features_header.cmake), since wolfSSH keeps
+ * them in its CFLAGS. First, before any wolfSSH header. A build made before it has none: the harness
+ * then has no keyboard-interactive, nor does such a library. */
+#if __has_include(<wolfssh/puffin_features.h>)
+#include <wolfssh/puffin_features.h>
+#endif
 #include <wolfssh/error.h>
 #include <wolfssh/ssh.h>
 #include <wolfssh/version.h>
@@ -170,6 +178,27 @@ static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
             authData->sf.password.password = (const uint8_t *)WOLFSSH_AUTH_PASSWORD;
             authData->sf.password.passwordSz = (uint32_t)(sizeof(WOLFSSH_AUTH_PASSWORD) - 1);
         }
+#ifdef WOLFSSH_KEYBOARD_INTERACTIVE
+        /* Keyboard-interactive (RFC 4256; plan item A): every prompt of the INFO_REQUEST is
+           answered with the password, as the libssh client harness answers. (wolfSSH's client
+           takes this method whenever the server lists it.) */
+        if (authType == WOLFSSH_USERAUTH_KEYBOARD && authData != NULL)
+        {
+            static byte *answers[WOLFSSH_MAX_PROMPTS];
+            static word32 answer_lengths[WOLFSSH_MAX_PROMPTS];
+            word32 n = authData->sf.keyboard.promptCount;
+            if (n > WOLFSSH_MAX_PROMPTS)
+                return WOLFSSH_USERAUTH_FAILURE;
+            for (word32 k = 0; k < n; ++k)
+            {
+                answers[k] = (byte *)WOLFSSH_AUTH_PASSWORD;
+                answer_lengths[k] = (word32)(sizeof(WOLFSSH_AUTH_PASSWORD) - 1);
+            }
+            authData->sf.keyboard.responseCount = n;
+            authData->sf.keyboard.responses = answers;
+            authData->sf.keyboard.responseLengths = answer_lengths;
+        }
+#endif
         return WOLFSSH_USERAUTH_SUCCESS;
     }
 
@@ -198,6 +227,39 @@ static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
         return WOLFSSH_USERAUTH_INVALID_USER;
     memcpy(user, authData->username, authData->usernameSz);
     user[authData->usernameSz] = '\0';
+
+#ifdef WOLFSSH_KEYBOARD_INTERACTIVE
+    /* Keyboard-interactive (RFC 4256; plan item A), as the libssh harness: the request gets one
+       prompt, the password (SETUP); the response is checked against the shared (user, password)
+       allow-list. wolfSSH itself refuses a response whose number of answers is not the number of
+       prompts. */
+    if (authType == WOLFSSH_USERAUTH_KEYBOARD_SETUP)
+    {
+        static byte *prompts[] = {(byte *)"Password: "};
+        static word32 prompt_lengths[] = {10};
+        static byte echo[] = {0};
+        memset(&authData->sf.keyboard, 0, sizeof(authData->sf.keyboard));
+        authData->sf.keyboard.promptCount = 1;
+        authData->sf.keyboard.prompts = prompts;
+        authData->sf.keyboard.promptLengths = prompt_lengths;
+        authData->sf.keyboard.promptEcho = echo;
+        return WOLFSSH_USERAUTH_SUCCESS;
+    }
+    if (authType == WOLFSSH_USERAUTH_KEYBOARD)
+    {
+        if (authData->sf.keyboard.responseCount != 1 || authData->sf.keyboard.responses == NULL ||
+            !ssh_creds_password_authorized(user,
+                                           authData->sf.keyboard.responses[0],
+                                           authData->sf.keyboard.responseLengths[0]))
+            return WOLFSSH_USERAUTH_INVALID_PASSWORD;
+        snprintf(agent->auth_method, sizeof(agent->auth_method), "keyboard-interactive");
+        snprintf(agent->auth_user, sizeof(agent->auth_user), "%s", user);
+        agent->auth_key_fp_len = 0;
+        agent->auth_approved = true; /* entity-auth S1, as a password's approval */
+        emit_handshake_claim(agent);
+        return WOLFSSH_USERAUTH_SUCCESS;
+    }
+#endif
 
     if (authType == WOLFSSH_USERAUTH_PUBLICKEY)
     {
@@ -250,6 +312,16 @@ static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
 
     return WOLFSSH_USERAUTH_FAILURE;
 }
+
+#ifdef WOLFSSH_KEYBOARD_INTERACTIVE
+/* The methods the server lists in USERAUTH_FAILURE (see its registration). */
+static int auth_types_callback(WOLFSSH *ssh, void *ctx)
+{
+    (void)ssh;
+    (void)ctx;
+    return WOLFSSH_USERAUTH_PUBLICKEY | WOLFSSH_USERAUTH_PASSWORD;
+}
+#endif
 
 /* wolfSSH calls this once it has checked a publickey signature: only then is the
  * attempt auth_callback approved an authentication. */
@@ -419,6 +491,13 @@ static AGENT wolfssh_create(const SSH_AGENT_DESCRIPTOR *descriptor)
     {
         wolfSSH_SetUserAuth(ctx, auth_callback);
         wolfSSH_SetUserAuthResult(ctx, auth_result_callback);
+#ifdef WOLFSSH_KEYBOARD_INTERACTIVE
+        /* The methods USERAUTH_FAILURE lists stay "publickey,password", as without
+           keyboard-interactive and as the libssh harness lists them: the differential corpus's bytes
+           and the clients' choices do not change. wolfSSH serves a keyboard-interactive request
+           anyway (the list is only advertised). */
+        wolfSSH_SetUserAuthTypes(ctx, auth_types_callback);
+#endif
         /* Gate forwarding on the shared (host,port) allow-list so a forward
          * accept/reject asymmetry vs libssh is a real differential. Unconditional
          * (see fwd_callback): WOLFSSH_FWD is not visible at harness-compile time. */
