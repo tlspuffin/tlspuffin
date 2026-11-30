@@ -18,6 +18,7 @@
 //! | SM5 | a client sending a positive connection-protocol message (O3) got a USERAUTH_SUCCESS answering one of its own outstanding requests, under keys | "Authentication success unjustified" |
 //! | SM8 (servers) | a server acts on an INFO_RESPONSE that no INFO_REQUEST of its own solicited: it answers it with USERAUTH_SUCCESS or a further INFO_REQUEST. A response is solicited when an INFO_REQUEST of the server's keyboard-interactive exchange awaits one as it arrives; a USERAUTH_SUCCESS or FAILURE, or a new USERAUTH_REQUEST, ends the exchange (RFC 4256 §3.2–§3.4, RFC 4252 §5). Judged on the response, not on the answer: after a solicited response, no INFO_REQUEST is outstanding at an honest USERAUTH_SUCCESS | "Out-of-order message accepted" |
 //! | SM8 (clients) | a client sends an INFO_RESPONSE only to an INFO_REQUEST of a keyboard-interactive exchange it started (RFC 4256 §3.4) | "Out-of-order message sent" |
+//! | UA6 | a server answering a password-change request (RFC 4252 §8, the boolean TRUE) with USERAUTH_SUCCESS, or with a USERAUTH_FAILURE of partial success, says the password was changed (§8). The deployment changes none: the allow-list is fixed, and the harnesses refuse a change where the library shows it to them (wolfSSH; libssh's server API does not). The old password still proves the identity (R3, UA1) | "Password change claimed" |
 //! | UA5 | a server answering an INFO_RESPONSE whose number of responses is not its INFO_REQUEST's number of prompts with anything but USERAUTH_FAILURE (RFC 4256 §3.4: it must send a failure) | "Interactive response mismatch accepted" |
 //! | HA1 | a client committing to a key exchange (its first service, user-auth or connection message under its keys, O4) was delivered, *before* that, a KEX reply of that exchange whose H (recomputed from the wire) is the library's and whose signature verifies under its host key | "Host authentication unjustified" |
 //! | HA2 | a client pinned to a host key (`crate::put::set_intended_server`, Phase 5) commits only to a key exchange whose reply, the one HA1 accepted, carries that key | "Untrusted host key accepted" |
@@ -119,6 +120,8 @@ pub const MALFORMED: &str = "Malformed input accepted";
 /// UA5: a server accepted an INFO_RESPONSE whose number of responses is not its INFO_REQUEST's number
 /// of prompts (RFC 4256 §3.4).
 pub const RESPONSE_MISMATCH: &str = "Interactive response mismatch accepted";
+/// UA6 (plan item C): a server answered a password-change request as if it had changed the password.
+pub const PASSWORD_CHANGE: &str = "Password change claimed";
 /// The environment variable that replays in exact order (`crate::put::set_exact_order`).
 pub const EXACT_ORDER_ENV: &str = "SSHPUFFIN_EXACT_ORDER";
 
@@ -191,7 +194,7 @@ impl Finding {
     /// known for sure.
     pub fn class(&self) -> Class {
         match (self.rule, self.violation) {
-            ("SM1" | "SM2" | "UA0" | "UA4" | "UA5", _) | ("SM6" | "SM8", SENT) | ("FR1", MALFORMED) => Class::Conformance,
+            ("SM1" | "SM2" | "UA0" | "UA4" | "UA5" | "UA6", _) | ("SM6" | "SM8", SENT) | ("FR1", MALFORMED) => Class::Conformance,
             _ => Class::Security,
         }
     }
@@ -465,13 +468,25 @@ struct Pending {
     asked: Asked,
 }
 
+/// The event of `p`, if it is a password-change request (UA6).
+fn change_request(p: &Pending) -> Option<usize> {
+    matches!(p.asked, Asked::Request { change: true, .. }).then_some(p.event)
+}
+
+/// Whether a USERAUTH_FAILURE payload has its partial-success boolean TRUE (RFC 4252 §5.1: the name-list
+/// of the methods that can continue, then the boolean).
+fn partial_success(payload: &[u8]) -> bool {
+    let mut r = payload.get(1..).unwrap_or_default();
+    crate::wire_auth::take_string(&mut r).is_some() && r.first().is_some_and(|b| *b != 0)
+}
+
 /// What a server was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Asked {
     /// A USERAUTH_REQUEST. Keyboard-interactive (`interactive`) is answered by an INFO_REQUEST (60)
     /// where another method's 60 is a PK_OK or a PASSWD_CHANGEREQ; `service_ok`: for the connection
-    /// service.
-    Request { interactive: bool, service_ok: bool },
+    /// service; `change`: a password-change request (UA6).
+    Request { interactive: bool, service_ok: bool, change: bool },
     /// An INFO_RESPONSE (RFC 4256 §3.4): whether an INFO_REQUEST of the server's awaited it as it
     /// arrived (SM8), and (prompts, responses) when the two numbers differ (UA5).
     Response { solicited: bool, counts: Option<(u32, usize)> },
@@ -743,7 +758,11 @@ impl State {
                         event: m.event,
                         parsed: true,
                         mismatch: req.algorithm_mismatch(),
-                        asked: Asked::Request { interactive: req.interactive(), service_ok: req.service == b"ssh-connection" },
+                        asked: Asked::Request {
+                            interactive: req.interactive(),
+                            service_ok: req.service == b"ssh-connection",
+                            change: req.password_change(),
+                        },
                     },
                     None => Pending {
                         proof: SigCheck::Invalid,
@@ -751,7 +770,7 @@ impl State {
                         event: m.event,
                         parsed: false,
                         mismatch: None,
-                        asked: Asked::Request { interactive: false, service_ok: false },
+                        asked: Asked::Request { interactive: false, service_ok: false, change: false },
                     },
                 };
                 self.pending.push_back(pending);
@@ -894,6 +913,15 @@ impl State {
         self.out_window.pass(t);
     }
 
+    /// UA6: `what` answers the password-change request at `event` as a changed password.
+    fn flag_change(&mut self, ctx: &Ctx, m: &Msg, event: usize, what: &str) {
+        let detail = format!(
+            "{what} answers the password-change request at event {event}: RFC 4252 §8 makes it say the \
+             password was changed, and the deployment changes none (the old password proves the identity)"
+        );
+        self.flag(ctx, m, "UA6", PASSWORD_CHANGE, detail, true);
+    }
+
     /// SM8 and UA5, for a server's USERAUTH_SUCCESS or INFO_REQUEST answering `p`.
     fn judge_response(&mut self, ctx: &Ctx, m: &Msg, p: &Pending) {
         let Asked::Response { solicited, counts } = p.asked else { return };
@@ -924,6 +952,7 @@ impl State {
                     self.judge_response(ctx, m, p);
                 }
                 self.exchange = None;
+                let change = front.as_ref().and_then(change_request);
                 match front {
                     Some(Pending { proof: SigCheck::Valid, identity, mismatch, event, .. }) => {
                         if let Some((named, signed)) = mismatch {
@@ -978,11 +1007,17 @@ impl State {
                     }
                     None => self.flag(ctx, m, "UA1", USER_AUTH, "USERAUTH_SUCCESS with no request to answer".into(), true),
                 }
+                if let Some(event) = change {
+                    self.flag_change(ctx, m, event, "USERAUTH_SUCCESS");
+                }
                 self.sent_success = true;
             }
             USERAUTH_FAILURE => {
-                self.pending.pop_front();
+                let change = self.pending.pop_front().as_ref().and_then(change_request);
                 self.exchange = None;
+                if let (Some(event), true) = (change, partial_success(&m.payload)) {
+                    self.flag_change(ctx, m, event, "a USERAUTH_FAILURE of partial success");
+                }
             }
             USERAUTH_60 => {
                 // an INFO_REQUEST if it answers a keyboard-interactive request, or a response of the
@@ -990,7 +1025,7 @@ impl State {
                 let Some(p) = self.pending.pop_front() else { return };
                 let awaiting = Some(info_request_prompts(&m.payload));
                 match p.asked {
-                    Asked::Request { interactive: true, service_ok } => {
+                    Asked::Request { interactive: true, service_ok, .. } => {
                         self.exchange = Some(Exchange { identity: p.identity.clone(), service_ok, awaiting });
                     }
                     Asked::Response { .. } => {

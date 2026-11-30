@@ -453,8 +453,9 @@ pub struct UserauthRequest {
 pub enum Credential {
     /// "none", or a method that carries no secret the oracle checks.
     None,
-    /// "password" (RFC 4252 §8): the password, and the new one of a change request.
-    Password { password: Vec<u8>, new: Option<Vec<u8>> },
+    /// "password" (RFC 4252 §8): the password, and the new one of a change request. `change`: the
+    /// request's boolean is TRUE, a change request, even if its new password is cut short.
+    Password { password: Vec<u8>, new: Option<Vec<u8>>, change: bool },
     /// "keyboard-interactive" (RFC 4256 §3.1): the request carries no secret. The answers come in
     /// INFO_RESPONSEs ([`InfoResponse`]), which the server solicits with INFO_REQUESTs.
     Interactive { submethods: Vec<u8> },
@@ -490,7 +491,7 @@ impl UserauthRequest {
                 // a change request's new password cut short leaves the old one, which is what proves the
                 // identity (libssh authenticates on it): the rest is counted in `trailing` (R3)
                 let new = if change { take_string(&mut r).map(<[u8]>::to_vec) } else { None };
-                Credential::Password { password, new }
+                Credential::Password { password, new, change }
             }
             b"publickey" => {
                 let flag_at = payload.len() - r.len();
@@ -592,6 +593,11 @@ impl UserauthRequest {
     /// Whether the request carries a secret: a password, or a signature.
     pub fn carries_credential(&self) -> bool {
         matches!(self.credential, Credential::Password { .. } | Credential::KeySignature { .. })
+    }
+
+    /// Whether this is a password-change request (RFC 4252 §8: the boolean is TRUE).
+    pub fn password_change(&self) -> bool {
+        matches!(self.credential, Credential::Password { change: true, .. })
     }
 
     /// Whether this is a keyboard-interactive request (RFC 4256 §3.1).
@@ -801,8 +807,9 @@ mod tests {
     fn parses_userauth_requests() {
         let pw = [vec![50], s(b"user"), s(b"ssh-connection"), s(b"password"), vec![0], s(b"test")].concat();
         let r = UserauthRequest::parse(&pw).unwrap();
-        assert_eq!(r.credential, Credential::Password { password: b"test".to_vec(), new: None });
+        assert_eq!(r.credential, Credential::Password { password: b"test".to_vec(), new: None, change: false });
         assert_eq!((r.proves(b"sid"), r.trailing), (SigCheck::Valid, 0));
+        assert!(!r.password_change());
         // bytes after the password (the 4669-byte objective of 2026-11-26): the same credential
         let padded = UserauthRequest::parse(&[&pw[..], &[0u8; 4600][..]].concat()).unwrap();
         assert_eq!((padded.proves(b"sid"), padded.trailing), (SigCheck::Valid, 4600));
@@ -815,8 +822,10 @@ mod tests {
         // the old one, which proves the identity (the bit-level objectives of 2026-11-26)
         let change = [vec![50], s(b"user"), s(b"ssh-connection"), s(b"password"), vec![1], s(b"test"), s(b"new")].concat();
         assert!(matches!(UserauthRequest::parse(&change).unwrap().credential, Credential::Password { new: Some(_), .. }));
+        assert!(UserauthRequest::parse(&change).unwrap().password_change());
         let cut = UserauthRequest::parse(&change[..change.len() - 1]).unwrap();
-        assert_eq!(cut.credential, Credential::Password { password: b"test".to_vec(), new: None });
+        assert_eq!(cut.credential, Credential::Password { password: b"test".to_vec(), new: None, change: true });
+        assert!(cut.password_change());
         assert_eq!((cut.proves(b"sid"), cut.trailing), (SigCheck::Valid, 6));
         // the old password cut short is no request
         assert_eq!(UserauthRequest::parse(&change[..change.len() - 8]), None);

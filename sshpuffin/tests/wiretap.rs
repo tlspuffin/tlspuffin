@@ -144,6 +144,16 @@ fn seeds_pass_the_wire_oracle() {
                     }
                     continue;
                 }
+                // Plan item C: libssh grants the password-change seed's request, UA6 (acknowledged for
+                // libssh in the campaigns' list, which these tests do not load); wolfSSH refuses it
+                // (libssh 0.8.3 has no AES-GCM: the seed ends at the KEX)
+                let change = put.starts_with("libssh") && !put.starts_with("libssh083");
+                if change && *name == "seed_client_attacker_passwd_change" {
+                    if r.findings.iter().map(|f| f.rule).collect::<Vec<_>>() != ["UA6"] {
+                        failures.push(format!("{put} {name}: expected UA6 alone, got {:?}", r.findings));
+                    }
+                    continue;
+                }
                 for n in &r.notes {
                     let rule = n.split(' ').next().unwrap_or("").to_string();
                     *notes.entry(format!("{name}/{rule}")).or_default() += 1;
@@ -158,8 +168,13 @@ fn seeds_pass_the_wire_oracle() {
             // and the whole policy, approach 2 included, on the final claims
             let expected = put.starts_with("wolfssh") && put != "wolfssh160-asan"
                 && *name == "seed_client_attacker_kexinit_injection";
-            if let (Err(e), false) = (ctx.verify_security_violations(), expected) {
-                failures.push(format!("{put} {name}: the policy reports {e:?}"));
+            let change = put.starts_with("libssh") && !put.starts_with("libssh083")
+                && *name == "seed_client_attacker_passwd_change";
+            match (ctx.verify_security_violations(), expected, change) {
+                (Err(puffin::error::Error::SecurityClaim(v)), _, true) if v == sshpuffin::wire_oracle::PASSWORD_CHANGE => {}
+                (res, _, true) => failures.push(format!("{put} {name}: the policy reports {res:?}, not UA6")),
+                (Err(e), false, false) => failures.push(format!("{put} {name}: the policy reports {e:?}")),
+                _ => {}
             }
         }
         eprintln!(

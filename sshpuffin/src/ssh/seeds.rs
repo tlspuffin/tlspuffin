@@ -133,17 +133,9 @@ pub fn build_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
             seed_client_attacker_full_aesgcm(server),
             "seed_client_attacker_full_aesgcm",
         ),
-        // LEGIT positive control for the password-CHANGE USERAUTH_REQUEST message
-        // format (RFC 4252 §8; issue #1047 item 6). Both stacks parse and accept
-        // the change-request identically (0-diff), so this both (a) proves the
-        // `fn_password_change_auth_data` constructor reaches each stack's password
-        // handler and (b) is the 0-diff baseline the differential campaign explores
-        // FROM — a mutation that makes one stack handle the change-request
-        // differently now surfaces against a known-good control.
-        (
-            seed_client_attacker_passwd_change(server),
-            "seed_client_attacker_passwd_change",
-        ),
+        // (The password-CHANGE positive control, `seed_client_attacker_passwd_change`, moved to
+        // `divergent_seeds` with plan item C, 2026-11-30: libssh grants a change request, every
+        // wolfSSH build refuses it.)
         // TCP/IP forwarding (RFC 4254 §7): an authorized tcpip-forward global
         // request + direct-tcpip channel open, both ACCEPTED by both stacks (shared
         // ssh_creds_forward_authorized boundary; wolfSSH FwdCb + libssh
@@ -366,6 +358,13 @@ pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
         (
             seed_handshake_two_party_packet_complete(client, server),
             "seed_handshake_two_party_packet_complete",
+        ),
+        // The password-CHANGE request (RFC 4252 §8; issue #1047 item 6), the positive control of its
+        // message format: libssh grants it (UA6, acknowledged for libssh), every wolfSSH build
+        // refuses it (plan item C, 2026-11-30). It was in the differential corpus before.
+        (
+            seed_client_attacker_passwd_change(server),
+            "seed_client_attacker_passwd_change",
         ),
         // Plan item A: honest keyboard-interactive logins, one per attacker role. Divergent: our
         // wolfSSH builds have no keyboard-interactive.
@@ -1620,11 +1619,13 @@ pub fn seed_client_attacker_dh_bad_exponent(server: AgentName) -> Trace<SshProto
 /// without calling the auth callback, hence no authentication claim), and the
 /// seed differs between libssh and wolfSSH 1.6.0.
 ///
-/// REGISTERED in the differential (0-diff) corpus as the LEGIT positive control
-/// for the password-change message format: it proves the constructor reaches both
-/// stacks' password handlers and gives the mutator a known-good baseline. (That
-/// both stacks are equally lax about the change semantics is a shared-conformance
-/// observation a *differential* oracle cannot flag.)
+/// Since plan item C (2026-11-30) the wire oracle judges the change semantics: libssh's
+/// USERAUTH_SUCCESS to the change request is UA6 ("Password change claimed", a conformance
+/// finding acknowledged for libssh in `tools/general/acknowledged.tsv`). The wolfSSH harness refuses
+/// a change request where an older wolfSSH shows it to the application, as an application with a
+/// fixed allow-list must. So the seed diverges on every wolfSSH build, and it moved from the
+/// differential corpus to `divergent_seeds`, where it stays the positive control for the message
+/// format and the baseline the mutator explores from.
 pub fn seed_client_attacker_passwd_change(server: AgentName) -> Trace<SshProtocolTypes> {
     let server_banner_id =
         term! { fn_banner_id(((server, 0)[Some(SshQueryMatcher::Banner)]/RawSshMessage)) };
@@ -4190,7 +4191,6 @@ mod tests {
         for want in [
             "seed_client_attacker_full_aesgcm",
             "seed_client_attacker_pubkey_aesgcm",
-            "seed_client_attacker_passwd_change", // item-6 positive control
             "seed_client_attacker_forwarding",    // fwd flow (port-echo shadowed)
             "seed_server_attacker_full_aesgcm",   // CLIENT-parser differential (c2s)
             "seed_client_attacker_session_requests", // several dependent round-trips
@@ -4219,6 +4219,10 @@ mod tests {
                  the 0-diff invariant); corpus={names:?}"
             );
         }
+
+        // the password-change positive control is a divergent seed since plan item C
+        assert!(divergent_seeds().iter().any(|(_, n)| *n == "seed_client_attacker_passwd_change"));
+        assert!(!names.contains(&"seed_client_attacker_passwd_change"));
 
         // (3) no duplicate registration (a dup would double-load / skew campaigns).
         let mut sorted = names.clone();

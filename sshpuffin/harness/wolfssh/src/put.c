@@ -221,6 +221,13 @@ static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
     }
     else if (authType == WOLFSSH_USERAUTH_PASSWORD)
     {
+        /* A password-change request (RFC 4252 §8): the allow-list is fixed, so this server changes
+           no password, and USERAUTH_FAILURE says so. Granting it while ignoring the new password
+           would claim a change the server did not make (UA6, plan item C), a choice of this
+           harness and not of wolfSSH, which shows the request to the application. (libssh's server
+           API does not show it: its harness cannot refuse, and libssh grants the old password.) */
+        if (authData->sf.password.hasNewPassword)
+            return WOLFSSH_USERAUTH_FAILURE;
         if (!ssh_creds_password_authorized(user,
                                            authData->sf.password.password,
                                            authData->sf.password.passwordSz))

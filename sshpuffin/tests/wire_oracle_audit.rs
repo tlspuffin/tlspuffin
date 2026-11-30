@@ -36,10 +36,12 @@ use sshpuffin::wire_auth::{verify, SigCheck, UserauthRequest};
 use sshpuffin::wire_crypto::{decrypt, exchange_hashes, negotiate, strict_kex, HashCheck, Kexinit, Tail};
 use sshpuffin::wire_oracle::{authentication_agreement, timeline};
 use sshpuffin::put_registry::put_names;
-use sshpuffin::ssh::seeds::{aborts, seed_client_attacker_kbdint, seed_server_attacker_kbdint};
+use sshpuffin::ssh::seeds::{
+    aborts, seed_client_attacker_kbdint, seed_client_attacker_passwd_change, seed_server_attacker_kbdint,
+};
 use sshpuffin::wire_oracle::{
     monitor, monitor_cached, Class, Report, ACCEPTED, ALGORITHM_MISMATCH, AMBIGUOUS, AUTH_SUCCESS, CREDENTIAL_LEAK,
-    HOST_AUTH, IDENTITY, RESPONSE_MISMATCH, SENT, TRANSCRIPT, UNAUTHENTIC, UNTRUSTED_HOST, USER_AUTH, DISAGREEMENT,
+    HOST_AUTH, IDENTITY, PASSWORD_CHANGE, RESPONSE_MISMATCH, SENT, TRANSCRIPT, UNAUTHENTIC, UNTRUSTED_HOST, USER_AUTH, DISAGREEMENT,
 };
 use sshpuffin::wiretap::{Dir, Role, WireEvent, WireLog, WireTap};
 
@@ -1851,6 +1853,80 @@ fn kbdint_honest_logins_pass() {
             if put.starts_with("wolfssh") && name.contains("client_attacker") && (violation || !r.findings.is_empty()) {
                 failures.push(format!("{put} {name}: {res:?}, {:?}", r.findings));
             }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Plan item C: a server answering a password-change request (RFC 4252 §8) with USERAUTH_SUCCESS, or
+/// with a USERAUTH_FAILURE of partial success, says the password was changed; the deployment changes
+/// none (UA6, a conformance finding). The old password still proves the identity (R3).
+#[test]
+fn ua6_a_success_to_a_password_change_request() {
+    let change = |old: &[u8], new: &[u8]| [userauth_pw(b"user", b"ssh-connection", 1, old), ssh_str(new)].concat();
+    // the old password right, success: UA6 alone, and the identity proven
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&change(b"test", b"newpass"));
+    s.send_s2c(&[52]);
+    let r = monitor(&s.log);
+    assert_eq!(findings(&s.log), vec![("UA6", PASSWORD_CHANGE)], "{r:?}");
+    assert_eq!(r.findings[0].class(), Class::Conformance);
+    assert_eq!(r.justified.len(), 1, "{r:?}");
+    // the old password wrong: UA1 first
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&change(b"wrong", b"newpass"));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![("UA1", USER_AUTH), ("UA6", PASSWORD_CHANGE)]);
+    // a change request with its new password cut short is still one
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 1, b"test"));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![("UA6", PASSWORD_CHANGE)]);
+    // a refusal says the password was not changed; one of partial success says it was
+    let failure = |partial: u8| [vec![51u8], ssh_str(b"password"), vec![partial]].concat();
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&change(b"test", b"newpass"));
+    s.send_s2c(&failure(0));
+    assert_eq!(findings(&s.log), vec![]);
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&change(b"test", b"newpass"));
+    s.send_s2c(&failure(1));
+    assert_eq!(findings(&s.log), vec![("UA6", PASSWORD_CHANGE)]);
+    // a plain password request: neither answer claims a change
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_s2c(&failure(1));
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![]);
+
+    // the real PUTs, on the password-change seed: libssh grants the change request (UA6, which the
+    // registered list acknowledges for it), every wolfSSH build refuses it
+    let _g = lock();
+    set_wire_oracle(true);
+    let a = AgentName::first();
+    let trace = seed_client_attacker_passwd_change(a);
+    let mut failures = Vec::new();
+    for put in [put_names("libssh"), put_names("wolfssh")].concat() {
+        if put.starts_with("libssh083") {
+            continue; // no AES-GCM
+        }
+        let (_res, ctx) = run(&put, &[a], &trace, false);
+        let Some(tap) = tap_of(&ctx, a) else {
+            failures.push(format!("{put}: no wire tap"));
+            continue;
+        };
+        let r = monitor(&tap.log());
+        let got: Vec<_> = r.findings.iter().map(|f| (f.rule, f.msg_type)).collect();
+        eprintln!("{put} passwd_change: {got:?}");
+        if put.starts_with("libssh") {
+            let list = sshpuffin::acknowledged::parse(include_str!("../../tools/general/acknowledged.tsv"), Some(&put)).unwrap();
+            let acked = r.findings.iter().all(|f| list.iter().any(|s| s.matches(Role::Server, f)));
+            if got != vec![("UA6", 52)] || !acked {
+                failures.push(format!("{put}: {:?} (acknowledged: {acked})", r.findings));
+            }
+        } else if !got.is_empty() {
+            failures.push(format!("{put}: {:?}", r.findings));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
