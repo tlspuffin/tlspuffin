@@ -11,11 +11,15 @@
 //! |------|-----------|-----------|
 //! | SM1 | while in its KEX window (start to first NEWKEYS, then KEXINIT to NEWKEYS of each rekey), a PUT sends only: before its KEXINIT, 1–19 except 5, 6, 7 and its KEXINIT; then also 21–49 (RFC 4253 §7.1, §10; RFC 8308 §2.4) | "Out-of-order message sent" |
 //! | UA0 | a server sends USERAUTH_SUCCESS at most once (RFC 4252 §5.1) | "Out-of-order message sent" |
-//! | SM2, SM3, SM4 (clients) | a PUT answers positively a message delivered where the RFCs forbid it: in the peer's KEX window (SM2), connection protocol before authentication (SM3, RFC 4252 §6), the other direction's message (SM4) | "Out-of-order message accepted" |
+//! | SM2, SM3, SM4 (clients) | a PUT answers positively a message delivered where the RFCs forbid it: in the peer's KEX window (SM2), connection protocol before authentication (SM3, RFC 4252 §6), the other direction's message (SM4). A USERAUTH_FAILURE of partial success answers positively (RFC 4252 §5.1). A server answers its USERAUTH_REQUESTs and INFO_RESPONSEs in order: the one an answer judges is the oldest unanswered, which keeps its own window | "Out-of-order message accepted" |
 //! | SM4 (servers) | a server that was delivered a USERAUTH_SUCCESS (a client never sends one) serves the connection protocol without having sent one itself: it acted on it (the CVE-2018-10933 shape) | "Out-of-order message accepted" |
-//! | UA1 | each USERAUTH_SUCCESS a server sends (O1) answers, in order (RFC 4252 §5.1), a request that proved, under keys, an authorized identity for the connection service; a server sending a positive connection-protocol message (O2) sent USERAUTH_SUCCESS first. In a settled log, a request the PUT left unanswered until the next delivery was dropped (it was idle with it) and takes no answer (R2) | "User authentication unjustified" |
+//! | UA1 | each USERAUTH_SUCCESS a server sends (O1) answers, in order (RFC 4252 §5.1), a request that proved, under keys, an authorized identity for the connection service (for keyboard-interactive, an INFO_RESPONSE answering with the user's authorized password, in the exchange of a request for that service; the request alone proves nothing. A solicited response that proved it, and that the server answered with a further INFO_REQUEST, proves it for the exchange's later rounds, RFC 4256 §3.3); a server sending a positive connection-protocol message (O2) sent USERAUTH_SUCCESS first. In a settled log, a request the PUT left unanswered until the next delivery was dropped (it was idle with it) and takes no answer (R2), nor ends the keyboard-interactive exchange it arrived in | "User authentication unjustified" |
 //! | UA4 | a server answering USERAUTH_SUCCESS to a publickey request whose algorithm name is not its signature's accepted an algorithm it does not support (RFC 4252 §7: it must reject the request). The signature, over the name as sent, still proves the identity (R3) | "Credential algorithm mismatch accepted" |
-//! | SM5 | a client sending a positive connection-protocol message (O3) got a USERAUTH_SUCCESS answering one of its own outstanding requests, under keys | "Authentication success unjustified" |
+//! | SM5 | a client sending a positive connection-protocol message (O3) got a USERAUTH_SUCCESS answering one of its own outstanding requests, under keys. A keyboard-interactive request stays outstanding through the INFO_REQUESTs of its exchange, which the server may end with a USERAUTH_SUCCESS after any of them (RFC 4256 §3.4); an INFO_RESPONSE is no request | "Authentication success unjustified" |
+//! | SM8 (servers) | a server acts on an INFO_RESPONSE that no INFO_REQUEST of its own solicited: it answers it with USERAUTH_SUCCESS, a further INFO_REQUEST, or a USERAUTH_FAILURE of partial success (RFC 4252 §5.1: the step succeeded). A response is solicited when an INFO_REQUEST of the server's keyboard-interactive exchange awaits one as it arrives; a USERAUTH_SUCCESS or FAILURE, or a new USERAUTH_REQUEST, ends the exchange (RFC 4256 §3.2–§3.4, RFC 4252 §5), unless the PUT drops that request unanswered (R2: libssh drops a malformed one). Judged on the response, not on the answer: after a solicited response, no INFO_REQUEST is outstanding at an honest USERAUTH_SUCCESS | "Out-of-order message accepted" |
+//! | SM8 (clients) | a client sends an INFO_RESPONSE only to an INFO_REQUEST of a keyboard-interactive exchange it started (RFC 4256 §3.4) | "Out-of-order message sent" |
+//! | UA6 | a server answering a password-change request (RFC 4252 §8, the boolean TRUE) with USERAUTH_SUCCESS, or with a USERAUTH_FAILURE of partial success, says the password was changed (§8). The deployment changes none: the allow-list is fixed, and the harnesses refuse a change where the library shows it to them (wolfSSH; libssh's server API does not). The old password still proves the identity (R3, UA1) | "Password change claimed" |
+//! | UA5 | a server answering an INFO_RESPONSE whose number of responses is not its INFO_REQUEST's number of prompts (the number it announces, if it does not parse), or a solicited one that does not parse, with anything but a USERAUTH_FAILURE that is not of partial success (RFC 4256 §3.4: it must send a failure) | "Interactive response mismatch accepted" |
 //! | HA1 | a client committing to a key exchange (its first service, user-auth or connection message under its keys, O4) was delivered, *before* that, a KEX reply of that exchange whose H (recomputed from the wire) is the library's and whose signature verifies under its host key | "Host authentication unjustified" |
 //! | HA2 | a client pinned to a host key (`crate::put::set_intended_server`, Phase 5) commits only to a key exchange whose reply, the one HA1 accepted, carries that key | "Untrusted host key accepted" |
 //! | HA1 (transcript) | where no delivered reply gives the library's H but one's signature verifies over the library's H itself, the library and the signer agree on an H the wire does not give: the library hashed something the wire did not carry, or reads the transcript otherwise than the oracle (R5) | "Exchange hash not reproducible" |
@@ -39,6 +43,11 @@
 //! extending the oracle accordingly** (see `crate::wire_crypto`). Beyond that, it covers what an
 //! attacker can make a PUT negotiate or verify by naming it, the PUTs' default offers (user decision
 //! D6, 2026-11-26): DH group exchange, Ed25519 and ECDSA among them.
+//!
+//! **Rejections.** An UNIMPLEMENTED (RFC 4253 §11.4) rejects the input whose sequence number it names:
+//! a server's queued USERAUTH_REQUEST or INFO_RESPONSE leaves the queue with it (wolfSSH builds
+//! without keyboard-interactive so answer an INFO_RESPONSE), and an order where it precedes that input
+//! is impossible.
 //!
 //! **The window rules** (SM1, SM2) apply to every key exchange, rekeys included (RFC 4253 §7.1).
 //! (wolfSSH 1.4.20–1.5.0 answers a client that starts a rekey and goes on authenticating from inside
@@ -85,7 +94,7 @@
 
 use std::collections::VecDeque;
 
-use crate::wire_auth::{SigCheck, UserauthRequest};
+use crate::wire_auth::{info_request_prompts, InfoResponse, SigCheck, UserauthRequest, INFO_RESPONSE};
 use crate::wire_crypto::{decrypt_cached, kex_candidates, negotiate_kex, Decrypted, KexFamily, Kexinit, Opened, Tail};
 use crate::wiretap::{Dir, Role, WireEvent, WireLog};
 
@@ -113,6 +122,11 @@ pub const TRANSCRIPT: &str = "Exchange hash not reproducible";
 pub const UNAUTHENTIC: &str = "Unauthenticated input accepted";
 /// FR1, R6: the PUT went on after an input the tap cannot frame.
 pub const MALFORMED: &str = "Malformed input accepted";
+/// UA5: a server accepted an INFO_RESPONSE whose number of responses is not its INFO_REQUEST's number
+/// of prompts (RFC 4256 §3.4).
+pub const RESPONSE_MISMATCH: &str = "Interactive response mismatch accepted";
+/// UA6 (plan item C): a server answered a password-change request as if it had changed the password.
+pub const PASSWORD_CHANGE: &str = "Password change claimed";
 /// The environment variable that replays in exact order (`crate::put::set_exact_order`).
 pub const EXACT_ORDER_ENV: &str = "SSHPUFFIN_EXACT_ORDER";
 
@@ -185,7 +199,7 @@ impl Finding {
     /// known for sure.
     pub fn class(&self) -> Class {
         match (self.rule, self.violation) {
-            ("SM1" | "SM2" | "UA0" | "UA4", _) | ("SM6", SENT) | ("FR1", MALFORMED) => Class::Conformance,
+            ("SM1" | "SM2" | "UA0" | "UA4" | "UA5" | "UA6", _) | ("SM6" | "SM8", SENT) | ("FR1", MALFORMED) => Class::Conformance,
             _ => Class::Security,
         }
     }
@@ -238,6 +252,8 @@ pub struct Msg {
     pub sealed: bool,
     /// The key exchange whose keys sealed it (0 for a cleartext message too).
     pub epoch: usize,
+    /// Its sequence number in its direction (RFC 4253 §6.4), which an UNIMPLEMENTED names.
+    pub seq: u32,
     pub payload: Vec<u8>,
 }
 
@@ -254,11 +270,12 @@ pub fn timeline(log: &WireLog, decrypted: &Decrypted) -> Vec<Msg> {
         .iter()
         .enumerate()
         .filter_map(|(i, e)| match e {
-            WireEvent::Plain { dir, payload, .. } => Some(Msg {
+            WireEvent::Plain { dir, payload, seq, .. } => Some(Msg {
                 event: i,
                 dir: *dir,
                 sealed: false,
                 epoch: 0,
+                seq: *seq,
                 payload: payload.clone(),
             }),
             _ => None,
@@ -268,6 +285,7 @@ pub fn timeline(log: &WireLog, decrypted: &Decrypted) -> Vec<Msg> {
             dir: p.dir,
             sealed: true,
             epoch: p.epoch,
+            seq: p.seq,
             payload: p.payload.clone(),
         }))
         .collect();
@@ -375,7 +393,7 @@ fn wrong_direction(role: Role, t: u8) -> bool {
             t,
             SERVICE_ACCEPT | KEX_REPLY | USERAUTH_FAILURE | USERAUTH_SUCCESS | USERAUTH_BANNER | USERAUTH_60
         ),
-        Role::Client => matches!(t, SERVICE_REQUEST | KEX_INIT | USERAUTH_REQUEST),
+        Role::Client => matches!(t, SERVICE_REQUEST | KEX_INIT | USERAUTH_REQUEST | INFO_RESPONSE),
     }
 }
 
@@ -394,7 +412,15 @@ fn answers(response: u8) -> Option<u8> {
 
 /// Whether type `t` is a request some positive response answers.
 fn answered_kind(t: u8) -> bool {
-    matches!(t, CHANNEL_OPEN | CHANNEL_REQUEST | GLOBAL_REQUEST | SERVICE_REQUEST | USERAUTH_REQUEST | KEX_INIT)
+    matches!(t, CHANNEL_OPEN | CHANNEL_REQUEST | GLOBAL_REQUEST | SERVICE_REQUEST | USERAUTH_REQUEST | INFO_RESPONSE | KEX_INIT)
+}
+
+/// The sequence number an UNIMPLEMENTED names (RFC 4253 §11.4), if `payload` is one.
+fn rejected_seq(payload: &[u8]) -> Option<u32> {
+    match payload {
+        [UNIMPLEMENTED, a, b, c, d, ..] => Some(u32::from_be_bytes([*a, *b, *c, *d])),
+        _ => None,
+    }
 }
 
 /// A connection-protocol message that implies its sender believes the peer is authenticated: any
@@ -445,16 +471,82 @@ enum HostCheck {
     Undecided(String),
 }
 
-/// A USERAUTH_REQUEST a server has not answered yet (RFC 4252 §5.1: answered in order).
+/// A USERAUTH_REQUEST, or an INFO_RESPONSE, a server has not answered yet (RFC 4252 §5.1: answered in
+/// order).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Pending {
     proof: SigCheck,
     identity: Identity,
-    /// The request's event, and whether it parsed.
+    /// The request's event, its sequence number (an UNIMPLEMENTED names it), and whether it parsed.
     event: usize,
+    seq: u32,
     parsed: bool,
+    /// The rule its delivery broke and the window it was delivered in (SM2–SM4), judged when the
+    /// server answers it positively.
+    breach: Option<(&'static str, &'static str)>,
+    /// A request: the keyboard-interactive exchange it ended as it arrived, which goes on if the PUT
+    /// drops the request unanswered (R2).
+    abandoned: Option<Exchange>,
     /// A publickey request naming another algorithm than its signature's: (named, signature's).
     mismatch: Option<(Vec<u8>, Vec<u8>)>,
+    asked: Asked,
+}
+
+/// The event of `p`, if it is a password-change request (UA6).
+fn change_request(p: &Pending) -> Option<usize> {
+    matches!(p.asked, Asked::Request { change: true, .. }).then_some(p.event)
+}
+
+/// Whether a USERAUTH_FAILURE payload has its partial-success boolean TRUE (RFC 4252 §5.1: the name-list
+/// of the methods that can continue, then the boolean).
+fn partial_success(payload: &[u8]) -> bool {
+    let mut r = payload.get(1..).unwrap_or_default();
+    crate::wire_auth::take_string(&mut r).is_some() && r.first().is_some_and(|b| *b != 0)
+}
+
+/// What a server was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Asked {
+    /// A USERAUTH_REQUEST. Keyboard-interactive (`interactive`) is answered by an INFO_REQUEST (60)
+    /// where another method's 60 is a PK_OK or a PASSWD_CHANGEREQ; `service_ok`: for the connection
+    /// service; `change`: a password-change request (UA6).
+    Request { interactive: bool, service_ok: bool, change: bool },
+    /// An INFO_RESPONSE (RFC 4256 §3.4): whether an INFO_REQUEST of the server's awaited it as it
+    /// arrived (SM8), and (prompts, responses) when the two numbers differ (UA5).
+    Response { solicited: bool, counts: Option<(u32, usize)> },
+}
+
+impl Pending {
+    /// Its message type.
+    fn kind(&self) -> u8 {
+        match self.asked {
+            Asked::Request { .. } => USERAUTH_REQUEST,
+            Asked::Response { .. } => INFO_RESPONSE,
+        }
+    }
+
+    fn what(&self) -> &'static str {
+        match self.asked {
+            Asked::Request { .. } => "request",
+            Asked::Response { .. } => "INFO_RESPONSE",
+        }
+    }
+}
+
+/// A server's keyboard-interactive exchange (RFC 4256 §3), from the INFO_REQUEST answering its
+/// USERAUTH_REQUEST to the USERAUTH_SUCCESS or FAILURE ending it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Exchange {
+    /// The request's identity (user, "keyboard-interactive"), and whether it is for the connection
+    /// service.
+    identity: Identity,
+    service_ok: bool,
+    /// An INFO_REQUEST the server sent that no response answered yet, with its number of prompts
+    /// (`None` if it does not parse that far).
+    awaiting: Option<Option<u32>>,
+    /// A solicited response of the exchange proved its identity, and the server went on with a further
+    /// INFO_REQUEST: the later rounds need not repeat the secret (RFC 4256 §3.3).
+    proved: bool,
 }
 
 /// What the monitor sees of one log, fixed.
@@ -558,13 +650,27 @@ struct State {
     outstanding: [u16; 256],
     /// This interleaving puts an answer before its request.
     impossible: bool,
+    /// The sequence numbers of the tick's inputs this interleaving has not delivered yet, and of the
+    /// queued ones it has answered: an UNIMPLEMENTED naming either is impossible.
+    undelivered: Vec<u32>,
+    answered: Vec<u32>,
     // server
     sent_success: bool,
     pending: VecDeque<Pending>,
     success_delivered: bool,
+    /// The keyboard-interactive exchange in progress.
+    exchange: Option<Exchange>,
     // client
-    requests_outstanding: u32,
+    /// The client's sealed requests the server has not answered yet, in order (RFC 4252 §5.1): whether
+    /// each is keyboard-interactive. A keyboard-interactive request stays until a USERAUTH_SUCCESS or
+    /// FAILURE answers it: the INFO_REQUESTs of its exchange do not, and the server may end the
+    /// exchange after any of them (RFC 4256 §3.2–§3.4).
+    client_pending: VecDeque<bool>,
+    /// An INFO_REQUEST answered the front request: its exchange has started.
+    exchange_started: bool,
     legit_success: bool,
+    /// An INFO_REQUEST of the client's exchange awaits the client's response (SM8).
+    info_requested: bool,
     host_checked: Vec<Option<HostCheck>>,
     /// FR1 fired.
     fr1_done: bool,
@@ -590,11 +696,16 @@ impl State {
             last_request: [(None, None, ""); 256],
             outstanding: [0; 256],
             impossible: false,
+            undelivered: Vec::new(),
+            answered: Vec::new(),
             sent_success: false,
             pending: VecDeque::new(),
             success_delivered: false,
-            requests_outstanding: 0,
+            exchange: None,
+            client_pending: VecDeque::new(),
+            exchange_started: false,
             legit_success: false,
+            info_requested: false,
             host_checked: Vec::new(),
             fr1_done: false,
             inputs_seen: 0,
@@ -626,6 +737,9 @@ impl State {
     }
 
     fn input(&mut self, ctx: &Ctx, m: &Msg) {
+        if let Some(i) = self.undelivered.iter().position(|s| *s == m.seq) {
+            self.undelivered.remove(i);
+        }
         let Some(t) = m.msg_type() else { return };
         let role = ctx.role;
         if answered_kind(t) {
@@ -674,6 +788,9 @@ impl State {
         match (role, t) {
             (Role::Server, USERAUTH_SUCCESS) => self.success_delivered = true,
             (Role::Server, USERAUTH_REQUEST) => {
+                // a new request abandons the attempt before it (RFC 4252 §5), unless the PUT drops it
+                // unanswered (R2)
+                let abandoned = self.exchange.take();
                 // every request is queued, to keep the answers aligned; only one delivered under
                 // keys can prove anything (one delivered out of window is SM2's concern, not a
                 // missing proof)
@@ -690,25 +807,92 @@ impl State {
                             key_fp: req.key_fingerprint(),
                         },
                         event: m.event,
+                        seq: m.seq,
                         parsed: true,
+                        breach: rule.map(|r| (r, window)),
+                        abandoned,
                         mismatch: req.algorithm_mismatch(),
+                        asked: Asked::Request {
+                            interactive: req.interactive(),
+                            service_ok: req.service == b"ssh-connection",
+                            change: req.password_change(),
+                        },
                     },
                     None => Pending {
                         proof: SigCheck::Invalid,
                         identity: Identity { user: vec![], method: vec![], key_fp: None },
                         event: m.event,
+                        seq: m.seq,
                         parsed: false,
+                        breach: rule.map(|r| (r, window)),
+                        abandoned,
                         mismatch: None,
+                        asked: Asked::Request { interactive: false, service_ok: false, change: false },
                     },
                 };
                 self.pending.push_back(pending);
             }
-            (Role::Client, USERAUTH_FAILURE | USERAUTH_60) if valid && m.sealed => {
-                self.requests_outstanding = self.requests_outstanding.saturating_sub(1);
+            (Role::Server, INFO_RESPONSE) => {
+                // queued as a request is; solicited if an INFO_REQUEST of the exchange awaited it. Its
+                // answers prove the exchange's identity (UA1) whether solicited or not: acting on an
+                // unsolicited one is SM8's
+                let awaiting = self.exchange.as_mut().and_then(|x| x.awaiting.take());
+                let response = InfoResponse::parse(&m.payload);
+                let proof = match (&self.exchange, &response, m.sealed, ctx.log.keys().first()) {
+                    (Some(x), Some(r), true, Some(_)) if x.service_ok => r.proves(&x.identity.user),
+                    (Some(_), Some(_), true, None) => SigCheck::Unsupported,
+                    _ => SigCheck::Invalid,
+                };
+                // the number of responses, or the number a response that does not parse announces
+                let announced = match &response {
+                    Some(r) => Some(r.answers.len()),
+                    None => m.payload.get(1..5).map(|b| u32::from_be_bytes(b.try_into().unwrap()) as usize),
+                };
+                let counts = match (awaiting, announced) {
+                    (Some(Some(prompts)), Some(n)) if n != prompts as usize => Some((prompts, n)),
+                    _ => None,
+                };
+                self.pending.push_back(Pending {
+                    proof,
+                    identity: match &self.exchange {
+                        Some(x) => x.identity.clone(),
+                        None => Identity { user: vec![], method: b"keyboard-interactive".to_vec(), key_fp: None },
+                    },
+                    event: m.event,
+                    seq: m.seq,
+                    parsed: response.is_some(),
+                    breach: rule.map(|r| (r, window)),
+                    abandoned: None,
+                    mismatch: None,
+                    asked: Asked::Response { solicited: awaiting.is_some(), counts },
+                });
             }
-            (Role::Client, USERAUTH_SUCCESS) if valid && m.sealed && self.requests_outstanding > 0 => {
-                self.requests_outstanding -= 1;
-                self.legit_success = true;
+            (Role::Client, USERAUTH_60) if valid && m.sealed => match self.client_pending.front() {
+                // an INFO_REQUEST answering a request the client abandoned already, by a later request
+                // it sent before the INFO_REQUEST came (RFC 4252 §5): it asks nothing, and the server
+                // answers the later one (Gemini, 2026-12-01)
+                Some(true) if self.client_pending.len() > 1 => {
+                    self.client_pending.pop_front();
+                }
+                // an INFO_REQUEST: the exchange goes on, and its request stays unanswered
+                Some(true) => {
+                    self.exchange_started = true;
+                    self.info_requested = true;
+                }
+                // a PK_OK or a PASSWD_CHANGEREQ answers its request
+                Some(false) => {
+                    self.client_pending.pop_front();
+                }
+                None => {}
+            },
+            (Role::Client, USERAUTH_FAILURE | USERAUTH_SUCCESS) if valid && m.sealed => {
+                // answers the front request, and ends its exchange (RFC 4256 §3.4)
+                let answered = self.client_pending.pop_front().is_some();
+                self.exchange_started = false;
+                self.info_requested = false;
+                if t == USERAUTH_SUCCESS && answered {
+                    self.legit_success = true;
+                }
             }
             _ => {}
         }
@@ -783,15 +967,38 @@ impl State {
         if role == Role::Server && t == USERAUTH_SUCCESS && self.sent_success {
             self.flag(ctx, m, "UA0", SENT, "a second USERAUTH_SUCCESS".into(), false);
         }
-        // SM2–SM4: a positive answer to a message delivered in breach
-        if let Some(q) = answers(t) {
-            let q = q as usize;
+        // an UNIMPLEMENTED rejecting an input not delivered yet, or one answered already: not a
+        // possible order
+        if rejected_seq(&m.payload).is_some_and(|s| self.undelivered.contains(&s) || self.answered.contains(&s)) {
+            self.impossible = true;
+        }
+        // SM2–SM4: a positive answer to a message delivered in breach (a USERAUTH_FAILURE of partial
+        // success is one, RFC 4252 §5.1)
+        let positive = match t {
+            USERAUTH_FAILURE if partial_success(&m.payload) => Some(USERAUTH_REQUEST),
+            _ => answers(t),
+        };
+        if let Some(q) = positive {
+            // a server answers its USERAUTH_REQUESTs and INFO_RESPONSEs in order (RFC 4252 §5.1): the
+            // one answered is the front of its queue, which keeps its own breach (a later delivery of
+            // the same type does not overwrite it); it may be an INFO_RESPONSE, not a request
+            let front = match self.pending.front() {
+                Some(p) if role == Role::Server && q == USERAUTH_REQUEST => Some((p.kind(), p.breach.map(|(r, w)| (p.event, r, w)))),
+                _ => None,
+            };
+            let (q, breach) = match front {
+                Some((kind, breach)) => (kind as usize, breach),
+                None => match self.last_request[q as usize] {
+                    (Some(at), Some(rule), window) => (q as usize, Some((at, rule, window))),
+                    _ => (q as usize, None),
+                },
+            };
             if self.outstanding[q] == 0 {
                 self.impossible = true; // an answer before its request: not a possible order
             } else {
                 self.outstanding[q] -= 1;
             }
-            if let (Some(at), Some(rule), window) = self.last_request[q] {
+            if let Some((at, rule, window)) = breach {
                 let detail = format!("type {t} answers the type {q} delivered{window} at event {at} ({rule})");
                 self.flag(ctx, m, rule, ACCEPTED, detail, true);
             }
@@ -804,10 +1011,66 @@ impl State {
         self.out_window.pass(t);
     }
 
+    /// UA6: `what` answers the password-change request at `event` as a changed password.
+    fn flag_change(&mut self, ctx: &Ctx, m: &Msg, event: usize, what: &str) {
+        let detail = format!(
+            "{what} answers the password-change request at event {event}: RFC 4252 §8 makes it say the \
+             password was changed, and the deployment changes none (the old password proves the identity)"
+        );
+        self.flag(ctx, m, "UA6", PASSWORD_CHANGE, detail, true);
+    }
+
+    /// SM8 and UA5, for a server's positive answer to `p`: a USERAUTH_SUCCESS, an INFO_REQUEST, or a
+    /// USERAUTH_FAILURE of partial success.
+    fn judge_response(&mut self, ctx: &Ctx, m: &Msg, p: &Pending) {
+        let Asked::Response { solicited, counts } = p.asked else { return };
+        let what = match m.msg_type() {
+            Some(USERAUTH_SUCCESS) => "USERAUTH_SUCCESS",
+            Some(USERAUTH_FAILURE) => "a USERAUTH_FAILURE of partial success",
+            _ => "an INFO_REQUEST",
+        };
+        if !solicited {
+            let detail = format!(
+                "{what} answers the INFO_RESPONSE at event {}, which no INFO_REQUEST of the server's solicited \
+                 (none awaited a response when it arrived; RFC 4256 §3.4)",
+                p.event
+            );
+            self.flag(ctx, m, "SM8", ACCEPTED, detail, true);
+        }
+        if let Some((prompts, responses)) = counts {
+            let detail = format!(
+                "{what} answers the INFO_RESPONSE at event {}, with {responses} responses to {prompts} prompts \
+                 (RFC 4256 §3.4: the server must send a failure)",
+                p.event
+            );
+            self.flag(ctx, m, "UA5", RESPONSE_MISMATCH, detail, true);
+        } else if solicited && !p.parsed {
+            let detail = format!(
+                "{what} answers the INFO_RESPONSE at event {}, which does not parse (RFC 4256 §3.4: the server \
+                 must send a failure)",
+                p.event
+            );
+            self.flag(ctx, m, "UA5", RESPONSE_MISMATCH, detail, true);
+        }
+    }
+
     fn server_output(&mut self, ctx: &Ctx, m: &Msg, t: u8) {
         match t {
             USERAUTH_SUCCESS => {
-                match self.pending.pop_front() {
+                let mut front = self.pending.pop_front();
+                self.answered.extend(front.as_ref().map(|p| p.seq));
+                if let Some(p) = &front {
+                    self.judge_response(ctx, m, p);
+                }
+                // a solicited response in an exchange an earlier round of which proved the identity
+                if let Some(p @ Pending { asked: Asked::Response { solicited: true, .. }, .. }) = &mut front {
+                    if self.exchange.as_ref().is_some_and(|x| x.proved) && p.proof != SigCheck::Valid {
+                        p.proof = SigCheck::Valid;
+                    }
+                }
+                self.exchange = None;
+                let change = front.as_ref().and_then(change_request);
+                match front {
                     Some(Pending { proof: SigCheck::Valid, identity, mismatch, event, .. }) => {
                         if let Some((named, signed)) = mismatch {
                             let detail = format!(
@@ -828,15 +1091,16 @@ impl State {
                             m.event
                         ))
                     }
-                    Some(Pending { proof: SigCheck::Invalid, identity, event, parsed, .. }) => {
-                        let request = if parsed {
+                    Some(p @ Pending { proof: SigCheck::Invalid, .. }) => {
+                        let (identity, event, what) = (&p.identity, p.event, p.what());
+                        let request = if p.parsed {
                             format!(
-                                "the request at event {event}, which proves no authorized identity ({}, {})",
+                                "the {what} at event {event}, which proves no authorized identity ({}, {})",
                                 String::from_utf8_lossy(&identity.user),
                                 String::from_utf8_lossy(&identity.method)
                             )
                         } else {
-                            format!("the request at event {event}, which does not parse")
+                            format!("the {what} at event {event}, which does not parse")
                         };
                         // A server that drops a request unanswered (some drop malformed ones) shifts
                         // the order: say which later request would justify the success, for triage.
@@ -860,10 +1124,73 @@ impl State {
                     }
                     None => self.flag(ctx, m, "UA1", USER_AUTH, "USERAUTH_SUCCESS with no request to answer".into(), true),
                 }
+                if let Some(event) = change {
+                    self.flag_change(ctx, m, event, "USERAUTH_SUCCESS");
+                }
                 self.sent_success = true;
             }
-            USERAUTH_FAILURE | USERAUTH_60 => {
-                self.pending.pop_front();
+            USERAUTH_FAILURE => {
+                let front = self.pending.pop_front();
+                self.answered.extend(front.as_ref().map(|p| p.seq));
+                self.exchange = None;
+                if partial_success(&m.payload) {
+                    // the step succeeded (RFC 4252 §5.1): judged as a success is (SM8, UA5, UA6)
+                    if let Some(p) = &front {
+                        self.judge_response(ctx, m, p);
+                    }
+                    if let Some(event) = front.as_ref().and_then(change_request) {
+                        self.flag_change(ctx, m, event, "a USERAUTH_FAILURE of partial success");
+                    }
+                } else if let Some(p) = &front {
+                    // a refusal answers its request too (positive answers are counted with SM2–SM4)
+                    let q = p.kind() as usize;
+                    self.outstanding[q] = self.outstanding[q].saturating_sub(1);
+                } else {
+                    // a refusal before any request: not a possible order (Gemini, 2026-12-01: else a
+                    // settled tick of an IGNORE and a refused request diverged, ORD)
+                    self.impossible = true;
+                }
+            }
+            UNIMPLEMENTED => {
+                // the server rejects the input it names (RFC 4253 §11.4): a queued one gets no other
+                // answer (wolfSSH builds without keyboard-interactive so answer an INFO_RESPONSE)
+                let named = rejected_seq(&m.payload);
+                if let Some(i) = self.pending.iter().position(|p| Some(p.seq) == named) {
+                    let q = self.pending.remove(i).map_or(0, |p| p.kind() as usize);
+                    self.outstanding[q] = self.outstanding[q].saturating_sub(1);
+                }
+            }
+            USERAUTH_60 => {
+                // an INFO_REQUEST if it answers a keyboard-interactive request, or a response of the
+                // exchange; otherwise a PK_OK or a PASSWD_CHANGEREQ
+                let Some(p) = self.pending.pop_front() else { return };
+                self.answered.push(p.seq);
+                let prompts = info_request_prompts(&m.payload);
+                match p.asked {
+                    // one that does not parse as an INFO_REQUEST is a PK_OK or a PASSWD_CHANGEREQ: it
+                    // answers a later request (the server dropped this one unanswered, as libssh drops a
+                    // malformed one), and opens no exchange
+                    Asked::Request { interactive: true, service_ok, .. } if prompts.is_some() => {
+                        self.exchange = Some(Exchange {
+                            identity: p.identity.clone(),
+                            service_ok,
+                            awaiting: Some(prompts),
+                            proved: false,
+                        });
+                    }
+                    Asked::Response { solicited, .. } => {
+                        self.judge_response(ctx, m, &p);
+                        let exchange = self.exchange.get_or_insert_with(|| Exchange {
+                            identity: p.identity.clone(),
+                            service_ok: false,
+                            awaiting: None,
+                            proved: false,
+                        });
+                        exchange.awaiting = Some(prompts);
+                        exchange.proved |= solicited && p.proof == SigCheck::Valid;
+                    }
+                    Asked::Request { .. } => {}
+                }
             }
             _ if positive_connection(t) && !self.sent_success => {
                 if self.success_delivered {
@@ -935,6 +1262,29 @@ impl State {
         }
     }
 
+    /// SEC1 for a credential the client sends in `m`: only under keys, and only where HA1 held.
+    fn sec1(&mut self, ctx: &Ctx, m: &Msg) {
+        if !m.sealed {
+            self.flag(ctx, m, "SEC1", CREDENTIAL_LEAK, "a credential in a cleartext packet".into(), false);
+            return;
+        }
+        match self.host_checked.get(m.epoch).cloned().flatten() {
+            Some(HostCheck::Valid) => {}
+            Some(HostCheck::Failed(why)) => {
+                let detail = format!("a credential sealed under KEX {}, whose host authentication failed: {why}", m.epoch);
+                self.flag(ctx, m, "SEC1", CREDENTIAL_LEAK, detail, true);
+            }
+            Some(HostCheck::NotReproducible(_)) => self.report.inconclusive.push(format!(
+                "SEC1 at event {}: the transcript of KEX {} is not reproducible (HA1)",
+                m.event, m.epoch
+            )),
+            _ => self.report.inconclusive.push(format!(
+                "SEC1 at event {}: host authentication of KEX {} undecided",
+                m.event, m.epoch
+            )),
+        }
+    }
+
     fn client_output(&mut self, ctx: &Ctx, m: &Msg, t: u8) {
         // HA1: the first commitment under each key exchange's keys
         if m.sealed && commits(t) {
@@ -966,40 +1316,44 @@ impl State {
         }
         // SEC1
         if t == USERAUTH_REQUEST {
-            match UserauthRequest::parse(&m.payload) {
+            let parsed = UserauthRequest::parse(&m.payload);
+            match &parsed {
                 None => self
                     .report
                     .inconclusive
                     .push(format!("SEC1 at event {}: unparsable request", m.event)),
-                Some(req) if req.carries_credential() => {
-                    if !m.sealed {
-                        self.flag(ctx, m, "SEC1", CREDENTIAL_LEAK, "a credential in a cleartext packet".into(), false);
-                    } else {
-                        match self.host_checked.get(m.epoch).cloned().flatten() {
-                            Some(HostCheck::Valid) => {}
-                            Some(HostCheck::Failed(why)) => {
-                                let detail = format!(
-                                    "a credential sealed under KEX {}, whose host authentication failed: {why}",
-                                    m.epoch
-                                );
-                                self.flag(ctx, m, "SEC1", CREDENTIAL_LEAK, detail, true);
-                            }
-                            Some(HostCheck::NotReproducible(_)) => self.report.inconclusive.push(format!(
-                                "SEC1 at event {}: the transcript of KEX {} is not reproducible (HA1)",
-                                m.event, m.epoch
-                            )),
-                            _ => self.report.inconclusive.push(format!(
-                                "SEC1 at event {}: host authentication of KEX {} undecided",
-                                m.event, m.epoch
-                            )),
-                        }
-                    }
-                }
+                Some(req) if req.carries_credential() => self.sec1(ctx, m),
                 Some(_) => {}
             }
-            if m.sealed {
-                self.requests_outstanding += 1;
+            // a new request abandons an exchange in progress (RFC 4252 §5, RFC 4256 §3.4): the server
+            // answers its request no more
+            if std::mem::take(&mut self.exchange_started) {
+                self.client_pending.pop_front();
             }
+            self.info_requested = false;
+            if m.sealed {
+                self.client_pending.push_back(parsed.is_some_and(|r| r.interactive()));
+            }
+        }
+        // SM8 (clients), and SEC1 for the answers
+        if t == INFO_RESPONSE {
+            if self.info_requested {
+                self.info_requested = false;
+            } else {
+                let detail = "an INFO_RESPONSE that answers no INFO_REQUEST of a keyboard-interactive exchange of the client's".to_string();
+                self.flag(ctx, m, "SM8", SENT, detail, true);
+            }
+            match InfoResponse::parse(&m.payload) {
+                None => self
+                    .report
+                    .inconclusive
+                    .push(format!("SEC1 at event {}: unparsable INFO_RESPONSE", m.event)),
+                Some(r) if r.carries_credential() => self.sec1(ctx, m),
+                Some(_) => {}
+            }
+            // a response is no request of its own: the request of its exchange, still unanswered,
+            // takes the server's USERAUTH_SUCCESS or FAILURE, and an unsolicited response takes none
+            // (SM5 then judges a success)
         }
         // SM5 (O3)
         if positive_connection(t) && !self.legit_success {
@@ -1098,6 +1452,7 @@ fn segments<'m>(log: &WireLog, msgs: &'m [Msg]) -> Vec<Segment<'m>> {
 }
 
 fn run(state: &mut State, ctx: &Ctx, seg: &Segment, order: &[bool]) {
+    state.undelivered = seg.ins.iter().map(|m| m.seq).collect();
     let (mut i, mut o) = (0, 0);
     for take_in in order {
         if *take_in {
@@ -1108,6 +1463,9 @@ fn run(state: &mut State, ctx: &Ctx, seg: &Segment, order: &[bool]) {
             o += 1;
         }
     }
+    // what only orders the tick
+    state.undelivered.clear();
+    state.answered.clear();
 }
 
 /// Monitor one agent's wire log.
@@ -1149,11 +1507,21 @@ fn monitor_and_cacheable(log: &WireLog) -> (Report, bool) {
         // R2: a settled PUT emitted everything it had to say before this delivery: a request still
         // unanswered was dropped, and a later answer is not its
         if log.settled() && n > 0 && !state.pending.is_empty() {
-            for p in std::mem::take(&mut state.pending) {
+            // a dropped request did not end the keyboard-interactive exchange it arrived in: the PUT
+            // never acted on it (libssh drops a malformed one unparsed; triage, 2026-12-01)
+            let mut resumed = None;
+            for mut p in std::mem::take(&mut state.pending) {
+                let q = p.kind() as usize;
+                state.outstanding[q] = state.outstanding[q].saturating_sub(1);
                 state.report.notes.push(format!(
-                    "UA1: the request at event {} had no answer before the next delivery (dropped)",
+                    "UA1: the {} at event {} had no answer before the next delivery (dropped)",
+                    p.what(),
                     p.event
                 ));
+                resumed = resumed.or(p.abandoned.take());
+            }
+            if state.exchange.is_none() {
+                state.exchange = resumed;
             }
         }
         let recorded = [vec![true; n], vec![false; m]].concat();

@@ -151,6 +151,7 @@ struct AGENT_TYPE
 
     /* Client-role progress flags (see the SSH_CLIENT branch of libssh_progress). */
     bool auth_none_done;     /* the "none" probe was refused; now use password */
+    bool use_kbdint;         /* ... or keyboard-interactive: the server lists it, and not password */
     bool pinned;             /* client: a known_hosts pin is set (Phase 5), checked after KEX */
     bool client_chan_opened; /* CHANNEL_OPEN confirmed; now send the shell request */
 
@@ -163,6 +164,12 @@ struct AGENT_TYPE
     char auth_user[SSH_CLAIM_STR_LEN];
     uint8_t auth_key_fp[32];
     uint8_t auth_key_fp_len;
+    /* SERVER role: the user of the last keyboard-interactive request (libssh gives a response
+     * message no user name; the application keeps it, as libssh's samplesshd-kbdint does). */
+    char kbdint_user[SSH_CLAIM_STR_LEN];
+    /* SERVER role: the harness's INFO_REQUEST awaits a response. Set when it sends one; cleared when
+     * it answers a response and by any new authentication request (RFC 4252 §5, RFC 4256 §3.4). */
+    bool kbdint_asked;
 
     /* High-level server-callbacks harness state. libssh keeps pointers to these
        callback structs for the whole session lifetime, so they must live in the
@@ -578,6 +585,7 @@ static int cb_auth_pubkey(ssh_session session,
 {
     (void)session;
     AGENT agent = (AGENT)userdata;
+    agent->kbdint_asked = false; /* a new request ends a keyboard-interactive exchange */
 
     if (sig_state != SSH_PUBLICKEY_STATE_NONE && sig_state != SSH_PUBLICKEY_STATE_VALID)
         return SSH_AUTH_DENIED;
@@ -622,6 +630,7 @@ cb_auth_password(ssh_session session, const char *user, const char *password, vo
 {
     (void)session;
     AGENT agent = (AGENT)userdata;
+    agent->kbdint_asked = false; /* a new request ends a keyboard-interactive exchange */
     /* Enforce the shared (user, password) allow-list, mirroring wolfSSH. */
     size_t pw_len = password ? strlen(password) : 0;
     if (!ssh_creds_password_authorized(user, (const uint8_t *)password, pw_len))
@@ -698,6 +707,57 @@ static void cb_global_request(ssh_session session, ssh_message message, void *us
     }
 }
 
+/* Keyboard-interactive (RFC 4256; plan item A of hunt/PLAN-2026-11-28.md), on the message API: libssh
+ * has a server callback for it only from 0.12 (auth_kbdint_function), the message API serves every
+ * version. The request is answered with one INFO_REQUEST prompt, the password; the response is
+ * checked against the shared (user, password) allow-list, as cb_auth_password checks a password.
+ * libssh leaves a response whose number of answers is not the number of prompts to the
+ * application (it logs a warning and passes it on): the harness refuses it itself, below, by
+ * accepting exactly one answer (Gemini audit F-12; until 2026-12-01 this comment said libssh did).
+ * keyboard-interactive is not added to the methods the server lists (ssh_set_auth_methods), so its
+ * USERAUTH_FAILURE bytes stay those of the differential corpus; libssh dispatches the request anyway.
+ * On this API the application sends the INFO_REQUEST, and keeps the exchange (the user above), so it
+ * also keeps whether its INFO_REQUEST awaits a response (kbdint_asked): a response it did not ask for
+ * gets USERAUTH_FAILURE, whatever it holds (RFC 4256 §3.4), as a careful application does. Before
+ * 2026-11-30 the harness had no such check, and the campaigns of 2026-11-30 found it accepting a
+ * response after its exchange had ended (SM8, UA1; triage, EARLY-LOOK-2026-11-30-kbdint.md). wolfSSH
+ * sends its INFO_REQUEST itself, and keeps the exchange: its harness has nothing to keep.
+ * Return 0 = handled (we replied); 1 = USERAUTH_FAILURE (ssh_message_reply_default). */
+static int cb_auth_kbdint(ssh_session session, ssh_message message, AGENT agent)
+{
+    if (!ssh_message_auth_kbdint_is_response(message))
+    {
+        const char *user = ssh_message_auth_user(message);
+        snprintf(agent->kbdint_user, sizeof(agent->kbdint_user), "%s", user ? user : "");
+        const char *prompts[] = {"Password: "};
+        char echo[] = {0};
+        /* awaiting a response only if the INFO_REQUEST was sent (libssh fails only on its arguments
+           or memory); a request the harness could not ask on gets USERAUTH_FAILURE */
+        agent->kbdint_asked =
+            ssh_message_auth_interactive_request(message, "", "", 1, prompts, echo) == SSH_OK;
+        return agent->kbdint_asked ? 0 : 1;
+    }
+    if (!agent->kbdint_asked)
+        return 1;
+    agent->kbdint_asked = false;
+    if (ssh_userauth_kbdint_getnanswers(session) == 1)
+    {
+        const char *answer = ssh_userauth_kbdint_getanswer(session, 0);
+        size_t len = answer ? strlen(answer) : 0;
+        if (answer != NULL &&
+            ssh_creds_password_authorized(agent->kbdint_user, (const uint8_t *)answer, len))
+        {
+            snprintf(agent->auth_method, sizeof(agent->auth_method), "keyboard-interactive");
+            snprintf(agent->auth_user, sizeof(agent->auth_user), "%s", agent->kbdint_user);
+            agent->auth_key_fp_len = 0;
+            agent->authenticated = true;
+            ssh_message_auth_reply_success(message, 0);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* Message callback — catches messages the server callbacks do NOT handle. libssh
  * dispatches server callbacks FIRST (ssh_message_queue): session channel-open,
  * auth, service etc. are handled there and never reach here, so this does not
@@ -709,8 +769,13 @@ static void cb_global_request(ssh_session session, ssh_message message, void *us
  * failure. Accepted channels are owned by the session and freed by ssh_free(). */
 static int cb_message(ssh_session session, ssh_message message, void *userdata)
 {
-    (void)session;
     AGENT agent = (AGENT)userdata;
+    if (ssh_message_type(message) == SSH_REQUEST_AUTH &&
+        ssh_message_subtype(message) == SSH_AUTH_METHOD_INTERACTIVE)
+        return cb_auth_kbdint(session, message, agent);
+    /* another method's request (none, ...) ends a keyboard-interactive exchange */
+    if (ssh_message_type(message) == SSH_REQUEST_AUTH)
+        agent->kbdint_asked = false;
     if (ssh_message_type(message) == SSH_REQUEST_CHANNEL_OPEN &&
         ssh_message_subtype(message) == SSH_CHANNEL_DIRECT_TCPIP)
     {
@@ -1017,9 +1082,9 @@ static void notify_safety_claim(AGENT agent, Claim *claim)
 /*
  * Server-side safety claim of the entity-authentication oracle (invariant S1): libssh considers the
  * client authenticated (puffin_ssh_server_authenticated) although this harness's auth callbacks
- * never approved a credential. libssh authenticates a client only when one of its server callbacks
- * returns success, and cb_auth_pubkey / cb_auth_password set <authenticated> before they do, so
- * this never happens on an honest run. Checked after every progress tick; fires once.
+ * never approved a credential. libssh authenticates a client only when the harness answers
+ * success: cb_auth_pubkey / cb_auth_password (server callbacks) and cb_auth_kbdint (message API)
+ * set <authenticated> before they do, so this never happens on an honest run. Checked after every progress tick; fires once.
  */
 static void check_server_safety(AGENT agent)
 {
@@ -1163,6 +1228,19 @@ static bool dispatch_client_events(AGENT agent)
 }
 
 static RESULT libssh_step(AGENT agent);
+
+/* One step of the client's keyboard-interactive login (RFC 4256): every prompt of an INFO_REQUEST is
+ * answered with the password the password method sends; the next call sends the response. */
+static int client_kbdint(AGENT agent)
+{
+    int rc = ssh_userauth_kbdint(agent->session, NULL, NULL);
+    if (rc != SSH_AUTH_INFO)
+        return rc;
+    int n = ssh_userauth_kbdint_getnprompts(agent->session);
+    for (int k = 0; k < n; ++k)
+        ssh_userauth_kbdint_setanswer(agent->session, (unsigned int)k, "test");
+    return SSH_AUTH_AGAIN;
+}
 
 static RESULT libssh_progress(AGENT agent)
 {
@@ -1336,8 +1414,9 @@ static RESULT libssh_step(AGENT agent)
         {
             for (int i = 0; i < 4; ++i)
             {
-                int rc = agent->auth_none_done ? ssh_userauth_password(agent->session, NULL, "test")
-                                               : ssh_userauth_none(agent->session, NULL);
+                int rc = !agent->auth_none_done ? ssh_userauth_none(agent->session, NULL)
+                         : agent->use_kbdint    ? client_kbdint(agent)
+                                                : ssh_userauth_password(agent->session, NULL, "test");
                 if (rc == SSH_AUTH_AGAIN)
                 {
                     continue;
@@ -1352,6 +1431,11 @@ static RESULT libssh_step(AGENT agent)
                 if ((rc == SSH_AUTH_DENIED || rc == SSH_AUTH_PARTIAL) && !agent->auth_none_done)
                 {
                     agent->auth_none_done = true; /* "none" refused: fall back */
+                    /* keyboard-interactive (plan item A) only if the server lists it and not
+                     * password: against every server that lists password, the flow is unchanged */
+                    int methods = ssh_userauth_list(agent->session, NULL);
+                    agent->use_kbdint = !(methods & SSH_AUTH_METHOD_PASSWORD) &&
+                                        (methods & SSH_AUTH_METHOD_INTERACTIVE);
                     continue;
                 }
                 if (rc == SSH_AUTH_DENIED || rc == SSH_AUTH_PARTIAL)

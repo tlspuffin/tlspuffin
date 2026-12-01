@@ -187,6 +187,16 @@ pub fn fn_method_publickey() -> Result<SshBytes, FnError> {
 pub fn fn_method_none() -> Result<SshBytes, FnError> {
     Ok(SshBytes::new(b"none".to_vec()))
 }
+/// RFC 4256 (plan item A of `hunt/PLAN-2026-11-28.md`).
+pub fn fn_method_keyboard_interactive() -> Result<SshBytes, FnError> {
+    Ok(SshBytes::new(b"keyboard-interactive".to_vec()))
+}
+/// The auth-method name "keyboard-interactive" as a name-list entry: what a USERAUTH_FAILURE lists
+/// among the authentications that can continue. An [`AlgoName`], the name-lists' element type, so the
+/// mutator also swaps it with the other names a list may carry.
+pub fn fn_auth_name_keyboard_interactive() -> Result<AlgoName, FnError> {
+    Ok(AlgoName::new(b"keyboard-interactive".to_vec()))
+}
 
 // ── Common field values ──────────────────────────────────────────────────────
 
@@ -413,6 +423,23 @@ pub fn fn_password_auth_data(password: &Vec<u8>) -> Result<Vec<u8>, FnError> {
 pub fn fn_none_auth_data() -> Result<Vec<u8>, FnError> {
     // "none" method has no method_data
     Ok(vec![])
+}
+
+pub fn fn_kbdint_auth_data() -> Result<Vec<u8>, FnError> {
+    // RFC 4256 §3.1: string language tag (empty: deprecated), string submethods (empty: the server's
+    // choice)
+    Ok(vec![0; 8])
+}
+
+/// The keyboard-interactive method data (RFC 4256 §3.1) with the given language tag and submethods
+/// (Gemini audit F-10: the DY mutations could build only empty ones).
+pub fn fn_kbdint_auth_data_with(language: &Vec<u8>, submethods: &Vec<u8>) -> Result<Vec<u8>, FnError> {
+    let mut data = Vec::new();
+    for field in [language, submethods] {
+        data.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        data.extend_from_slice(field);
+    }
+    Ok(data)
 }
 
 // ── TCP/IP forwarding names + payloads (RFC 4254 §7; issue #1047 items 2-4) ──
