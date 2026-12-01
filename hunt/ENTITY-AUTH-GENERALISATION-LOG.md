@@ -1779,3 +1779,19 @@ arose in two cases; each has a real verdict.
 - **Test:** `a_signature_drops_positions_only`.
 - **For the bench:** re-baseline at this format with the acknowledgment list on, so that the
   new-signature count means new defect classes (triage, 12-01).
+
+## 2026-12-01: term_zoo's 20 minutes (not UA7's symbols)
+
+- **The symptom:** `test_term_payloads_mutate_eval` took 65 s at `b7b179d35` and about 1,200 s from
+  `4bf477117` on.
+- **Timed per term** (`RUST_LOG=puffin::test_utils=debug`, `--nocapture`): one random term rooted at
+  `fn_sender_channel` takes 1,129 s. No other term takes more than 16 s. The new symbols are cheap:
+  their signers are `[no_gen]`, as the old ones.
+- **Reading:**
+  - The three new symbols shift the zoo's seeded random stream, so it now draws one pathological term,
+    probably an SshMessage holding a large `fn_bytes_of_len` filler (capped at 1 MiB).
+  - Its 1,000 payload-mutation tries then cost about 1 s each.
+  - This is a test-time cost of the payload machinery. The campaigns run without bit-level mutations
+    (D5), so they don't take that path.
+- **Not fixed.** Options, if the CI time matters: skip `fn_sender_channel` as a zoo root, lower the
+  zoo's tries, or change the seed. The full term was not captured (only its first line was logged).
