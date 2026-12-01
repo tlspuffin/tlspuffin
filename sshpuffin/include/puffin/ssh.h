@@ -19,6 +19,21 @@ extern "C"
     } SSH_AGENT_ROLE;
 
     /*
+     * The user-authentication method a SERVER lists in USERAUTH_FAILURE (rule coverage,
+     * 2026-12-01): SSH_LOGIN_DEFAULT lists "publickey,password", the bytes of the differential
+     * corpus; the others list that one method. The honest client harnesses follow the list
+     * (wolfSSH's client by itself, libssh's as wolfSSH's does), so a two-PUT seed picks the method
+     * of its login with its server's descriptor.
+     */
+    typedef enum
+    {
+        SSH_LOGIN_DEFAULT,
+        SSH_LOGIN_PASSWORD,
+        SSH_LOGIN_KEYBOARD_INTERACTIVE,
+        SSH_LOGIN_PUBLICKEY
+    } SSH_LOGIN_METHOD;
+
+    /*
      * Completes the opaque <Claim> declared in <puffin/puffin.h>.
      *
      * An SSH claim captures the security-relevant transport state of an agent
@@ -113,9 +128,9 @@ extern "C"
          */
         const char *server_sig_algs;
         /*
-         * Host-key pinning of a CLIENT (hunt/ENTITY-AUTH-GENERALISATION-PLAN.md §3, Phase 5),
-         * through the library's own verification. NULL / 0: the client accepts any host key, as
-         * in owned mode. The pointers are valid during create() only: the harness copies what it
+         * Host-key pinning of a CLIENT (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md: the agent
+         * descriptor's trusted host key), through the library's own verification. NULL / 0: the
+         * client accepts any host key (sshpuffin pins every client). The pointers are valid during create() only: the harness copies what it
          * keeps.
          *   <known_hosts>: a known_hosts file with the pinned key for host "puffin-dummy" (libssh:
          *                  SSH_OPTIONS_KNOWNHOSTS, then ssh_session_is_known_server after KEX);
@@ -125,6 +140,8 @@ extern "C"
         const char *known_hosts;
         const uint8_t *host_key_pin;
         size_t host_key_pin_len;
+        /* A server's listed method (SSH_LOGIN_METHOD above); ignored for a client. */
+        SSH_LOGIN_METHOD login_method;
     } SSH_AGENT_DESCRIPTOR;
 
     typedef struct SSH_PUT_INTERFACE

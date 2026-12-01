@@ -131,6 +131,14 @@ fn test_term_payloads_eval() {
     assert_eq!(stats.term_bug, 0, "{:#?}", stats.term_bug_terms);
 }
 
+/// The seed of `test_term_payloads_mutate_eval`'s random terms. The stream depends on the signature:
+/// adding symbols shifts it, and seed 0 then drew a term (rooted at `fn_sender_channel`) whose 1,000
+/// mutation tries took 1,129 s (2026-12-01, see hunt/ENTITY-AUTH-GENERALISATION-LOG.md). The seed is
+/// chosen for a run of about a minute, as before: on 2026-12-01 at 4bf477117, seeds 1-8 took 62, 59,
+/// 200, 55, 73, 70, 69 and 75 s, all passing. After a change of the signature, time a few seeds again
+/// (`SSHPUFFIN_ZOO_SEED` overrides this one).
+const MUTATE_EVAL_SEED: u64 = 1;
+
 #[test_log::test]
 /// As `test_term_payloads_eval`, with a bit-level mutation of one payload.
 fn test_term_payloads_mutate_eval() {
@@ -138,7 +146,8 @@ fn test_term_payloads_mutate_eval() {
         ignored_functions: no_gen(),
         ..ssh_zoo()
     };
-    let (ok, stats) = term_payloads_mutate_eval(&zoo, 0..1);
+    let seed = std::env::var("SSHPUFFIN_ZOO_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(MUTATE_EVAL_SEED);
+    let (ok, stats) = term_payloads_mutate_eval(&zoo, seed..seed + 1);
     log::info!("[test_term_payloads_mutate_eval] {stats:?}");
     assert!(ok);
     assert_eq!(stats.term_bug, 0, "{:#?}", stats.term_bug_terms);

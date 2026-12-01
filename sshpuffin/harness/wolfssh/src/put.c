@@ -38,6 +38,7 @@
 #include "bindings.h"
 #include "server_key.h"
 #include <puffin/ssh_authorized_creds.h>
+#include <puffin/ssh_honest_client_key.h>
 
 /*
  * Claim instrumentation (HAS_CLAIMS). Set iff the vendored wolfSSH carries the
@@ -155,12 +156,12 @@ static int fwd_callback(WS_FwdCbAction action, void *ctx, const char *address, w
 
 /* ── auth callback: enforce the shared authorization boundary ─────────────── */
 
-/* The CLIENT role logs in as identity A ("user"/"test", the first entry of the
+/* The CLIENT role logs in as the honest client's account ("userHonest"/"passwordHonest", in the
  * shared allow-list), exactly like the libssh client harness, so a real client
  * PUT authenticates against a real server PUT (two-party relay seeds). It was
  * "password" — not authorized — so wolfSSH-client vs wolfSSH-server looped on
  * USERAUTH_FAILURE forever. */
-static const char WOLFSSH_AUTH_PASSWORD[] = "test";
+static const char WOLFSSH_AUTH_PASSWORD[] = "passwordHonest";
 
 static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
 {
@@ -201,6 +202,18 @@ static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
             authData->sf.keyboard.responseLengths = answer_lengths;
         }
 #endif
+        /* publickey (rule coverage, 2026-12-01): userHonest's key keyHonest, which wolfSSH's client
+           asks for where the server lists publickey and not password (it signs directly). */
+        if (authType == WOLFSSH_USERAUTH_PUBLICKEY && authData != NULL)
+        {
+            static const byte rsa[] = "ssh-rsa";
+            authData->sf.publicKey.publicKeyType = rsa;
+            authData->sf.publicKey.publicKeyTypeSz = (word32)(sizeof(rsa) - 1);
+            authData->sf.publicKey.publicKey = SSH_HONEST_CLIENT_KEY_BLOB;
+            authData->sf.publicKey.publicKeySz = (word32)sizeof(SSH_HONEST_CLIENT_KEY_BLOB);
+            authData->sf.publicKey.privateKey = SSH_HONEST_CLIENT_KEY_DER;
+            authData->sf.publicKey.privateKeySz = (word32)sizeof(SSH_HONEST_CLIENT_KEY_DER);
+        }
         return WOLFSSH_USERAUTH_SUCCESS;
     }
 
@@ -315,15 +328,27 @@ static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
     return WOLFSSH_USERAUTH_FAILURE;
 }
 
-#ifdef WOLFSSH_KEYBOARD_INTERACTIVE
-/* The methods the server lists in USERAUTH_FAILURE (see its registration). */
+/* The methods the server lists in USERAUTH_FAILURE (see its registration): its descriptor's
+ * (SSH_LOGIN_METHOD). A build without keyboard-interactive lists the default for it: it cannot serve
+ * it. */
 static int auth_types_callback(WOLFSSH *ssh, void *ctx)
 {
     (void)ssh;
-    (void)ctx;
-    return WOLFSSH_USERAUTH_PUBLICKEY | WOLFSSH_USERAUTH_PASSWORD;
-}
+    AGENT agent = (AGENT)ctx;
+    switch (agent != NULL ? agent->descriptor.login_method : SSH_LOGIN_DEFAULT)
+    {
+    case SSH_LOGIN_PASSWORD:
+        return WOLFSSH_USERAUTH_PASSWORD;
+#ifdef WOLFSSH_KEYBOARD_INTERACTIVE
+    case SSH_LOGIN_KEYBOARD_INTERACTIVE:
+        return WOLFSSH_USERAUTH_KEYBOARD;
 #endif
+    case SSH_LOGIN_PUBLICKEY:
+        return WOLFSSH_USERAUTH_PUBLICKEY;
+    default:
+        return WOLFSSH_USERAUTH_PUBLICKEY | WOLFSSH_USERAUTH_PASSWORD;
+    }
+}
 
 /* wolfSSH calls this once it has checked a publickey signature: only then is the
  * attempt auth_callback approved an authentication. */
@@ -493,13 +518,11 @@ static AGENT wolfssh_create(const SSH_AGENT_DESCRIPTOR *descriptor)
     {
         wolfSSH_SetUserAuth(ctx, auth_callback);
         wolfSSH_SetUserAuthResult(ctx, auth_result_callback);
-#ifdef WOLFSSH_KEYBOARD_INTERACTIVE
-        /* The methods USERAUTH_FAILURE lists stay "publickey,password", as without
+        /* The methods USERAUTH_FAILURE lists stay "publickey,password" by default, as without
            keyboard-interactive and as the libssh harness lists them: the differential corpus's bytes
            and the clients' choices do not change. wolfSSH serves a keyboard-interactive request
-           anyway (the list is only advertised). */
+           anyway (the list is only advertised). A descriptor's login method lists that one alone. */
         wolfSSH_SetUserAuthTypes(ctx, auth_types_callback);
-#endif
         /* Gate forwarding on the shared (host,port) allow-list so a forward
          * accept/reject asymmetry vs libssh is a real differential. Unconditional
          * (see fwd_callback): WOLFSSH_FWD is not visible at harness-compile time. */
@@ -532,7 +555,7 @@ static AGENT wolfssh_create(const SSH_AGENT_DESCRIPTOR *descriptor)
         /* Client also uses the userauth callback — here to PROVIDE a password. */
         wolfSSH_SetUserAuth(ctx, auth_callback);
         /* A username is required before connect. */
-        wolfSSH_SetUsername(ssh, "user");
+        wolfSSH_SetUsername(ssh, "userHonest");
         /* Accept the server's host key (fuzzer-supplied) rather than rejecting. */
         wolfSSH_CTX_SetPublicKeyCheck(ctx, public_key_check_callback);
     }

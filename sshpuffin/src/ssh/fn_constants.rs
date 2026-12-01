@@ -184,6 +184,10 @@ pub fn fn_method_password() -> Result<SshBytes, FnError> {
 pub fn fn_method_publickey() -> Result<SshBytes, FnError> {
     Ok(SshBytes::new(b"publickey".to_vec()))
 }
+/// OpenSSH's host-bound publickey method (`PROTOCOL` §2.5), libssh 0.12's client default.
+pub fn fn_method_publickey_hostbound() -> Result<SshBytes, FnError> {
+    Ok(SshBytes::new(b"publickey-hostbound-v00@openssh.com".to_vec()))
+}
 pub fn fn_method_none() -> Result<SshBytes, FnError> {
     Ok(SshBytes::new(b"none".to_vec()))
 }
@@ -200,13 +204,15 @@ pub fn fn_auth_name_keyboard_interactive() -> Result<AlgoName, FnError> {
 
 // ── Common field values ──────────────────────────────────────────────────────
 
-pub fn fn_username() -> Result<Username, FnError> {
-    Ok(Username::new(b"user".to_vec()))
+/// userHonest: the honest client PUTs' account (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md). Its name
+/// is public; its password ([`PASSWORD_HONEST`]) and key are not the attacker's.
+pub fn fn_username_honest() -> Result<Username, FnError> {
+    Ok(Username::new(b"userHonest".to_vec()))
 }
-// method_data is raw bytes (not SSH-format string), so Vec<u8>
-pub fn fn_password() -> Result<Vec<u8>, FnError> {
-    Ok(b"test".to_vec())
-}
+
+/// userHonest's password: a secret of the honest PUTs' setup, no symbol of the signature, for tests
+/// that build honest wire logs only.
+pub const PASSWORD_HONEST: &[u8] = b"passwordHonest";
 
 /// "SSH-2.0-puffin" as SshBytes (no \\r\\n) — used as the attacker's banner ID.
 pub fn fn_puffin_id() -> Result<VersionString, FnError> {
@@ -608,30 +614,22 @@ pub fn fn_password_long() -> Result<Vec<u8>, FnError> {
 
 // ── Identities B and C ───────────────────────────────────────────────────────
 //
-// Distinct credentials for credential-confusion / impersonation fuzzing. The
-// harness allow-list (both PUTs) authorizes A ("user"/"test", key A) and B
-// ("userb"/"testb", key B); C ("userc"/"testc", key C) is NOT authorized. The
-// fuzzer swaps a username / pubkey-blob / signature across identities to try to
-// make a stack authenticate the wrong pairing. See fn_client_{b,c}_pubkey_blob
-// and fn_sign_userauth_{b,c} in fn_crypto.rs.
-pub fn fn_username_b() -> Result<Username, FnError> {
-    Ok(Username::new(b"userb".to_vec()))
+// The attacker's accounts (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): one the server allow-list
+// authorizes, one it does not. The fuzzer swaps a username / pubkey blob / signature / password across
+// the identities, the honest one's public data included, to try to make a stack authenticate the
+// wrong pairing. Their keys are in fn_crypto.rs. (Method data is raw bytes, not an SSH string, so the
+// passwords are Vec<u8>.)
+pub fn fn_username_attacker_authorized() -> Result<Username, FnError> {
+    Ok(Username::new(b"userAttackerAuthorized".to_vec()))
 }
-pub fn fn_username_c() -> Result<Username, FnError> {
-    Ok(Username::new(b"userc".to_vec()))
+pub fn fn_password_attacker_authorized() -> Result<Vec<u8>, FnError> {
+    Ok(b"passwordAttackerAuthorized".to_vec())
 }
-pub fn fn_password_b() -> Result<Vec<u8>, FnError> {
-    Ok(b"testb".to_vec())
+pub fn fn_username_attacker_unauthorized() -> Result<Username, FnError> {
+    Ok(Username::new(b"userAttackerUnauthorized".to_vec()))
 }
-/// User `usere`, identity E: the attacker's own authorized account (plan §3, Phase 5).
-pub fn fn_username_e() -> Result<Username, FnError> {
-    Ok(Username::new(b"usere".to_vec()))
-}
-pub fn fn_password_e() -> Result<Vec<u8>, FnError> {
-    Ok(b"teste".to_vec())
-}
-pub fn fn_password_c() -> Result<Vec<u8>, FnError> {
-    Ok(b"testc".to_vec())
+pub fn fn_password_attacker_unauthorized() -> Result<Vec<u8>, FnError> {
+    Ok(b"passwordAttackerUnauthorized".to_vec())
 }
 
 /// A channel payload of exactly `len` bytes (capped at 1 MiB so a mutated length
@@ -690,6 +688,30 @@ pub fn fn_publickey_auth_data(
     push_str(&mut data, &algorithm.0);
     push_str(&mut data, &pubkey_blob.0);
     // The signature field is itself an SSH string wrapping [algo][raw sig].
+    let mut sig_blob = Vec::new();
+    push_str(&mut sig_blob, &signature_algorithm.0);
+    push_str(&mut sig_blob, &signature_raw.0);
+    push_str(&mut data, &sig_blob);
+    Ok(data)
+}
+
+/// The method data of a signed host-bound publickey request (OpenSSH `PROTOCOL` §2.5): the publickey
+/// fields, then the server host key `host_key` (K_S, already an SSH string), then the signature.
+pub fn fn_publickey_hostbound_auth_data(
+    algorithm: &AlgoName,
+    pubkey_blob: &SshPublicKeyBlob,
+    host_key: &SshBytes,
+    signature_algorithm: &AlgoName,
+    signature_raw: &SshBytes,
+) -> Result<Vec<u8>, FnError> {
+    fn push_str(buf: &mut Vec<u8>, s: &[u8]) {
+        buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+        buf.extend_from_slice(s);
+    }
+    let mut data = vec![0x01]; // has-signature = TRUE
+    push_str(&mut data, &algorithm.0);
+    push_str(&mut data, &pubkey_blob.0);
+    data.extend_from_slice(&host_key.0);
     let mut sig_blob = Vec::new();
     push_str(&mut sig_blob, &signature_algorithm.0);
     push_str(&mut sig_blob, &signature_raw.0);

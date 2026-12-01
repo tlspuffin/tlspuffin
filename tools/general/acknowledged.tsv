@@ -3,6 +3,8 @@
 # (SSHPUFFIN_ACKNOWLEDGED, tools/general/campaign.sh ACK=...).
 #
 # Fields, tab-separated: PUT prefix, role, rule, message type, a fixed piece of the detail.
+# A row never hides a finding about a server accepting a login that the policy decides is an
+# authentication bypass ([SECURITY]; bypass first, 2026-12-01, sshpuffin/src/violation.rs).
 #
 # Not in this list, and not reported at all by default: a PUT that accepts a cleartext packet below
 # RFC 4253 §6's minimums (a packet_length below 5, R10; a padding below 4, R6). libssh 0.12.2 does. The
@@ -58,6 +60,8 @@ wolfssh160	Client	SM5	96	without a USERAUTH_SUCCESS answering its own request
 wolfssh160	Client	SM5	97	without a USERAUTH_SUCCESS answering its own request
 wolfssh160	Client	SM5	98	without a USERAUTH_SUCCESS answering its own request
 wolfssh160	Client	SM5	99	without a USERAUTH_SUCCESS answering its own request
+#
+wolfssh160	Server	SM8	52	which no INFO_REQUEST of the server's solicited
 #
 # libssh, plan item C (2026-11-30): libssh grants a password-change request (RFC 4252 §8) on its old
 # password, and its server API does not show the change to the application, so no harness can refuse

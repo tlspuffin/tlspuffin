@@ -12,7 +12,7 @@
 //! - packet protection: chacha20-poly1305@openssh.com (`fn_encrypt_packet`),
 //!   aes256-gcm@openssh.com (`fn_encrypt_packet_aesgcm`), and aes256-ctr with hmac-sha2-256
 //!   (`fn_encrypt_packet_ctr`);
-//! - signatures: rsa-sha2-256, by the RSA keys A (`SERVER_KEY`), B and C.
+//! - signatures: rsa-sha2-256, by the RSA keys of the identities (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md).
 //!
 //! A session using anything else is inconclusive for the oracle (it cannot see it), by design
 //! (decision of 2026-11-26). **Extending this mapper requires extending the oracle accordingly:** a
@@ -217,7 +217,7 @@ fn to_mpint(raw: &[u8]) -> Vec<u8> {
 /// * `i_c` — client kexinit payload (type byte + fields; use `fn_kexinit_payload`)
 /// * `i_s` — server kexinit payload
 /// * `k_s` — server host key as raw SSH outer-string bytes (use `fn_server_hostkey_raw` OR
-///   `fn_server_rsa_pubkey_bytes` for the server-attacker seed)
+///   `fn_host_attacker_trusted_pubkey_bytes` for the server-attacker seeds)
 /// * `q_c` — client ephemeral X25519 public key (32 bytes)
 /// * `q_s` — server ephemeral X25519 public key (32 bytes)
 /// * `shared_secret` — 32-byte output of `fn_ecdh_shared_secret`
@@ -1220,8 +1220,8 @@ pub fn fn_decrypt_packet(
 
 // ── Server-attacker helpers ───────────────────────────────────────────────────
 
-/// The embedded server RSA private key in OpenSSH format (same key as put.c).
-const SERVER_HOST_KEY_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+/// hostHonest: the server PUTs' host key in OpenSSH format (the harnesses embed the same key).
+const HOST_HONEST_KEY_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABlwAAAAdzc2gtcn
 NhAAAAAwEAAQAAAYEAt64tFPuOmhkrMjTdXgD6MrLhV0BBX0gC6yp+fAaFA+Mbz+28OZ0j
 UhDV7QFL2C1b0Yz9ykb4jTzhJT5Cxi05fPZCrE+3BChvBobXF+h5kgNRLBk2EmVVSzVO1D
@@ -1262,53 +1262,15 @@ FVCIVIuCGO0unWSrPlL7FFPldcYMTy7S33HmlzIuywlUdqD8qCMbA1IP2a9+oD9SAhzk4f
 
 // ── Client identity keys ─────────────────────────────────────────────────────
 //
-// Distinct client credentials the fuzzer can present. Identity A reuses the
-// server host key (historical, keeps the pubkey seeds stable); identities B and
-// C are their own RSA-3072 keypairs. The harness authorized-keys allow-list
-// (both PUTs) grants A and B; C is deliberately NOT authorized, so presenting
-// C's key is the "unauthorized key" attack. Mutations that swap a username, a
-// pubkey blob, and/or a signature across identities are the credential-confusion
-// / impersonation surface — a cross-vendor accept/reject asymmetry is a finding.
-const CLIENT_B_KEY_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
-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
------END OPENSSH PRIVATE KEY-----";
+// The users' keys (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md), each its own RSA-3072 keypair. The
+// harness allow-list (both PUTs) grants keyHonest to userHonest and the attacker's authorized key to
+// userAttackerAuthorized; the key of userAttackerUnauthorized is deliberately NOT authorized, so
+// presenting it is the "unauthorized key" attack. Mutations that swap a username, a pubkey blob,
+// and/or a signature across identities are the credential-confusion / impersonation surface.
 
-const CLIENT_C_KEY_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+/// The key of userAttackerUnauthorized (RSA-3072).
+
+const KEY_ATTACKER_UNAUTHORIZED_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABlwAAAAdzc2gtcn
 NhAAAAAwEAAQAAAYEA20JRPXEhu9sxw6lGkvsBe/IVSJB3JQQ/OKteg6SVzfry6NBS4Mh0
 qYl0b+1hiDqsZVfAWU8FiaraLIOUYhMPauQPfk0kCsUggUNcEQTEz/czhFyG55vza7Kwb6
@@ -1347,10 +1309,9 @@ sipW8OKh2aOJ/ercXTvLurKWkaHy8J2Cji7LgKh1QO1QAw5nRlk2SLqVbnIQaZkAgHYcgd
 EKNKslfLTRrlWvAAAAD2NsaWVudC1jQHB1ZmZpbgECAw==
 -----END OPENSSH PRIVATE KEY-----";
 
-/// Host key D (RSA-3072; plan §3, Phase 5): a host key the attacker holds in every mode.
-/// Withheld-mode server-attacker seeds sign their KEX replies with D, for clients whose
-/// `intended_server` is D; a client pinned to A must refuse it.
-const HOST_D_KEY_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+/// hostAttackerTrusted (RSA-3072): the attacker's host key that a client facing the fuzzer trusts. The
+/// server-attacker seeds sign their KEX replies with it; a client trusting hostHonest must refuse it.
+const HOST_ATTACKER_TRUSTED_KEY_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABlwAAAAdzc2gtcn
 NhAAAAAwEAAQAAAYEA589vagWTmX+m7M0Csjmx4l9RCxwfvfnFLLGDw9RoZM8qeFunBcYN
 K5NnY/VLSQ2tRQCULhNVUiG5HzQgmI/1KBqc8+eCqazu7H+RF3Oy5KVr8HVCf9vc2V9nR9
@@ -1389,9 +1350,51 @@ Vv0/Zcp066j3XWnfLBHBZcl2ka0ni+Hskb0pW6eb+9tzOnjGxfjAa/ynBfmfYJfGh5+iFw
 0/4PiusyVsvlfzAAAADWhvc3QtZEBwdWZmaW4BAgMEBQ==
 -----END OPENSSH PRIVATE KEY-----";
 
-/// Client identity A′: user `user`'s own key (RSA-3072), separate from the host key A, so that a
-/// signature by A can only come from the host (plan §3). Authorized for `user`.
-const CLIENT_A2_KEY_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+/// hostAttackerUntrusted (RSA-3072, generated 2026-12-01): a host key the attacker holds and no client
+/// trusts (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md).
+const HOST_ATTACKER_UNTRUSTED_KEY_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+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
+75MDkFuCYUozsAAAAAAQID
+-----END OPENSSH PRIVATE KEY-----
+";
+
+/// keyHonest: userHonest's own key (RSA-3072), separate from hostHonest, so that a signature by the
+/// host key can only come from the host. Authorized for userHonest.
+const KEY_HONEST_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABlwAAAAdzc2gtcn
 NhAAAAAwEAAQAAAYEAyKN3VOanP6Zl16cPLHgcor3qjLAHDYk0rgxbp82qfb471iie/aog
 IafGLEEgQZ9Xda98bBthAzKGaSECh+r+sNreVwlxDeMJ4DrDyvtp6mYhOadZis/QIXWIMq
@@ -1430,9 +1433,9 @@ yBFeuUibw+K9fAOX/azpgHHsWTHHuISwydRycJEvuH3wAwhLZIsboIptHOZpOYtpa0BjvZ
 6RjIIOUStagjcAAAAQY2xpZW50LWEyQHB1ZmZpbgECAw==
 -----END OPENSSH PRIVATE KEY-----";
 
-/// Client identity E: a new authorized user `usere` with its own key (RSA-3072), the attacker's own
-/// account (plan §3: it makes the rogue-session class expressible).
-const CLIENT_E_KEY_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+/// The key of userAttackerAuthorized (RSA-3072): the attacker's own authorized account (it makes the
+/// rogue-session class expressible).
+const KEY_ATTACKER_AUTHORIZED_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABlwAAAAdzc2gtcn
 NhAAAAAwEAAQAAAYEAkZOguAfU5UsPDHFK+yqt2vx6ht0IhqWMDbOG8KYxA9ao0APxYQIC
 SB84kF9Cz9TU7U+8j7SCLX965dlGvr9OlF1HKHHYHqmAfj/KiNTB6QT3J5o9VrndjOhgmV
@@ -1521,21 +1524,30 @@ impl EmbeddedKey {
     }
 }
 
-static SERVER_KEY: EmbeddedKey = EmbeddedKey::new(SERVER_HOST_KEY_OPENSSH, "server");
-static CLIENT_B_KEY: EmbeddedKey = EmbeddedKey::new(CLIENT_B_KEY_OPENSSH, "client B");
-static CLIENT_C_KEY: EmbeddedKey = EmbeddedKey::new(CLIENT_C_KEY_OPENSSH, "client C");
-static HOST_D_KEY: EmbeddedKey = EmbeddedKey::new(HOST_D_KEY_OPENSSH, "host D");
-static CLIENT_A2_KEY: EmbeddedKey = EmbeddedKey::new(CLIENT_A2_KEY_OPENSSH, "client A'");
-static CLIENT_E_KEY: EmbeddedKey = EmbeddedKey::new(CLIENT_E_KEY_OPENSSH, "client E");
+// The identities' keys (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md). The honest ones' private halves
+// are the PUTs' (the server harnesses embed hostHonest; the honest client logs in by password): no
+// symbol of the signature uses them, only tests building honest wire logs.
+static HOST_HONEST_KEY: EmbeddedKey = EmbeddedKey::new(HOST_HONEST_KEY_OPENSSH, "hostHonest");
+static HOST_ATTACKER_TRUSTED_KEY: EmbeddedKey = EmbeddedKey::new(HOST_ATTACKER_TRUSTED_KEY_OPENSSH, "hostAttackerTrusted");
+static HOST_ATTACKER_UNTRUSTED_KEY: EmbeddedKey =
+    EmbeddedKey::new(HOST_ATTACKER_UNTRUSTED_KEY_OPENSSH, "hostAttackerUntrusted");
+static KEY_HONEST: EmbeddedKey = EmbeddedKey::new(KEY_HONEST_OPENSSH, "keyHonest");
+static KEY_ATTACKER_AUTHORIZED: EmbeddedKey = EmbeddedKey::new(KEY_ATTACKER_AUTHORIZED_OPENSSH, "keyAttackerAuthorized");
+static KEY_ATTACKER_UNAUTHORIZED: EmbeddedKey = EmbeddedKey::new(KEY_ATTACKER_UNAUTHORIZED_OPENSSH, "keyAttackerUnauthorized");
 
-/// Return the server RSA public key as a `SshPublicKey` (for use in `fn_kex_ecdh_reply`).
-pub fn fn_server_rsa_pubkey() -> Result<SshPublicKey, FnError> {
-    host_pubkey(&SERVER_KEY)
+/// hostHonest's public key as a `SshPublicKey` (for use in `fn_kex_ecdh_reply`).
+pub fn fn_host_honest_pubkey() -> Result<SshPublicKey, FnError> {
+    host_pubkey(&HOST_HONEST_KEY)
 }
 
-/// Host key D's public key as a `SshPublicKey`, like [`fn_server_rsa_pubkey`] for A.
-pub fn fn_server_d_rsa_pubkey() -> Result<SshPublicKey, FnError> {
-    host_pubkey(&HOST_D_KEY)
+/// hostAttackerTrusted's public key as a `SshPublicKey`.
+pub fn fn_host_attacker_trusted_pubkey() -> Result<SshPublicKey, FnError> {
+    host_pubkey(&HOST_ATTACKER_TRUSTED_KEY)
+}
+
+/// hostAttackerUntrusted's public key as a `SshPublicKey`.
+pub fn fn_host_attacker_untrusted_pubkey() -> Result<SshPublicKey, FnError> {
+    host_pubkey(&HOST_ATTACKER_UNTRUSTED_KEY)
 }
 
 fn host_pubkey(embedded: &EmbeddedKey) -> Result<SshPublicKey, FnError> {
@@ -1560,15 +1572,19 @@ fn host_pubkey(embedded: &EmbeddedKey) -> Result<SshPublicKey, FnError> {
     })
 }
 
-/// Return the server RSA public key as raw outer-SSH-string bytes for use in
-/// the K_S position of the exchange hash.
-pub fn fn_server_rsa_pubkey_bytes() -> Result<SshBytes, FnError> {
-    host_pubkey_bytes(&SERVER_KEY)
+/// hostHonest's public key as raw outer-SSH-string bytes, for the K_S position of the exchange hash.
+pub fn fn_host_honest_pubkey_bytes() -> Result<SshBytes, FnError> {
+    host_pubkey_bytes(&HOST_HONEST_KEY)
 }
 
-/// Host key D's K_S (the outer SSH string), like [`fn_server_rsa_pubkey_bytes`] for A.
-pub fn fn_server_d_rsa_pubkey_bytes() -> Result<SshBytes, FnError> {
-    host_pubkey_bytes(&HOST_D_KEY)
+/// hostAttackerTrusted's K_S (the outer SSH string).
+pub fn fn_host_attacker_trusted_pubkey_bytes() -> Result<SshBytes, FnError> {
+    host_pubkey_bytes(&HOST_ATTACKER_TRUSTED_KEY)
+}
+
+/// hostAttackerUntrusted's K_S (the outer SSH string).
+pub fn fn_host_attacker_untrusted_pubkey_bytes() -> Result<SshBytes, FnError> {
+    host_pubkey_bytes(&HOST_ATTACKER_UNTRUSTED_KEY)
 }
 
 fn host_pubkey_bytes(embedded: &EmbeddedKey) -> Result<SshBytes, FnError> {
@@ -1586,15 +1602,21 @@ fn host_pubkey_bytes(embedded: &EmbeddedKey) -> Result<SshBytes, FnError> {
     Ok(SshBytes::new(out))
 }
 
-/// Sign the exchange hash with the embedded server RSA private key using rsa-sha2-256.
+/// Sign the exchange hash with hostHonest (rsa-sha2-256), as the honest server does: for tests that
+/// build honest wire logs only. Not a symbol: the attacker does not hold hostHonest.
 /// Returns the raw PKCS#1v1.5 signature bytes (without algorithm wrapper).
-pub fn fn_sign_exchange_hash(h: &ExchangeHash) -> Result<SshBytes, FnError> {
-    sign_exchange_hash_with(&SERVER_KEY, h)
+pub fn sign_exchange_hash_honest(h: &ExchangeHash) -> Result<SshBytes, FnError> {
+    sign_exchange_hash_with(&HOST_HONEST_KEY, h)
 }
 
-/// Sign the exchange hash with host key D (rsa-sha2-256), like [`fn_sign_exchange_hash`] for A.
-pub fn fn_sign_exchange_hash_d(h: &ExchangeHash) -> Result<SshBytes, FnError> {
-    sign_exchange_hash_with(&HOST_D_KEY, h)
+/// Sign the exchange hash with hostAttackerTrusted (rsa-sha2-256).
+pub fn fn_sign_exchange_hash_attacker_trusted(h: &ExchangeHash) -> Result<SshBytes, FnError> {
+    sign_exchange_hash_with(&HOST_ATTACKER_TRUSTED_KEY, h)
+}
+
+/// Sign the exchange hash with hostAttackerUntrusted (rsa-sha2-256).
+pub fn fn_sign_exchange_hash_attacker_untrusted(h: &ExchangeHash) -> Result<SshBytes, FnError> {
+    sign_exchange_hash_with(&HOST_ATTACKER_UNTRUSTED_KEY, h)
 }
 
 fn sign_exchange_hash_with(key: &EmbeddedKey, h: &ExchangeHash) -> Result<SshBytes, FnError> {
@@ -1647,6 +1669,20 @@ fn sign_userauth_with(
     service: &ServiceName,
     pubkey_blob: &SshPublicKeyBlob,
 ) -> Result<SshBytes, FnError> {
+    sign_userauth_data(key, algorithm, session_id, user, service, pubkey_blob, None)
+}
+
+/// The RFC 4252 §7 signature of a publickey request, or with `host_key` (K_S, already an SSH string)
+/// of a host-bound one (OpenSSH `PROTOCOL` §2.5), whose signed data ends with it.
+fn sign_userauth_data(
+    key: &EmbeddedKey,
+    algorithm: &AlgoName,
+    session_id: &SessionId,
+    user: &Username,
+    service: &ServiceName,
+    pubkey_blob: &SshPublicKeyBlob,
+    host_key: Option<&[u8]>,
+) -> Result<SshBytes, FnError> {
     use rsa::pkcs1v15::SigningKey;
     use rsa::signature::{SignatureEncoding, Signer};
     use sha2::{Sha256, Sha512};
@@ -1656,10 +1692,11 @@ fn sign_userauth_with(
     data.push(50u8); // SSH_MSG_USERAUTH_REQUEST
     push_ssh_string(&mut data, &user.0);
     push_ssh_string(&mut data, &service.0);
-    push_ssh_string(&mut data, b"publickey");
+    push_ssh_string(&mut data, if host_key.is_some() { b"publickey-hostbound-v00@openssh.com".as_slice() } else { b"publickey" });
     data.push(0x01); // has-signature = TRUE
     push_ssh_string(&mut data, &algorithm.0);
     push_ssh_string(&mut data, &pubkey_blob.0);
+    data.extend_from_slice(host_key.unwrap_or_default());
 
     let priv_key = key.rsa()?.clone();
     let signature = if algorithm.0 == b"rsa-sha2-512" {
@@ -1675,115 +1712,68 @@ fn sign_userauth_with(
     Ok(SshBytes::new(signature.to_vec()))
 }
 
-/// Client identity key A's public key blob (reuses the embedded server RSA key).
-/// This is the blob carried in a publickey USERAUTH_REQUEST and hashed (SHA-256)
-/// to the fingerprint the server records — the harness allow-list authorizes A.
-pub fn fn_client_a_pubkey_blob() -> Result<SshPublicKeyBlob, FnError> {
-    Ok(SshPublicKeyBlob::new(
-        pubkey_blob_of(SERVER_KEY.parsed()?)?.0,
-    ))
+/// userHonest's public key blob (keyHonest): the blob of a publickey USERAUTH_REQUEST, whose SHA-256
+/// is the fingerprint the server allow-list authorizes for userHonest. The attacker can present it,
+/// not sign with it.
+pub fn fn_client_honest_pubkey_blob() -> Result<SshPublicKeyBlob, FnError> {
+    Ok(SshPublicKeyBlob::new(pubkey_blob_of(KEY_HONEST.parsed()?)?.0))
 }
 
-/// Client identity key B's public key blob. B is a distinct RSA-3072 key that the
-/// harness allow-list also authorizes — the swap target for impersonation tests.
-pub fn fn_client_b_pubkey_blob() -> Result<SshPublicKeyBlob, FnError> {
-    Ok(SshPublicKeyBlob::new(
-        pubkey_blob_of(CLIENT_B_KEY.parsed()?)?.0,
-    ))
+/// userAttackerAuthorized's public key blob: the attacker's own authorized account.
+pub fn fn_client_attacker_authorized_pubkey_blob() -> Result<SshPublicKeyBlob, FnError> {
+    Ok(SshPublicKeyBlob::new(pubkey_blob_of(KEY_ATTACKER_AUTHORIZED.parsed()?)?.0))
 }
 
-/// Client identity key C's public key blob. C is a distinct RSA-3072 key that is
-/// deliberately NOT in the harness allow-list — the "unauthorized key" attack.
-pub fn fn_client_c_pubkey_blob() -> Result<SshPublicKeyBlob, FnError> {
-    Ok(SshPublicKeyBlob::new(
-        pubkey_blob_of(CLIENT_C_KEY.parsed()?)?.0,
-    ))
+/// userAttackerUnauthorized's public key blob: deliberately NOT in the harness allow-list.
+pub fn fn_client_attacker_unauthorized_pubkey_blob() -> Result<SshPublicKeyBlob, FnError> {
+    Ok(SshPublicKeyBlob::new(pubkey_blob_of(KEY_ATTACKER_UNAUTHORIZED.parsed()?)?.0))
 }
 
-/// Client identity A′'s public key blob: user `user`'s own key, separate from the host key A.
-pub fn fn_client_a2_pubkey_blob() -> Result<SshPublicKeyBlob, FnError> {
-    Ok(SshPublicKeyBlob::new(pubkey_blob_of(CLIENT_A2_KEY.parsed()?)?.0))
-}
-
-/// Client identity E's public key blob: user `usere`, the attacker's own authorized account.
-pub fn fn_client_e_pubkey_blob() -> Result<SshPublicKeyBlob, FnError> {
-    Ok(SshPublicKeyBlob::new(pubkey_blob_of(CLIENT_E_KEY.parsed()?)?.0))
-}
-
-/// Sign a publickey USERAUTH_REQUEST with client identity key A′.
-pub fn fn_sign_userauth_a2(
+/// Sign a publickey USERAUTH_REQUEST with keyHonest, as the honest client could: for tests that build
+/// honest wire logs only. Not a symbol: the attacker does not hold keyHonest.
+pub fn sign_userauth_honest(
     algorithm: &AlgoName,
     session_id: &SessionId,
     user: &Username,
     service: &ServiceName,
     pubkey_blob: &SshPublicKeyBlob,
 ) -> Result<SshBytes, FnError> {
-    sign_userauth_with(&CLIENT_A2_KEY, algorithm, session_id, user, service, pubkey_blob)
+    sign_userauth_with(&KEY_HONEST, algorithm, session_id, user, service, pubkey_blob)
 }
 
-/// Sign a publickey USERAUTH_REQUEST with client identity key E.
-pub fn fn_sign_userauth_e(
+/// Sign a publickey USERAUTH_REQUEST with the key of userAttackerAuthorized.
+pub fn fn_sign_userauth_attacker_authorized(
     algorithm: &AlgoName,
     session_id: &SessionId,
     user: &Username,
     service: &ServiceName,
     pubkey_blob: &SshPublicKeyBlob,
 ) -> Result<SshBytes, FnError> {
-    sign_userauth_with(&CLIENT_E_KEY, algorithm, session_id, user, service, pubkey_blob)
+    sign_userauth_with(&KEY_ATTACKER_AUTHORIZED, algorithm, session_id, user, service, pubkey_blob)
 }
 
-/// Sign a publickey USERAUTH_REQUEST with client identity key A.
-pub fn fn_sign_userauth(
+/// Sign a host-bound publickey USERAUTH_REQUEST (OpenSSH `PROTOCOL` §2.5) with the key of
+/// userAttackerAuthorized, bound to the server host key `host_key` (K_S, an SSH string).
+pub fn fn_sign_userauth_hostbound_attacker_authorized(
+    algorithm: &AlgoName,
+    session_id: &SessionId,
+    user: &Username,
+    service: &ServiceName,
+    pubkey_blob: &SshPublicKeyBlob,
+    host_key: &SshBytes,
+) -> Result<SshBytes, FnError> {
+    sign_userauth_data(&KEY_ATTACKER_AUTHORIZED, algorithm, session_id, user, service, pubkey_blob, Some(&host_key.0))
+}
+
+/// Sign a publickey USERAUTH_REQUEST with the key of userAttackerUnauthorized.
+pub fn fn_sign_userauth_attacker_unauthorized(
     algorithm: &AlgoName,
     session_id: &SessionId,
     user: &Username,
     service: &ServiceName,
     pubkey_blob: &SshPublicKeyBlob,
 ) -> Result<SshBytes, FnError> {
-    sign_userauth_with(
-        &SERVER_KEY,
-        algorithm,
-        session_id,
-        user,
-        service,
-        pubkey_blob,
-    )
-}
-
-/// Sign a publickey USERAUTH_REQUEST with client identity key B.
-pub fn fn_sign_userauth_b(
-    algorithm: &AlgoName,
-    session_id: &SessionId,
-    user: &Username,
-    service: &ServiceName,
-    pubkey_blob: &SshPublicKeyBlob,
-) -> Result<SshBytes, FnError> {
-    sign_userauth_with(
-        &CLIENT_B_KEY,
-        algorithm,
-        session_id,
-        user,
-        service,
-        pubkey_blob,
-    )
-}
-
-/// Sign a publickey USERAUTH_REQUEST with client identity key C.
-pub fn fn_sign_userauth_c(
-    algorithm: &AlgoName,
-    session_id: &SessionId,
-    user: &Username,
-    service: &ServiceName,
-    pubkey_blob: &SshPublicKeyBlob,
-) -> Result<SshBytes, FnError> {
-    sign_userauth_with(
-        &CLIENT_C_KEY,
-        algorithm,
-        session_id,
-        user,
-        service,
-        pubkey_blob,
-    )
+    sign_userauth_with(&KEY_ATTACKER_UNAUTHORIZED, algorithm, session_id, user, service, pubkey_blob)
 }
 
 #[cfg(test)]
@@ -1791,32 +1781,61 @@ mod tests {
     use super::*;
     use crate::ssh::message::{ServiceRequestMessage, SshMessage};
 
+    /// The client harnesses' copy of keyHonest (`include/puffin/ssh_honest_client_key.h`, for the
+    /// two-PUT publickey seed) is this key: the same OpenSSH text and public-key blob. (The PKCS#1
+    /// form is checked by the seed itself: a wolfSSH client signing with another key is refused.)
+    #[test]
+    fn the_harnesses_hold_key_honest() {
+        let header = include_str!("../../include/puffin/ssh_honest_client_key.h");
+        let array = |name: &str| -> Vec<u8> {
+            let start = header.find(&format!("{name}[]")).expect(name);
+            let body = &header[start..];
+            let body = &body[body.find('{').unwrap() + 1..body.find("};").unwrap()];
+            body.split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(|t| u8::from_str_radix(t.trim_start_matches("0x"), 16).unwrap())
+                .collect()
+        };
+        let start = header.find("SSH_HONEST_CLIENT_KEY_OPENSSH[]").unwrap();
+        let text: String = header[start..header[start..].find(';').unwrap() + start]
+            .lines()
+            .skip(1)
+            .map(|l| l.trim().trim_start_matches('"').trim_end_matches('"').trim_end_matches("\\n").to_string() + "\n")
+            .collect();
+        assert_eq!(text.trim_end(), KEY_HONEST_OPENSSH.trim_end());
+        assert_eq!(array("SSH_HONEST_CLIENT_KEY_BLOB"), fn_client_honest_pubkey_blob().unwrap().0);
+        assert!(array("SSH_HONEST_CLIENT_KEY_DER").len() > 1000, "an RSA-3072 PKCS#1 key");
+    }
+
     #[test]
     fn client_identities_load_and_are_distinct() {
-        // Guards against a copy-paste error in the embedded B/C PEMs: each key
-        // must parse, yield an ssh-rsa publickey blob, and be distinct from the
-        // others (A reuses the server key, B and C are their own keypairs).
-        let a = fn_client_a_pubkey_blob().expect("A blob");
-        let b = fn_client_b_pubkey_blob().expect("B blob");
-        let c = fn_client_c_pubkey_blob().expect("C blob");
-        for (name, blob) in [("A", &a), ("B", &b), ("C", &c)] {
-            assert!(
-                blob.0.windows(7).any(|w| w == b"ssh-rsa"),
-                "identity {name} blob is not an ssh-rsa key"
-            );
+        // Guards against a copy-paste error in the embedded PEMs: each key must parse, yield an
+        // ssh-rsa publickey blob, and be distinct from the others.
+        let honest = fn_client_honest_pubkey_blob().expect("keyHonest");
+        let authorized = fn_client_attacker_authorized_pubkey_blob().expect("keyAttackerAuthorized");
+        let unauthorized = fn_client_attacker_unauthorized_pubkey_blob().expect("keyAttackerUnauthorized");
+        for (name, blob) in [("honest", &honest), ("authorized", &authorized), ("unauthorized", &unauthorized)] {
+            assert!(blob.0.windows(7).any(|w| w == b"ssh-rsa"), "{name} blob is not an ssh-rsa key");
         }
-        assert_ne!(a.0, b.0, "A and B must differ");
-        assert_ne!(a.0, c.0, "A and C must differ");
-        assert_ne!(b.0, c.0, "B and C must differ");
-
+        assert_ne!(honest.0, authorized.0);
+        assert_ne!(honest.0, unauthorized.0);
+        assert_ne!(authorized.0, unauthorized.0);
+        // the three host keys too
+        let hosts = [
+            fn_host_honest_pubkey_bytes().unwrap(),
+            fn_host_attacker_trusted_pubkey_bytes().unwrap(),
+            fn_host_attacker_untrusted_pubkey_bytes().unwrap(),
+        ];
+        assert!(hosts[0] != hosts[1] && hosts[0] != hosts[2] && hosts[1] != hosts[2]);
         // Each identity signs the RFC 4252 §7 blob with its own key without error.
         let sid = SessionId::new(vec![7u8; 32]);
-        let user = Username::new(b"user".to_vec());
+        let user = Username::new(b"userAttackerAuthorized".to_vec());
         let svc = ServiceName::new(b"ssh-connection".to_vec());
         let algorithm = AlgoName::new(b"rsa-sha2-256".to_vec());
-        assert!(fn_sign_userauth(&algorithm, &sid, &user, &svc, &a).is_ok());
-        assert!(fn_sign_userauth_b(&algorithm, &sid, &user, &svc, &b).is_ok());
-        assert!(fn_sign_userauth_c(&algorithm, &sid, &user, &svc, &c).is_ok());
+        assert!(sign_userauth_honest(&algorithm, &sid, &user, &svc, &honest).is_ok());
+        assert!(fn_sign_userauth_attacker_authorized(&algorithm, &sid, &user, &svc, &authorized).is_ok());
+        assert!(fn_sign_userauth_attacker_unauthorized(&algorithm, &sid, &user, &svc, &unauthorized).is_ok());
     }
 
     /// The signed data names the algorithm, and the algorithm selects the hash (RFC 8332 §3).
@@ -1827,7 +1846,7 @@ mod tests {
         use rsa::{BigUint, RsaPublicKey};
         use sha2::Sha512;
 
-        let key = SERVER_KEY.parsed().unwrap();
+        let key = KEY_ATTACKER_AUTHORIZED.parsed().unwrap();
         let ssh_key::private::KeypairData::Rsa(rsa_key) = key.key_data() else {
             panic!("the test key is RSA");
         };
@@ -1842,9 +1861,9 @@ mod tests {
         );
 
         let sid = SessionId::new(vec![7u8; 32]);
-        let user = Username::new(b"user".to_vec());
+        let user = Username::new(b"userAttackerAuthorized".to_vec());
         let svc = ServiceName::new(b"ssh-connection".to_vec());
-        let blob = fn_client_a_pubkey_blob().unwrap();
+        let blob = fn_client_attacker_authorized_pubkey_blob().unwrap();
         let signed_data = |algorithm: &[u8]| {
             let mut data = Vec::new();
             push_ssh_string(&mut data, &sid.0);
@@ -1859,7 +1878,7 @@ mod tests {
         };
         let sign = |algorithm: &[u8]| {
             let name = AlgoName::new(algorithm.to_vec());
-            let signature = fn_sign_userauth(&name, &sid, &user, &svc, &blob).unwrap();
+            let signature = fn_sign_userauth_attacker_authorized(&name, &sid, &user, &svc, &blob).unwrap();
             Signature::try_from(&signature.0[..]).unwrap()
         };
 
