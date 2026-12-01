@@ -165,6 +165,14 @@ pub enum AgentType {
     Client,
 }
 
+/// A user-authentication method a server lists (`SshDescriptorConfig::login_method`).
+#[derive(Serialize, Deserialize, Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum LoginMethod {
+    Password,
+    KeyboardInteractive,
+    Publickey,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Hash)]
 pub struct SshDescriptorConfig {
     /// Whether the agent which holds this descriptor is a server.
@@ -191,6 +199,18 @@ pub struct SshDescriptorConfig {
     /// EXT_INFO no longer diverges on static per-implementation capability.
     #[serde(default)]
     pub server_sig_algs: Option<String>,
+    /// A client's trusted host key (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): hostAttackerTrusted, the
+    /// default, for a client facing the fuzzer; hostHonest where it talks to an honest server PUT.
+    /// Ignored for a server.
+    #[serde(default)]
+    pub trusted_host: crate::put::HostId,
+    /// A server's: the one user-authentication method it lists in USERAUTH_FAILURE (rule coverage,
+    /// 2026-12-01). `None` lists publickey and password, the bytes of the differential corpus. The
+    /// honest client harnesses follow the list (password if listed, then keyboard-interactive, then
+    /// publickey with keyHonest), so a two-PUT seed picks the method of its login with its server's.
+    /// Ignored for a client.
+    #[serde(default)]
+    pub login_method: Option<LoginMethod>,
 }
 
 impl ProtocolDescriptorConfig for SshDescriptorConfig {
@@ -202,6 +222,8 @@ impl ProtocolDescriptorConfig for SshDescriptorConfig {
             && self.macs == other.macs
             && self.hostkey_algos == other.hostkey_algos
             && self.server_sig_algs == other.server_sig_algs
+            && self.trusted_host == other.trusted_host
+            && self.login_method == other.login_method
     }
 }
 
@@ -215,6 +237,8 @@ impl Default for SshDescriptorConfig {
             macs: None,
             hostkey_algos: None,
             server_sig_algs: None,
+            trusted_host: crate::put::HostId::default(),
+            login_method: None,
         }
     }
 }
@@ -225,13 +249,8 @@ impl ProtocolTypes for SshProtocolTypes {
     type Matcher = SshQueryMatcher;
     type PUTConfig = SshDescriptorConfig;
 
-    /// Owned mode's signature, or withheld mode's (`SSHPUFFIN_WITHHELD=1`, `crate::ssh::identities`).
     fn signature() -> &'static Signature<Self> {
-        if crate::ssh::identities::withheld() {
-            &crate::ssh::identities::SSH_SIGNATURE_WITHHELD
-        } else {
-            &SSH_SIGNATURE
-        }
+        &SSH_SIGNATURE
     }
 
     fn differential_fuzzing_whitelist() -> Option<Vec<std::any::TypeId>> {
@@ -524,8 +543,6 @@ impl ProtocolBehavior for SshProtocolBehavior {
     /// `default`: the differential corpus, every seed 0-diff on the evaluated PUT pair (libssh
     /// 0.11.4, wolfSSH 1.5.0). `with-divergent`: the same plus the seeds that diverge across
     /// vendors (single-PUT fuzzing; see [`crate::ssh::seeds::create_with_divergent_corpus`]).
-    /// `withheld`: the attacker seeds of `with-divergent` in their withheld forms, for withheld-mode
-    /// campaigns (see [`crate::ssh::seeds::create_withheld_corpus`]).
     fn corpus_registry() -> Vec<(&'static str, CorpusBuilder<Self>)> {
         vec![
             ("default", crate::ssh::seeds::create_corpus),
@@ -533,7 +550,6 @@ impl ProtocolBehavior for SshProtocolBehavior {
                 "with-divergent",
                 crate::ssh::seeds::create_with_divergent_corpus,
             ),
-            ("withheld", crate::ssh::seeds::create_withheld_corpus),
         ]
     }
 

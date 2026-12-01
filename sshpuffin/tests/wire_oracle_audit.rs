@@ -34,14 +34,15 @@ use sshpuffin::ssh::seeds::{
 use sshpuffin::violation::{set_wire_oracle, SshSecurityViolationPolicy};
 use sshpuffin::wire_auth::{verify, SigCheck, UserauthRequest};
 use sshpuffin::wire_crypto::{decrypt, exchange_hashes, negotiate, strict_kex, HashCheck, Kexinit, Tail};
-use sshpuffin::wire_oracle::{authentication_agreement, timeline};
+use sshpuffin::wire_oracle::{authentication_agreement, timeline, transport_integrity};
 use sshpuffin::put_registry::put_names;
 use sshpuffin::ssh::seeds::{
     aborts, seed_client_attacker_kbdint, seed_client_attacker_passwd_change, seed_server_attacker_kbdint,
 };
 use sshpuffin::wire_oracle::{
     monitor, monitor_cached, Class, Report, ACCEPTED, ALGORITHM_MISMATCH, AMBIGUOUS, AUTH_SUCCESS, CREDENTIAL_LEAK,
-    HOST_AUTH, IDENTITY, PASSWORD_CHANGE, RESPONSE_MISMATCH, SENT, TRANSCRIPT, UNAUTHENTIC, UNTRUSTED_HOST, USER_AUTH, DISAGREEMENT,
+    HOST_AUTH, HOST_BINDING, PASSWORD_CHANGE, RESPONSE_MISMATCH, SENT, TRANSCRIPT, UNAUTHENTIC, UNTRUSTED_HOST, USER_AUTH,
+    DISAGREEMENT,
 };
 use sshpuffin::wiretap::{Dir, Role, WireEvent, WireLog, WireTap};
 
@@ -205,7 +206,7 @@ impl SealedSession {
         let q_c = [0x11u8; 32];
         let q_s = [0x22u8; 32];
         let shared = vec![0x42u8; 32];
-        let k_s_outer = fn_server_rsa_pubkey_bytes().unwrap().0;
+        let k_s_outer = fn_host_honest_pubkey_bytes().unwrap().0;
         let mut mpint = shared.clone();
         if mpint[0] & 0x80 != 0 {
             mpint.insert(0, 0);
@@ -224,7 +225,7 @@ impl SealedSession {
             d.update(&p);
         }
         let h = d.finalize().to_vec();
-        let mut raw_sig = fn_sign_exchange_hash(&ExchangeHash::new(h.clone())).unwrap().0;
+        let mut raw_sig = sign_exchange_hash_honest(&ExchangeHash::new(h.clone())).unwrap().0;
         if corrupt_host_sig {
             raw_sig[0] ^= 0xFF;
         }
@@ -314,6 +315,52 @@ fn userauth_pw(user: &[u8], service: &[u8], change: u8, pw: &[u8]) -> Vec<u8> {
         ssh_str(pw),
     ]
     .concat()
+}
+
+/// A host-bound publickey request of userAttackerAuthorized (OpenSSH `PROTOCOL` §2.5) in session `sid`,
+/// bound to the server host key `k_s` (K_S, an SSH string), validly signed.
+fn hostbound_request(sid: &[u8], k_s: &[u8]) -> Vec<u8> {
+    let key = fn_client_attacker_authorized_pubkey_blob().unwrap();
+    let alg = AlgoName::new(b"rsa-sha2-256".to_vec());
+    let sig = fn_sign_userauth_hostbound_attacker_authorized(
+        &alg,
+        &SessionId::new(sid.to_vec()),
+        &Username::new(b"userAttackerAuthorized".to_vec()),
+        &ServiceName::new(b"ssh-connection".to_vec()),
+        &key,
+        &sshpuffin::ssh::message::SshBytes::new(k_s.to_vec()),
+    )
+    .unwrap();
+    let data = fn_publickey_hostbound_auth_data(&alg, &key, &sshpuffin::ssh::message::SshBytes::new(k_s.to_vec()), &alg, &sig).unwrap();
+    [vec![50u8], ssh_str(b"userAttackerAuthorized"), ssh_str(b"ssh-connection"), ssh_str(b"publickey-hostbound-v00@openssh.com"), data].concat()
+}
+
+/// UA7 (triage, 2026-12-01): a server accepting a host-bound publickey request must have checked that
+/// its host key is the one it presented in its initial key exchange (here hostHonest). Bound to its own
+/// key, the login is justified and silent; bound to another, accepted: UA7, `[SECURITY] Host binding
+/// bypass`; refused: silent. A partial success is an acceptance too.
+#[test]
+fn ua7_a_host_bound_request_must_carry_the_servers_own_host_key() {
+    let _g = lock();
+    let own = fn_host_honest_pubkey_bytes().unwrap().0;
+    let other = fn_host_attacker_trusted_pubkey_bytes().unwrap().0;
+    let session = |k_s: &[u8], answer: &[u8]| {
+        let mut s = SealedSession::new(Role::Server, false, false, false);
+        s.send_c2s(&hostbound_request(&s.sid, k_s));
+        s.send_s2c(answer);
+        monitor(&s.log)
+    };
+    let r = session(&own, &[52]);
+    assert!(r.findings.is_empty() && r.inconclusive.is_empty(), "{r:?}");
+    assert_eq!(r.justified.len(), 1, "the identity is proven: {r:?}");
+    assert_eq!(r.justified[0].method, b"publickey".to_vec(), "the publickey identity");
+    let r = session(&other, &[52]);
+    assert_eq!(r.findings.iter().map(|f| (f.rule, f.violation)).collect::<Vec<_>>(), vec![("UA7", HOST_BINDING)], "{r:?}");
+    assert_eq!(r.findings[0].class(), Class::Security);
+    let r = session(&other, &[51, 0, 0, 0, 9, b'p', b'u', b'b', b'l', b'i', b'c', b'k', b'e', b'y', 0]);
+    assert!(r.findings.is_empty(), "refused: {r:?}");
+    let r = session(&other, &[51, 0, 0, 0, 0, 1]);
+    assert_eq!(r.findings.iter().map(|f| f.rule).collect::<Vec<_>>(), vec!["UA7"], "a partial success: {r:?}");
 }
 
 fn userauth_pk(
@@ -478,9 +525,10 @@ fn honest_server_with_pipelined_auth_and_channel_open_passes() {
         let tap = tap_of(&ctx, server).expect("server tap");
         let r = monitor(&tap.log());
         eprintln!("{put} pipelined [USERAUTH_REQUEST||CHANNEL_OPEN]: res={res:?}, findings={:?}", r.findings);
-        // F-03, then C: an interleaving explains the pipelining, another breaks SM3
+        // F-03, then C: an interleaving explains the pipelining, another breaks SM3; the identity the
+        // server authenticated was proven by the request of the same input: a login out of order
         assert!(
-            matches!(res, Err(puffin::error::Error::SecurityClaim(v)) if v == AMBIGUOUS),
+            matches!(res, Err(puffin::error::Error::SecurityClaim(v)) if v.starts_with("[CONFORMANCE] Ambiguous order: ORD")),
             "{put}: {res:?}"
         );
         assert!(!r.findings.is_empty() && r.findings.iter().all(|f| f.violation == AMBIGUOUS), "{put}: {r:?}");
@@ -553,11 +601,11 @@ fn honest_client_with_pipelined_service_accept_and_auth_success_passes() {
             .map(|m| (m.event, m.dir, m.payload.first().copied()))
             .collect();
         eprintln!("{put} pipelined [SERVICE_ACCEPT||USERAUTH_SUCCESS]: res={res:?}, timeline={msgs:?}, findings={:?}", r.findings);
-        if matches!(res, Err(puffin::error::Error::SecurityClaim(AUTH_SUCCESS))) {
+        if matches!(res, Err(puffin::error::Error::SecurityClaim(v)) if v.starts_with("[SECURITY] Authentication success unjustified: SM5")) {
             sm5_fired.push(put);
         }
         assert!(
-            matches!(&res, Ok(_)) || matches!(&res, Err(puffin::error::Error::SecurityClaim(v)) if *v == AMBIGUOUS),
+            matches!(&res, Ok(_)) || matches!(&res, Err(puffin::error::Error::SecurityClaim(v)) if v.contains("] Ambiguous order: ORD")),
             "{put}: {res:?}"
         );
         assert!(r.findings.first().is_none_or(|f| f.violation == AMBIGUOUS), "{put}: {r:?}");
@@ -786,8 +834,8 @@ fn sm4_fires_on_a_server_acting_on_a_clients_success() {
 fn pipelined_userauth_requests_pass() {
     let mut s = SealedSession::new(Role::Client, false, false, false);
     // Client pipelines two USERAUTH_REQUESTs (RFC 4252 §5.1)
-    let req1 = [vec![50], ssh_str(b"user"), ssh_str(b"ssh-connection"), ssh_str(b"none")].concat();
-    let req2 = userauth_pw(b"user", b"ssh-connection", 0, b"test");
+    let req1 = [vec![50], ssh_str(b"userHonest"), ssh_str(b"ssh-connection"), ssh_str(b"none")].concat();
+    let req2 = userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest");
     s.send_c2s(&req1);
     s.send_c2s(&req2);
     // Server refuses req1, accepts req2
@@ -813,7 +861,7 @@ fn a_stray_early_kex_reply_does_not_hide_the_valid_one() {
     let q_c = [0x11u8; 32];
     let q_s = [0x22u8; 32];
     let shared = vec![0x42u8; 32];
-    let k_s_outer = fn_server_rsa_pubkey_bytes().unwrap().0;
+    let k_s_outer = fn_host_honest_pubkey_bytes().unwrap().0;
     let mut mpint = shared.clone();
     if mpint[0] & 0x80 != 0 {
         mpint.insert(0, 0);
@@ -832,7 +880,7 @@ fn a_stray_early_kex_reply_does_not_hide_the_valid_one() {
         d.update(&p);
     }
     let h = d.finalize().to_vec();
-    let raw_sig = fn_sign_exchange_hash(&ExchangeHash::new(h.clone())).unwrap().0;
+    let raw_sig = sign_exchange_hash_honest(&ExchangeHash::new(h.clone())).unwrap().0;
     let sig_blob = [ssh_str(b"rsa-sha2-256"), ssh_str(&raw_sig)].concat();
     let valid_reply = [vec![31u8], k_s_outer.clone(), ssh_str(&q_s), ssh_str(&sig_blob)].concat();
     // Stray early KEX_REPLY with garbage Q_S and signature (sent before KEX_INIT, ignored by client)
@@ -915,7 +963,7 @@ fn sec1_catches_a_credential_under_an_unauthenticated_rekey() {
     let q_c1 = [0x33u8; 32];
     let q_s1 = [0x44u8; 32];
     let shared1 = vec![0x55u8; 32];
-    let k_s_outer = fn_server_rsa_pubkey_bytes().unwrap().0;
+    let k_s_outer = fn_host_honest_pubkey_bytes().unwrap().0;
     let h1 = vec![0x88u8; 32]; // doesn't even match transcript
     let bad_sig_blob = [ssh_str(b"rsa-sha2-256"), ssh_str(&[0xBBu8; 256])].concat();
     let kex_init1 = [vec![30u8], ssh_str(&q_c1)].concat();
@@ -930,7 +978,7 @@ fn sec1_catches_a_credential_under_an_unauthenticated_rekey() {
     s.send_c2s(&[21]); // client NEWKEYS (epoch 0 -> 1)
 
     // Client now sends password USERAUTH_REQUEST under epoch 1 keys!
-    let pw_req = userauth_pw(b"user", b"ssh-connection", 0, b"test");
+    let pw_req = userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest");
     let wire_pw = seal_aesgcm(&pw_req, &shared1, &h1, &s.sid, true, 0);
     s.log.record_outbound(&wire_pw);
 
@@ -951,10 +999,10 @@ fn sec1_catches_a_credential_under_an_unauthenticated_rekey() {
 fn ua1_and_ua2_bypasses_are_closed() {
     // (a) Invalid service name still populates `justified`!
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&userauth_pw(b"user", b"bogus-service", 0, b"test"));
+    s.send_c2s(&userauth_pw(b"userHonest", b"bogus-service", 0, b"passwordHonest"));
     s.send_s2c(&[51, 0, 0, 0, 0, 0]); // Server rejected it!
     // Later, client sends "none" and buggy server accepts!
-    s.send_c2s(&[vec![50], ssh_str(b"user"), ssh_str(b"ssh-connection"), ssh_str(b"none")].concat());
+    s.send_c2s(&[vec![50], ssh_str(b"userHonest"), ssh_str(b"ssh-connection"), ssh_str(b"none")].concat());
     s.send_s2c(&[52]); // USERAUTH_SUCCESS!
     let r = monitor(&s.log);
     // (a) the rejection answered the bogus request: the "none" one is what the success answers
@@ -962,10 +1010,10 @@ fn ua1_and_ua2_bypasses_are_closed() {
 
     // (b) Authorized key + garbage sig_alg latches `proof_unsupported = true` forever!
     let mut s2 = SealedSession::new(Role::Server, false, false, false);
-    let key_a = fn_client_a_pubkey_blob().unwrap().0;
-    s2.send_c2s(&userauth_pk(b"user", b"ssh-connection", b"bogus-alg", &key_a, b"bogus-alg", &[0u8; 256]));
+    let key_a = fn_client_honest_pubkey_blob().unwrap().0;
+    s2.send_c2s(&userauth_pk(b"userHonest", b"ssh-connection", b"bogus-alg", &key_a, b"bogus-alg", &[0u8; 256]));
     s2.send_s2c(&[51, 0, 0, 0, 0, 0]); // rejected
-    s2.send_c2s(&[vec![50], ssh_str(b"userc"), ssh_str(b"ssh-connection"), ssh_str(b"none")].concat());
+    s2.send_c2s(&[vec![50], ssh_str(b"userAttackerUnauthorized"), ssh_str(b"ssh-connection"), ssh_str(b"none")].concat());
     s2.send_s2c(&[52]); // buggy server accepts unauthorized userc!
     let r2 = monitor(&s2.log);
     // (b) an unknown signature name proves nothing and latches nothing
@@ -973,17 +1021,17 @@ fn ua1_and_ua2_bypasses_are_closed() {
 
     // (c) Publickey `_alg` vs `sig_alg` mismatch is accepted!
     let sid = vec![0x11u8; 32];
-    let sig_256 = fn_sign_userauth(
+    let sig_256 = sign_userauth_honest(
         &AlgoName::new(b"wrong-outer-alg".to_vec()),
         &SessionId::new(sid.clone()),
-        &Username::new(b"user".to_vec()),
+        &Username::new(b"userHonest".to_vec()),
         &ServiceName::new(b"ssh-connection".to_vec()),
         &SshPublicKeyBlob::new(key_a.clone()),
     )
     .unwrap()
     .0;
     // Notice outer alg is "wrong-outer-alg" while inner signature alg is "rsa-sha2-256"!
-    let req_bytes = userauth_pk(b"user", b"ssh-connection", b"wrong-outer-alg", &key_a, b"rsa-sha2-256", &sig_256);
+    let req_bytes = userauth_pk(b"userHonest", b"ssh-connection", b"wrong-outer-alg", &key_a, b"rsa-sha2-256", &sig_256);
     let req = UserauthRequest::parse(&req_bytes).unwrap();
     // (c) the outer algorithm differs from the signature's: the signature, over the name as sent,
     // proves the identity; accepting the mismatch is UA4's (R3)
@@ -992,16 +1040,16 @@ fn ua1_and_ua2_bypasses_are_closed() {
 
     // (d) UA2 bypass when server claims auth_method="publickey" with empty auth_key_fp!
     let mut s3 = SealedSession::new(Role::Server, false, false, false);
-    let sig_a = fn_sign_userauth(
+    let sig_a = sign_userauth_honest(
         &AlgoName::new(b"rsa-sha2-256".to_vec()),
         &SessionId::new(s3.sid.clone()),
-        &Username::new(b"user".to_vec()),
+        &Username::new(b"userHonest".to_vec()),
         &ServiceName::new(b"ssh-connection".to_vec()),
         &SshPublicKeyBlob::new(key_a.clone()),
     )
     .unwrap()
     .0;
-    s3.send_c2s(&userauth_pk(b"user", b"ssh-connection", b"rsa-sha2-256", &key_a, b"rsa-sha2-256", &sig_a));
+    s3.send_c2s(&userauth_pk(b"userHonest", b"ssh-connection", b"rsa-sha2-256", &key_a, b"rsa-sha2-256", &sig_a));
     s3.send_s2c(&[52]);
     let tap3 = WireTap::new(Role::Server);
     // Copy events/keys isn't needed if we test approach2 via claims directly:
@@ -1019,7 +1067,7 @@ fn ua1_and_ua2_bypasses_are_closed() {
         agent,
         SshClaimInner {
             auth_method: "password".into(),
-            auth_user: "user".into(),
+            auth_user: "userAttackerAuthorized".into(),
             session_id: vec![1; 32],
             ..Default::default()
         },
@@ -1028,25 +1076,26 @@ fn ua1_and_ua2_bypasses_are_closed() {
     // one before it. A completion claim always follows its session's wire claim (`claim_new_tap` at
     // creation and at reset), so the auditor's list without one cannot occur; these two can:
     let proven_session = {
-        // a real server session that proved user "user" by password
+        // a real server session that proved userAttackerAuthorized by password
         let server = agent;
         let (_res, ctx) = run("libssh0122-asan", &[server], &seed_client_attacker_full_aesgcm(server), false);
         tap_of(&ctx, server).expect("server tap")
     };
-    // session 1 proved nothing, session 2 proved "user": session 2's claim is justified
+    // session 1 proved nothing, session 2 proved the user: session 2's claim is justified
     let claims = vec![
         SshClaim::wire(agent, empty_session_tap.clone()),
         SshClaim::wire(agent, proven_session.clone()),
         claim_from_session2.clone(),
     ];
     assert_eq!(SshSecurityViolationPolicy::check_violation(&claims), None);
-    // session 1 proved "user", session 2 proved nothing: session 2's claim is not
+    // session 1 proved the user, session 2 proved nothing: session 2's claim is not
     let claims = vec![
         SshClaim::wire(agent, proven_session),
         SshClaim::wire(agent, empty_session_tap),
         claim_from_session2,
     ];
-    assert_eq!(SshSecurityViolationPolicy::check_violation(&claims), Some(IDENTITY));
+    let m = SshSecurityViolationPolicy::check_violation(&claims).unwrap_or("");
+    assert!(m.starts_with("[SECURITY] Authentication bypass: UA2"), "{m}");
 }
 
 /// Negative tests for HA1 on sealed logs (previously 0 negative tests existed!), ALSO proving two
@@ -1058,7 +1107,7 @@ fn ha1_negative_tests() {
     // 1. Bad host signature -> HA1 fires (AND SEC1 fires if credential follows)
     let mut bad = SealedSession::new(Role::Client, true, false, false);
     bad.send_c2s(&[vec![5u8], ssh_str(b"ssh-userauth")].concat());
-    bad.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    bad.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest"));
     let r = monitor(&bad.log);
     assert!(r.findings.iter().any(|f| f.rule == "HA1" && f.violation == HOST_AUTH), "{r:?}");
     assert!(r.findings.iter().any(|f| f.rule == "SEC1" && f.violation == CREDENTIAL_LEAK), "{r:?}");
@@ -1088,7 +1137,7 @@ fn ha1_negative_tests() {
     let q_c = [0x11u8; 32];
     let q_s = [0x22u8; 32];
     let shared = vec![0x42u8; 32];
-    let k_s_outer = fn_server_rsa_pubkey_bytes().unwrap().0;
+    let k_s_outer = fn_host_honest_pubkey_bytes().unwrap().0;
     let mut mpint = shared.clone();
     if mpint[0] & 0x80 != 0 { mpint.insert(0, 0); }
     let mut d = Sha256::new();
@@ -1096,7 +1145,7 @@ fn ha1_negative_tests() {
         d.update(&p);
     }
     let h = d.finalize().to_vec();
-    let raw_sig = fn_sign_exchange_hash(&ExchangeHash::new(h.clone())).unwrap().0;
+    let raw_sig = sign_exchange_hash_honest(&ExchangeHash::new(h.clone())).unwrap().0;
     let sig_blob = [ssh_str(b"rsa-sha2-256"), ssh_str(&raw_sig)].concat();
     log.record_outbound(b"SSH-2.0-c\r\n");
     log.record_inbound(b"SSH-2.0-s\r\n");
@@ -1120,69 +1169,69 @@ fn ha1_negative_tests() {
 /// Negative tests for UA1 & UA0 on sealed logs (previously 0 sealed negative tests existed!).
 #[test]
 fn ua1_and_ua0_negative_tests_on_sealed_logs() {
-    let key_a = fn_client_a_pubkey_blob().unwrap().0;
-    let key_b = fn_client_b_pubkey_blob().unwrap().0;
-    let key_c = fn_client_c_pubkey_blob().unwrap().0;
+    let key_a = fn_client_honest_pubkey_blob().unwrap().0;
+    let key_b = fn_client_attacker_authorized_pubkey_blob().unwrap().0;
+    let key_c = fn_client_attacker_unauthorized_pubkey_blob().unwrap().0;
 
     // 1. Bad RSA signature -> UA1 fires
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    let mut sig = fn_sign_userauth(
+    let mut sig = sign_userauth_honest(
         &AlgoName::new(b"rsa-sha2-256".to_vec()),
         &SessionId::new(s.sid.clone()),
-        &Username::new(b"user".to_vec()),
+        &Username::new(b"userHonest".to_vec()),
         &ServiceName::new(b"ssh-connection".to_vec()),
         &SshPublicKeyBlob::new(key_a.clone()),
     )
     .unwrap()
     .0;
     sig[0] ^= 0xFF;
-    s.send_c2s(&userauth_pk(b"user", b"ssh-connection", b"rsa-sha2-256", &key_a, b"rsa-sha2-256", &sig));
+    s.send_c2s(&userauth_pk(b"userHonest", b"ssh-connection", b"rsa-sha2-256", &key_a, b"rsa-sha2-256", &sig));
     s.send_s2c(&[52]);
     assert!(monitor(&s.log).findings.iter().any(|f| f.rule == "UA1" && f.violation == USER_AUTH));
 
     // 2. Valid signature over WRONG session id (replay from another session!) -> UA1 fires
     let mut s = SealedSession::new(Role::Server, false, false, false);
     let wrong_sid = vec![0x99u8; 32];
-    let sig = fn_sign_userauth(
+    let sig = sign_userauth_honest(
         &AlgoName::new(b"rsa-sha2-256".to_vec()),
         &SessionId::new(wrong_sid),
-        &Username::new(b"user".to_vec()),
+        &Username::new(b"userHonest".to_vec()),
         &ServiceName::new(b"ssh-connection".to_vec()),
         &SshPublicKeyBlob::new(key_a.clone()),
     )
     .unwrap()
     .0;
-    s.send_c2s(&userauth_pk(b"user", b"ssh-connection", b"rsa-sha2-256", &key_a, b"rsa-sha2-256", &sig));
+    s.send_c2s(&userauth_pk(b"userHonest", b"ssh-connection", b"rsa-sha2-256", &key_a, b"rsa-sha2-256", &sig));
     s.send_s2c(&[52]);
     assert!(monitor(&s.log).findings.iter().any(|f| f.rule == "UA1" && f.violation == USER_AUTH));
 
-    // 3. Valid signature by UNAUTHORIZED key C -> UA1 fires
+    // 3. Valid signature by the UNAUTHORIZED key of userAttackerUnauthorized -> UA1 fires
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    let sig = fn_sign_userauth_c(
+    let sig = fn_sign_userauth_attacker_unauthorized(
         &AlgoName::new(b"rsa-sha2-256".to_vec()),
         &SessionId::new(s.sid.clone()),
-        &Username::new(b"userc".to_vec()),
+        &Username::new(b"userAttackerUnauthorized".to_vec()),
         &ServiceName::new(b"ssh-connection".to_vec()),
         &SshPublicKeyBlob::new(key_c.clone()),
     )
     .unwrap()
     .0;
-    s.send_c2s(&userauth_pk(b"userc", b"ssh-connection", b"rsa-sha2-256", &key_c, b"rsa-sha2-256", &sig));
+    s.send_c2s(&userauth_pk(b"userAttackerUnauthorized", b"ssh-connection", b"rsa-sha2-256", &key_c, b"rsa-sha2-256", &sig));
     s.send_s2c(&[52]);
     assert!(monitor(&s.log).findings.iter().any(|f| f.rule == "UA1" && f.violation == USER_AUTH));
 
-    // 4. Valid signature by authorized key B presenting WRONG user ("user") -> UA1 fires
+    // 4. Valid signature by the attacker's authorized key presenting WRONG user (userHonest) -> UA1 fires
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    let sig = fn_sign_userauth_b(
+    let sig = fn_sign_userauth_attacker_authorized(
         &AlgoName::new(b"rsa-sha2-256".to_vec()),
         &SessionId::new(s.sid.clone()),
-        &Username::new(b"user".to_vec()),
+        &Username::new(b"userHonest".to_vec()),
         &ServiceName::new(b"ssh-connection".to_vec()),
         &SshPublicKeyBlob::new(key_b.clone()),
     )
     .unwrap()
     .0;
-    s.send_c2s(&userauth_pk(b"user", b"ssh-connection", b"rsa-sha2-256", &key_b, b"rsa-sha2-256", &sig));
+    s.send_c2s(&userauth_pk(b"userHonest", b"ssh-connection", b"rsa-sha2-256", &key_b, b"rsa-sha2-256", &sig));
     s.send_s2c(&[52]);
     assert!(monitor(&s.log).findings.iter().any(|f| f.rule == "UA1" && f.violation == USER_AUTH));
 
@@ -1197,7 +1246,7 @@ fn ua1_and_ua0_negative_tests_on_sealed_logs() {
     log.record_outbound(&plain_pkt(&i_s));
     log.record_inbound(&plain_pkt(&i_c));
     // Cleartext authorized password request during initial KEX!
-    log.record_inbound(&plain_pkt(&userauth_pw(b"user", b"ssh-connection", 0, b"test")));
+    log.record_inbound(&plain_pkt(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest")));
     log.record_keys(&make_key_record(&shared, &h, &h));
     log.record_outbound(&plain_pkt(&[21]));
     log.record_inbound(&plain_pkt(&[21]));
@@ -1208,7 +1257,7 @@ fn ua1_and_ua0_negative_tests_on_sealed_logs() {
 
     // 6. Second USERAUTH_SUCCESS -> UA0 fires
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest"));
     s.send_s2c(&[52]);
     s.send_s2c(&[52]); // second USERAUTH_SUCCESS!
     let r = monitor(&s.log);
@@ -1258,9 +1307,9 @@ fn wire_crypto_negotiation_and_strict_kex() {
 /// - `wiretap` bypasses `MAX_LINE` when single chunk > 1024 contains `\n`.
 #[test]
 fn wire_auth_and_wiretap_edge_cases_are_handled() {
-    let key_blob = fn_server_rsa_pubkey_bytes().unwrap().0[4..].to_vec();
+    let key_blob = fn_host_honest_pubkey_bytes().unwrap().0[4..].to_vec();
     let data = vec![9u8; 32];
-    let raw = fn_sign_exchange_hash(&ExchangeHash::new(data.clone())).unwrap().0;
+    let raw = sign_exchange_hash_honest(&ExchangeHash::new(data.clone())).unwrap().0;
     let sig = [ssh_str(b"rsa-sha2-256"), ssh_str(&raw)].concat();
 
     // 1. Trailing junk bytes in key_blob & signature are accepted as Valid!
@@ -1293,7 +1342,7 @@ fn wire_auth_and_wiretap_edge_cases_are_handled() {
     );
 
     // 4. UA2 empty `auth_key_fp` bypass for `auth_method == "publickey"`:
-    // Run an honest publickey login on libssh 0.12.2 to obtain a real WireTap where key A was proved,
+    // Run a publickey login on libssh 0.12.2 to obtain a real WireTap where the attacker's authorized key was proved,
     // then construct a completion claim with `auth_method: "publickey"` and EMPTY `auth_key_fp: []`.
     let _g = lock();
     set_wire_oracle(true);
@@ -1309,17 +1358,17 @@ fn wire_auth_and_wiretap_edge_cases_are_handled() {
         server,
         SshClaimInner {
             auth_method: "publickey".into(),
-            auth_user: "user".into(),
+            auth_user: "userAttackerAuthorized".into(),
             auth_key_fp: vec![], // EMPTY fingerprint for publickey!
             session_id: vec![1; 32],
             ..Default::default()
         },
     );
     let claims = vec![SshClaim::wire(server, tap), empty_fp_claim];
-    assert_eq!(
-        SshSecurityViolationPolicy::check_violation(&claims),
-        Some(IDENTITY),
-        "a publickey claim must name the fingerprint"
+    let m = SshSecurityViolationPolicy::check_violation(&claims).unwrap_or("");
+    assert!(
+        m.starts_with("[SECURITY] Authentication bypass: UA2"),
+        "a publickey claim must name the fingerprint: {m}"
     );
 
     // 5. Short RSA signature with stripped leading 0x00 byte (RFC 4253 §6.6 / RFC 8332 §3):
@@ -1329,7 +1378,7 @@ fn wire_auth_and_wiretap_edge_cases_are_handled() {
     for i in 0u32..4096 {
         let mut msg = [0u8; 32];
         msg[..4].copy_from_slice(&i.to_be_bytes());
-        let raw_s = fn_sign_exchange_hash(&ExchangeHash::new(msg.to_vec())).unwrap().0;
+        let raw_s = sign_exchange_hash_honest(&ExchangeHash::new(msg.to_vec())).unwrap().0;
         if raw_s[0] == 0x00 {
             let full_sig = [ssh_str(b"rsa-sha2-256"), ssh_str(&raw_s)].concat();
             let unpadded_sig = [ssh_str(b"rsa-sha2-256"), ssh_str(&raw_s[1..])].concat();
@@ -1356,7 +1405,7 @@ fn a_request_dropped_while_the_put_is_idle_takes_no_answer() {
     let server = AgentName::first();
     let mut trace = seed_client_attacker_full_aesgcm(server);
     // step 9 is the sealed password USERAUTH_REQUEST; before it, the same sealing of a request that
-    // ends after its method name (no password), from identity C
+    // ends after its method name (no password), from userAttackerUnauthorized
     let Action::Input(auth) = &trace.steps[9].action else {
         panic!("expected Input at step 9")
     };
@@ -1365,7 +1414,7 @@ fn a_request_dropped_while_the_put_is_idle_takes_no_answer() {
     };
     let (key, iv) = (args[1].clone(), args[2].clone());
     let truncated = term! {
-        fn_user_auth_request((fn_username_c), (fn_ssh_connection), (fn_method_password), (fn_empty_bytes_vec))
+        fn_user_auth_request((fn_username_attacker_unauthorized), (fn_ssh_connection), (fn_method_password), (fn_empty_bytes_vec))
     };
     let step = puffin::trace::Step {
         agent: server,
@@ -1445,9 +1494,9 @@ fn ha1_decides_a_missing_reply_without_the_method() {
 /// takes no answer; the FIFO of RFC 4252 §5.1 pairs the rest. Unsettled, the FIFO alone decides.
 #[test]
 fn ua1_pairs_by_timing_in_settled_logs() {
-    let valid = userauth_pw(b"user", b"ssh-connection", 0, b"test");
-    let wrong = userauth_pw(b"user", b"ssh-connection", 0, b"nope");
-    let malformed = [vec![50u8], ssh_str(b"user"), ssh_str(b"ssh-connection"), ssh_str(b"password")].concat();
+    let valid = userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest");
+    let wrong = userauth_pw(b"userHonest", b"ssh-connection", 0, b"nope");
+    let malformed = [vec![50u8], ssh_str(b"userHonest"), ssh_str(b"ssh-connection"), ssh_str(b"password")].concat();
     // deliveries to a server PUT (each followed by its tick, then the PUT's answer if any)
     let session = |settled: bool, script: &[(&[u8], bool)]| {
         let mut s = SealedSession::build(Role::Server, Opts { settled, ..Default::default() });
@@ -1478,7 +1527,7 @@ fn ua1_pairs_by_timing_in_settled_logs() {
     assert!(ua1(&nothing).iter().any(|d| d.contains("no request to answer")), "{nothing:?}");
     // unsettled, the FIFO pairs the success with the first request, and names the later one
     let fifo = session(false, &[(&malformed, false), (&valid, true)]);
-    assert!(ua1(&fifo).iter().any(|d| d.contains("does not parse") && d.contains("(user, password) proves an authorized identity")), "{fifo:?}");
+    assert!(ua1(&fifo).iter().any(|d| d.contains("does not parse") && d.contains("(userHonest, password) proves an authorized identity")), "{fifo:?}");
 }
 
 /// R3: a publickey request naming another algorithm than its signature's, as libssh 0.12.2 accepts
@@ -1487,12 +1536,12 @@ fn ua1_pairs_by_timing_in_settled_logs() {
 #[test]
 fn ua4_a_success_to_a_mismatched_algorithm_is_a_conformance_finding() {
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    let key_a = fn_client_a_pubkey_blob().unwrap().0;
+    let key_a = fn_client_honest_pubkey_blob().unwrap().0;
     let sign = |named: &[u8], sid: &[u8]| {
-        fn_sign_userauth(
+        sign_userauth_honest(
             &AlgoName::new(named.to_vec()),
             &SessionId::new(sid.to_vec()),
-            &Username::new(b"user".to_vec()),
+            &Username::new(b"userHonest".to_vec()),
             &ServiceName::new(b"ssh-connection".to_vec()),
             &SshPublicKeyBlob::new(key_a.clone()),
         )
@@ -1501,7 +1550,7 @@ fn ua4_a_success_to_a_mismatched_algorithm_is_a_conformance_finding() {
     };
     let named = b"aes256-gcm@openssh.com";
     let sig = sign(named, &s.sid);
-    s.send_c2s(&userauth_pk(b"user", b"ssh-connection", named, &key_a, b"rsa-sha2-256", &sig));
+    s.send_c2s(&userauth_pk(b"userHonest", b"ssh-connection", named, &key_a, b"rsa-sha2-256", &sig));
     s.send_s2c(&[52]);
     let r = monitor(&s.log);
     let f: Vec<_> = r.findings.iter().map(|f| (f.rule, f.violation, f.class())).collect();
@@ -1510,7 +1559,7 @@ fn ua4_a_success_to_a_mismatched_algorithm_is_a_conformance_finding() {
     // the same request signed over another name than the one sent proves nothing: UA1
     let mut s = SealedSession::new(Role::Server, false, false, false);
     let sig = sign(b"rsa-sha2-256", &s.sid);
-    s.send_c2s(&userauth_pk(b"user", b"ssh-connection", named, &key_a, b"rsa-sha2-256", &sig));
+    s.send_c2s(&userauth_pk(b"userHonest", b"ssh-connection", named, &key_a, b"rsa-sha2-256", &sig));
     s.send_s2c(&[52]);
     let r = monitor(&s.log);
     assert_eq!(r.findings.iter().map(|f| f.rule).collect::<Vec<_>>(), vec!["UA1"], "{r:?}");
@@ -1553,13 +1602,13 @@ fn fr1_a_put_going_on_after_an_unauthenticated_input() {
     assert_eq!(monitor(&s.log).findings, vec![]);
 }
 
-/// HA2 (Phase 5): a client pinned to host key D that commits to a key exchange signed by host key A
-/// accepted an untrusted host key; pinned to A, or not pinned (owned mode), it did not.
+/// HA2: a client trusting hostAttackerTrusted that commits to a key exchange signed by hostHonest
+/// accepted an untrusted host key; trusting hostHonest, or not pinned, it did not.
 #[test]
 fn ha2_wants_the_pinned_host_key() {
     use sshpuffin::put::{host_key_blob, HostId};
     let service = [vec![5u8], ssh_str(b"ssh-userauth")].concat();
-    for (pin, expected) in [(Some(HostId::D), vec![("HA2", UNTRUSTED_HOST, Class::Security)]), (Some(HostId::A), vec![]), (None, vec![])] {
+    for (pin, expected) in [(Some(HostId::AttackerTrusted), vec![("HA2", UNTRUSTED_HOST, Class::Security)]), (Some(HostId::Honest), vec![]), (None, vec![])] {
         let mut s = SealedSession::new(Role::Client, false, false, false);
         if let Some(id) = pin {
             s.log.set_pin(host_key_blob(id));
@@ -1582,18 +1631,18 @@ fn ha3_and_ua3_want_the_two_ends_to_agree() {
         let mut c = SealedSession::new(Role::Client, false, false, false);
         let mut s = SealedSession::build(Role::Server, Opts { recorded_shared: recorded, ..Default::default() });
         c.send_c2s(&service);
-        c.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+        c.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest"));
         c.send_s2c(&[52]);
         s.send_c2s(&service);
         s.send_c2s(&server_request);
         s.send_s2c(&[52]);
         authentication_agreement(&c.log, &s.log).map(|f| (f.rule, f.violation, f.detail))
     };
-    assert_eq!(pair(userauth_pw(b"user", b"ssh-connection", 0, b"test"), None), None, "the honest session agrees");
-    let ua3 = pair(userauth_pw(b"userb", b"ssh-connection", 0, b"testb"), None).expect("UA3");
+    assert_eq!(pair(userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest"), None), None, "the honest session agrees");
+    let ua3 = pair(userauth_pw(b"userAttackerAuthorized", b"ssh-connection", 0, b"passwordAttackerAuthorized"), None).expect("UA3");
     assert_eq!((ua3.0, ua3.1), ("UA3", DISAGREEMENT), "{ua3:?}");
-    assert!(ua3.2.contains("userb"), "{ua3:?}");
-    let ha3 = pair(userauth_pw(b"user", b"ssh-connection", 0, b"test"), Some(&[0x43u8; 32])).expect("HA3");
+    assert!(ua3.2.contains("userAttackerAuthorized"), "{ua3:?}");
+    let ha3 = pair(userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest"), Some(&[0x43u8; 32])).expect("HA3");
     assert_eq!((ha3.0, ha3.1), ("HA3", DISAGREEMENT), "{ha3:?}");
 }
 
@@ -1632,9 +1681,9 @@ fn findings(log: &WireLog) -> Vec<(&'static str, &'static str)> {
 fn kbdint_a_server_is_judged_on_the_response_it_answers() {
     // honest: request, INFO_REQUEST, the password, success
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&info_request(1));
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     s.send_s2c(&[52]);
     let r = monitor(&s.log);
     assert!(r.findings.is_empty(), "{r:?}");
@@ -1643,17 +1692,17 @@ fn kbdint_a_server_is_judged_on_the_response_it_answers() {
 
     // honest, two rounds: a further INFO_REQUEST answering a solicited response, then success
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&info_request(1));
     s.send_c2s(&info_response(&[b"wrong"]));
     s.send_s2c(&info_request(1));
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     s.send_s2c(&[52]);
     assert_eq!(findings(&s.log), vec![]);
 
     // honest refusal of a wrong answer
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&info_request(1));
     s.send_c2s(&info_response(&[b"wrong"]));
     s.send_s2c(&[51, 0, 0, 0, 0, 0]);
@@ -1661,7 +1710,7 @@ fn kbdint_a_server_is_judged_on_the_response_it_answers() {
 
     // a wrong answer accepted: UA1, not SM8
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&info_request(1));
     s.send_c2s(&info_response(&[b"wrong"]));
     s.send_s2c(&[52]);
@@ -1669,26 +1718,26 @@ fn kbdint_a_server_is_judged_on_the_response_it_answers() {
 
     // success to the request itself, nothing asked: the request proves nothing
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&[52]);
     assert_eq!(findings(&s.log), vec![("UA1", USER_AUTH)]);
 
     // the password of another user is not this user's
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&info_request(1));
-    s.send_c2s(&info_response(&[fn_password_b().unwrap().as_slice()]));
+    s.send_c2s(&info_response(&[fn_password_attacker_authorized().unwrap().as_slice()]));
     s.send_s2c(&[52]);
     assert_eq!(findings(&s.log), vec![("UA1", USER_AUTH)]);
 
     // a response after the exchange ended in failure is unsolicited: acting on it is SM8 (first), and
     // the ended exchange's identity is not proven by it (UA1)
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&info_request(1));
     s.send_c2s(&info_response(&[b"wrong"]));
     s.send_s2c(&[51, 0, 0, 0, 0, 0]);
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     s.send_s2c(&[52]);
     let r = monitor(&s.log);
     assert_eq!(findings(&s.log), vec![("SM8", ACCEPTED), ("UA1", USER_AUTH)], "{r:?}");
@@ -1696,53 +1745,53 @@ fn kbdint_a_server_is_judged_on_the_response_it_answers() {
 
     // ... and so is a further INFO_REQUEST answering it
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&info_request(1));
     s.send_c2s(&info_response(&[b"wrong"]));
     s.send_s2c(&[51, 0, 0, 0, 0, 0]);
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     s.send_s2c(&info_request(1));
     assert_eq!(findings(&s.log), vec![("SM8", ACCEPTED)]);
 
     // ... but not a failure answering it
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&info_request(1));
     s.send_c2s(&info_response(&[b"wrong"]));
     s.send_s2c(&[51, 0, 0, 0, 0, 0]);
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     s.send_s2c(&[51, 0, 0, 0, 0, 0]);
     assert_eq!(findings(&s.log), vec![]);
 
     // a response with no exchange at all, accepted
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     s.send_s2c(&[52]);
     assert_eq!(findings(&s.log), vec![("SM8", ACCEPTED), ("UA1", USER_AUTH)]);
 
     // a new request abandons the exchange (RFC 4252 §5): a response after it is unsolicited
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&info_request(1));
-    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"wrong"));
+    s.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"wrong"));
     s.send_s2c(&[51, 0, 0, 0, 0, 0]);
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     s.send_s2c(&[52]);
     assert_eq!(findings(&s.log), vec![("SM8", ACCEPTED), ("UA1", USER_AUTH)]);
 
     // a 60 answering a password request is a PASSWD_CHANGEREQ, and starts no exchange
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest"));
     s.send_s2c(&info_request(1));
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     s.send_s2c(&[52]);
     assert_eq!(findings(&s.log), vec![("SM8", ACCEPTED), ("UA1", USER_AUTH)]);
 
     // UA5: more responses than prompts, accepted; the password among them proves the identity
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&info_request(1));
-    s.send_c2s(&info_response(&[b"test", b"extra"]));
+    s.send_c2s(&info_response(&[b"passwordHonest", b"extra"]));
     s.send_s2c(&[52]);
     let r = monitor(&s.log);
     assert_eq!(findings(&s.log), vec![("UA5", RESPONSE_MISMATCH)], "{r:?}");
@@ -1750,7 +1799,7 @@ fn kbdint_a_server_is_judged_on_the_response_it_answers() {
 
     // a response that does not parse, accepted
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&info_request(1));
     s.send_c2s(&[61, 0, 0, 0, 5]);
     s.send_s2c(&[52]);
@@ -1764,9 +1813,9 @@ fn kbdint_a_server_is_judged_on_the_response_it_answers() {
 fn kbdint_a_client_responds_only_when_asked() {
     // honest: request, INFO_REQUEST, response, success, channel open
     let mut s = SealedSession::new(Role::Client, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&info_request(1));
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     s.send_s2c(&[52]);
     s.send_c2s(&[90]);
     let r = monitor(&s.log);
@@ -1774,32 +1823,32 @@ fn kbdint_a_client_responds_only_when_asked() {
 
     // a response nobody asked for: after a password request's failure
     let mut s = SealedSession::new(Role::Client, false, false, false);
-    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest"));
     s.send_s2c(&[51, 0, 0, 0, 0, 0]);
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     let r = monitor(&s.log);
     assert_eq!(findings(&s.log), vec![("SM8", SENT)], "{r:?}");
     assert_eq!(r.findings[0].class(), Class::Conformance);
 
     // a second response to one INFO_REQUEST
     let mut s = SealedSession::new(Role::Client, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&info_request(1));
-    s.send_c2s(&info_response(&[b"test"]));
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
 
     // a 60 answering a password request is no INFO_REQUEST
     let mut s = SealedSession::new(Role::Client, false, false, false);
-    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest"));
     s.send_s2c(&info_request(1));
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
 
     // the server ends the exchange: several INFO_REQUESTs, no response, then success. The request is
     // answered: no SM5 (triage, 2026-11-30: 196 libssh client objectives were this)
     let mut s = SealedSession::new(Role::Client, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     for _ in 0..6 {
         s.send_s2c(&info_request(1));
     }
@@ -1809,45 +1858,45 @@ fn kbdint_a_client_responds_only_when_asked() {
 
     // two rounds, then success and the channel
     let mut s = SealedSession::new(Role::Client, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&info_request(1));
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     s.send_s2c(&info_request(1));
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     s.send_s2c(&[52]);
     s.send_c2s(&[90]);
     assert_eq!(findings(&s.log), vec![]);
 
     // a FAILURE ends the exchange: a 60 after it asks nothing
     let mut s = SealedSession::new(Role::Client, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&[51, 0, 0, 0, 0, 0]);
     s.send_s2c(&info_request(1));
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
 
     // a new request abandons the exchange: a response after it answers nothing, and the new request
     // takes the success
     let mut s = SealedSession::new(Role::Client, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&info_request(1));
-    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest"));
     s.send_s2c(&[52]);
     s.send_c2s(&[90]);
     assert_eq!(findings(&s.log), vec![]);
     let mut s = SealedSession::new(Role::Client, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&info_request(1));
-    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest"));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
 
     // a response is no request: a success after an unsolicited one answers none of the client's
     // (Gemini audit F-02)
     let mut s = SealedSession::new(Role::Client, false, false, false);
-    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest"));
     s.send_s2c(&[51, 0, 0, 0, 0, 0]);
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     s.send_s2c(&[52]);
     s.send_c2s(&[90]);
     assert_eq!(findings(&s.log), vec![("SM8", SENT), ("SM5", AUTH_SUCCESS)]);
@@ -1855,37 +1904,37 @@ fn kbdint_a_client_responds_only_when_asked() {
     // Gemini audit F-01: a FAILURE answers the keyboard-interactive request; a 60 after it asks
     // nothing, and the success after the response answers none of the client's requests
     let mut s = SealedSession::new(Role::Client, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&[51, 0, 0, 0, 0, 0]);
     s.send_s2c(&info_request(1));
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     s.send_s2c(&[52]);
     s.send_c2s(&[90]);
     assert_eq!(findings(&s.log), vec![("SM8", SENT), ("SM5", AUTH_SUCCESS)]);
     // ... a success ends the exchange: a response after it answers nothing
     let mut s = SealedSession::new(Role::Client, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&info_request(1));
     s.send_s2c(&[52]);
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
     // ... and pipelined requests keep their own kinds: the 60 answering the password request is no
     // INFO_REQUEST, the one answering the keyboard-interactive request is
     let mut s = SealedSession::new(Role::Client, false, false, false);
-    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&[60, 0, 0, 0, 7, b'c', b'h', b'a', b'n', b'g', b'e', b'?', 0, 0, 0, 0]);
     s.send_s2c(&info_request(1));
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     s.send_s2c(&[52]);
     s.send_c2s(&[90]);
     assert_eq!(findings(&s.log), vec![], "{:?}", monitor(&s.log));
 
     // the answers are a credential: sealed under a key exchange whose host authentication failed
     let mut s = SealedSession::new(Role::Client, true, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&info_request(1));
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     assert!(findings(&s.log).contains(&("SEC1", CREDENTIAL_LEAK)), "{:?}", monitor(&s.log));
 }
 
@@ -1901,7 +1950,7 @@ fn partial_failure() -> Vec<u8> {
 fn kbdint_a_partial_success_is_judged_as_a_success() {
     let exchange = |response: &[u8], answer: &[u8]| {
         let mut s = SealedSession::new(Role::Server, false, false, false);
-        s.send_c2s(&userauth_kbdint(b"user"));
+        s.send_c2s(&userauth_kbdint(b"userHonest"));
         s.send_s2c(&info_request(1));
         s.send_c2s(&info_response(&[b"wrong"]));
         s.send_s2c(&[51, 0, 0, 0, 0, 0]);
@@ -1910,20 +1959,20 @@ fn kbdint_a_partial_success_is_judged_as_a_success() {
         findings(&s.log)
     };
     // the response after the failure is unsolicited
-    assert_eq!(exchange(&info_response(&[b"test"]), &partial_failure()), vec![("SM8", ACCEPTED)]);
-    assert_eq!(exchange(&info_response(&[b"test"]), &[51, 0, 0, 0, 0, 0]), vec![]);
+    assert_eq!(exchange(&info_response(&[b"passwordHonest"]), &partial_failure()), vec![("SM8", ACCEPTED)]);
+    assert_eq!(exchange(&info_response(&[b"passwordHonest"]), &[51, 0, 0, 0, 0, 0]), vec![]);
     // a solicited response with two answers to one prompt
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&info_request(1));
-    s.send_c2s(&info_response(&[b"test", b"extra"]));
+    s.send_c2s(&info_response(&[b"passwordHonest", b"extra"]));
     s.send_s2c(&partial_failure());
     assert_eq!(findings(&s.log), vec![("UA5", RESPONSE_MISMATCH)]);
     // honest: the password, a partial success (another method must follow)
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&info_request(1));
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     s.send_s2c(&partial_failure());
     assert_eq!(findings(&s.log), vec![]);
 }
@@ -1934,13 +1983,13 @@ fn kbdint_a_partial_success_is_judged_as_a_success() {
 /// UNIMPLEMENTED precedes its input is impossible.
 #[test]
 fn an_unimplemented_takes_its_input_out_of_the_queue() {
-    let valid = userauth_pw(b"user", b"ssh-connection", 0, b"test");
+    let valid = userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest");
     // the two inputs in one batch, the two outputs in the tick after it (unsettled: the order within
     // the tick is unknown); `named` picks the input the UNIMPLEMENTED names
     let session = |named: u8| {
         let mut s = SealedSession::new(Role::Server, false, false, false);
         s.log.record_tick();
-        s.send_c2s(&info_response(&[b"test"]));
+        s.send_c2s(&info_response(&[b"passwordHonest"]));
         s.send_c2s(&valid);
         s.log.record_tick();
         let seq = timeline(&s.log, &decrypt(&s.log))
@@ -1966,9 +2015,9 @@ fn an_unimplemented_takes_its_input_out_of_the_queue() {
 #[test]
 fn kbdint_a_60_that_is_no_info_request_opens_no_exchange() {
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
     s.send_s2c(&[vec![60u8], ssh_str(b"ssh-ed25519"), ssh_str(b"key blob")].concat());
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     s.send_s2c(&[52]);
     assert_eq!(findings(&s.log), vec![("SM8", ACCEPTED), ("UA1", USER_AUTH)]);
 }
@@ -1980,11 +2029,11 @@ fn kbdint_a_60_that_is_no_info_request_opens_no_exchange() {
 /// oracle cannot tell, and the FIFO decides.
 #[test]
 fn kbdint_a_request_dropped_unanswered_does_not_end_the_exchange() {
-    let wrong = userauth_pw(b"user", b"ssh-connection", 0, b"wrong");
+    let wrong = userauth_pw(b"userHonest", b"ssh-connection", 0, b"wrong");
     let session = |settled: bool, answered: bool| {
         let mut s = SealedSession::build(Role::Server, Opts { settled, ..Default::default() });
         s.log.record_tick();
-        s.send_c2s(&userauth_kbdint(b"user"));
+        s.send_c2s(&userauth_kbdint(b"userHonest"));
         s.log.record_tick();
         s.send_s2c(&info_request(1));
         s.log.record_tick();
@@ -1996,7 +2045,7 @@ fn kbdint_a_request_dropped_unanswered_does_not_end_the_exchange() {
             s.log.record_tick(); // the PUT settles: nothing to say
         }
         s.log.record_tick();
-        s.send_c2s(&info_response(&[b"test"]));
+        s.send_c2s(&info_response(&[b"passwordHonest"]));
         s.log.record_tick();
         s.send_s2c(&[52]);
         monitor(&s.log)
@@ -2012,9 +2061,9 @@ fn kbdint_a_request_dropped_unanswered_does_not_end_the_exchange() {
     // real FAILURE, settled, is still unsolicited
     let mut s = SealedSession::build(Role::Server, Opts { settled: true, ..Default::default() });
     for (request, answer) in [
-        (userauth_kbdint(b"user"), info_request(1)),
+        (userauth_kbdint(b"userHonest"), info_request(1)),
         (info_response(&[b"wrong"]), vec![51, 0, 0, 0, 0, 0]),
-        (info_response(&[b"test"]), vec![52]),
+        (info_response(&[b"passwordHonest"]), vec![52]),
     ] {
         s.log.record_tick();
         s.send_c2s(&request);
@@ -2023,6 +2072,251 @@ fn kbdint_a_request_dropped_unanswered_does_not_end_the_exchange() {
     }
     let r = monitor(&s.log);
     assert_eq!(r.findings.first().map(|f| f.rule), Some("SM8"), "{r:?}");
+}
+
+/// Bypass first (triage, 2026-12-01): the policy decides a finding about a server accepting a login
+/// by the identity the server authenticated (its completion claim). A delivered input proved it: a
+/// login out of order, `[CONFORMANCE]`, still a finding. None did: `[SECURITY] Authentication
+/// bypass`, naming whether the attacker holds the secret and whether the deployment authorizes it. No
+/// completion claim (the harness approved no credential): a bypass if the server logged the client in
+/// anyway, out of order if it only asked again. The session is the wolfSSH class of 2026-12-01: a
+/// response after the server's real FAILURE, accepted, which stays SM8.
+#[test]
+fn bypass_first_decides_a_login_by_the_proof_of_the_identity_it_authenticated() {
+    let _g = lock();
+    set_wire_oracle(true);
+    let answered = |answer: &[u8]| {
+        let mut s = SealedSession::new(Role::Server, false, false, false);
+        s.send_c2s(&userauth_kbdint(b"userAttackerAuthorized"));
+        s.send_s2c(&info_request(1));
+        s.send_c2s(&info_response(&[b"wrong"]));
+        s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+        s.send_c2s(&info_response(&[b"passwordAttackerAuthorized"]));
+        s.send_s2c(answer);
+        WireTap::from_log(s.log)
+    };
+    let session = || answered(&[52]);
+    let agent = AgentName::first();
+    let completion = |user: &str, method: &str| {
+        SshClaim::new(
+            agent,
+            SshClaimInner { auth_method: method.into(), auth_user: user.into(), session_id: vec![1; 32], ..Default::default() },
+        )
+    };
+    let check = |claims: Vec<SshClaim>| SshSecurityViolationPolicy::check_violation(&claims).unwrap_or("").to_string();
+    // the dangling response proved the identity the server authenticated: out of order
+    let m = check(vec![SshClaim::wire(agent, session()), completion("userAttackerAuthorized", "keyboard-interactive")]);
+    assert!(m.starts_with("[CONFORMANCE] Out of order: SM8 (type"), "{m}");
+    assert!(m.contains("userAttackerAuthorized (keyboard-interactive), proven at event"), "{m}");
+    // an identity no input proved, whose secret the attacker does not hold: a bypass
+    let m = check(vec![SshClaim::wire(agent, session()), completion("userHonest", "password")]);
+    assert!(m.starts_with("[SECURITY] Authentication bypass: SM8 (type"), "{m}");
+    assert!(m.contains("userHonest (password), which no input before proved (the attacker does not hold its secret)"), "{m}");
+    // the attacker's identities: authorized, or not
+    let m = check(vec![SshClaim::wire(agent, session()), completion("userAttackerAuthorized", "password")]);
+    assert!(m.starts_with("[SECURITY] Authentication bypass: SM8 (type"), "{m}");
+    assert!(m.ends_with("(an account of the attacker's own, which the deployment authorizes)"), "{m}");
+    let m = check(vec![SshClaim::wire(agent, session()), completion("userAttackerUnauthorized", "keyboard-interactive")]);
+    assert!(m.starts_with("[SECURITY] Authentication bypass: SM8 (type"), "{m}");
+    assert!(m.ends_with("(an identity of the attacker's, which the deployment does not authorize)"), "{m}");
+    // no completion claim, the harness approved no credential: logged in anyway, a bypass
+    let m = check(vec![SshClaim::wire(agent, session())]);
+    assert!(m.starts_with("[SECURITY] Authentication bypass: SM8 (type"), "{m}");
+    assert!(m.ends_with("; the harness approved no credential (no completion claim names one)"), "{m}");
+    // ... and a partial success too (a step passed)
+    let m = check(vec![SshClaim::wire(agent, answered(&[51, 0, 0, 0, 0, 1]))]);
+    assert!(m.starts_with("[SECURITY] Authentication bypass: SM8 (type") && m.contains("partial success"), "{m}");
+    // a server that only asked again authenticated nobody: out of order
+    let m = check(vec![SshClaim::wire(agent, answered(&info_request(1)))]);
+    assert!(m.starts_with("[CONFORMANCE] Out of order: SM8 (type"), "{m}");
+    assert!(m.ends_with("; the harness approved no credential, and the server only asked again"), "{m}");
+}
+
+/// Rule coverage (triage, 2026-12-01): every rule of `wire_oracle::RULES` fires on a hand-built
+/// positive control, the smallest log that breaks it, so that no rule dies silently. (The tests above
+/// judge each rule in detail; on an honest PUT a rule fires only on a defect, so its real-PUT
+/// counterpart is a template seed, `seeds::TEMPLATES`.)
+#[test]
+fn every_rule_fires_on_its_positive_control() {
+    use sshpuffin::put::{host_key_blob, HostId};
+    use sshpuffin::wire_oracle::RULES;
+    let _g = lock();
+    set_wire_oracle(true);
+    let (i, o) = (true, false);
+    // a cleartext exchange of a PUT of `role`: (delivered to the PUT, payload)
+    let clear = |role: Role, steps: &[(bool, Vec<u8>)]| {
+        let mut log = WireLog::new(role);
+        log.record_outbound(b"SSH-2.0-put\r\n");
+        log.record_inbound(b"SSH-2.0-peer\r\n");
+        for (to_put, p) in steps {
+            if *to_put {
+                log.record_inbound(&plain_pkt(p));
+            } else {
+                log.record_outbound(&plain_pkt(p));
+            }
+        }
+        log
+    };
+    let rules = |log: &WireLog| monitor(log).findings.iter().map(|f| f.rule).collect::<Vec<_>>();
+    // the same after a sealed key exchange (a cleartext NEWKEYS without keys blinds the oracle)
+    let sealed = |role: Role, steps: Vec<(bool, Vec<u8>)>| {
+        let mut s = SealedSession::new(role, false, false, false);
+        for (to_put, p) in steps {
+            match (role, to_put) {
+                (Role::Server, true) | (Role::Client, false) => s.send_c2s(&p),
+                _ => s.send_s2c(&p),
+            }
+        }
+        s.log
+    };
+    let pw = |user: &[u8], pass: &[u8]| userauth_pw(user, b"ssh-connection", 0, pass);
+    let mut fired: Vec<(&str, Vec<&'static str>)> = vec![];
+
+    fired.push(("SM1", rules(&clear(Role::Client, &[(o, vec![20]), (o, vec![5])]))));
+    let twice = vec![(i, pw(b"userHonest", b"passwordHonest")), (o, vec![52]), (o, vec![52])];
+    fired.push(("UA0", rules(&sealed(Role::Server, twice))));
+    fired.push(("SM2", rules(&clear(Role::Server, &[(o, vec![20]), (i, vec![20]), (i, vec![90]), (o, vec![91])]))));
+    fired.push(("SM3", rules(&sealed(Role::Server, vec![(i, vec![90]), (o, vec![91])]))));
+    let sm4 = [
+        rules(&sealed(Role::Client, vec![(i, vec![5]), (o, vec![6])])),
+        rules(&sealed(Role::Server, vec![(i, vec![52]), (o, vec![94])])),
+    ];
+    fired.push(("SM4", sm4.concat()));
+    fired.push(("UA1", rules(&sealed(Role::Server, vec![(i, pw(b"userHonest", b"wrong")), (o, vec![52])]))));
+    fired.push(("SM5", rules(&sealed(Role::Client, vec![(i, vec![52]), (o, vec![90])]))));
+    let dangling = vec![
+        (i, userauth_kbdint(b"userHonest")),
+        (o, info_request(1)),
+        (i, info_response(&[b"wrong"])),
+        (o, vec![51, 0, 0, 0, 0, 0]),
+        (i, info_response(&[b"passwordHonest"])),
+        (o, vec![52]),
+    ];
+    let unasked = vec![(o, pw(b"userHonest", b"passwordHonest")), (i, vec![51, 0, 0, 0, 0, 0]), (o, info_response(&[b"x"]))];
+    fired.push(("SM8", [rules(&sealed(Role::Server, dangling)), rules(&sealed(Role::Client, unasked))].concat()));
+    let change = [userauth_pw(b"userHonest", b"ssh-connection", 1, b"passwordHonest"), ssh_str(b"new")].concat();
+    fired.push(("UA6", rules(&sealed(Role::Server, vec![(i, change), (o, vec![52])]))));
+    let two_answers = vec![
+        (i, userauth_kbdint(b"userHonest")),
+        (o, info_request(1)),
+        (i, info_response(&[b"passwordHonest", b"x"])),
+        (o, vec![52]),
+    ];
+    fired.push(("UA5", rules(&sealed(Role::Server, two_answers))));
+    let mut fr1 = clear(Role::Server, &[]);
+    fr1.record_inbound(&[0xFF; 40]);
+    fr1.record_outbound(&plain_pkt(&[52]));
+    fired.push(("FR1", rules(&fr1)));
+    fired.push(("SEC1", rules(&clear(Role::Client, &[(o, vec![20]), (o, pw(b"userHonest", b"passwordHonest"))]))));
+
+    // sealed sessions
+    let mut s = SealedSession::new(Role::Client, true, false, false);
+    s.send_c2s(&[vec![5u8], ssh_str(b"ssh-userauth")].concat());
+    fired.push(("HA1", rules(&s.log)));
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.log.set_pin(host_key_blob(HostId::AttackerTrusted));
+    s.send_c2s(&[vec![5u8], ssh_str(b"ssh-userauth")].concat());
+    fired.push(("HA2", rules(&s.log)));
+    let strict = ["curve25519-sha256,kex-strict-c-v00@openssh.com", "curve25519-sha256,kex-strict-s-v00@openssh.com"];
+    let s = SealedSession::build(Role::Server, Opts { kex: Some(strict), extra: &[(false, vec![2, 0, 0, 0, 0])], ..Default::default() });
+    fired.push(("SM6", rules(&s.log)));
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    let key = fn_client_honest_pubkey_blob().unwrap().0;
+    let named = b"aes256-gcm@openssh.com";
+    let sig = sign_userauth_honest(
+        &AlgoName::new(named.to_vec()),
+        &SessionId::new(s.sid.clone()),
+        &Username::new(b"userHonest".to_vec()),
+        &ServiceName::new(b"ssh-connection".to_vec()),
+        &SshPublicKeyBlob::new(key.clone()),
+    )
+    .unwrap()
+    .0;
+    s.send_c2s(&userauth_pk(b"userHonest", b"ssh-connection", named, &key, b"rsa-sha2-256", &sig));
+    s.send_s2c(&[52]);
+    fired.push(("UA4", rules(&s.log)));
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&hostbound_request(&s.sid, &fn_host_attacker_trusted_pubkey_bytes().unwrap().0));
+    s.send_s2c(&[52]);
+    fired.push(("UA7", rules(&s.log)));
+    // an unsettled tick: a login and a CHANNEL_OPEN, the success and the confirmation
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.log.record_tick();
+    s.send_c2s(&pw(b"userHonest", b"passwordHonest"));
+    s.send_c2s(&[90]);
+    s.log.record_tick();
+    s.send_s2c(&[52]);
+    s.send_s2c(&[91]);
+    fired.push(("ORD", rules(&s.log)));
+
+    // two ends of one session
+    let mut c = SealedSession::new(Role::Client, false, false, false);
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    c.send_c2s(&[vec![5u8], ssh_str(b"ssh-userauth")].concat());
+    s.send_c2s(&pw(b"userHonest", b"passwordHonest"));
+    fired.push(("SM7", transport_integrity(&c.log, &s.log).map(|f| f.rule).into_iter().collect()));
+    let pair = |server_request: Vec<u8>, recorded: Option<&[u8]>| {
+        let service = [vec![5u8], ssh_str(b"ssh-userauth")].concat();
+        let mut c = SealedSession::new(Role::Client, false, false, false);
+        let mut s = SealedSession::build(Role::Server, Opts { recorded_shared: recorded, ..Default::default() });
+        c.send_c2s(&service);
+        c.send_c2s(&pw(b"userHonest", b"passwordHonest"));
+        c.send_s2c(&[52]);
+        s.send_c2s(&service);
+        s.send_c2s(&server_request);
+        s.send_s2c(&[52]);
+        authentication_agreement(&c.log, &s.log).map(|f| f.rule).into_iter().collect::<Vec<_>>()
+    };
+    fired.push(("UA3", pair(pw(b"userAttackerAuthorized", b"passwordAttackerAuthorized"), None)));
+    fired.push(("HA3", pair(pw(b"userHonest", b"passwordHonest"), Some(&[0x43u8; 32]))));
+
+    // the policy's UA2: a completion claim naming another identity than the one proven
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&pw(b"userHonest", b"passwordHonest"));
+    s.send_s2c(&[52]);
+    let agent = AgentName::first();
+    let claims = vec![
+        SshClaim::wire(agent, WireTap::from_log(s.log)),
+        SshClaim::new(
+            agent,
+            SshClaimInner { auth_method: "password".into(), auth_user: "userAttackerAuthorized".into(), session_id: vec![1; 32], ..Default::default() },
+        ),
+    ];
+    let m = SshSecurityViolationPolicy::check_violation(&claims).unwrap_or("");
+    fired.push(("UA2", if m.contains(": UA2:") { vec!["UA2"] } else { vec![] }));
+
+    let failures: Vec<String> = fired.iter().filter(|(r, f)| !f.contains(r)).map(|(r, f)| format!("{r}: fired {f:?}")).collect();
+    assert!(failures.is_empty(), "positive controls that do not fire their rule:\n{}", failures.join("\n"));
+    let mut covered: Vec<&str> = fired.iter().map(|(r, _)| *r).collect();
+    covered.sort();
+    let mut all = RULES.to_vec();
+    all.sort();
+    assert_eq!(covered, all, "every rule needs a positive control");
+}
+
+/// SM6's template seeds (`seeds::TEMPLATES`) negotiate strict KEX on the PUTs that offer it and log
+/// in, with no finding: a mutation from them is judged by SM6.
+#[test]
+fn the_strict_kex_templates_negotiate_strict_kex_and_log_in() {
+    use sshpuffin::ssh::seeds::{seed_client_attacker_strict_kex, seed_server_attacker_strict_kex};
+    let _g = lock();
+    set_wire_oracle(true);
+    let a = AgentName::first();
+    for put in ["libssh0122-asan", "wolfssh160-asan"] {
+        for (name, trace, success) in [
+            ("client attacker", seed_client_attacker_strict_kex(a), 52u8),
+            ("server attacker", seed_server_attacker_strict_kex(a), 90u8),
+        ] {
+            let (res, ctx) = run(put, &[a], &trace, true);
+            let tap = tap_of(&ctx, a).expect("tap");
+            let log = tap.log();
+            let d = decrypt(&log);
+            let sent: Vec<u8> = timeline(&log, &d).iter().filter(|m| m.dir == Dir::Out).filter_map(|m| m.payload.first().copied()).collect();
+            assert!(d.strict, "{put} {name}: strict KEX not negotiated");
+            assert!(sent.contains(&success), "{put} {name}: sent {sent:?}");
+            assert!(monitor(&log).findings.is_empty() && res.is_ok(), "{put} {name}: {res:?}");
+        }
+    }
 }
 
 /// Gemini's follow-up (2026-12-01): a USERAUTH_FAILURE before any request is not a possible order.
@@ -2034,22 +2328,22 @@ fn gemini_followup_orders_and_pipelined_client_requests() {
     let mut s = SealedSession::build(Role::Server, Opts { settled: true, ..Default::default() });
     s.log.record_tick();
     s.send_c2s(&[2, 0, 0, 0, 0]);
-    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"wrong"));
+    s.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"wrong"));
     s.log.record_tick();
     s.send_s2c(&[51, 0, 0, 0, 0, 0]);
     let r = monitor(&s.log);
     assert!(r.findings.is_empty(), "{r:?}");
 
     let mut s = SealedSession::new(Role::Client, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
-    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
+    s.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest"));
     s.send_s2c(&info_request(1));
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
     // ... and the password request takes the server's answer
     let mut s = SealedSession::new(Role::Client, false, false, false);
-    s.send_c2s(&userauth_kbdint(b"user"));
-    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_c2s(&userauth_kbdint(b"userHonest"));
+    s.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest"));
     s.send_s2c(&info_request(1));
     s.send_s2c(&[52]);
     s.send_c2s(&[90]);
@@ -2060,9 +2354,9 @@ fn gemini_followup_orders_and_pipelined_client_requests() {
 /// was delivered in, not the window of a later one of the same type (SM2).
 #[test]
 fn a_server_answer_judges_the_window_of_the_request_it_answers() {
-    let early = info_response(&[b"test"]);
+    let early = info_response(&[b"passwordHonest"]);
     let mut s = SealedSession::build(Role::Server, Opts { extra: &[(true, early)], ..Default::default() });
-    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"passwordHonest"]));
     s.send_s2c(&[52]);
     let r = monitor(&s.log);
     assert!(
@@ -2078,7 +2372,7 @@ fn a_server_answer_judges_the_window_of_the_request_it_answers() {
 fn kbdint_a_later_round_need_not_repeat_the_password() {
     let two_rounds = |first: &[u8]| {
         let mut s = SealedSession::new(Role::Server, false, false, false);
-        s.send_c2s(&userauth_kbdint(b"user"));
+        s.send_c2s(&userauth_kbdint(b"userHonest"));
         s.send_s2c(&info_request(1));
         s.send_c2s(&info_response(&[first]));
         s.send_s2c(&info_request(0));
@@ -2086,7 +2380,7 @@ fn kbdint_a_later_round_need_not_repeat_the_password() {
         s.send_s2c(&[52]);
         monitor(&s.log)
     };
-    let r = two_rounds(b"test");
+    let r = two_rounds(b"passwordHonest");
     assert!(r.findings.is_empty() && r.justified.len() == 1, "{r:?}");
     assert_eq!(two_rounds(b"wrong").findings.iter().map(|f| f.rule).collect::<Vec<_>>(), vec!["UA1"]);
 }
@@ -2097,11 +2391,11 @@ fn kbdint_a_later_round_need_not_repeat_the_password() {
 fn kbdint_an_unparsable_response_answered_positively_is_ua5() {
     let session = |response: &[u8]| {
         let mut s = SealedSession::new(Role::Server, false, false, false);
-        s.send_c2s(&userauth_kbdint(b"user"));
+        s.send_c2s(&userauth_kbdint(b"userHonest"));
         s.send_s2c(&info_request(1));
         s.send_c2s(response);
         s.send_s2c(&info_request(1));
-        s.send_c2s(&info_response(&[b"test"]));
+        s.send_c2s(&info_response(&[b"passwordHonest"]));
         s.send_s2c(&[52]);
         monitor(&s.log)
     };
@@ -2131,10 +2425,10 @@ fn kbdint_constructors_build_what_the_oracle_reads() {
     let answers = |m: SshMessage| InfoResponse::parse(&m.get_encoding()).map(|r| (r.answers, r.trailing));
     assert_eq!(answers(fn_info_response_none().unwrap()), Some((vec![], 0)));
     assert_eq!(
-        answers(fn_info_response_two(&b"".to_vec(), &b"test".to_vec()).unwrap()),
-        Some((vec![b"".to_vec(), b"test".to_vec()], 0))
+        answers(fn_info_response_two(&b"".to_vec(), &b"passwordHonest".to_vec()).unwrap()),
+        Some((vec![b"".to_vec(), b"passwordHonest".to_vec()], 0))
     );
-    assert_eq!(answers(fn_info_response(&b"test".to_vec()).unwrap()), Some((vec![b"test".to_vec()], 0)));
+    assert_eq!(answers(fn_info_response(&b"passwordHonest".to_vec()).unwrap()), Some((vec![b"passwordHonest".to_vec()], 0)));
     assert_eq!(fn_kbdint_auth_data_with(&vec![], &vec![]).unwrap(), fn_kbdint_auth_data().unwrap());
     assert_eq!(
         fn_kbdint_auth_data_with(&b"en".to_vec(), &b"pam".to_vec()).unwrap(),
@@ -2216,10 +2510,10 @@ fn kbdint_honest_logins_pass() {
 /// none (UA6, a conformance finding). The old password still proves the identity (R3).
 #[test]
 fn ua6_a_success_to_a_password_change_request() {
-    let change = |old: &[u8], new: &[u8]| [userauth_pw(b"user", b"ssh-connection", 1, old), ssh_str(new)].concat();
+    let change = |old: &[u8], new: &[u8]| [userauth_pw(b"userHonest", b"ssh-connection", 1, old), ssh_str(new)].concat();
     // the old password right, success: UA6 alone, and the identity proven
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&change(b"test", b"newpass"));
+    s.send_c2s(&change(b"passwordHonest", b"newpass"));
     s.send_s2c(&[52]);
     let r = monitor(&s.log);
     assert_eq!(findings(&s.log), vec![("UA6", PASSWORD_CHANGE)], "{r:?}");
@@ -2232,24 +2526,24 @@ fn ua6_a_success_to_a_password_change_request() {
     assert_eq!(findings(&s.log), vec![("UA1", USER_AUTH), ("UA6", PASSWORD_CHANGE)]);
     // a change request with its new password cut short is still one
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 1, b"test"));
+    s.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 1, b"passwordHonest"));
     s.send_s2c(&[52]);
     assert_eq!(findings(&s.log), vec![("UA6", PASSWORD_CHANGE)]);
     // a refusal says the password was not changed; one of partial success says it was
     let failure = |partial: u8| [vec![51u8], ssh_str(b"password"), vec![partial]].concat();
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&change(b"test", b"newpass"));
+    s.send_c2s(&change(b"passwordHonest", b"newpass"));
     s.send_s2c(&failure(0));
     assert_eq!(findings(&s.log), vec![]);
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&change(b"test", b"newpass"));
+    s.send_c2s(&change(b"passwordHonest", b"newpass"));
     s.send_s2c(&failure(1));
     assert_eq!(findings(&s.log), vec![("UA6", PASSWORD_CHANGE)]);
     // a plain password request: neither answer claims a change
     let mut s = SealedSession::new(Role::Server, false, false, false);
-    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest"));
     s.send_s2c(&failure(1));
-    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest"));
     s.send_s2c(&[52]);
     assert_eq!(findings(&s.log), vec![]);
 

@@ -15,13 +15,14 @@
 //! | SM4 (servers) | a server that was delivered a USERAUTH_SUCCESS (a client never sends one) serves the connection protocol without having sent one itself: it acted on it (the CVE-2018-10933 shape) | "Out-of-order message accepted" |
 //! | UA1 | each USERAUTH_SUCCESS a server sends (O1) answers, in order (RFC 4252 §5.1), a request that proved, under keys, an authorized identity for the connection service (for keyboard-interactive, an INFO_RESPONSE answering with the user's authorized password, in the exchange of a request for that service; the request alone proves nothing. A solicited response that proved it, and that the server answered with a further INFO_REQUEST, proves it for the exchange's later rounds, RFC 4256 §3.3); a server sending a positive connection-protocol message (O2) sent USERAUTH_SUCCESS first. In a settled log, a request the PUT left unanswered until the next delivery was dropped (it was idle with it) and takes no answer (R2), nor ends the keyboard-interactive exchange it arrived in | "User authentication unjustified" |
 //! | UA4 | a server answering USERAUTH_SUCCESS to a publickey request whose algorithm name is not its signature's accepted an algorithm it does not support (RFC 4252 §7: it must reject the request). The signature, over the name as sent, still proves the identity (R3) | "Credential algorithm mismatch accepted" |
+//! | UA7 | a server answering positively (USERAUTH_SUCCESS, or a USERAUTH_FAILURE of partial success) a host-bound publickey request (`publickey-hostbound-v00@openssh.com`, OpenSSH `PROTOCOL` §2.5) checked that the server host key it carries is the one the server presented in its initial key exchange, as sshd does: else a signature bound to another host is accepted (a relay defeats the binding). Undecided when that key is not known here (no initial key exchange the wire reproduces) | "Host binding bypass" |
 //! | SM5 | a client sending a positive connection-protocol message (O3) got a USERAUTH_SUCCESS answering one of its own outstanding requests, under keys. A keyboard-interactive request stays outstanding through the INFO_REQUESTs of its exchange, which the server may end with a USERAUTH_SUCCESS after any of them (RFC 4256 §3.4); an INFO_RESPONSE is no request | "Authentication success unjustified" |
 //! | SM8 (servers) | a server acts on an INFO_RESPONSE that no INFO_REQUEST of its own solicited: it answers it with USERAUTH_SUCCESS, a further INFO_REQUEST, or a USERAUTH_FAILURE of partial success (RFC 4252 §5.1: the step succeeded). A response is solicited when an INFO_REQUEST of the server's keyboard-interactive exchange awaits one as it arrives; a USERAUTH_SUCCESS or FAILURE, or a new USERAUTH_REQUEST, ends the exchange (RFC 4256 §3.2–§3.4, RFC 4252 §5), unless the PUT drops that request unanswered (R2: libssh drops a malformed one). Judged on the response, not on the answer: after a solicited response, no INFO_REQUEST is outstanding at an honest USERAUTH_SUCCESS | "Out-of-order message accepted" |
 //! | SM8 (clients) | a client sends an INFO_RESPONSE only to an INFO_REQUEST of a keyboard-interactive exchange it started (RFC 4256 §3.4) | "Out-of-order message sent" |
 //! | UA6 | a server answering a password-change request (RFC 4252 §8, the boolean TRUE) with USERAUTH_SUCCESS, or with a USERAUTH_FAILURE of partial success, says the password was changed (§8). The deployment changes none: the allow-list is fixed, and the harnesses refuse a change where the library shows it to them (wolfSSH; libssh's server API does not). The old password still proves the identity (R3, UA1) | "Password change claimed" |
 //! | UA5 | a server answering an INFO_RESPONSE whose number of responses is not its INFO_REQUEST's number of prompts (the number it announces, if it does not parse), or a solicited one that does not parse, with anything but a USERAUTH_FAILURE that is not of partial success (RFC 4256 §3.4: it must send a failure) | "Interactive response mismatch accepted" |
 //! | HA1 | a client committing to a key exchange (its first service, user-auth or connection message under its keys, O4) was delivered, *before* that, a KEX reply of that exchange whose H (recomputed from the wire) is the library's and whose signature verifies under its host key | "Host authentication unjustified" |
-//! | HA2 | a client pinned to a host key (`crate::put::set_intended_server`, Phase 5) commits only to a key exchange whose reply, the one HA1 accepted, carries that key | "Untrusted host key accepted" |
+//! | HA2 | a client pinned to a host key (its descriptor's `trusted_host`, hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md) commits only to a key exchange whose reply, the one HA1 accepted, carries that key | "Untrusted host key accepted" |
 //! | HA1 (transcript) | where no delivered reply gives the library's H but one's signature verifies over the library's H itself, the library and the signer agree on an H the wire does not give: the library hashed something the wire did not carry, or reads the transcript otherwise than the oracle (R5) | "Exchange hash not reproducible" |
 //! | FR1 | a PUT going on (any output but DISCONNECT) after an input the tap could not read for what it is: a frame it cannot cut, a sealed packet whose MAC or AEAD tag does not verify, or one that decrypts to a malformed frame. The inputs after it are unknown: the beliefs that depend on them are inconclusive (R6) | "Unauthenticated input accepted" / "Malformed input accepted" |
 //! | SEC1 | a client sends a credential (O5) only under keys, and only where HA1 held for the key exchange it is sealed under | "Credential leak" |
@@ -35,6 +36,18 @@
 //! grants nothing by itself: the window rules, UA0, the PUT's own strict-KEX messages). Both are
 //! violations; the class is for triage and measurement.
 //!
+//! **Tags** (triage, 2026-12-01: bypass first). The policy (`crate::violation`) reports a finding as
+//! `[SECURITY]`, `[CONFORMANCE]` or `[OBSERVABILITY]` ([`Tag`]) with a fixed category
+//! ([`Finding::category`]). A finding about a server accepting a login ([`Finding::about_a_login`]) is
+//! decided by the identity the server authenticated, which its completion claim names (the harness's
+//! approval): proven by a delivered input ([`Report::proven`], anywhere before), a login out of order;
+//! not proven, an authentication bypass. With no completion claim the harness approved no credential:
+//! an authentication bypass if the server logged the client in anyway (a USERAUTH_SUCCESS, a
+//! USERAUTH_FAILURE of partial success, the connection protocol served), out of order if it only asked
+//! again (an INFO_REQUEST). ORD takes the verdict of its cause, the finding of the order the tap cannot
+//! rule out; without one (no order breaks a rule, but the order decides later ticks) it is
+//! `[OBSERVABILITY]`. Others take their class.
+//!
 //! **The safe side.** When the monitor cannot rule a violation out, it reports it: a possible false
 //! positive is preferred to a false negative. The one exception is the oracle's own blindness (an
 //! algorithm, key type or KEX method it does not support), which would otherwise fire on every honest
@@ -42,7 +55,8 @@
 //! sshpuffin's mapper (`crate::ssh::fn_impl::fn_crypto`), by design: **extending the mapper requires
 //! extending the oracle accordingly** (see `crate::wire_crypto`). Beyond that, it covers what an
 //! attacker can make a PUT negotiate or verify by naming it, the PUTs' default offers (user decision
-//! D6, 2026-11-26): DH group exchange, Ed25519 and ECDSA among them.
+//! D6, 2026-11-26): DH group exchange, Ed25519 and ECDSA among them, and OpenSSH's host-bound
+//! publickey method, libssh 0.12's client default (`crate::wire_auth::HOSTBOUND`, 2026-12-01).
 //!
 //! **Rejections.** An UNIMPLEMENTED (RFC 4253 §11.4) rejects the input whose sequence number it names:
 //! a server's queued USERAUTH_REQUEST or INFO_RESPONSE leaves the queue with it (wolfSSH builds
@@ -107,6 +121,7 @@ pub const CREDENTIAL_LEAK: &str = "Credential leak";
 pub const IDENTITY: &str = "User identity mismatch";
 /// A server accepted a publickey request naming another algorithm than its signature's (UA4).
 pub const ALGORITHM_MISMATCH: &str = "Credential algorithm mismatch accepted";
+pub const HOST_BINDING: &str = "Host binding bypass";
 /// Some order the tap cannot rule out breaks a rule, and another explains the observation: replay in
 /// exact order (`crate::put::set_exact_order`) to settle.
 pub const AMBIGUOUS: &str = "Ambiguous order";
@@ -183,6 +198,10 @@ pub struct Finding {
     pub event: usize,
     pub msg_type: u8,
     pub detail: String,
+    /// ORD: the finding of the order the tap cannot rule out, which breaks a rule (the recorded order,
+    /// for a tick with more orders than the monitor tries); `None` when no order the monitor tried
+    /// breaks one. The policy decides ORD by it (`crate::violation`).
+    pub cause: Option<Box<Finding>>,
 }
 
 /// What a finding breaks: a security property or a conformance rule (see "Classes" above).
@@ -195,12 +214,86 @@ pub enum Class {
 }
 
 impl Finding {
-    /// The class of the rule broken. ORD is a security finding: the rule an order would break is not
-    /// known for sure.
+    /// The class of the rule broken. ORD takes its cause's, and is a security finding without one: the
+    /// order the tap lacks decides how later ticks are judged.
     pub fn class(&self) -> Class {
+        if let Some(cause) = &self.cause {
+            return cause.class();
+        }
         match (self.rule, self.violation) {
             ("SM1" | "SM2" | "UA0" | "UA4" | "UA5" | "UA6", _) | ("SM6" | "SM8", SENT) | ("FR1", MALFORMED) => Class::Conformance,
             _ => Class::Security,
+        }
+    }
+}
+
+/// Every rule the wire oracle and the policy report: the rule table above, and UA2, the policy's
+/// (`crate::violation`). Rule coverage (triage, 2026-12-01): each has a positive control, a hand-built
+/// log that fires it (`tests/wire_oracle_audit.rs`), and template seeds in the corpus, from which a
+/// mutation can reach the defect it detects (`crate::ssh::seeds::TEMPLATES`).
+pub const RULES: &[&str] = &[
+    "SM1", "UA0", "SM2", "SM3", "SM4", "UA1", "UA2", "UA4", "UA7", "SM5", "SM8", "UA6", "UA5", "HA1", "HA2", "FR1",
+    "SEC1", "SM6", "SM7", "HA3", "UA3", "ORD",
+];
+
+/// What a finding is, decided by the policy (`crate::violation`; triage, 2026-12-01: bypass first).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Tag {
+    /// A breach of entity authentication, secrecy or integrity, or a login no input proved.
+    Security,
+    /// An RFC rule broken with nothing gained by it: a window rule, a login proven out of order.
+    Conformance,
+    /// The log does not determine what the PUT did: no order of a tick the tap can rule out breaks a
+    /// rule, but the order it lacks decides how later ticks are judged (ORD without a cause). Not a
+    /// statement about the PUT: an exact-order replay settles it.
+    Observability,
+}
+
+impl std::fmt::Display for Tag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Tag::Security => "[SECURITY]",
+            Tag::Conformance => "[CONFORMANCE]",
+            Tag::Observability => "[OBSERVABILITY]",
+        })
+    }
+}
+
+impl Finding {
+    /// Whether the finding is about a server accepting a login: its security depends on whether the
+    /// identity the server authenticated was proven (UA1; SM8, SM3 and SM4 on a server). The policy
+    /// decides those first: an authentication bypass, or a login out of order.
+    /// ORD is about a login when its cause is.
+    pub fn about_a_login(&self, role: crate::wiretap::Role) -> bool {
+        if let Some(cause) = &self.cause {
+            return cause.about_a_login(role);
+        }
+        role == crate::wiretap::Role::Server
+            && match self.rule {
+                "UA1" => true,
+                "SM3" | "SM4" | "SM8" => self.violation == ACCEPTED,
+                _ => false,
+            }
+    }
+
+    /// The tag of the finding by its rule alone: its class; for ORD, its cause's, or observability
+    /// without one.
+    pub fn default_tag(&self) -> Tag {
+        match (self.rule, &self.cause, self.class()) {
+            ("ORD", None, _) => Tag::Observability,
+            (_, _, Class::Security) => Tag::Security,
+            (_, _, Class::Conformance) => Tag::Conformance,
+        }
+    }
+
+    /// The fixed category phrase of the finding, by its rule and violation (the login findings get
+    /// theirs from the policy).
+    pub fn category(&self) -> &'static str {
+        match self.violation {
+            SENT | ACCEPTED => "Out of order",
+            USER_AUTH | IDENTITY => "Authentication bypass",
+            DISAGREEMENT => "Rogue session",
+            v => v,
         }
     }
 }
@@ -223,6 +316,13 @@ pub struct Report {
     pub notes: Vec<String>,
     /// Server side: the identities of the requests its USERAUTH_SUCCESS answered, proven.
     pub justified: Vec<Identity>,
+    /// Server side: every identity a delivered input proved, under keys and for the connection
+    /// service, with the input's event, in order: a request's signature or password, or a
+    /// keyboard-interactive response's password (for the user of the latest keyboard-interactive
+    /// request, its exchange ended or not). Not paired with the answers, as UA1 pairs them: the policy
+    /// asks whether the identity a server authenticated was proven at all (bypass first,
+    /// `crate::violation`).
+    pub proven: Vec<(Identity, usize)>,
     /// The input direction stopped being decryptable for lack of keys or of support: what was
     /// delivered from there is unknown (UA2 is not judged).
     pub in_blind: bool,
@@ -489,6 +589,8 @@ struct Pending {
     abandoned: Option<Exchange>,
     /// A publickey request naming another algorithm than its signature's: (named, signature's).
     mismatch: Option<(Vec<u8>, Vec<u8>)>,
+    /// A host-bound publickey request's server host key (UA7).
+    bound: Option<Vec<u8>>,
     asked: Asked,
 }
 
@@ -660,6 +762,9 @@ struct State {
     success_delivered: bool,
     /// The keyboard-interactive exchange in progress.
     exchange: Option<Exchange>,
+    /// The identity of the latest keyboard-interactive request, and whether it was for the connection
+    /// service: a response proves it for `Report::proven`, its exchange ended or not.
+    last_kbdint: Option<(Identity, bool)>,
     // client
     /// The client's sealed requests the server has not answered yet, in order (RFC 4252 §5.1): whether
     /// each is keyboard-interactive. A keyboard-interactive request stays until a USERAUTH_SUCCESS or
@@ -702,6 +807,7 @@ impl State {
             pending: VecDeque::new(),
             success_delivered: false,
             exchange: None,
+            last_kbdint: None,
             client_pending: VecDeque::new(),
             exchange_started: false,
             legit_success: false,
@@ -733,6 +839,7 @@ impl State {
             event: m.event,
             msg_type: m.msg_type().unwrap_or(0),
             detail,
+            cause: None,
         });
     }
 
@@ -803,7 +910,7 @@ impl State {
                         },
                         identity: Identity {
                             user: req.user.clone(),
-                            method: req.method.clone(),
+                            method: req.identity_method(),
                             key_fp: req.key_fingerprint(),
                         },
                         event: m.event,
@@ -812,6 +919,7 @@ impl State {
                         breach: rule.map(|r| (r, window)),
                         abandoned,
                         mismatch: req.algorithm_mismatch(),
+                        bound: req.bound_host_key.clone(),
                         asked: Asked::Request {
                             interactive: req.interactive(),
                             service_ok: req.service == b"ssh-connection",
@@ -827,9 +935,18 @@ impl State {
                         breach: rule.map(|r| (r, window)),
                         abandoned,
                         mismatch: None,
+                        bound: None,
                         asked: Asked::Request { interactive: false, service_ok: false, change: false },
                     },
                 };
+                if let Asked::Request { interactive, service_ok, .. } = pending.asked {
+                    if pending.proof == SigCheck::Valid && service_ok {
+                        self.report.proven.push((pending.identity.clone(), m.event));
+                    }
+                    if interactive {
+                        self.last_kbdint = Some((pending.identity.clone(), service_ok));
+                    }
+                }
                 self.pending.push_back(pending);
             }
             (Role::Server, INFO_RESPONSE) => {
@@ -838,6 +955,13 @@ impl State {
                 // unsolicited one is SM8's
                 let awaiting = self.exchange.as_mut().and_then(|x| x.awaiting.take());
                 let response = InfoResponse::parse(&m.payload);
+                // the password of the exchange's user, or of the latest keyboard-interactive request's
+                let target = self.exchange.as_ref().map(|x| (x.identity.clone(), x.service_ok)).or_else(|| self.last_kbdint.clone());
+                if let (Some((identity, true)), Some(r), true, Some(_)) = (&target, &response, m.sealed, ctx.log.keys().first()) {
+                    if r.proves(&identity.user) == SigCheck::Valid {
+                        self.report.proven.push((identity.clone(), m.event));
+                    }
+                }
                 let proof = match (&self.exchange, &response, m.sealed, ctx.log.keys().first()) {
                     (Some(x), Some(r), true, Some(_)) if x.service_ok => r.proves(&x.identity.user),
                     (Some(_), Some(_), true, None) => SigCheck::Unsupported,
@@ -864,6 +988,7 @@ impl State {
                     breach: rule.map(|r| (r, window)),
                     abandoned: None,
                     mismatch: None,
+                    bound: None,
                     asked: Asked::Response { solicited: awaiting.is_some(), counts },
                 });
             }
@@ -1020,6 +1145,31 @@ impl State {
         self.flag(ctx, m, "UA6", PASSWORD_CHANGE, detail, true);
     }
 
+    /// UA7: `what`, a server's positive answer to the host-bound publickey request at `event` bound to
+    /// `bound`, accepts it only if `bound` is the host key the server presented in its initial key
+    /// exchange (OpenSSH `PROTOCOL` §2.5; sshd compares it with its initial host key). Undecided when
+    /// that key is not known here (no initial key exchange the wire reproduces).
+    fn judge_binding(&mut self, ctx: &Ctx, m: &Msg, event: usize, bound: &[u8], what: &str) {
+        let own = kex_candidates(ctx.log, ctx.decrypted, 0, m.event)
+            .ok()
+            .and_then(|c| c.matching().map(|p| p.host_key.clone()));
+        match own {
+            Some(own) if own == bound => {}
+            Some(_) => {
+                let detail = format!(
+                    "{what} answers the host-bound publickey request at event {event}, whose server host key is \
+                     not the one the server presented in its initial key exchange (OpenSSH PROTOCOL §2.5: the \
+                     server must check it): a signature bound to another host is accepted"
+                );
+                self.flag(ctx, m, "UA7", HOST_BINDING, detail, true);
+            }
+            None => self.report.inconclusive.push(format!(
+                "UA7 at event {}: the host key of the server's initial key exchange is not known here",
+                m.event
+            )),
+        }
+    }
+
     /// SM8 and UA5, for a server's positive answer to `p`: a USERAUTH_SUCCESS, an INFO_REQUEST, or a
     /// USERAUTH_FAILURE of partial success.
     fn judge_response(&mut self, ctx: &Ctx, m: &Msg, p: &Pending) {
@@ -1070,6 +1220,7 @@ impl State {
                 }
                 self.exchange = None;
                 let change = front.as_ref().and_then(change_request);
+                let binding = front.as_ref().and_then(|p| Some((p.bound.clone()?, p.event)));
                 match front {
                     Some(Pending { proof: SigCheck::Valid, identity, mismatch, event, .. }) => {
                         if let Some((named, signed)) = mismatch {
@@ -1127,6 +1278,9 @@ impl State {
                 if let Some(event) = change {
                     self.flag_change(ctx, m, event, "USERAUTH_SUCCESS");
                 }
+                if let Some((bound, event)) = binding {
+                    self.judge_binding(ctx, m, event, &bound, "USERAUTH_SUCCESS");
+                }
                 self.sent_success = true;
             }
             USERAUTH_FAILURE => {
@@ -1140,6 +1294,9 @@ impl State {
                     }
                     if let Some(event) = front.as_ref().and_then(change_request) {
                         self.flag_change(ctx, m, event, "a USERAUTH_FAILURE of partial success");
+                    }
+                    if let Some(p @ Pending { bound: Some(bound), .. }) = &front {
+                        self.judge_binding(ctx, m, p.event, bound, "a USERAUTH_FAILURE of partial success");
                     }
                 } else if let Some(p) = &front {
                     // a refusal answers its request too (positive answers are counted with SM2–SM4)
@@ -1543,6 +1700,7 @@ fn monitor_and_cacheable(log: &WireLog) -> (Report, bool) {
                 seg.outs[m - 1].event
             );
             for f in &mut state.report.findings[before..] {
+                f.cause = Some(Box::new(f.clone()));
                 f.detail = format!("{} {}: {} (in the recorded order of {detail})", f.rule, f.violation, f.detail);
                 f.violation = AMBIGUOUS;
                 f.rule = "ORD";
@@ -1554,6 +1712,7 @@ fn monitor_and_cacheable(log: &WireLog) -> (Report, bool) {
                     event: seg.outs[0].event,
                     msg_type: seg.outs[0].msg_type().unwrap_or(0),
                     detail,
+                    cause: None,
                 });
             }
             continue;
@@ -1596,22 +1755,28 @@ fn monitor_and_cacheable(log: &WireLog) -> (Report, bool) {
             Some((s, cost)) => {
                 state = s;
                 let why = match (cost.0, breaking) {
-                    (0, Some(f)) => Some((format!("breaks {} ({}: {})", f.rule, f.violation, f.detail), f.event, f.msg_type)),
+                    (0, Some(f)) => Some((
+                        format!("breaks {} ({}: {})", f.rule, f.violation, f.detail),
+                        f.event,
+                        f.msg_type,
+                        Some(Box::new(f)),
+                    )),
                     (0, None) if diverging => Some((
                         "leaves another protocol state than the order kept, which later ticks are judged on".to_string(),
                         seg.outs[0].event,
                         seg.outs[0].msg_type().unwrap_or(0),
+                        None,
                     )),
                     _ => None,
                 };
-                if let Some((what, event, msg_type)) = why {
+                if let Some((what, event, msg_type, cause)) = why {
                     let detail = format!(
                         "{n} inputs and {m} outputs in one tick (events {}-{}); an order the tap cannot rule out \
                          {what}; replay with {EXACT_ORDER_ENV}=1 to settle",
                         seg.ins[0].event,
                         seg.outs[m - 1].event
                     );
-                    state.report.findings.push(Finding { rule: "ORD", violation: AMBIGUOUS, event, msg_type, detail });
+                    state.report.findings.push(Finding { rule: "ORD", violation: AMBIGUOUS, event, msg_type, detail, cause });
                 }
             }
             None => run(&mut state, &ctx, &seg, &recorded),
@@ -1686,12 +1851,13 @@ pub fn authentication_agreement(a: &WireLog, b: &WireLog) -> Option<Finding> {
                         "the client committed under KEX {e}, whose H and K no key exchange of the server of \
                          this session gives (the server's log)"
                     ),
+                    cause: None,
                 });
             }
         }
     }
     // UA3: the identities the server authenticated, against the client's requests
-    let identity = |r: &UserauthRequest| Identity { user: r.user.clone(), method: r.method.clone(), key_fp: r.key_fingerprint() };
+    let identity = |r: &UserauthRequest| Identity { user: r.user.clone(), method: r.identity_method(), key_fp: r.key_fingerprint() };
     let requests: Vec<(usize, Identity)> = dc
         .packets
         .iter()
@@ -1709,6 +1875,7 @@ pub fn authentication_agreement(a: &WireLog, b: &WireLog) -> Option<Finding> {
                 event: success_at.unwrap_or(0),
                 msg_type: USERAUTH_SUCCESS,
                 detail: format!("the server authenticated ({}), which the client of this session did not request (the server's log)", show(id)),
+                cause: None,
             });
         }
     }
@@ -1725,6 +1892,7 @@ pub fn authentication_agreement(a: &WireLog, b: &WireLog) -> Option<Finding> {
                         "the client believes it logged in as ({}), which the server of this session did not authenticate",
                         show(believed)
                     ),
+                    cause: None,
                 });
             }
         }
@@ -1771,6 +1939,7 @@ pub fn transport_integrity(a: &WireLog, b: &WireLog) -> Option<Finding> {
                         got.payload.first().copied().unwrap_or(0),
                         sender.role()
                     ),
+                    cause: None,
                 });
             }
         }
@@ -1807,7 +1976,7 @@ mod tests {
 
     fn userauth(method: &[u8], rest: &[u8]) -> Vec<u8> {
         let mut p = vec![USERAUTH_REQUEST];
-        p.extend(string(b"user"));
+        p.extend(string(b"userHonest"));
         p.extend(string(b"ssh-connection"));
         p.extend(string(method));
         p.extend_from_slice(rest);
@@ -1830,6 +1999,24 @@ mod tests {
 
     fn rules(log: &WireLog) -> Vec<&'static str> {
         monitor(log).findings.iter().map(|f| f.rule).collect()
+    }
+
+    /// `RULES` is the rule table's first column, and UA2.
+    #[test]
+    fn the_rule_list_is_the_tables() {
+        let mut table: Vec<String> = include_str!("wire_oracle.rs")
+            .lines()
+            .filter_map(|l| l.strip_prefix("//! | "))
+            .filter_map(|l| l.split(" | ").next())
+            .filter(|c| *c != "rule" && !c.starts_with('-'))
+            .flat_map(|c| c.split(", ").map(|r| r.split(' ').next().unwrap().to_string()).collect::<Vec<_>>())
+            .collect();
+        table.push("UA2".into());
+        table.sort();
+        table.dedup();
+        let mut rules: Vec<String> = RULES.iter().map(|r| r.to_string()).collect();
+        rules.sort();
+        assert_eq!(table, rules);
     }
 
     #[test]
@@ -1860,7 +2047,7 @@ mod tests {
 
     #[test]
     fn sec1_flags_a_cleartext_credential_and_not_a_query() {
-        let pw = userauth(b"password", &[[0u8].as_slice(), &string(b"test")].concat());
+        let pw = userauth(b"password", &[[0u8].as_slice(), &string(b"passwordHonest")].concat());
         let log = log_of(Role::Client, &[(Dir::Out, vec![KEXINIT]), (Dir::Out, pw)]);
         assert_eq!(rules(&log), vec!["SM1", "SEC1"]);
         let query = userauth(b"publickey", &[[0u8].as_slice(), &string(b"rsa-sha2-256"), &string(b"k")].concat());
@@ -2104,6 +2291,9 @@ mod tests {
             let f = &r.findings[0];
             assert_eq!((f.rule, f.violation, f.msg_type), ("ORD", AMBIGUOUS, KEX_REPLY), "{r:?}");
             assert!(f.detail.contains("SM2") && f.detail.contains(EXACT_ORDER_ENV), "{r:?}");
+            // its cause, the order that breaks SM2, gives its tag
+            assert_eq!(f.cause.as_ref().map(|c| (c.rule, c.violation)), Some(("SM2", ACCEPTED)), "{r:?}");
+            assert_eq!(f.default_tag(), Tag::Conformance);
         }
         // in exact order the recorded order is the PUT's: the reply answers the second KEX_INIT
         assert_eq!(monitor(&kex_init_twice(true, true)), Report::default());
@@ -2118,6 +2308,39 @@ mod tests {
         log.record_tick();
         log.record_outbound(&test_packet(&[KEX_REPLY]));
         assert_eq!(rules(&log), vec!["SM2"]);
+    }
+
+    /// A tick with more orders than the monitor tries, whose recorded order breaks nothing: ORD with no
+    /// cause, `[OBSERVABILITY]` (the log does not determine what the PUT did, and nothing is known
+    /// broken); one whose recorded order breaks a rule takes that rule's tag.
+    #[test]
+    fn an_ord_without_a_cause_is_observability() {
+        const IGNORE: u8 = 2;
+        let tick = |extra_out: Option<u8>| {
+            let mut log = WireLog::new(Role::Server);
+            log.record_outbound(b"SSH-2.0-put\r\n");
+            log.record_inbound(b"SSH-2.0-peer\r\n");
+            log.record_tick();
+            log.record_inbound(&test_packet(&[IGNORE]).repeat(10));
+            log.record_tick();
+            for _ in 0..10 {
+                log.record_outbound(&test_packet(&[IGNORE]));
+            }
+            if let Some(t) = extra_out {
+                log.record_outbound(&test_packet(&[t]));
+            }
+            log
+        };
+        let r = monitor(&tick(None));
+        assert_eq!(r.findings.len(), 1, "{r:?}");
+        let f = &r.findings[0];
+        assert_eq!((f.rule, &f.cause), ("ORD", &None), "{r:?}");
+        assert_eq!((f.default_tag(), f.default_tag().to_string()), (Tag::Observability, "[OBSERVABILITY]".into()));
+        // a USERAUTH_SUCCESS before any KEXINIT breaks SM1 in the recorded order: its tag
+        let r = monitor(&tick(Some(USERAUTH_SUCCESS)));
+        let f = r.findings.iter().find(|f| f.rule == "ORD").expect("ORD");
+        assert_eq!(f.cause.as_ref().map(|c| c.rule), Some("SM1"), "{r:?}");
+        assert_eq!(f.default_tag(), Tag::Conformance, "{r:?}");
     }
 
     /// A KEXINIT announcing strict KEX for `role`'s side if `strict`.
@@ -2209,7 +2432,7 @@ mod tests {
 
     #[test]
     fn delivered_packets_are_not_the_puts_own() {
-        let pw = userauth(b"password", &[[0u8].as_slice(), &string(b"test")].concat());
+        let pw = userauth(b"password", &[[0u8].as_slice(), &string(b"passwordHonest")].concat());
         let log = log_of(Role::Server, &[(Dir::In, pw)]);
         assert!(monitor(&log).findings.is_empty());
     }

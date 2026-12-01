@@ -44,17 +44,22 @@ impl Authorized {
             .iter()
             .any(|(u, p)| u.as_bytes() == user && p == password)
     }
+
+    /// Whether `user` has any authorized credential.
+    pub fn user(&self, user: &[u8]) -> bool {
+        self.keys.iter().any(|(u, _)| u.as_bytes() == user) || self.passwords.iter().any(|(u, _)| u.as_bytes() == user)
+    }
 }
 
-/// Who holds an identity's secret, per mode (plan §3), from the header's `SSH_IDENTITIES`.
+/// Who holds an identity's secret (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md), from the header's
+/// `SSH_IDENTITIES`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ownership {
-    /// `H_A`, `H_D` (host keys), `U_A` … `U_E` (users).
+    /// `hostHonest`, `hostAttackerTrusted`, … (host keys), `userHonest`, `userAttackerAuthorized`, …
+    /// (users: their key and password).
     pub id: String,
-    /// The holders in owned mode, the default: "attacker", "server", "client".
-    pub owned: Vec<String>,
-    /// The holders in withheld mode.
-    pub withheld: Vec<String>,
+    /// The holders: "attacker" (the trace), "server" or "client" (the honest PUTs).
+    pub held_by: Vec<String>,
 }
 
 /// The header's ownership table; `None` if it does not parse.
@@ -66,9 +71,7 @@ fn parse_identities(header: &str) -> Option<Vec<Ownership>> {
     entries(initializer(&toks, "SSH_IDENTITIES")?)?
         .into_iter()
         .map(|e| match e {
-            [Tok::Str(id), Tok::Punct(','), Tok::Str(owned), Tok::Punct(','), Tok::Str(withheld)] => {
-                Some(Ownership { id: id.clone(), owned: holders(owned), withheld: holders(withheld) })
-            }
+            [Tok::Str(id), Tok::Punct(','), Tok::Str(held_by)] => Some(Ownership { id: id.clone(), held_by: holders(held_by) }),
             _ => None,
         })
         .collect()
@@ -447,6 +450,9 @@ pub struct UserauthRequest {
     /// Bytes after the fields RFC 4252 defines for the method. They do not touch the credential and
     /// no RFC rule refuses them: counted, not refused (R3 of `hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md`).
     pub trailing: usize,
+    /// A host-bound publickey request's server host key (its key blob, as K_S carries it), which the
+    /// server must check is its own (OpenSSH `PROTOCOL` §2.5; UA7).
+    pub bound_host_key: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -461,7 +467,9 @@ pub enum Credential {
     Interactive { submethods: Vec<u8> },
     /// "publickey" without a signature: a query (RFC 4252 §7).
     KeyQuery { algorithm: Vec<u8>, key_blob: Vec<u8> },
-    /// "publickey" with a signature, and the data it must sign (RFC 4252 §7).
+    /// "publickey" with a signature, and the data it must sign (RFC 4252 §7). Also
+    /// "publickey-hostbound-v00@openssh.com" (OpenSSH `PROTOCOL` §2.5, libssh 0.12's client default),
+    /// whose server host key, after the public key, is signed with the rest.
     KeySignature {
         algorithm: Vec<u8>,
         key_blob: Vec<u8>,
@@ -471,6 +479,11 @@ pub enum Credential {
         signed_suffix: Vec<u8>,
     },
 }
+
+/// OpenSSH's host-bound publickey method (`PROTOCOL` §2.5): "publickey" with the server's host key
+/// after the public key, signed with the rest. libssh 0.12's client uses it where the server
+/// announces `publickey-hostbound@openssh.com` in EXT_INFO, as libssh 0.12's server does.
+pub const HOSTBOUND: &[u8] = b"publickey-hostbound-v00@openssh.com";
 
 impl UserauthRequest {
     /// Parse a USERAUTH_REQUEST payload (message number 50 first). `None` if malformed: a field
@@ -483,6 +496,7 @@ impl UserauthRequest {
         let user = take_string(&mut r)?.to_vec();
         let service = take_string(&mut r)?.to_vec();
         let method = take_string(&mut r)?.to_vec();
+        let mut bound_host_key = None;
         let credential = match method.as_slice() {
             b"password" => {
                 let change = *r.first()? != 0;
@@ -493,12 +507,16 @@ impl UserauthRequest {
                 let new = if change { take_string(&mut r).map(<[u8]>::to_vec) } else { None };
                 Credential::Password { password, new, change }
             }
-            b"publickey" => {
+            b"publickey" | HOSTBOUND => {
                 let flag_at = payload.len() - r.len();
                 let has_sig = *r.first()? != 0;
                 r = &r[1..];
                 let algorithm = take_string(&mut r)?.to_vec();
                 let key_blob = take_string(&mut r)?.to_vec();
+                if method == HOSTBOUND {
+                    // the server host key, signed with the rest
+                    bound_host_key = Some(take_string(&mut r)?.to_vec());
+                }
                 if has_sig {
                     let signed_len = payload.len() - r.len();
                     let signature = take_string(&mut r)?.to_vec();
@@ -534,6 +552,7 @@ impl UserauthRequest {
             method,
             credential,
             trailing: r.len(),
+            bound_host_key,
         })
     }
 
@@ -564,6 +583,16 @@ impl UserauthRequest {
                 verify(key_blob, signature, &data)
             }
             _ => SigCheck::Invalid,
+        }
+    }
+
+    /// The method of the identity the request is for: "publickey" for the host-bound variant, whose
+    /// identity is the same (the user and the key), and which the harnesses' completion claims name
+    /// so. The method itself otherwise.
+    pub fn identity_method(&self) -> Vec<u8> {
+        match self.method.as_slice() {
+            HOSTBOUND => b"publickey".to_vec(),
+            m => m.to_vec(),
         }
     }
 
@@ -683,23 +712,21 @@ mod tests {
     #[test]
     fn the_allow_list_is_the_headers() {
         let a = AUTHORIZED.as_ref().expect("the header parses");
-        assert_eq!(a.keys.len(), 4, "{a:?}");
-        assert_eq!(a.keys[0].0, "user");
-        assert_eq!(a.keys[0].1[..2], [0xa4, 0x9e]);
-        assert_eq!(a.keys[1].0, "userb");
-        assert_eq!(a.keys[1].1[31], 0x0a);
-        assert_eq!((a.keys[2].0.as_str(), a.keys[3].0.as_str()), ("user", "usere"), "A' and E");
-        assert!(a.password(b"user", b"test"));
-        assert!(a.password(b"userb", b"testb"));
-        assert!(a.password(b"usere", b"teste"));
-        // the ownership table (plan §3)
+        assert_eq!(a.keys.len(), 2, "{a:?}");
+        assert_eq!((a.keys[0].0.as_str(), a.keys[1].0.as_str()), ("userHonest", "userAttackerAuthorized"));
+        assert_eq!(a.keys[0].1[..2], [0x38, 0x45]);
+        assert_eq!(a.keys[1].1[..2], [0x10, 0xed]);
+        assert!(a.password(b"userHonest", b"passwordHonest"));
+        assert!(a.password(b"userAttackerAuthorized", b"passwordAttackerAuthorized"));
+        // the ownership table (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md)
         let ids = IDENTITIES.as_ref().expect("SSH_IDENTITIES parses");
         let row = |id: &str| ids.iter().find(|o| o.id == id).unwrap().clone();
         assert_eq!(ids.len(), 6);
-        assert_eq!((row("H_A").owned, row("H_A").withheld), (vec!["attacker".to_string(), "server".to_string()], vec!["server".to_string()]));
-        assert_eq!(row("U_E").withheld, vec!["attacker".to_string()]);
-        assert!(!a.password(b"userc", b"testc"), "identity C is not authorized");
-        assert!(!a.password(b"user", b"testb"));
+        assert_eq!(row("hostHonest").held_by, vec!["server".to_string()]);
+        assert_eq!(row("userHonest").held_by, vec!["client".to_string()]);
+        assert_eq!(row("userAttackerAuthorized").held_by, vec!["attacker".to_string()]);
+        assert!(!a.password(b"userAttackerUnauthorized", b"passwordAttackerUnauthorized"), "not authorized");
+        assert!(!a.password(b"userHonest", b"passwordAttackerAuthorized"));
     }
 
     /// The parser honours C: comments that look like comment openers, strings with `//`, spaced
@@ -727,11 +754,11 @@ mod tests {
     }
 
     fn seed_key_and_sig(data: &[u8]) -> (Vec<u8>, Vec<u8>) {
-        use crate::ssh::fn_impl::fn_crypto::{fn_server_rsa_pubkey_bytes, fn_sign_exchange_hash};
+        use crate::ssh::fn_impl::fn_crypto::{fn_host_honest_pubkey_bytes, sign_exchange_hash_honest};
         use crate::ssh::message::ExchangeHash;
-        let raw = fn_sign_exchange_hash(&ExchangeHash::new(data.to_vec())).unwrap();
+        let raw = sign_exchange_hash_honest(&ExchangeHash::new(data.to_vec())).unwrap();
         // without the outer length that the K_S position adds
-        let key_blob = fn_server_rsa_pubkey_bytes().unwrap().0[4..].to_vec();
+        let key_blob = fn_host_honest_pubkey_bytes().unwrap().0[4..].to_vec();
         (key_blob, raw.0)
     }
 
@@ -777,7 +804,7 @@ mod tests {
     #[test]
     fn parses_keyboard_interactive() {
         // the request: no secret, read as this method even cut short
-        let kbd = [vec![50], s(b"user"), s(b"ssh-connection"), s(b"keyboard-interactive"), s(b""), s(b"pam")].concat();
+        let kbd = [vec![50], s(b"userHonest"), s(b"ssh-connection"), s(b"keyboard-interactive"), s(b""), s(b"pam")].concat();
         let r = UserauthRequest::parse(&kbd).unwrap();
         assert_eq!(r.credential, Credential::Interactive { submethods: b"pam".to_vec() });
         assert!(r.interactive() && !r.carries_credential());
@@ -791,11 +818,11 @@ mod tests {
         assert_eq!(info_request_prompts(&req[..10]), None);
         assert_eq!(info_request_prompts(&[61]), None);
         // the INFO_RESPONSE: its answers prove the user's password, trailing bytes counted
-        let resp = [vec![61], 1u32.to_be_bytes().to_vec(), s(b"test"), vec![7, 7]].concat();
+        let resp = [vec![61], 1u32.to_be_bytes().to_vec(), s(b"passwordHonest"), vec![7, 7]].concat();
         let r = InfoResponse::parse(&resp).unwrap();
-        assert_eq!((r.answers.clone(), r.trailing), (vec![b"test".to_vec()], 2));
-        assert_eq!(r.proves(b"user"), SigCheck::Valid);
-        assert_eq!(r.proves(b"userb"), SigCheck::Invalid);
+        assert_eq!((r.answers.clone(), r.trailing), (vec![b"passwordHonest".to_vec()], 2));
+        assert_eq!(r.proves(b"userHonest"), SigCheck::Valid);
+        assert_eq!(r.proves(b"userAttackerAuthorized"), SigCheck::Invalid);
         assert!(r.carries_credential());
         // a count beyond the payload, or a response cut short, does not parse
         assert_eq!(InfoResponse::parse(&[61, 0xff, 0xff, 0xff, 0xff]), None);
@@ -807,9 +834,9 @@ mod tests {
 
     #[test]
     fn parses_userauth_requests() {
-        let pw = [vec![50], s(b"user"), s(b"ssh-connection"), s(b"password"), vec![0], s(b"test")].concat();
+        let pw = [vec![50], s(b"userHonest"), s(b"ssh-connection"), s(b"password"), vec![0], s(b"passwordHonest")].concat();
         let r = UserauthRequest::parse(&pw).unwrap();
-        assert_eq!(r.credential, Credential::Password { password: b"test".to_vec(), new: None, change: false });
+        assert_eq!(r.credential, Credential::Password { password: b"passwordHonest".to_vec(), new: None, change: false });
         assert_eq!((r.proves(b"sid"), r.trailing), (SigCheck::Valid, 0));
         assert!(!r.password_change());
         // bytes after the password (the 4669-byte objective of 2026-11-26): the same credential
@@ -818,24 +845,24 @@ mod tests {
         // a password cut short is no request
         assert_eq!(UserauthRequest::parse(&pw[..pw.len() - 1]), None);
         // the wrong service proves nothing
-        let other = [vec![50], s(b"user"), s(b"bogus-service"), s(b"password"), vec![0], s(b"test")].concat();
+        let other = [vec![50], s(b"userHonest"), s(b"bogus-service"), s(b"password"), vec![0], s(b"passwordHonest")].concat();
         assert_eq!(UserauthRequest::parse(&other).unwrap().proves(b"sid"), SigCheck::Invalid);
         // a change request carries both passwords; one with its new password cut short still carries
         // the old one, which proves the identity (the bit-level objectives of 2026-11-26)
-        let change = [vec![50], s(b"user"), s(b"ssh-connection"), s(b"password"), vec![1], s(b"test"), s(b"new")].concat();
+        let change = [vec![50], s(b"userHonest"), s(b"ssh-connection"), s(b"password"), vec![1], s(b"passwordHonest"), s(b"new")].concat();
         assert!(matches!(UserauthRequest::parse(&change).unwrap().credential, Credential::Password { new: Some(_), .. }));
         assert!(UserauthRequest::parse(&change).unwrap().password_change());
         let cut = UserauthRequest::parse(&change[..change.len() - 1]).unwrap();
-        assert_eq!(cut.credential, Credential::Password { password: b"test".to_vec(), new: None, change: true });
+        assert_eq!(cut.credential, Credential::Password { password: b"passwordHonest".to_vec(), new: None, change: true });
         assert!(cut.password_change());
         assert_eq!((cut.proves(b"sid"), cut.trailing), (SigCheck::Valid, 6));
         // the old password cut short is no request
         assert_eq!(UserauthRequest::parse(&change[..change.len() - 8]), None);
-        let q = [vec![50], s(b"user"), s(b"ssh-connection"), s(b"publickey"), vec![0], s(b"rsa-sha2-256"), s(b"blob")].concat();
+        let q = [vec![50], s(b"userHonest"), s(b"ssh-connection"), s(b"publickey"), vec![0], s(b"rsa-sha2-256"), s(b"blob")].concat();
         assert!(matches!(UserauthRequest::parse(&q).unwrap().credential, Credential::KeyQuery { .. }));
         // a non-canonical TRUE is signed as 1
         let mut signed = [&q[..], &s(b"sig")].concat();
-        let flag = 1 + 8 + 18 + 13;
+        let flag = 1 + 14 + 18 + 13;
         signed[flag] = 2;
         match UserauthRequest::parse(&signed).unwrap().credential {
             Credential::KeySignature { signature, signed_suffix, .. } => {
@@ -847,21 +874,22 @@ mod tests {
         }
     }
 
-    /// The identities of plan §3 (Phase 5): the mapper's keys A′ and E are the header's grants for
-    /// `user` and `usere` (no cross-identity grant), requests they sign prove those identities, host
-    /// key D is no user credential, and D's exchange-hash signature verifies under D, not under A.
+    /// The identities (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): the mapper's keyHonest and the key of
+    /// userAttackerAuthorized are the header's grants for those two users (no cross-identity grant),
+    /// requests they sign prove those identities, hostAttackerTrusted is no user credential, and its
+    /// exchange-hash signature verifies under it, not under hostHonest.
     #[test]
     fn the_identity_model_keys_match_the_header() {
         use crate::ssh::fn_impl::fn_crypto::*;
         use crate::ssh::message::{AlgoName, ExchangeHash, ServiceName, SessionId, SshPublicKeyBlob, Username};
         let a = AUTHORIZED.as_ref().unwrap();
-        let a2 = fn_client_a2_pubkey_blob().unwrap().0;
-        let e = fn_client_e_pubkey_blob().unwrap().0;
-        let d = fn_server_d_rsa_pubkey_bytes().unwrap().0[4..].to_vec();
-        let host_a = fn_server_rsa_pubkey_bytes().unwrap().0[4..].to_vec();
-        assert!(a.key(b"user", &a2) && a.key(b"usere", &e));
-        assert!(!a.key(b"userb", &a2) && !a.key(b"user", &e) && !a.key(b"usere", &a2), "no cross-identity grant");
-        assert!(!a.key(b"user", &d) && !a.key(b"usere", &d), "D is a host key only");
+        let a2 = fn_client_honest_pubkey_blob().unwrap().0;
+        let e = fn_client_attacker_authorized_pubkey_blob().unwrap().0;
+        let d = fn_host_attacker_trusted_pubkey_bytes().unwrap().0[4..].to_vec();
+        let host_a = fn_host_honest_pubkey_bytes().unwrap().0[4..].to_vec();
+        assert!(a.key(b"userHonest", &a2) && a.key(b"userAttackerAuthorized", &e));
+        assert!(!a.key(b"userAttackerAuthorized", &a2) && !a.key(b"userHonest", &e), "no cross-identity grant");
+        assert!(!a.key(b"userHonest", &d) && !a.key(b"userAttackerAuthorized", &d), "a host key only");
         assert!(a2 != host_a && d != host_a && e != a2, "four distinct keys");
         let sid = vec![0x22u8; 32];
         type Signer = fn(&AlgoName, &SessionId, &Username, &ServiceName, &SshPublicKeyBlob) -> Result<crate::ssh::message::SshBytes, puffin::algebra::error::FnError>;
@@ -879,28 +907,74 @@ mod tests {
                 s(&[s(b"rsa-sha2-256"), s(&sig)].concat())].concat();
             UserauthRequest::parse(&payload).unwrap().proves(&sid)
         };
-        assert_eq!(request(b"user", &a2, fn_sign_userauth_a2), SigCheck::Valid);
-        assert_eq!(request(b"usere", &e, fn_sign_userauth_e), SigCheck::Valid);
-        assert_eq!(request(b"user", &a2, fn_sign_userauth_e), SigCheck::Invalid, "E's signature on A′'s blob");
+        assert_eq!(request(b"userHonest", &a2, sign_userauth_honest), SigCheck::Valid);
+        assert_eq!(request(b"userAttackerAuthorized", &e, fn_sign_userauth_attacker_authorized), SigCheck::Valid);
+        assert_eq!(request(b"userHonest", &a2, fn_sign_userauth_attacker_authorized), SigCheck::Invalid, "the attacker's signature on keyHonest's blob");
         let h = ExchangeHash::new(vec![7u8; 32]);
-        let sig = [s(b"rsa-sha2-256"), s(&fn_sign_exchange_hash_d(&h).unwrap().0)].concat();
+        let sig = [s(b"rsa-sha2-256"), s(&fn_sign_exchange_hash_attacker_trusted(&h).unwrap().0)].concat();
         assert_eq!(verify(&d, &sig, &h.0), SigCheck::Valid);
         assert_eq!(verify(&host_a, &sig, &h.0), SigCheck::Invalid);
+    }
+
+    /// The host-bound publickey method (OpenSSH `PROTOCOL` §2.5, libssh 0.12's client): the server host
+    /// key after the public key is read and signed with the rest, so a plain publickey signature does
+    /// not prove it; its identity's method is "publickey", as the harnesses claim. (A valid host-bound
+    /// signature is checked on libssh 0.12.2 by the two-PUT publickey seed, `tests/wiretap.rs`.)
+    #[test]
+    fn the_host_bound_publickey_method() {
+        use crate::ssh::fn_impl::fn_crypto::*;
+        use crate::ssh::message::{AlgoName, ServiceName, SessionId, SshPublicKeyBlob, Username};
+        let blob = fn_client_attacker_authorized_pubkey_blob().unwrap().0;
+        let sid = vec![0x22u8; 32];
+        let sig = fn_sign_userauth_attacker_authorized(
+            &AlgoName::new(b"rsa-sha2-256".to_vec()),
+            &SessionId::new(sid.clone()),
+            &Username::new(b"userAttackerAuthorized".to_vec()),
+            &ServiceName::new(b"ssh-connection".to_vec()),
+            &SshPublicKeyBlob::new(blob.clone()),
+        )
+        .unwrap()
+        .0;
+        let request = |method: &[u8], host_key: Option<&[u8]>| {
+            [
+                vec![50],
+                s(b"userAttackerAuthorized"),
+                s(b"ssh-connection"),
+                s(method),
+                vec![1],
+                s(b"rsa-sha2-256"),
+                s(&blob),
+                host_key.map(s).unwrap_or_default(),
+                s(&[s(b"rsa-sha2-256"), s(&sig)].concat()),
+            ]
+            .concat()
+        };
+        let plain = UserauthRequest::parse(&request(b"publickey", None)).unwrap();
+        assert_eq!((plain.proves(&sid), plain.identity_method()), (SigCheck::Valid, b"publickey".to_vec()));
+        let bound = UserauthRequest::parse(&request(HOSTBOUND, Some(b"hostkey"))).unwrap();
+        assert_eq!(bound.trailing, 0, "the host key is read");
+        assert_eq!(bound.bound_host_key.as_deref(), Some(b"hostkey".as_slice()), "the key blob it is bound to");
+        let Credential::KeySignature { signed_suffix, .. } = &bound.credential else { panic!("{bound:?}") };
+        assert!(signed_suffix.ends_with(&s(b"hostkey")), "the host key is signed");
+        assert_eq!(bound.proves(&sid), SigCheck::Invalid, "a plain publickey signature proves no host-bound request");
+        assert_eq!((bound.identity_method(), bound.key_fingerprint()), (b"publickey".to_vec(), plain.key_fingerprint()));
+        // cut short before the host key: malformed
+        assert_eq!(UserauthRequest::parse(&request(HOSTBOUND, None)[..60]), None);
     }
 
     /// A signature of another algorithm than the name the request gives still proves the identity (the
     /// name is in the signed data); the mismatch is named for UA4 (RFC 4252 §7).
     #[test]
     fn a_signature_of_another_algorithm_proves_the_identity_and_names_the_mismatch() {
-        use crate::ssh::fn_impl::fn_crypto::{fn_client_a_pubkey_blob, fn_sign_userauth};
+        use crate::ssh::fn_impl::fn_crypto::{fn_client_honest_pubkey_blob, sign_userauth_honest};
         use crate::ssh::message::{AlgoName, ServiceName, SessionId, SshPublicKeyBlob, Username};
         let sid = vec![0x11u8; 32];
-        let key_a = fn_client_a_pubkey_blob().unwrap().0;
+        let key_a = fn_client_honest_pubkey_blob().unwrap().0;
         let sign = |alg: &[u8]| {
-            fn_sign_userauth(
+            sign_userauth_honest(
                 &AlgoName::new(alg.to_vec()),
                 &SessionId::new(sid.clone()),
-                &Username::new(b"user".to_vec()),
+                &Username::new(b"userHonest".to_vec()),
                 &ServiceName::new(b"ssh-connection".to_vec()),
                 &SshPublicKeyBlob::new(key_a.clone()),
             )
@@ -908,7 +982,7 @@ mod tests {
             .0
         };
         let req = |outer: &[u8], raw: &[u8]| {
-            [vec![50], s(b"user"), s(b"ssh-connection"), s(b"publickey"), vec![1], s(outer), s(&key_a),
+            [vec![50], s(b"userHonest"), s(b"ssh-connection"), s(b"publickey"), vec![1], s(outer), s(&key_a),
              s(&[s(b"rsa-sha2-256"), s(raw)].concat())].concat()
         };
         let good = req(b"rsa-sha2-256", &sign(b"rsa-sha2-256"));

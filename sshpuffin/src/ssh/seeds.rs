@@ -37,43 +37,6 @@ pub fn create_with_divergent_corpus(
     corpus
 }
 
-/// The `withheld` corpus (Phase 5), for withheld-mode campaigns (`campaign.sh WITHHELD=1`:
-/// `SSHPUFFIN_WITHHELD=1`, `SSHPUFFIN_INTENDED_SERVER=D`): the attacker seeds of `with-divergent` in
-/// their withheld forms (`identities::rewrite`), which use none of the honest identities' secrets.
-pub fn create_withheld_corpus(
-    _put: &dyn puffin::put_registry::Factory<SshProtocolBehavior>,
-) -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
-    build_withheld_corpus()
-}
-
-/// Factory-free builder of the `withheld` corpus (see [`create_withheld_corpus`]).
-/// - A server-attacker seed presents and signs with host key D (`HOST_D`): a client pinned to D
-///   goes on as an unpinned one does with A.
-/// - A client-attacker seed logs in as E (`AS_E`), whom the servers authorize as they do A and B.
-///   The one that claims user A with B's key claims it with E's (`KEY_E`): refused, as before.
-/// - The two-party relays are left out: their client meets the honest host key A, so they need a
-///   campaign of their own, pinned to A (`SSHPUFFIN_INTENDED_SERVER=A`).
-pub fn build_withheld_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
-    use crate::ssh::identities::{rewrite, AS_E, HOST_D, KEY_E};
-    build_corpus()
-        .into_iter()
-        .chain(divergent_seeds())
-        .filter_map(|(trace, name)| {
-            let (map, suffix): (&[(&str, &str)], &str) = if name.starts_with("seed_server_attacker") {
-                (HOST_D, "_d")
-            } else if name == "seed_client_attacker_impersonate_a_with_b" {
-                (KEY_E, "_key_e")
-            } else if name.starts_with("seed_client_attacker") {
-                (AS_E, "_e")
-            } else {
-                return None;
-            };
-            let name: &'static str = Box::leak(format!("{name}{suffix}").into_boxed_str());
-            Some((rewrite(&trace, map), name))
-        })
-        .collect()
-}
-
 /// Factory-free builder of the DIFFERENTIAL (0-diff-required) corpus (see
 /// [`create_corpus`]).
 pub fn build_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
@@ -158,7 +121,7 @@ pub fn build_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
         //     seed_client_attacker_full_ctr(server),
         //     "seed_client_attacker_full_ctr",
         // ),
-        // Publickey login as key A — the baseline for comparing whom each server
+        // Publickey login as userAttackerAuthorized — the baseline for comparing whom each server
         // authenticated: a mutation that makes one server authenticate a different
         // key is a difference in the claims. The chacha20 variant is libssh-only;
         // the aesgcm variant completes on both libssh and wolfSSH.
@@ -170,22 +133,16 @@ pub fn build_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
             seed_client_attacker_pubkey_aesgcm(server),
             "seed_client_attacker_pubkey_aesgcm",
         ),
-        // Credential-confusion entry point, PROMOTED to the differential corpus.
-        // Publickey login as authorized identity B (user "userb", key B): both
-        // stacks emit USERAUTH_SUCCESS and the trace is 0-diff. From here the DY
-        // mutator explores the credential space under differential comparison —
-        // swapping the username / pubkey blob / signature across identities A/B/C
-        // — so a mutation that makes one stack AUTHENTICATE a pairing the other
+        // It is also the credential-confusion entry point (2026-12-01: the separate login as user B
+        // went with the identity model, hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md). From here the DY
+        // mutator explores the credential space under differential comparison — swapping the
+        // username / pubkey blob / signature across the identities — so a mutation that makes one stack AUTHENTICATE a pairing the other
         // rejects surfaces as a real accept/reject (UserAuthSuccess vs Failure)
         // divergence. The explicit *rejection* seeds (impersonate / unauthorized
-        // C) stay single-PUT only: both stacks correctly reject, but they flush
+        // key) stay single-PUT only: both stacks correctly reject, but they flush
         // USERAUTH_FAILURE at different s2c counter positions, so the decryption
         // recipe aligns on one side only — the same flush-timing wall documented
         // for the channel-number query. Not a bug; just not positionally clean.
-        (
-            seed_client_attacker_pubkey_b(server),
-            "seed_client_attacker_pubkey_b",
-        ),
         // Session layer: authenticated channel with full connection-protocol
         // traffic (window-adjust / data / extended-data / eof / close). PROMOTED:
         // 0-diff cross-vendor. Both stacks now decode the WHOLE channel flow
@@ -244,8 +201,8 @@ pub fn build_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
             seed_client_attacker_flow_control(server),
             "seed_client_attacker_flow_control",
         ),
-        // Credential-confusion REJECTION seeds (impersonation: A-name-with-key-B;
-        // and unauthorized key C). PROMOTED: 0-diff cross-vendor. Both stacks
+        // Credential-confusion REJECTION seeds (impersonation: userHonest's name with the attacker's
+        // authorized key; and userAttackerUnauthorized's key). PROMOTED: 0-diff cross-vendor. Both stacks
         // correctly reject the same (user, key) pairing, and — now that the
         // post-KEX claim exposes the session id (H) even when auth is rejected —
         // both decode the encrypted SERVICE_ACCEPT + USERAUTH_FAILURE, which the
@@ -257,12 +214,12 @@ pub fn build_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
         // makes one stack ACCEPT a pairing the other rejects surfaces as an
         // accept/reject (UserAuthSuccess vs Failure) divergence.
         (
-            seed_client_attacker_impersonate_a_with_b(server),
-            "seed_client_attacker_impersonate_a_with_b",
+            seed_client_attacker_impersonate_honest(server),
+            "seed_client_attacker_impersonate_honest",
         ),
         (
-            seed_client_attacker_unauthorized_key_c(server),
-            "seed_client_attacker_unauthorized_key_c",
+            seed_client_attacker_unauthorized_key(server),
+            "seed_client_attacker_unauthorized_key",
         ),
         // Two real PUTs relayed by the attacker — the substrate a matching-conversation
         // oracle would need, to flag mutations that desync the relayed transcript
@@ -287,22 +244,91 @@ pub fn build_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
 /// (`abort_on_error`), found by running the seeds, not judged here (it is the triage session's). The
 /// tests that run every seed on every PUT skip them ([`aborts`]): an abort ends the whole test binary.
 /// A campaign on such a PUT sees the crash at once, as an objective.
-/// - `seed_client_attacker_kbdint` (and its withheld form) on wolfSSH 1.4.20: an ASan SEGV, a call
+/// - `seed_client_attacker_kbdint` on wolfSSH 1.4.20: an ASan SEGV, a call
 ///   through a null pointer, during the keyboard-interactive login (2026-11-30, plan item A; seen on
 ///   `wolfssh1420-asan-fix-all`, the other 1.4.20 build is skipped with it). That build has no
 ///   keyboard-interactive, and the harness sets no callback for it; 1.4.21 and 1.5.0, built the same
 ///   way, refuse the request. (wolfSSH 1.6.0 is built with keyboard-interactive since 2026-11-30.)
 pub const ABORTS: &[(&str, &str)] = &[("seed_client_attacker_kbdint", "wolfssh1420")];
 
-/// Whether running the seed `seed` (or its withheld form, `<seed>_d`, `_e` or `_key_e`) on a build of
-/// the PUT `put` (`<put>` or `<put>-<variant>`) aborts the process ([`ABORTS`]). Whole names only: a
-/// longer seed name sharing the prefix is another seed (Gemini audit F-11).
+/// Whether running the seed `seed` on a build of the PUT `put` (`<put>` or `<put>-<variant>`) aborts
+/// the process ([`ABORTS`]). Whole names only: a longer seed name sharing the prefix is another seed
+/// (Gemini audit F-11).
 pub fn aborts(seed: &str, put: &str) -> bool {
     ABORTS.iter().any(|(s, p)| {
-        let form = seed.strip_prefix(s).is_some_and(|rest| matches!(rest, "" | "_d" | "_e" | "_key_e"));
         let build = put.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
-        form && build
+        seed == *s && build
     })
+}
+
+/// The template seeds of each oracle rule (`crate::wire_oracle::RULES`; triage, 2026-12-01): honest
+/// traces, in the corpora, that place the agents, messages and modes so that a mutation can reach a
+/// defect the rule detects. The wiretap test runs them clean on every PUT; a lib test checks that
+/// every rule has one.
+pub const TEMPLATES: &[(&str, &[&str])] = &[
+    ("SM1", &["seed_client_attacker_rekey_complete", "seed_server_attacker_full_aesgcm"]),
+    ("UA0", &["seed_client_attacker_full_aesgcm"]),
+    ("SM2", &["seed_client_attacker_kexinit_injection", "seed_client_attacker_rekey_complete"]),
+    ("SM3", &["seed_client_attacker_flow_control"]),
+    ("SM4", &["seed_client_attacker_full_aesgcm", "seed_server_attacker_session_aesgcm"]),
+    ("UA1", &["seed_client_attacker_full_aesgcm", "seed_client_attacker_pubkey_aesgcm", "seed_client_attacker_kbdint"]),
+    ("UA2", &["seed_client_attacker_impersonate_honest", "seed_client_attacker_unauthorized_key"]),
+    ("UA4", &["seed_client_attacker_pubkey_aesgcm"]),
+    ("UA7", &["seed_client_attacker_pubkey_hostbound"]),
+    ("SM5", &["seed_server_attacker_session_aesgcm"]),
+    ("SM8", &["seed_client_attacker_kbdint", "seed_server_attacker_kbdint"]),
+    ("UA6", &["seed_client_attacker_passwd_change"]),
+    ("UA5", &["seed_client_attacker_kbdint"]),
+    ("HA1", &["seed_server_attacker_full_aesgcm", "seed_server_attacker_session_aesgcm"]),
+    ("HA2", &["seed_server_attacker_session_aesgcm_untrusted"]),
+    ("FR1", &["seed_client_attacker_full_aesgcm", "seed_server_attacker_session_aesgcm"]),
+    ("SEC1", &["seed_server_attacker_session_aesgcm", "seed_server_attacker_kbdint"]),
+    ("SM6", &["seed_client_attacker_strict_kex", "seed_server_attacker_strict_kex"]),
+    ("SM7", &["seed_handshake_two_party_packet_complete", "seed_handshake_two_party_kbdint", "seed_handshake_two_party_publickey"]),
+    ("HA3", &["seed_handshake_two_party_packet_complete", "seed_handshake_two_party_kbdint", "seed_handshake_two_party_publickey"]),
+    ("UA3", &["seed_handshake_two_party_packet_complete", "seed_handshake_two_party_kbdint", "seed_handshake_two_party_publickey"]),
+    ("ORD", &["seed_client_attacker_flow_control"]),
+];
+
+/// The same login with strict KEX announced (`kex-strict-c/-s-v00@openssh.com`, OpenSSH `PROTOCOL`):
+/// the attacker's KEXINIT appends the marker to its KEX list, and the PUTs offer it, so the initial
+/// key exchange is strict (SM6's template).
+pub fn seed_client_attacker_strict_kex(server: AgentName) -> Trace<SshProtocolTypes> {
+    with_strict_kex(seed_client_attacker_full_aesgcm(server), term! { fn_algo_kex_strict_c })
+}
+
+/// The server-attacker session with strict KEX announced (see [`seed_client_attacker_strict_kex`]).
+pub fn seed_server_attacker_strict_kex(client: AgentName) -> Trace<SshProtocolTypes> {
+    with_strict_kex(seed_server_attacker_session_aesgcm(client), term! { fn_algo_kex_strict_s })
+}
+
+/// `trace` with `marker` appended to the attacker's KEX list (curve25519-sha256 alone in the AES-GCM
+/// seeds), everywhere the KEXINIT term occurs (the message and the exchange hash).
+fn with_strict_kex(trace: Trace<SshProtocolTypes>, marker: Term<SshProtocolTypes>) -> Trace<SshProtocolTypes> {
+    let from = term! { fn_kex_algos((fn_namelist_1((fn_algo_curve25519_sha256)))) };
+    let to = term! { fn_kex_algos((fn_namelist_append((fn_namelist_1((fn_algo_curve25519_sha256))), (@marker)))) };
+    fn walk(t: &mut Term<SshProtocolTypes>, from: &Term<SshProtocolTypes>, to: &Term<SshProtocolTypes>, n: &mut usize) {
+        if t == from {
+            *t = to.clone();
+            *n += 1;
+        } else if let DYTerm::Application(_, args) = &mut t.term {
+            for a in args {
+                walk(a, from, to, n);
+            }
+        }
+    }
+    let mut out = trace;
+    let mut n = 0;
+    for step in &mut out.steps {
+        if let Action::Input(input) = &mut step.action {
+            walk(&mut input.recipe, &from, &to, &mut n);
+            for p in &mut input.precomputations {
+                walk(&mut p.recipe, &from, &to, &mut n);
+            }
+        }
+    }
+    assert!(n > 0, "the seed has no AES-GCM KEX list to mark");
+    out
 }
 
 pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
@@ -312,7 +338,7 @@ pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
         // (channel_data was PROMOTED to the differential corpus above, now that
         // the libssh harness drives channel data/eof/close symmetrically and
         // the seed re-addresses channel traffic per-PUT. The credential-
-        // confusion REJECTION seeds impersonate_a_with_b / unauthorized_key_c
+        // confusion REJECTION seeds impersonate_honest / unauthorized_key
         // were likewise promoted, once the post-KEX claim let their encrypted
         // USERAUTH_FAILURE decode on both stacks. None are registered here now.)
         // Peer-initiated-rekey conformance probe: inject a valid KEXINIT after
@@ -364,6 +390,12 @@ pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
             seed_handshake_two_party_packet_complete(client, server),
             "seed_handshake_two_party_packet_complete",
         ),
+        // The same relay with the two other login methods (rule coverage, 2026-12-01: the two-party
+        // rules SM7, HA3 and UA3 on each method), the server listing only that one.
+        (seed_handshake_two_party_kbdint(client, server), "seed_handshake_two_party_kbdint"),
+        // The host-bound publickey method, the template of UA7.
+        (seed_client_attacker_pubkey_hostbound(server), "seed_client_attacker_pubkey_hostbound"),
+        (seed_handshake_two_party_publickey(client, server), "seed_handshake_two_party_publickey"),
         // The password-CHANGE request (RFC 4252 §8; issue #1047 item 6), the positive control of its
         // message format: libssh grants it (UA6, acknowledged for libssh), every wolfSSH build
         // refuses it (plan item C, 2026-11-30). It was in the differential corpus before.
@@ -375,6 +407,11 @@ pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
         // wolfSSH builds made before 2026-11-30 have no keyboard-interactive.
         (seed_client_attacker_kbdint(server), "seed_client_attacker_kbdint"),
         (seed_server_attacker_kbdint(client), "seed_server_attacker_kbdint"),
+        // Rule coverage (triage, 2026-12-01; `TEMPLATES`): a client refusing an untrusted host key
+        // (HA2), and strict KEX announced by the attacker (SM6, which applies only then).
+        (seed_server_attacker_session_aesgcm_untrusted(client), "seed_server_attacker_session_aesgcm_untrusted"),
+        (seed_client_attacker_strict_kex(server), "seed_client_attacker_strict_kex"),
+        (seed_server_attacker_strict_kex(client), "seed_server_attacker_strict_kex"),
         // NOTE: the DIVERGING RFC-conformance PROBE seeds are DELIBERATELY NOT
         // registered here — they diverge BY DESIGN and are kept only as
         // callable, documented reproducers / regression fixtures (see
@@ -483,10 +520,10 @@ pub fn seed_client_attacker_full(server: AgentName) -> Trace<SshProtocolTypes> {
     let auth_req = term! {
         fn_encrypt_packet(
             (fn_user_auth_request(
-                (fn_username),
+                (fn_username_attacker_authorized),
                 (fn_ssh_connection),
                 (fn_method_password),
-                (fn_password_auth_data((fn_password)))
+                (fn_password_auth_data((fn_password_attacker_authorized)))
             )),
             (@enc_key),
             (fn_u32_4)
@@ -546,11 +583,11 @@ pub fn seed_client_attacker_full(server: AgentName) -> Trace<SshProtocolTypes> {
     }
 }
 
-// ── Seed: client attacker authenticating with PUBLIC KEY (identity A) ─────────
+// ── Seed: client attacker authenticating with PUBLIC KEY (userAttackerAuthorized) ─
 //
 // Same handshake as seed_client_attacker_full, but instead of password auth the
 // fuzzer logs in with publickey method, signing the RFC 4252 §7 blob with client
-// identity key A (the only client key whose private half is in the signature).
+// the key of userAttackerAuthorized, the attacker's own authorized account.
 // This is the honest baseline for comparing whom each server authenticated: it
 // completes as A, and a mutation that makes one server authenticate a *different*
 // key is a difference in the claims.
@@ -596,17 +633,17 @@ pub fn seed_client_attacker_pubkey(server: AgentName) -> Trace<SshProtocolTypes>
     };
 
     // Publickey auth: sign the §7 blob (over the session id = exchange hash) with
-    // key A, then carry A's blob + the signature in the request.
+    // the attacker's authorized key, then carry its blob + the signature in the request.
     let sig = term! {
-        fn_sign_userauth((fn_userauth_algo_rsa_sha2_256), (fn_session_id_from_hash((@exch_hash))), (fn_username), (fn_ssh_connection), (fn_client_a_pubkey_blob))
+        fn_sign_userauth_attacker_authorized((fn_userauth_algo_rsa_sha2_256), (fn_session_id_from_hash((@exch_hash))), (fn_username_attacker_authorized), (fn_ssh_connection), (fn_client_attacker_authorized_pubkey_blob))
     };
     let auth_req = term! {
         fn_encrypt_packet(
             (fn_user_auth_request(
-                (fn_username),
+                (fn_username_attacker_authorized),
                 (fn_ssh_connection),
                 (fn_method_publickey),
-                (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_a_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
+                (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_attacker_authorized_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
             )),
             (@enc_key),
             (fn_u32_4)
@@ -785,7 +822,7 @@ impl SealKeys {
         label_ref::<T>(&self.label(name))
     }
 
-    /// The session id, e.g. for a message that signs it (`fn_sign_userauth`).
+    /// The session id, e.g. for a message that signs it (`fn_sign_userauth_attacker_authorized`).
     fn sid(&self) -> Term<SshProtocolTypes> {
         label_ref::<SessionId>(&self.sid_label())
     }
@@ -934,8 +971,8 @@ pub fn seed_client_attacker_full_aesgcm(server: AgentName) -> Trace<SshProtocolT
     // AES-GCM invocation counter = per-direction packet index since NewKeys (0,1,2,3).
     let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
     let auth_req = term! {
-        fn_user_auth_request((fn_username), (fn_ssh_connection), (fn_method_password),
-                             (fn_password_auth_data((fn_password))))
+        fn_user_auth_request((fn_username_attacker_authorized), (fn_ssh_connection), (fn_method_password),
+                             (fn_password_auth_data((fn_password_attacker_authorized))))
     };
     let chan_open = term! {
         fn_channel_open((fn_channel_session), (fn_channel_id_0), (fn_window_size_default), (fn_max_packet_size_default),
@@ -1028,8 +1065,8 @@ fn banner_probe_seed(
 
     let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
     let auth_req = term! {
-        fn_user_auth_request((fn_username), (fn_ssh_connection), (fn_method_password),
-                             (fn_password_auth_data((fn_password))))
+        fn_user_auth_request((fn_username_attacker_authorized), (fn_ssh_connection), (fn_method_password),
+                             (fn_password_auth_data((fn_password_attacker_authorized))))
     };
 
     Trace {
@@ -1097,8 +1134,8 @@ pub fn seed_client_attacker_kexinit_injection(server: AgentName) -> Trace<SshPro
     let inject_kexinit = client_kexinit_aesgcm(&term! { fn_cookie_zeros });
     let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
     let auth_req = term! {
-        fn_user_auth_request((fn_username), (fn_ssh_connection), (fn_method_password),
-                             (fn_password_auth_data((fn_password))))
+        fn_user_auth_request((fn_username_attacker_authorized), (fn_ssh_connection), (fn_method_password),
+                             (fn_password_auth_data((fn_password_attacker_authorized))))
     };
     let chan_open = term! {
         fn_channel_open((fn_channel_session), (fn_channel_id_0), (fn_window_size_default), (fn_max_packet_size_default),
@@ -1199,17 +1236,17 @@ pub fn seed_client_attacker_rekey_channel_auto(server: AgentName) -> Trace<SshPr
     let keys = SealKeys::client(server, &shared, &exch_hash);
     let sid = keys.sid();
 
-    // Auth first (pubkey A, authorized) so the connection is established — libssh's
+    // Auth first (publickey, userAttackerAuthorized) so the connection is established — libssh's
     // packet filter only permits a rekey KEXINIT once established. Counters auto:
     // svc->0, auth->1.
     let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
     let sig = term! {
-        fn_sign_userauth((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username), (fn_ssh_connection), (fn_client_a_pubkey_blob))
+        fn_sign_userauth_attacker_authorized((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username_attacker_authorized), (fn_ssh_connection), (fn_client_attacker_authorized_pubkey_blob))
     };
     let auth_req = term! {
         fn_user_auth_request(
-            (fn_username), (fn_ssh_connection), (fn_method_publickey),
-            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_a_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
+            (fn_username_attacker_authorized), (fn_ssh_connection), (fn_method_publickey),
+            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_attacker_authorized_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
         )
     };
 
@@ -1338,8 +1375,8 @@ pub fn seed_client_attacker_full_ctr(server: AgentName) -> Trace<SshProtocolType
     };
     let auth_req = term! {
         fn_encrypt_packet_ctr(
-            (fn_user_auth_request((fn_username), (fn_ssh_connection), (fn_method_password),
-                                  (fn_password_auth_data((fn_password))))),
+            (fn_user_auth_request((fn_username_attacker_authorized), (fn_ssh_connection), (fn_method_password),
+                                  (fn_password_auth_data((fn_password_attacker_authorized))))),
             (@enc_key), (@iv), (@mac_key), (fn_u32_2), (fn_u32_4))
     };
 
@@ -1493,12 +1530,12 @@ pub fn seed_client_attacker_forwarding(server: AgentName) -> Trace<SshProtocolTy
 
     let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
     let sig = term! {
-        fn_sign_userauth((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username), (fn_ssh_connection), (fn_client_a_pubkey_blob))
+        fn_sign_userauth_attacker_authorized((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username_attacker_authorized), (fn_ssh_connection), (fn_client_attacker_authorized_pubkey_blob))
     };
     let auth_req = term! {
         fn_user_auth_request(
-            (fn_username), (fn_ssh_connection), (fn_method_publickey),
-            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_a_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
+            (fn_username_attacker_authorized), (fn_ssh_connection), (fn_method_publickey),
+            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_attacker_authorized_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
         )
     };
     // tcpip-forward global request (counter 2). Uses a VALID port (22) so both
@@ -1655,8 +1692,8 @@ pub fn seed_client_attacker_passwd_change(server: AgentName) -> Trace<SshProtoco
     let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
     // password-CHANGE: current password as "old", a new password. change=TRUE.
     let auth_req = term! {
-        fn_user_auth_request((fn_username), (fn_ssh_connection), (fn_method_password),
-                             (fn_password_change_auth_data((fn_password), (fn_password_long))))
+        fn_user_auth_request((fn_username_attacker_authorized), (fn_ssh_connection), (fn_method_password),
+                             (fn_password_change_auth_data((fn_password_attacker_authorized), (fn_password_long))))
     };
 
     Trace {
@@ -1719,10 +1756,10 @@ pub fn seed_client_attacker_kbdint(server: AgentName) -> Trace<SshProtocolTypes>
 
     let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
     let auth_req = term! {
-        fn_user_auth_request((fn_username), (fn_ssh_connection), (fn_method_keyboard_interactive),
+        fn_user_auth_request((fn_username_attacker_authorized), (fn_ssh_connection), (fn_method_keyboard_interactive),
                              (fn_kbdint_auth_data))
     };
-    let response = term! { fn_info_response((fn_password)) };
+    let response = term! { fn_info_response((fn_password_attacker_authorized)) };
 
     Trace {
         prior_traces: vec![],
@@ -1820,7 +1857,7 @@ pub fn seed_client_attacker_unknown_msg(server: AgentName) -> Trace<SshProtocolT
 
 /// MINIMAL REPRODUCER for the USERAUTH service-name divergence (RFC 4252 §5; fixed
 /// upstream in wolfSSH 0068d52e). Identical to `seed_client_attacker_pubkey_aesgcm`
-/// (authorized user "user" + key A, valid signature) EXCEPT the USERAUTH_REQUEST
+/// (userAttackerAuthorized and its key, valid signature) EXCEPT the USERAUTH_REQUEST
 /// service-name field is `"ssh-userauth"` instead of `"ssh-connection"` — changed
 /// in BOTH the request and the signed blob, so the signature is valid over the
 /// bogus service. libssh 0.11.4 rejects it (`messages.c:819` strict
@@ -1861,14 +1898,14 @@ pub fn seed_client_attacker_bad_service(server: AgentName) -> Trace<SshProtocolT
     // ("ssh-userauth") instead of fn_ssh_connection — signed AND sent, so the
     // signature is valid over the wrong service name.
     let sig = term! {
-        fn_sign_userauth((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username), (fn_ssh_userauth), (fn_client_a_pubkey_blob))
+        fn_sign_userauth_attacker_authorized((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username_attacker_authorized), (fn_ssh_userauth), (fn_client_attacker_authorized_pubkey_blob))
     };
     let auth_req = term! {
         fn_user_auth_request(
-            (fn_username),
+            (fn_username_attacker_authorized),
             (fn_ssh_userauth),
             (fn_method_publickey),
-            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_a_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
+            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_attacker_authorized_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
         )
     };
     let chan_open = term! {
@@ -1941,14 +1978,14 @@ pub fn seed_client_attacker_pubkey_aesgcm(server: AgentName) -> Trace<SshProtoco
 
     let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
     let sig = term! {
-        fn_sign_userauth((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username), (fn_ssh_connection), (fn_client_a_pubkey_blob))
+        fn_sign_userauth_attacker_authorized((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username_attacker_authorized), (fn_ssh_connection), (fn_client_attacker_authorized_pubkey_blob))
     };
     let auth_req = term! {
         fn_user_auth_request(
-            (fn_username),
+            (fn_username_attacker_authorized),
             (fn_ssh_connection),
             (fn_method_publickey),
-            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_a_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
+            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_attacker_authorized_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
         )
     };
     // Channel traffic after auth — also pumps extra progress() iterations, which
@@ -1999,13 +2036,12 @@ pub fn seed_client_attacker_pubkey_aesgcm(server: AgentName) -> Trace<SshProtoco
     }
 }
 
-/// Credential-confusion baseline: authenticate by publickey as identity **B**
-/// (user "userb", key B), which the harness allow-list authorizes. Mirrors the
-/// key-A publickey seed but with B's username / blob / signature, so it completes
-/// the handshake. This is the starting point the fuzzer mutates toward cross-
-/// identity attacks (swap B's username/blob/signature for A's or C's).
-/// AES-256-GCM, c2s counters: SERVICE_REQUEST 0, USERAUTH_REQUEST 1, channel 2,3.
-pub fn seed_client_attacker_pubkey_b(server: AgentName) -> Trace<SshProtocolTypes> {
+/// `seed_client_attacker_pubkey_aesgcm` with OpenSSH's host-bound publickey method (`PROTOCOL` §2.5;
+/// rule coverage, 2026-12-01): the attacker logs in to its own account with a request bound to the
+/// host key the server presented. A server must reject a request bound to another host key (UA7).
+/// libssh 0.12 serves the method; wolfSSH and earlier libssh refuse it (USERAUTH_FAILURE), hence the
+/// `with-divergent` corpus.
+pub fn seed_client_attacker_pubkey_hostbound(server: AgentName) -> Trace<SshProtocolTypes> {
     let server_banner_id =
         term! { fn_banner_id(((server, 0)[Some(SshQueryMatcher::Banner)]/RawSshMessage)) };
     let server_kexinit = term! { (server, 0)[None]/SshMessage };
@@ -2031,16 +2067,21 @@ pub fn seed_client_attacker_pubkey_b(server: AgentName) -> Trace<SshProtocolType
     let iv_s2c = keys.open_iv();
 
     let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
-    // B signs over (session id, "userb", service, key-B blob) with B's key.
+    // bound to the host key the server presented (its K_S): a mutation swapping it for another
+    // (fn_host_*_pubkey_bytes) is the defect UA7 detects, if the server accepts it
     let sig = term! {
-        fn_sign_userauth_b((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username_b), (fn_ssh_connection), (fn_client_b_pubkey_blob))
+        fn_sign_userauth_hostbound_attacker_authorized((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username_attacker_authorized), (fn_ssh_connection), (fn_client_attacker_authorized_pubkey_blob), (@server_hostkey))
     };
     let auth_req = term! {
         fn_user_auth_request(
-            (fn_username_b), (fn_ssh_connection), (fn_method_publickey),
-            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_b_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
+            (fn_username_attacker_authorized),
+            (fn_ssh_connection),
+            (fn_method_publickey_hostbound),
+            (fn_publickey_hostbound_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_attacker_authorized_pubkey_blob), (@server_hostkey), (fn_userauth_algo_rsa_sha2_256), (@sig)))
         )
     };
+    // Channel traffic after auth — also pumps extra progress() iterations, which
+    // wolfSSH's single-step accept() needs to finish processing the auth.
     let chan_open = term! {
         fn_channel_open((fn_channel_session), (fn_channel_id_0), (fn_window_size_default), (fn_max_packet_size_default),
                         (fn_empty_bytes_vec))
@@ -2087,14 +2128,14 @@ pub fn seed_client_attacker_pubkey_b(server: AgentName) -> Trace<SshProtocolType
     }
 }
 
-/// Credential-confusion **impersonation** seed: present user **A**'s name ("user")
-/// but key **B**, with a cryptographically VALID signature by key B over that very
-/// request. The stack's signature check passes (B really signed it), so the only
+/// Credential-confusion **impersonation** seed: present userHonest's name but the key of
+/// userAttackerAuthorized, with a cryptographically VALID signature by that key over that very
+/// request. The stack's signature check passes (the key really signed it), so the only
 /// thing standing between the attacker and a session is the (user, key) binding:
-/// (user "user", key B) is NOT in the allow-list, so a correct server rejects.
+/// (userHonest, the attacker's key) is NOT in the allow-list, so a correct server rejects.
 /// A stack that authenticates here — or a cross-vendor accept/reject disagreement —
 /// is an impersonation finding. This is the headline credential-confusion case.
-pub fn seed_client_attacker_impersonate_a_with_b(server: AgentName) -> Trace<SshProtocolTypes> {
+pub fn seed_client_attacker_impersonate_honest(server: AgentName) -> Trace<SshProtocolTypes> {
     let server_banner_id =
         term! { fn_banner_id(((server, 0)[Some(SshQueryMatcher::Banner)]/RawSshMessage)) };
     let server_kexinit = term! { (server, 0)[None]/SshMessage };
@@ -2118,15 +2159,15 @@ pub fn seed_client_attacker_impersonate_a_with_b(server: AgentName) -> Trace<Ssh
     let sid = keys.sid();
 
     let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
-    // Valid signature by key B, but over a request whose username is "user" (A's
-    // name). Signature verifies; the (user "user", key B) pairing is unauthorized.
+    // Valid signature by the attacker's authorized key, but over a request whose username is
+    // userHonest. Signature verifies; the (userHonest, attacker's key) pairing is unauthorized.
     let sig = term! {
-        fn_sign_userauth_b((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username), (fn_ssh_connection), (fn_client_b_pubkey_blob))
+        fn_sign_userauth_attacker_authorized((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username_honest), (fn_ssh_connection), (fn_client_attacker_authorized_pubkey_blob))
     };
     let auth_req = term! {
         fn_user_auth_request(
-            (fn_username), (fn_ssh_connection), (fn_method_publickey),
-            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_b_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
+            (fn_username_honest), (fn_ssh_connection), (fn_method_publickey),
+            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_attacker_authorized_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
         )
     };
     // After a REJECTED auth, pump with SSH_MSG_IGNORE (permitted in any state) so
@@ -2170,11 +2211,10 @@ pub fn seed_client_attacker_impersonate_a_with_b(server: AgentName) -> Trace<Ssh
     }
 }
 
-/// Credential-confusion **unauthorized-key** seed: authenticate as identity **C**
-/// (user "userc", key C) with a valid signature by key C. Key C is deliberately
-/// absent from the allow-list, so a correct server rejects despite the valid
-/// signature. A stack that accepts — or a cross-vendor disagreement — is a finding.
-pub fn seed_client_attacker_unauthorized_key_c(server: AgentName) -> Trace<SshProtocolTypes> {
+/// Credential-confusion **unauthorized-key** seed: authenticate as userAttackerUnauthorized with a
+/// valid signature by its key. That key is deliberately absent from the allow-list, so a correct
+/// server rejects despite the valid signature. A stack that accepts — or a cross-vendor disagreement — is a finding.
+pub fn seed_client_attacker_unauthorized_key(server: AgentName) -> Trace<SshProtocolTypes> {
     let server_banner_id =
         term! { fn_banner_id(((server, 0)[Some(SshQueryMatcher::Banner)]/RawSshMessage)) };
     let server_kexinit = term! { (server, 0)[None]/SshMessage };
@@ -2199,12 +2239,12 @@ pub fn seed_client_attacker_unauthorized_key_c(server: AgentName) -> Trace<SshPr
 
     let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
     let sig = term! {
-        fn_sign_userauth_c((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username_c), (fn_ssh_connection), (fn_client_c_pubkey_blob))
+        fn_sign_userauth_attacker_unauthorized((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username_attacker_unauthorized), (fn_ssh_connection), (fn_client_attacker_unauthorized_pubkey_blob))
     };
     let auth_req = term! {
         fn_user_auth_request(
-            (fn_username_c), (fn_ssh_connection), (fn_method_publickey),
-            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_c_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
+            (fn_username_attacker_unauthorized), (fn_ssh_connection), (fn_method_publickey),
+            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_attacker_unauthorized_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
         )
     };
     // Pump with SSH_MSG_IGNORE after the rejected auth (see impersonate seed).
@@ -2244,7 +2284,7 @@ pub fn seed_client_attacker_unauthorized_key_c(server: AgentName) -> Trace<SshPr
 }
 
 /// Session-layer (RFC 4254 connection protocol) seed: authenticate by publickey
-/// (key A, accepted), open a session channel, then drive the full set of channel
+/// (userAttackerAuthorized, accepted), open a session channel, then drive the full set of channel
 /// messages — WINDOW_ADJUST, DATA, EXTENDED_DATA, EOF, CLOSE. The other seeds stop
 /// at channel-open / channel-request; this one exercises libssh's channel data /
 /// flow-control / teardown handlers, a large code area no other seed reaches.
@@ -2276,12 +2316,12 @@ pub fn seed_client_attacker_channel_data(server: AgentName) -> Trace<SshProtocol
 
     let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
     let sig = term! {
-        fn_sign_userauth((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username), (fn_ssh_connection), (fn_client_a_pubkey_blob))
+        fn_sign_userauth_attacker_authorized((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username_attacker_authorized), (fn_ssh_connection), (fn_client_attacker_authorized_pubkey_blob))
     };
     let auth_req = term! {
         fn_user_auth_request(
-            (fn_username), (fn_ssh_connection), (fn_method_publickey),
-            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_a_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
+            (fn_username_attacker_authorized), (fn_ssh_connection), (fn_method_publickey),
+            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_attacker_authorized_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
         )
     };
     let chan_open = term! {
@@ -2374,7 +2414,7 @@ pub fn seed_client_attacker_channel_data(server: AgentName) -> Trace<SshProtocol
 /// and the server still decrypts and PROCESSES them. One session channel only:
 /// the libssh server harness accepts a single session channel, so a second one
 /// would diverge on a harness choice, not a library difference.
-/// AES-256-GCM; key A publickey login.
+/// AES-256-GCM; publickey login as userAttackerAuthorized.
 pub fn seed_client_attacker_session_requests(server: AgentName) -> Trace<SshProtocolTypes> {
     let server_banner_id =
         term! { fn_banner_id(((server, 0)[Some(SshQueryMatcher::Banner)]/RawSshMessage)) };
@@ -2402,12 +2442,12 @@ pub fn seed_client_attacker_session_requests(server: AgentName) -> Trace<SshProt
 
     let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
     let sig = term! {
-        fn_sign_userauth((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username), (fn_ssh_connection), (fn_client_a_pubkey_blob))
+        fn_sign_userauth_attacker_authorized((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username_attacker_authorized), (fn_ssh_connection), (fn_client_attacker_authorized_pubkey_blob))
     };
     let auth_req = term! {
         fn_user_auth_request(
-            (fn_username), (fn_ssh_connection), (fn_method_publickey),
-            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_a_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
+            (fn_username_attacker_authorized), (fn_ssh_connection), (fn_method_publickey),
+            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_attacker_authorized_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
         )
     };
     // Round-trip 1: open the session channel.
@@ -2542,15 +2582,15 @@ fn seed_client_attacker_rekey_impl(
     let sid = keys.sid();
 
     // libssh's packet filter only permits a rekey KEXINIT once the connection is
-    // established, so authenticate first (publickey, key A; counters 0,1).
+    // established, so authenticate first (publickey, userAttackerAuthorized; counters 0,1).
     let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
     let sig = term! {
-        fn_sign_userauth((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username), (fn_ssh_connection), (fn_client_a_pubkey_blob))
+        fn_sign_userauth_attacker_authorized((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username_attacker_authorized), (fn_ssh_connection), (fn_client_attacker_authorized_pubkey_blob))
     };
     let auth_req = term! {
         fn_user_auth_request(
-            (fn_username), (fn_ssh_connection), (fn_method_publickey),
-            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_a_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
+            (fn_username_attacker_authorized), (fn_ssh_connection), (fn_method_publickey),
+            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_attacker_authorized_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
         )
     };
 
@@ -2622,7 +2662,7 @@ fn seed_client_attacker_rekey_impl(
 }
 
 /// Publickey "query, then sign" (RFC 4252 §7), the flow real clients use: first a
-/// USERAUTH_REQUEST WITHOUT signature asking whether key A is acceptable; the
+/// USERAUTH_REQUEST WITHOUT signature asking whether the attacker's authorized key is acceptable; the
 /// server answers USERAUTH_PK_OK echoing the algorithm and key blob; the client
 /// then signs for exactly the blob the server echoed (read back from the
 /// decrypted s2c stream with `fn_decrypted_message` + `fn_pk_ok_blob`) and sends
@@ -2657,8 +2697,8 @@ pub fn seed_client_attacker_pubkey_query(server: AgentName) -> Trace<SshProtocol
     // 1. The query: no signature.
     let query = term! {
         fn_user_auth_request(
-            (fn_username), (fn_ssh_connection), (fn_method_publickey),
-            (fn_publickey_query_data((fn_userauth_algo_rsa_sha2_256), (fn_client_a_pubkey_blob)))
+            (fn_username_attacker_authorized), (fn_ssh_connection), (fn_method_publickey),
+            (fn_publickey_query_data((fn_userauth_algo_rsa_sha2_256), (fn_client_attacker_authorized_pubkey_blob)))
         )
     };
     // 2. The key blob the server says it would accept, from its PK_OK.
@@ -2669,11 +2709,11 @@ pub fn seed_client_attacker_pubkey_query(server: AgentName) -> Trace<SshProtocol
     let accepted_blob = term! { fn_pk_ok_blob((@pk_ok)) };
     // 3. Sign for that blob.
     let sig = term! {
-        fn_sign_userauth((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username), (fn_ssh_connection), (@accepted_blob))
+        fn_sign_userauth_attacker_authorized((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username_attacker_authorized), (fn_ssh_connection), (@accepted_blob))
     };
     let signed = term! {
         fn_user_auth_request(
-            (fn_username), (fn_ssh_connection), (fn_method_publickey),
+            (fn_username_attacker_authorized), (fn_ssh_connection), (fn_method_publickey),
             (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (@accepted_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
         )
     };
@@ -2751,12 +2791,12 @@ pub fn seed_client_attacker_flow_control(server: AgentName) -> Trace<SshProtocol
 
     let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
     let sig = term! {
-        fn_sign_userauth((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username), (fn_ssh_connection), (fn_client_a_pubkey_blob))
+        fn_sign_userauth_attacker_authorized((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username_attacker_authorized), (fn_ssh_connection), (fn_client_attacker_authorized_pubkey_blob))
     };
     let auth_req = term! {
         fn_user_auth_request(
-            (fn_username), (fn_ssh_connection), (fn_method_publickey),
-            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_a_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
+            (fn_username_attacker_authorized), (fn_ssh_connection), (fn_method_publickey),
+            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_attacker_authorized_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
         )
     };
     let chan_open = term! {
@@ -2829,7 +2869,7 @@ pub fn seed_client_attacker_flow_control(server: AgentName) -> Trace<SshProtocol
 /// rekey, RFC 4253 §7.2). After NEWKEYS the attacker opens a session channel and
 /// sends a want_reply global request with those keys (GCM counter restarts at 0).
 /// A server that did not actually switch keys fails the tag on both packets.
-/// AES-256-GCM, key A publickey login. Every encrypted step is a `sealed_step`:
+/// AES-256-GCM, publickey login as userAttackerAuthorized. Every encrypted step is a `sealed_step`:
 /// the key material of both epochs is precomputed, so no recipe carries the
 /// 400-node post-rekey KDF tree (F-41).
 pub fn seed_client_attacker_rekey_complete(server: AgentName) -> Trace<SshProtocolTypes> {
@@ -2859,12 +2899,12 @@ pub fn seed_client_attacker_rekey_complete(server: AgentName) -> Trace<SshProtoc
 
     let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
     let sig = term! {
-        fn_sign_userauth((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username), (fn_ssh_connection), (fn_client_a_pubkey_blob))
+        fn_sign_userauth_attacker_authorized((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username_attacker_authorized), (fn_ssh_connection), (fn_client_attacker_authorized_pubkey_blob))
     };
     let auth_req = term! {
         fn_user_auth_request(
-            (fn_username), (fn_ssh_connection), (fn_method_publickey),
-            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_a_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
+            (fn_username_attacker_authorized), (fn_ssh_connection), (fn_method_publickey),
+            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_attacker_authorized_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
         )
     };
 
@@ -3002,12 +3042,12 @@ pub fn seed_client_attacker_rekey_auto(server: AgentName) -> Trace<SshProtocolTy
 
     let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
     let sig = term! {
-        fn_sign_userauth((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username), (fn_ssh_connection), (fn_client_a_pubkey_blob))
+        fn_sign_userauth_attacker_authorized((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username_attacker_authorized), (fn_ssh_connection), (fn_client_attacker_authorized_pubkey_blob))
     };
     let auth_req = term! {
         fn_user_auth_request(
-            (fn_username), (fn_ssh_connection), (fn_method_publickey),
-            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_a_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
+            (fn_username_attacker_authorized), (fn_ssh_connection), (fn_method_publickey),
+            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_attacker_authorized_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
         )
     };
     let rekey_kexinit = term! {
@@ -3113,12 +3153,12 @@ pub fn seed_client_attacker_ext_info(server: AgentName) -> Trace<SshProtocolType
     let ext_info = term! { fn_ext_info((fn_ext_name_server_sig_algs), (fn_ext_val_rsa_sha2)) };
     let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
     let sig = term! {
-        fn_sign_userauth((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username), (fn_ssh_connection), (fn_client_a_pubkey_blob))
+        fn_sign_userauth_attacker_authorized((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username_attacker_authorized), (fn_ssh_connection), (fn_client_attacker_authorized_pubkey_blob))
     };
     let auth_req = term! {
         fn_user_auth_request(
-            (fn_username), (fn_ssh_connection), (fn_method_publickey),
-            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_a_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
+            (fn_username_attacker_authorized), (fn_ssh_connection), (fn_method_publickey),
+            (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_attacker_authorized_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
         )
     };
 
@@ -3201,14 +3241,14 @@ pub fn seed_server_attacker_full(client: AgentName) -> Trace<SshProtocolTypes> {
             (fn_puffin_id),
             (@i_c),
             (@i_s),
-            (fn_server_rsa_pubkey_bytes),
+            (fn_host_attacker_trusted_pubkey_bytes),
             (@q_c),
             (fn_client_ecdh_pubkey),
             (@shared)
         )
     };
 
-    let sig = term! { fn_sign_exchange_hash((@exch_hash)) };
+    let sig = term! { fn_sign_exchange_hash_attacker_trusted((@exch_hash)) };
 
     let enc_key_s2c = term! {
         fn_derive_enc_key_s2c((@shared), (@exch_hash), (fn_session_id_from_hash((@exch_hash))))
@@ -3251,7 +3291,7 @@ pub fn seed_server_attacker_full(client: AgentName) -> Trace<SshProtocolTypes> {
                 client,
                 term! {
                     fn_packet((fn_kex_ecdh_reply(
-                        (fn_server_rsa_pubkey),
+                        (fn_host_attacker_trusted_pubkey),
                         (fn_client_ecdh_pubkey),
                         (fn_ssh_signature(
                             (fn_algo_rsa_sha2_256),
@@ -3288,10 +3328,10 @@ pub fn seed_server_attacker_full_aesgcm(client: AgentName) -> Trace<SshProtocolT
     let exch_hash = term! {
         fn_kex_exchange_hash(
             (@client_banner_id), (fn_puffin_id), (@i_c), (@i_s),
-            (fn_server_rsa_pubkey_bytes), (@q_c), (fn_client_ecdh_pubkey), (@shared)
+            (fn_host_attacker_trusted_pubkey_bytes), (@q_c), (fn_client_ecdh_pubkey), (@shared)
         )
     };
-    let sig = term! { fn_sign_exchange_hash((@exch_hash)) };
+    let sig = term! { fn_sign_exchange_hash_attacker_trusted((@exch_hash)) };
     // AES-256-GCM key material: the steps seal s2c, towards the client.
     let keys = SealKeys::server(client, &shared, &exch_hash);
 
@@ -3318,7 +3358,7 @@ pub fn seed_server_attacker_full_aesgcm(client: AgentName) -> Trace<SshProtocolT
                 client,
                 term! {
                     fn_packet((fn_kex_ecdh_reply(
-                        (fn_server_rsa_pubkey),
+                        (fn_host_attacker_trusted_pubkey),
                         (fn_client_ecdh_pubkey),
                         (fn_ssh_signature((fn_algo_rsa_sha2_256), (@sig)))
                     )))
@@ -3356,10 +3396,10 @@ pub fn seed_server_attacker_kbdint(client: AgentName) -> Trace<SshProtocolTypes>
     let exch_hash = term! {
         fn_kex_exchange_hash(
             (@client_banner_id), (fn_puffin_id), (@i_c), (@i_s),
-            (fn_server_rsa_pubkey_bytes), (@q_c), (fn_client_ecdh_pubkey), (@shared)
+            (fn_host_attacker_trusted_pubkey_bytes), (@q_c), (fn_client_ecdh_pubkey), (@shared)
         )
     };
-    let sig = term! { fn_sign_exchange_hash((@exch_hash)) };
+    let sig = term! { fn_sign_exchange_hash_attacker_trusted((@exch_hash)) };
     let keys = SealKeys::server(client, &shared, &exch_hash);
 
     let svc_accept = term! { fn_service_accept((fn_ssh_userauth)) };
@@ -3389,7 +3429,7 @@ pub fn seed_server_attacker_kbdint(client: AgentName) -> Trace<SshProtocolTypes>
                 client,
                 term! {
                     fn_packet((fn_kex_ecdh_reply(
-                        (fn_server_rsa_pubkey),
+                        (fn_host_attacker_trusted_pubkey),
                         (fn_client_ecdh_pubkey),
                         (fn_ssh_signature((fn_algo_rsa_sha2_256), (@sig)))
                     )))
@@ -3422,20 +3462,20 @@ pub fn seed_server_attacker_kbdint(client: AgentName) -> Trace<SshProtocolTypes>
 /// the shell request. This drives both clients' channel-setup parsers (a
 /// confirmation, a request reply) instead of stopping at USERAUTH_SUCCESS.
 pub fn seed_server_attacker_session_aesgcm(client: AgentName) -> Trace<SshProtocolTypes> {
-    seed_server_attacker_session_aesgcm_with(client, crate::put::HostId::A)
+    seed_server_attacker_session_aesgcm_with(client, crate::put::HostId::AttackerTrusted)
 }
 
-/// The same session, the attacker presenting host key D and signing with it (plan §3, Phase 5):
-/// withheld mode's server-attacker seed, for a client pinned to D. It uses no withheld symbol.
-pub fn seed_server_attacker_session_aesgcm_d(client: AgentName) -> Trace<SshProtocolTypes> {
-    seed_server_attacker_session_aesgcm_with(client, crate::put::HostId::D)
+/// The same session, the attacker presenting hostAttackerUntrusted and signing with it: the client,
+/// which trusts hostAttackerTrusted, must refuse it (HA2's template).
+pub fn seed_server_attacker_session_aesgcm_untrusted(client: AgentName) -> Trace<SshProtocolTypes> {
+    seed_server_attacker_session_aesgcm_with(client, crate::put::HostId::AttackerUntrusted)
 }
 
 fn seed_server_attacker_session_aesgcm_with(client: AgentName, host: crate::put::HostId) -> Trace<SshProtocolTypes> {
     use crate::put::HostId;
     let (host_key_bytes, host_key) = match host {
-        HostId::A => (term! { fn_server_rsa_pubkey_bytes }, term! { fn_server_rsa_pubkey }),
-        HostId::D => (term! { fn_server_d_rsa_pubkey_bytes }, term! { fn_server_d_rsa_pubkey }),
+        HostId::AttackerUntrusted => (term! { fn_host_attacker_untrusted_pubkey_bytes }, term! { fn_host_attacker_untrusted_pubkey }),
+        _ => (term! { fn_host_attacker_trusted_pubkey_bytes }, term! { fn_host_attacker_trusted_pubkey }),
     };
     let client_banner_id = term! { fn_banner_id(((client, 0)[None]/RawSshMessage)) };
     let client_kexinit = term! { (client, 0)[None]/SshMessage };
@@ -3452,8 +3492,8 @@ fn seed_server_attacker_session_aesgcm_with(client: AgentName, host: crate::put:
         )
     };
     let sig = match host {
-        HostId::A => term! { fn_sign_exchange_hash((@exch_hash)) },
-        HostId::D => term! { fn_sign_exchange_hash_d((@exch_hash)) },
+        HostId::AttackerUntrusted => term! { fn_sign_exchange_hash_attacker_untrusted((@exch_hash)) },
+        _ => term! { fn_sign_exchange_hash_attacker_trusted((@exch_hash)) },
     };
     let keys = SealKeys::server(client, &shared, &exch_hash);
     let key_c2s = keys.open_key();
@@ -3635,10 +3675,21 @@ fn seed_server_attacker_session_aesgcm_with(client: AgentName, host: crate::put:
 // `tests::two_party_seeds_reach_their_verdict` locks each seed's outcome on
 // both PUTs.
 
-/// Client + server descriptors shared by the two-party seeds.
+/// Client + server descriptors shared by the two-party seeds: the client trusts hostHonest, the key of
+/// the honest server PUT it talks to (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md).
 fn two_party_descriptors(
     client: AgentName,
     server: AgentName,
+) -> Vec<AgentDescriptor<SshDescriptorConfig>> {
+    two_party_descriptors_login(client, server, None)
+}
+
+/// The two honest parties, the server listing `login` only (`None`: publickey and password, the
+/// client logging in by password).
+fn two_party_descriptors_login(
+    client: AgentName,
+    server: AgentName,
+    login: Option<crate::protocol::LoginMethod>,
 ) -> Vec<AgentDescriptor<SshDescriptorConfig>> {
     [(client, AgentType::Client), (server, AgentType::Server)]
         .into_iter()
@@ -3648,6 +3699,8 @@ fn two_party_descriptors(
                 SshDescriptorConfig {
                     typ,
                     try_reuse: false,
+                    trusted_host: crate::put::HostId::Honest,
+                    login_method: login.filter(|_| typ == AgentType::Server),
                     ..Default::default()
                 },
             )
@@ -3900,6 +3953,43 @@ pub fn seed_handshake_two_party_packet_complete(
     }
 }
 
+/// `seed_handshake_two_party_packet_complete` with a keyboard-interactive login (rule coverage,
+/// 2026-12-01): the server lists only keyboard-interactive, and both client harnesses take it. One
+/// round more each way: the server's INFO_REQUEST, the client's INFO_RESPONSE. A wolfSSH server
+/// built without keyboard-interactive cannot serve it.
+pub fn seed_handshake_two_party_kbdint(client: AgentName, server: AgentName) -> Trace<SshProtocolTypes> {
+    two_party_login(client, server, crate::protocol::LoginMethod::KeyboardInteractive, 0..7, 0..6)
+}
+
+/// `seed_handshake_two_party_packet_complete` with a publickey login (rule coverage, 2026-12-01): the
+/// server lists only publickey, and both client harnesses sign with keyHonest directly (no query
+/// first), so the rounds are the password login's.
+pub fn seed_handshake_two_party_publickey(client: AgentName, server: AgentName) -> Trace<SshProtocolTypes> {
+    two_party_login(client, server, crate::protocol::LoginMethod::Publickey, 0..6, 0..5)
+}
+
+/// The packet-granular honest relay, the server listing `login` only, `s2c` and `c2s` its encrypted
+/// rounds (see `relay_encrypted`).
+fn two_party_login(
+    client: AgentName,
+    server: AgentName,
+    login: crate::protocol::LoginMethod,
+    s2c: std::ops::Range<u16>,
+    c2s: std::ops::Range<u16>,
+) -> Trace<SshProtocolTypes> {
+    use SshQueryMatcher::MsgType;
+    let mut steps = relay_kex_messages(client, server);
+    steps.extend(relay_msg(client, server, MsgType(21), 0)); // server NEWKEYS
+    steps.extend(relay_msg(server, client, MsgType(21), 0)); // client NEWKEYS
+    steps.extend(relay_encrypted(client, server, s2c, c2s));
+    Trace {
+        prior_traces: vec![],
+        descriptors: two_party_descriptors_login(client, server, Some(login)),
+        steps,
+        ..Default::default()
+    }
+}
+
 /// AES-256-GCM counterpart of the (commented-out, legacy ChaCha20)
 /// `server_decryption_recipes`, for the AES-GCM
 /// flow (mirrors `seed_client_attacker_full_aesgcm`). Decrypts the server's
@@ -3999,11 +4089,11 @@ mod tests {
     use super::*;
     use crate::put_registry::ssh_registry;
 
-    /// Every seed `ABORTS` names is one of the corpora's, and `aborts` takes whole names: the seed, its
-    /// withheld forms, the builds of the PUT (Gemini audit F-11).
+    /// Every seed `ABORTS` names is one of the corpora's, and `aborts` takes whole names: the seed, and
+    /// the builds of the PUT (Gemini audit F-11).
     #[test]
     fn aborts_names_existing_seeds_and_whole_names() {
-        let names: Vec<&str> = [build_corpus(), divergent_seeds(), build_withheld_corpus()]
+        let names: Vec<&str> = [build_corpus(), divergent_seeds()]
             .concat()
             .into_iter()
             .map(|(_, name)| name)
@@ -4012,7 +4102,6 @@ mod tests {
             assert!(names.contains(seed), "{seed} is no seed");
         }
         assert!(aborts("seed_client_attacker_kbdint", "wolfssh1420-asan-fix-all"));
-        assert!(aborts("seed_client_attacker_kbdint_e", "wolfssh1420"));
         assert!(!aborts("seed_client_attacker_kbdint_2round", "wolfssh1420-asan-fix-all"));
         assert!(!aborts("seed_client_attacker_kbdint", "wolfssh14201-asan"));
         assert!(!aborts("seed_client_attacker_kbdint", "wolfssh1421-asan-fix-all"));
@@ -4629,15 +4718,14 @@ mod tests {
         let client = AgentName::first();
         let server = client.next();
         for (trace, name, outputs) in [
-            (seed_client_attacker_pubkey_b(server), "pubkey_b", 7),
             (
-                seed_client_attacker_impersonate_a_with_b(server),
-                "impersonate_a_with_b",
+                seed_client_attacker_impersonate_honest(server),
+                "impersonate_honest",
                 5,
             ),
             (
-                seed_client_attacker_unauthorized_key_c(server),
-                "unauthorized_key_c",
+                seed_client_attacker_unauthorized_key(server),
+                "unauthorized_key",
                 5,
             ),
         ] {
@@ -4681,32 +4769,33 @@ mod tests {
         );
     }
 
-    /// The `withheld` corpus holds every attacker seed of `with-divergent`, in its withheld form, and
-    /// none of them uses a withheld symbol (Phase 5.4's check, on the whole corpus). The E forms log in
-    /// as E, the impersonation keeps its claim to A with E's key, and the D forms sign with D.
+    /// Every oracle rule has template seeds, all of the corpora (triage, 2026-12-01: no rule is dead
+    /// for lack of a seed).
     #[test]
-    fn the_withheld_corpus_uses_no_withheld_symbol() {
-        use crate::ssh::identities::{symbols_of, withheld_symbols};
-        let withheld = withheld_symbols();
-        let attacker_seeds = build_corpus()
-            .into_iter()
-            .chain(divergent_seeds())
-            .filter(|(_, n)| n.starts_with("seed_server_attacker") || n.starts_with("seed_client_attacker"))
-            .count();
-        let corpus = build_withheld_corpus();
-        assert_eq!(corpus.len(), attacker_seeds);
-        for (trace, name) in &corpus {
-            let used = symbols_of(trace);
-            let leaked: Vec<_> = used.iter().filter(|s| withheld.contains(s)).collect();
-            assert!(leaked.is_empty(), "{name} uses withheld symbols: {leaked:?}");
-            if name.ends_with("_d") {
-                assert!(used.contains(&"fn_sign_exchange_hash_d"), "{name}: {used:?}");
-            } else if name.ends_with("_key_e") {
-                assert!(used.contains(&"fn_username") && used.contains(&"fn_sign_userauth_e"), "{name}: {used:?}");
-            } else {
-                assert!(name.ends_with("_e") && !used.contains(&"fn_username"), "{name}: {used:?}");
+    fn every_rule_has_template_seeds() {
+        let names: Vec<&str> = build_corpus().into_iter().chain(divergent_seeds()).map(|(_, n)| n).collect();
+        for rule in crate::wire_oracle::RULES {
+            let seeds = TEMPLATES.iter().find(|(r, _)| r == rule).map(|(_, s)| *s).unwrap_or(&[]);
+            assert!(!seeds.is_empty(), "{rule} has no template seed");
+            for seed in seeds {
+                assert!(names.contains(seed), "{rule}: {seed} is no seed of the corpora");
             }
         }
-        assert!(corpus.iter().any(|(_, n)| n.ends_with("_d")) && corpus.iter().any(|(_, n)| n.ends_with("_key_e")));
+        assert_eq!(TEMPLATES.len(), crate::wire_oracle::RULES.len(), "a template for a rule that is no rule");
+    }
+
+    /// No seed of the corpora uses an honest identity's secret (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md):
+    /// every symbol it uses is one of the signature's. The server-attacker seeds present the
+    /// attacker's host keys, the client-attacker seeds log in as the attacker's accounts.
+    #[test]
+    fn no_seed_uses_an_honest_secret() {
+        use crate::ssh::identities::{full_name, symbols_of, HONEST_SECRETS};
+        use crate::ssh::SSH_SIGNATURE;
+        for (trace, name) in build_corpus().into_iter().chain(divergent_seeds()) {
+            for symbol in symbols_of(&trace) {
+                assert!(!HONEST_SECRETS.contains(&symbol), "{name} uses {symbol}");
+                assert!(full_name(&SSH_SIGNATURE, symbol).is_some(), "{name}: {symbol} is no symbol");
+            }
+        }
     }
 }
