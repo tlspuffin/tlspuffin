@@ -473,6 +473,11 @@ impl WireTap {
         self.0.borrow()
     }
 
+    /// A tap holding the hand-built log `log`: for tests of the policy.
+    pub fn from_log(log: WireLog) -> Self {
+        Self(Rc::new(RefCell::new(log)))
+    }
+
     pub(crate) fn record(&self, f: impl FnOnce(&mut WireLog)) {
         f(&mut self.0.borrow_mut());
     }

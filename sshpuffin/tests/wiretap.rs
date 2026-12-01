@@ -171,7 +171,8 @@ fn seeds_pass_the_wire_oracle() {
             let change = put.starts_with("libssh") && !put.starts_with("libssh083")
                 && *name == "seed_client_attacker_passwd_change";
             match (ctx.verify_security_violations(), expected, change) {
-                (Err(puffin::error::Error::SecurityClaim(v)), _, true) if v == sshpuffin::wire_oracle::PASSWORD_CHANGE => {}
+                (Err(puffin::error::Error::SecurityClaim(v)), _, true)
+                    if v.starts_with(&format!("[CONFORMANCE] {}: UA6", sshpuffin::wire_oracle::PASSWORD_CHANGE)) => {}
                 (res, _, true) => failures.push(format!("{put} {name}: the policy reports {res:?}, not UA6")),
                 (Err(e), false, false) => failures.push(format!("{put} {name}: the policy reports {e:?}")),
                 _ => {}

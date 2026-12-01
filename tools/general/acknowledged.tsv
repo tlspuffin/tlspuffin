@@ -3,6 +3,8 @@
 # (SSHPUFFIN_ACKNOWLEDGED, tools/general/campaign.sh ACK=...).
 #
 # Fields, tab-separated: PUT prefix, role, rule, message type, a fixed piece of the detail.
+# A row never hides a finding about a server accepting a login that the policy decides is an
+# authentication bypass ([SECURITY]; bypass first, 2026-12-01, sshpuffin/src/violation.rs).
 #
 # Not in this list, and not reported at all by default: a PUT that accepts a cleartext packet below
 # RFC 4253 §6's minimums (a packet_length below 5, R10; a padding below 4, R6). libssh 0.12.2 does. The

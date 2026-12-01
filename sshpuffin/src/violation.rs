@@ -2,9 +2,15 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use puffin::claims::{Claim, SecurityViolationPolicy};
 
-use crate::claim::SshClaim;
+use std::collections::HashSet;
+use std::sync::Mutex;
+
+use once_cell::sync::Lazy;
+
 use crate::acknowledged::acknowledged;
-use crate::wire_oracle::{authentication_agreement, monitor, monitor_cached, transport_integrity, Identity, IDENTITY};
+use crate::claim::{SshClaim, SshClaimInner};
+use crate::wire_oracle::{authentication_agreement, monitor, monitor_cached, transport_integrity, Finding, Identity, Report, Tag};
+use crate::wiretap::Role;
 
 /// Single-PUT security oracle of sshpuffin: the entity-authentication invariants.
 ///
@@ -24,8 +30,24 @@ use crate::wire_oracle::{authentication_agreement, monitor, monitor_cached, tran
 ///
 /// When no flag fired, approach 2 runs: the wire oracle (`crate::wire_oracle`) on each agent
 /// session's wire log, then UA2 (the identity a server's completion claim names must be one proven
-/// on its wire). Its violation strings are distinct from approach 1's. `SSHPUFFIN_WIRE_ORACLE=0`
-/// switches it off.
+/// on its wire). `SSHPUFFIN_WIRE_ORACLE=0` switches it off.
+///
+/// **Bypass first** (triage, 2026-12-01). Approach 2's message is `[TAG] Category: RULE at event E
+/// (type T): what is wrong`, the tag `[SECURITY]`, `[CONFORMANCE]` or `[??]`. A finding about a server
+/// accepting a login (`Finding::about_a_login`: UA1, and SM3, SM4, SM8 on a server) and UA2 are
+/// decided first: is it an authentication bypass?
+/// - The identity the server authenticated is the one its completion claim names (the harness's
+///   record of the credential it approved).
+/// - A delivered input proved that identity before the finding (`Report::proven`, anywhere in the
+///   session, not only the request the success answers in order): no bypass, `[CONFORMANCE] Out of
+///   order`.
+/// - None did: `[SECURITY] Authentication bypass`, naming whether the attacker holds the identity's
+///   secret. The claim alone proves nothing (a server bug could make one with no proof): the proof on
+///   the wire is what makes the conformance verdict safe.
+/// - No completion claim: `[??]`, a bypass not ruled out.
+/// Other findings take their rule's class. An acknowledgment (`crate::acknowledged`) never hides a
+/// login finding decided `[SECURITY]`. Approach 1's messages stay as they are: they are bypasses by
+/// definition, and the vulnerability catalogue matches them exactly.
 pub struct SshSecurityViolationPolicy;
 
 impl SecurityViolationPolicy for SshSecurityViolationPolicy {
@@ -66,7 +88,7 @@ pub fn set_wire_oracle(on: bool) {
 /// only when the oracle is blind to its proofs: its inputs undecryptable for lack of keys or support,
 /// or the accepted proof of a type not verified here.
 pub fn approach2(claims: &[SshClaim]) -> Option<&'static str> {
-    let reports: Vec<Option<(crate::wiretap::Role, crate::wire_oracle::Report)>> = claims
+    let reports: Vec<Option<(Role, Report)>> = claims
         .iter()
         .map(|c| {
             c.wire_tap().map(|tap| {
@@ -76,23 +98,22 @@ pub fn approach2(claims: &[SshClaim]) -> Option<&'static str> {
         })
         .collect();
     // the first finding the campaign did not acknowledge (`crate::acknowledged`, user decision D2)
-    if let Some(f) = reports
-        .iter()
-        .flatten()
-        .find_map(|(role, r)| r.findings.iter().find(|f| !acknowledged(*role, f)))
-    {
-        return Some(f.violation);
+    for (w, entry) in reports.iter().enumerate() {
+        let Some((role, report)) = entry else { continue };
+        if let Some(message) = first_message(*role, report, completion_claim(claims, w)) {
+            return Some(message);
+        }
     }
     // SM7: every two wire logs that are the ends of one session (relayed by the attacker)
     let taps: Vec<_> = claims.iter().filter_map(|c| c.wire_tap()).collect();
     for (i, a) in taps.iter().enumerate() {
         for b in &taps[i + 1..] {
             if let Some(f) = transport_integrity(&a.log(), &b.log()) {
-                return Some(f.violation);
+                return Some(intern(message(&f, f.default_tag(), f.category(), "")));
             }
             // HA3, UA3 (Phase 5.7)
             if let Some(f) = authentication_agreement(&a.log(), &b.log()) {
-                return Some(f.violation);
+                return Some(intern(message(&f, f.default_tag(), f.category(), "")));
             }
         }
     }
@@ -112,30 +133,123 @@ pub fn approach2(claims: &[SshClaim]) -> Option<&'static str> {
         if report.in_blind || report.unsupported_proof {
             continue;
         }
-        let names = |id: &Identity| {
-            id.user == c.auth_user.as_bytes()
-                && id.method == c.auth_method.as_bytes()
-                && match c.auth_method.as_str() {
-                    "publickey" => {
-                        !c.auth_key_fp.is_empty() && id.key_fp.is_some_and(|fp| fp[..] == c.auth_key_fp[..])
-                    }
-                    _ => c.auth_key_fp.is_empty(),
-                }
-        };
-        if report.justified.iter().any(names) {
+        if report.justified.iter().any(|id| names(c, id)) {
             continue;
         }
         // The cached report may predate the proof (a claim can come with no new output):
         // recompute before flagging, and report a finding the recomputation shows first.
         let fresh = monitor(&claims[w].wire_tap().unwrap().log());
-        if let Some(f) = fresh.findings.iter().find(|f| !acknowledged(*role, f)) {
-            return Some(f.violation);
+        if let Some(message) = first_message(*role, &fresh, Some(c)) {
+            return Some(message);
         }
-        if !(fresh.in_blind || fresh.unsupported_proof) && !fresh.justified.iter().any(names) {
-            return Some(IDENTITY);
+        if !(fresh.in_blind || fresh.unsupported_proof) && !fresh.justified.iter().any(|id| names(c, id)) {
+            let who = who(c);
+            return Some(intern(match fresh.proven.iter().find(|(id, _)| names(c, id)) {
+                Some((_, at)) => format!(
+                    "{} Out of order: UA2: the server authenticated {who}, proven at event {at}, but by no request \
+                     its USERAUTH_SUCCESS answered",
+                    Tag::Conformance
+                ),
+                None => format!(
+                    "{} Authentication bypass: UA2: the server authenticated {who}, which no input proved{}",
+                    Tag::Security,
+                    held(&c.auth_user)
+                ),
+            }));
         }
     }
     None
+}
+
+/// The message of the first finding of a `role` session's `report` the campaign did not
+/// acknowledge, `claim` being the session's completion claim, if any.
+fn first_message(role: Role, report: &Report, claim: Option<&SshClaimInner>) -> Option<&'static str> {
+    for f in &report.findings {
+        let (tag, category, about) = judge(role, report, claim, f);
+        if acknowledged(role, f) && !(tag == Tag::Security && f.about_a_login(role)) {
+            continue;
+        }
+        return Some(intern(message(f, tag, category, &about)));
+    }
+    None
+}
+
+/// Bypass first: the tag and category of finding `f` of a `role` session, and what the policy adds
+/// about the identity the server authenticated.
+fn judge(role: Role, report: &Report, claim: Option<&SshClaimInner>, f: &Finding) -> (Tag, &'static str, String) {
+    if !f.about_a_login(role) {
+        return (f.default_tag(), f.category(), String::new());
+    }
+    let Some(c) = claim.filter(|c| !c.auth_method.is_empty()) else {
+        return (
+            Tag::Undecided,
+            "Authentication bypass",
+            "; no completion claim names an identity the server authenticated".into(),
+        );
+    };
+    let who = who(c);
+    match report.proven.iter().find(|(id, at)| names(c, id) && *at < f.event) {
+        Some((_, at)) => (Tag::Conformance, "Out of order", format!("; the server authenticated {who}, proven at event {at}")),
+        None => (
+            Tag::Security,
+            "Authentication bypass",
+            format!("; the server authenticated {who}, which no input before proved{}", held(&c.auth_user)),
+        ),
+    }
+}
+
+/// `[TAG] Category: RULE at event E (type T): detail`, with what the policy adds.
+fn message(f: &Finding, tag: Tag, category: &str, about: &str) -> String {
+    format!("{tag} {category}: {} at event {} (type {}): {}{about}", f.rule, f.event, f.msg_type, f.detail)
+}
+
+/// The identity a completion claim names, for a message.
+fn who(c: &SshClaimInner) -> String {
+    format!("{} ({})", c.auth_user, c.auth_method)
+}
+
+/// Who holds the secret of user `user` (the header's ownership table), for a bypass message.
+fn held(user: &str) -> &'static str {
+    match crate::wire_auth::IDENTITIES.as_ref().and_then(|ids| ids.iter().find(|o| o.id == user)) {
+        Some(o) if o.held_by.iter().any(|h| h == "attacker") => " (an account of the attacker's own)",
+        Some(_) => " (the attacker does not hold its secret)",
+        None => " (no identity of the model)",
+    }
+}
+
+/// Whether identity `id` is the one completion claim `c` names. A publickey claim must name the key's
+/// fingerprint.
+fn names(c: &SshClaimInner, id: &Identity) -> bool {
+    id.user == c.auth_user.as_bytes()
+        && id.method == c.auth_method.as_bytes()
+        && match c.auth_method.as_str() {
+            "publickey" => !c.auth_key_fp.is_empty() && id.key_fp.is_some_and(|fp| fp[..] == c.auth_key_fp[..]),
+            _ => c.auth_key_fp.is_empty(),
+        }
+}
+
+/// The completion claim of the session whose wire claim is `claims[w]`: the agent's first claim
+/// after it naming an authentication, before the agent's next wire claim.
+fn completion_claim(claims: &[SshClaim], w: usize) -> Option<&SshClaimInner> {
+    let agent = claims[w].agent_name();
+    claims[w + 1..]
+        .iter()
+        .filter(|c| c.agent_name() == agent)
+        .take_while(|c| c.wire_tap().is_none())
+        .map(|c| c.inner_ref())
+        .find(|c| !c.auth_method.is_empty())
+}
+
+/// puffin takes the policy's message as `&'static str`: each distinct one is kept once.
+fn intern(message: String) -> &'static str {
+    static SEEN: Lazy<Mutex<HashSet<&'static str>>> = Lazy::new(Default::default);
+    let mut seen = SEEN.lock().unwrap();
+    if let Some(m) = seen.get(message.as_str()) {
+        return m;
+    }
+    let m: &'static str = Box::leak(message.into_boxed_str());
+    seen.insert(m);
+    m
 }
 
 /// Approach 1 alone: the claim flags.

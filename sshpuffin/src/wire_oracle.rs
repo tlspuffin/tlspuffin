@@ -35,6 +35,12 @@
 //! grants nothing by itself: the window rules, UA0, the PUT's own strict-KEX messages). Both are
 //! violations; the class is for triage and measurement.
 //!
+//! **Tags** (triage, 2026-12-01: bypass first). The policy (`crate::violation`) reports a finding as
+//! `[SECURITY]`, `[CONFORMANCE]` or `[??]` with a fixed category ([`Finding::category`]). A finding
+//! about a server accepting a login ([`Finding::about_a_login`]) is decided by the identity the server
+//! authenticated: proven by a delivered input ([`Report::proven`], anywhere before), a login out of
+//! order; not proven, an authentication bypass; not known, undecided. Others take their class.
+//!
 //! **The safe side.** When the monitor cannot rule a violation out, it reports it: a possible false
 //! positive is preferred to a false negative. The one exception is the oracle's own blindness (an
 //! algorithm, key type or KEX method it does not support), which would otherwise fire on every honest
@@ -205,6 +211,59 @@ impl Finding {
     }
 }
 
+/// What a finding is, decided by the policy (`crate::violation`; triage, 2026-12-01: bypass first).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Tag {
+    Security,
+    Conformance,
+    /// Not decided: a bypass cannot be ruled out (no identity to check, or the order is unknown).
+    Undecided,
+}
+
+impl std::fmt::Display for Tag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Tag::Security => "[SECURITY]",
+            Tag::Conformance => "[CONFORMANCE]",
+            Tag::Undecided => "[??]",
+        })
+    }
+}
+
+impl Finding {
+    /// Whether the finding is about a server accepting a login: its security depends on whether the
+    /// identity the server authenticated was proven (UA1; SM8, SM3 and SM4 on a server). The policy
+    /// decides those first: an authentication bypass, or a login out of order.
+    pub fn about_a_login(&self, role: crate::wiretap::Role) -> bool {
+        role == crate::wiretap::Role::Server
+            && match self.rule {
+                "UA1" => true,
+                "SM3" | "SM4" | "SM8" => self.violation == ACCEPTED,
+                _ => false,
+            }
+    }
+
+    /// The tag of the finding by its rule alone: its class, or undecided for ORD.
+    pub fn default_tag(&self) -> Tag {
+        match (self.rule, self.class()) {
+            ("ORD", _) => Tag::Undecided,
+            (_, Class::Security) => Tag::Security,
+            (_, Class::Conformance) => Tag::Conformance,
+        }
+    }
+
+    /// The fixed category phrase of the finding, by its rule and violation (the login findings get
+    /// theirs from the policy).
+    pub fn category(&self) -> &'static str {
+        match self.violation {
+            SENT | ACCEPTED => "Out of order",
+            USER_AUTH | IDENTITY => "Authentication bypass",
+            DISAGREEMENT => "Rogue session",
+            v => v,
+        }
+    }
+}
+
 /// An identity a server accepted on proof (UA1), for UA2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
@@ -223,6 +282,13 @@ pub struct Report {
     pub notes: Vec<String>,
     /// Server side: the identities of the requests its USERAUTH_SUCCESS answered, proven.
     pub justified: Vec<Identity>,
+    /// Server side: every identity a delivered input proved, under keys and for the connection
+    /// service, with the input's event, in order: a request's signature or password, or a
+    /// keyboard-interactive response's password (for the user of the latest keyboard-interactive
+    /// request, its exchange ended or not). Not paired with the answers, as UA1 pairs them: the policy
+    /// asks whether the identity a server authenticated was proven at all (bypass first,
+    /// `crate::violation`).
+    pub proven: Vec<(Identity, usize)>,
     /// The input direction stopped being decryptable for lack of keys or of support: what was
     /// delivered from there is unknown (UA2 is not judged).
     pub in_blind: bool,
@@ -660,6 +726,9 @@ struct State {
     success_delivered: bool,
     /// The keyboard-interactive exchange in progress.
     exchange: Option<Exchange>,
+    /// The identity of the latest keyboard-interactive request, and whether it was for the connection
+    /// service: a response proves it for `Report::proven`, its exchange ended or not.
+    last_kbdint: Option<(Identity, bool)>,
     // client
     /// The client's sealed requests the server has not answered yet, in order (RFC 4252 §5.1): whether
     /// each is keyboard-interactive. A keyboard-interactive request stays until a USERAUTH_SUCCESS or
@@ -702,6 +771,7 @@ impl State {
             pending: VecDeque::new(),
             success_delivered: false,
             exchange: None,
+            last_kbdint: None,
             client_pending: VecDeque::new(),
             exchange_started: false,
             legit_success: false,
@@ -830,6 +900,14 @@ impl State {
                         asked: Asked::Request { interactive: false, service_ok: false, change: false },
                     },
                 };
+                if let Asked::Request { interactive, service_ok, .. } = pending.asked {
+                    if pending.proof == SigCheck::Valid && service_ok {
+                        self.report.proven.push((pending.identity.clone(), m.event));
+                    }
+                    if interactive {
+                        self.last_kbdint = Some((pending.identity.clone(), service_ok));
+                    }
+                }
                 self.pending.push_back(pending);
             }
             (Role::Server, INFO_RESPONSE) => {
@@ -838,6 +916,13 @@ impl State {
                 // unsolicited one is SM8's
                 let awaiting = self.exchange.as_mut().and_then(|x| x.awaiting.take());
                 let response = InfoResponse::parse(&m.payload);
+                // the password of the exchange's user, or of the latest keyboard-interactive request's
+                let target = self.exchange.as_ref().map(|x| (x.identity.clone(), x.service_ok)).or_else(|| self.last_kbdint.clone());
+                if let (Some((identity, true)), Some(r), true, Some(_)) = (&target, &response, m.sealed, ctx.log.keys().first()) {
+                    if r.proves(&identity.user) == SigCheck::Valid {
+                        self.report.proven.push((identity.clone(), m.event));
+                    }
+                }
                 let proof = match (&self.exchange, &response, m.sealed, ctx.log.keys().first()) {
                     (Some(x), Some(r), true, Some(_)) if x.service_ok => r.proves(&x.identity.user),
                     (Some(_), Some(_), true, None) => SigCheck::Unsupported,

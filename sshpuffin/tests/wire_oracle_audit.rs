@@ -41,7 +41,7 @@ use sshpuffin::ssh::seeds::{
 };
 use sshpuffin::wire_oracle::{
     monitor, monitor_cached, Class, Report, ACCEPTED, ALGORITHM_MISMATCH, AMBIGUOUS, AUTH_SUCCESS, CREDENTIAL_LEAK,
-    HOST_AUTH, IDENTITY, PASSWORD_CHANGE, RESPONSE_MISMATCH, SENT, TRANSCRIPT, UNAUTHENTIC, UNTRUSTED_HOST, USER_AUTH, DISAGREEMENT,
+    HOST_AUTH, PASSWORD_CHANGE, RESPONSE_MISMATCH, SENT, TRANSCRIPT, UNAUTHENTIC, UNTRUSTED_HOST, USER_AUTH, DISAGREEMENT,
 };
 use sshpuffin::wiretap::{Dir, Role, WireEvent, WireLog, WireTap};
 
@@ -480,7 +480,7 @@ fn honest_server_with_pipelined_auth_and_channel_open_passes() {
         eprintln!("{put} pipelined [USERAUTH_REQUEST||CHANNEL_OPEN]: res={res:?}, findings={:?}", r.findings);
         // F-03, then C: an interleaving explains the pipelining, another breaks SM3
         assert!(
-            matches!(res, Err(puffin::error::Error::SecurityClaim(v)) if v == AMBIGUOUS),
+            matches!(res, Err(puffin::error::Error::SecurityClaim(v)) if v.starts_with("[??] Ambiguous order: ORD")),
             "{put}: {res:?}"
         );
         assert!(!r.findings.is_empty() && r.findings.iter().all(|f| f.violation == AMBIGUOUS), "{put}: {r:?}");
@@ -553,11 +553,11 @@ fn honest_client_with_pipelined_service_accept_and_auth_success_passes() {
             .map(|m| (m.event, m.dir, m.payload.first().copied()))
             .collect();
         eprintln!("{put} pipelined [SERVICE_ACCEPT||USERAUTH_SUCCESS]: res={res:?}, timeline={msgs:?}, findings={:?}", r.findings);
-        if matches!(res, Err(puffin::error::Error::SecurityClaim(AUTH_SUCCESS))) {
+        if matches!(res, Err(puffin::error::Error::SecurityClaim(v)) if v.starts_with("[SECURITY] Authentication success unjustified: SM5")) {
             sm5_fired.push(put);
         }
         assert!(
-            matches!(&res, Ok(_)) || matches!(&res, Err(puffin::error::Error::SecurityClaim(v)) if *v == AMBIGUOUS),
+            matches!(&res, Ok(_)) || matches!(&res, Err(puffin::error::Error::SecurityClaim(v)) if v.starts_with("[??] Ambiguous order: ORD")),
             "{put}: {res:?}"
         );
         assert!(r.findings.first().is_none_or(|f| f.violation == AMBIGUOUS), "{put}: {r:?}");
@@ -1046,7 +1046,8 @@ fn ua1_and_ua2_bypasses_are_closed() {
         SshClaim::wire(agent, empty_session_tap),
         claim_from_session2,
     ];
-    assert_eq!(SshSecurityViolationPolicy::check_violation(&claims), Some(IDENTITY));
+    let m = SshSecurityViolationPolicy::check_violation(&claims).unwrap_or("");
+    assert!(m.starts_with("[SECURITY] Authentication bypass: UA2"), "{m}");
 }
 
 /// Negative tests for HA1 on sealed logs (previously 0 negative tests existed!), ALSO proving two
@@ -1316,10 +1317,10 @@ fn wire_auth_and_wiretap_edge_cases_are_handled() {
         },
     );
     let claims = vec![SshClaim::wire(server, tap), empty_fp_claim];
-    assert_eq!(
-        SshSecurityViolationPolicy::check_violation(&claims),
-        Some(IDENTITY),
-        "a publickey claim must name the fingerprint"
+    let m = SshSecurityViolationPolicy::check_violation(&claims).unwrap_or("");
+    assert!(
+        m.starts_with("[SECURITY] Authentication bypass: UA2"),
+        "a publickey claim must name the fingerprint: {m}"
     );
 
     // 5. Short RSA signature with stripped leading 0x00 byte (RFC 4253 §6.6 / RFC 8332 §3):
@@ -2023,6 +2024,47 @@ fn kbdint_a_request_dropped_unanswered_does_not_end_the_exchange() {
     }
     let r = monitor(&s.log);
     assert_eq!(r.findings.first().map(|f| f.rule), Some("SM8"), "{r:?}");
+}
+
+/// Bypass first (triage, 2026-12-01): the policy decides a finding about a server accepting a login
+/// by the identity the server authenticated (its completion claim). A delivered input proved it: a
+/// login out of order, `[CONFORMANCE]`, still a finding. None did: `[SECURITY] Authentication
+/// bypass`, naming whether the attacker holds the secret. No completion claim: `[??]`. The session is
+/// the wolfSSH class of 2026-12-01: a response after the server's real FAILURE, accepted, which
+/// stays SM8.
+#[test]
+fn bypass_first_decides_a_login_by_the_proof_of_the_identity_it_authenticated() {
+    let _g = lock();
+    set_wire_oracle(true);
+    let session = || {
+        let mut s = SealedSession::new(Role::Server, false, false, false);
+        s.send_c2s(&userauth_kbdint(b"userAttackerAuthorized"));
+        s.send_s2c(&info_request(1));
+        s.send_c2s(&info_response(&[b"wrong"]));
+        s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+        s.send_c2s(&info_response(&[b"passwordAttackerAuthorized"]));
+        s.send_s2c(&[52]);
+        WireTap::from_log(s.log)
+    };
+    let agent = AgentName::first();
+    let completion = |user: &str, method: &str| {
+        SshClaim::new(
+            agent,
+            SshClaimInner { auth_method: method.into(), auth_user: user.into(), session_id: vec![1; 32], ..Default::default() },
+        )
+    };
+    let check = |claims: Vec<SshClaim>| SshSecurityViolationPolicy::check_violation(&claims).unwrap_or("").to_string();
+    // the dangling response proved the identity the server authenticated: out of order
+    let m = check(vec![SshClaim::wire(agent, session()), completion("userAttackerAuthorized", "keyboard-interactive")]);
+    assert!(m.starts_with("[CONFORMANCE] Out of order: SM8 at event"), "{m}");
+    assert!(m.contains("userAttackerAuthorized (keyboard-interactive), proven at event"), "{m}");
+    // an identity no input proved, whose secret the attacker does not hold: a bypass
+    let m = check(vec![SshClaim::wire(agent, session()), completion("userHonest", "password")]);
+    assert!(m.starts_with("[SECURITY] Authentication bypass: SM8 at event"), "{m}");
+    assert!(m.contains("userHonest (password), which no input before proved (the attacker does not hold its secret)"), "{m}");
+    // no completion claim: not decided
+    let m = check(vec![SshClaim::wire(agent, session())]);
+    assert!(m.starts_with("[??] Authentication bypass: SM8 at event"), "{m}");
 }
 
 /// Gemini's follow-up (2026-12-01): a USERAUTH_FAILURE before any request is not a possible order.

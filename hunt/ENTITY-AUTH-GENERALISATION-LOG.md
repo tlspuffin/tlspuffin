@@ -1588,3 +1588,32 @@ traces need not load (the user: a work-in-progress branch, campaigns to be relau
   term_zoo 6.
 - **The snapshot cannot be compared any more:** its traces use the old symbols. The relaunched
   campaigns will give the next baseline.
+
+## 2026-12-01: bypass first (triage's request 1)
+
+- **The message.** Approach 2 now reports `[TAG] Category: RULE at event E (type T): detail`, with
+  `[SECURITY]`, `[CONFORMANCE]` or `[??]`. It is the message `execute --outcome`, the corpus tool's
+  policy column and the campaign log show. puffin takes `&'static str`, so each distinct message is
+  interned once. Approach 1's three messages are unchanged: they are bypasses by definition, and the
+  vulnerability catalogue matches them exactly.
+- **The decision.** A finding about a server accepting a login (`Finding::about_a_login`: UA1, and
+  SM3, SM4, SM8 on a server) and UA2 are decided first, by the identity the server's completion
+  claim names:
+  - a delivered input proved it before the finding (`Report::proven`, every valid proof, under
+    keys, for the connection service, not paired with the answers): `[CONFORMANCE] Out of order`,
+    still a finding;
+  - none did: `[SECURITY] Authentication bypass`, naming whether the attacker holds the identity's
+    secret (the header's table);
+  - no completion claim: `[??]`.
+  - The claim alone is not trusted: the proof on the wire is what makes the conformance verdict safe.
+  - A keyboard-interactive response proves the password of the latest keyboard-interactive request's
+    user, its exchange ended or not. The wolfSSH response after a real FAILURE is then
+    `[CONFORMANCE] Out of order: SM8`, still caught, as triage required.
+- **Acknowledgments** never hide a login finding decided `[SECURITY]`. No row of the list is a login
+  rule (SM1, SM2, client SM5, UA6), so nothing changes for them.
+- **Tests:** `bypass_first_decides_a_login_by_the_proof_of_the_identity_it_authenticated` (proven:
+  CONFORMANCE; an honest identity not proven: SECURITY, the attacker lacking its secret; no claim:
+  ??). The tests that compared the old strings now compare the tagged ones. Suites: lib 126,
+  wire_oracle_audit 42, traces 16, wiretap 6, catalogue 31, pinning 1, determinism 2, settle 1.
+- The kbdint3 objectives cannot be replayed with this binary, because their traces use the old
+  identity symbols. Triage's acceptance on real witnesses comes with the relaunched campaigns.

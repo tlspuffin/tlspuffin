@@ -43,7 +43,7 @@ a work-in-progress branch, and the campaigns will be relaunched.
    - the seeds and the CVE witnesses (mechanical: identities renamed, the attacker's own where a seed
      used an honest secret);
    - the tools, the tests and the docs.
-2. **Triage's request 1, bypass first.**
+2. **Triage's request 1, bypass first.** *Done 2026-12-01 (see the log).*
    - UA1 decides on the identity the harness claims: a valid wire proof for it, anywhere before the
      success, gives `[CONFORMANCE] Out of order`; none gives `[SECURITY] Authentication bypass`.
    - Every finding message becomes `[SECURITY|CONFORMANCE|??] <Category>: <precise what>`. The
