@@ -61,6 +61,8 @@ wolfssh160	Client	SM5	97	without a USERAUTH_SUCCESS answering its own request
 wolfssh160	Client	SM5	98	without a USERAUTH_SUCCESS answering its own request
 wolfssh160	Client	SM5	99	without a USERAUTH_SUCCESS answering its own request
 #
+wolfssh160	Server	SM8	52	which no INFO_REQUEST of the server's solicited
+#
 # libssh, plan item C (2026-11-30): libssh grants a password-change request (RFC 4252 §8) on its old
 # password, and its server API does not show the change to the application, so no harness can refuse
 # it. USERAUTH_SUCCESS then says the password was changed: UA6, a conformance finding (the triage
