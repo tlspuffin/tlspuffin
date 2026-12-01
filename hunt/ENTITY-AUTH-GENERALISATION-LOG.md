@@ -1793,5 +1793,10 @@ arose in two cases; each has a real verdict.
   - Its 1,000 payload-mutation tries then cost about 1 s each.
   - This is a test-time cost of the payload machinery. The campaigns run without bit-level mutations
     (D5), so they don't take that path.
-- **Not fixed.** Options, if the CI time matters: skip `fn_sender_channel` as a zoo root, lower the
-  zoo's tries, or change the seed. The full term was not captured (only its first line was logged).
+- **Fixed by the seed** (the user's choice): `MUTATE_EVAL_SEED = 1` in `tests/term_zoo.rs`, and
+  `SSHPUFFIN_ZOO_SEED` overrides it.
+  - Seeds 1-8, timed in parallel (one per core): 62, 59, 200, 55, 73, 70, 69 and 75 s, all passing.
+  - Seed 0 took 1,197 s.
+  - The suite now takes 64 s, as before.
+  - After a change of the signature, time a few seeds again: the same shift can draw another
+    pathological term.
