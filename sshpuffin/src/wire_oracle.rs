@@ -868,6 +868,12 @@ impl State {
                 });
             }
             (Role::Client, USERAUTH_60) if valid && m.sealed => match self.client_pending.front() {
+                // an INFO_REQUEST answering a request the client abandoned already, by a later request
+                // it sent before the INFO_REQUEST came (RFC 4252 §5): it asks nothing, and the server
+                // answers the later one (Gemini, 2026-12-01)
+                Some(true) if self.client_pending.len() > 1 => {
+                    self.client_pending.pop_front();
+                }
                 // an INFO_REQUEST: the exchange goes on, and its request stays unanswered
                 Some(true) => {
                     self.exchange_started = true;
@@ -1139,6 +1145,10 @@ impl State {
                     // a refusal answers its request too (positive answers are counted with SM2–SM4)
                     let q = p.kind() as usize;
                     self.outstanding[q] = self.outstanding[q].saturating_sub(1);
+                } else {
+                    // a refusal before any request: not a possible order (Gemini, 2026-12-01: else a
+                    // settled tick of an IGNORE and a refused request diverged, ORD)
+                    self.impossible = true;
                 }
             }
             UNIMPLEMENTED => {

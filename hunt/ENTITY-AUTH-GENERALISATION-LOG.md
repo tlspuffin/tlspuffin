@@ -1506,7 +1506,12 @@ new seeds, 2 is wolfSSH with keyboard-interactive.
     could not ask on gets FAILURE), but that changes nothing in practice.
   - Every well-formed USERAUTH_REQUEST reaches the harness: a keyboard-interactive one gets a fresh
     INFO_REQUEST and sets the flag, and any other clears it. A request libssh fails to parse is freed
-    with no reply and no callback (`messages.c`, `goto error`). libssh's packet callbacks run before
+    with no reply and no callback (`messages.c`, `goto error`).
+    - *(Corrected the same day, after Gemini's follow-up.) "Well-formed" is too broad. libssh drops
+      the same way, with no reply and no callback, a publickey request whose key does not import or
+      whose signature does not verify. Gemini said libssh answers those with FAILURE, but the 0.12.2
+      code frees them unanswered. These drops are unanswered too, so the R2 change below covers
+      them.* libssh's packet callbacks run before
     any the application adds, so the harness cannot see such a request.
   - Which case the witness is was asked of triage. The code session does not decode it.
 - **Withheld mode, a correction:** the oracle's rules do not read the mode. Only the signature, the
@@ -1533,3 +1538,16 @@ new seeds, 2 is wolfSSH with keyboard-interactive.
   - Test: `kbdint_a_request_dropped_unanswered_does_not_end_the_exchange` (a dropped request: no
     finding; answered: SM8 and UA1; unsettled: UA1). Suites: lib 128, wire_oracle_audit 40.
   - Snapshot: 0 of 37,935 traces differ from the morning's index.
+- **Triage verified the R2 change class-wide** (the new-signatures check on all four kbdint3 corpora).
+  All 358 libssh Server SM8/UA1 are gone in both modes. The wolfSSH findings are unchanged: the client
+  leak (Client SM8/61, 1,185 owned and 1,892 withheld) and the 12 Server SM8 after a real FAILURE,
+  which are true positives and must stay SM8.
+- **Gemini's follow-up** confirmed F-01 to F-12 and raised two residual cases, both fixed:
+  - a USERAUTH_FAILURE before any request is an impossible order (else a settled tick of an IGNORE
+    and a refused request gave two diverging orders, ORD);
+  - an INFO_REQUEST answering a keyboard-interactive request the client already abandoned by a later,
+    pipelined request asks nothing, and the later request takes the server's answer.
+  - Test: `gemini_followup_orders_and_pipelined_client_requests`. Suites: lib 128, wire_oracle_audit
+    41. Snapshot: 0 differences.
+- **Next:** the user's one identity model (`hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md`), then
+  triage's requests 1 and 2 on top of it.

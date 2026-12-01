@@ -2025,6 +2025,37 @@ fn kbdint_a_request_dropped_unanswered_does_not_end_the_exchange() {
     assert_eq!(r.findings.first().map(|f| f.rule), Some("SM8"), "{r:?}");
 }
 
+/// Gemini's follow-up (2026-12-01): a USERAUTH_FAILURE before any request is not a possible order.
+/// A settled tick of an IGNORE and a refused request has one order, not two that diverge (ORD).
+/// And a client that pipelines a password request behind its keyboard-interactive one has abandoned
+/// the exchange before the INFO_REQUEST came: responding to it is SM8.
+#[test]
+fn gemini_followup_orders_and_pipelined_client_requests() {
+    let mut s = SealedSession::build(Role::Server, Opts { settled: true, ..Default::default() });
+    s.log.record_tick();
+    s.send_c2s(&[2, 0, 0, 0, 0]);
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"wrong"));
+    s.log.record_tick();
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    let r = monitor(&s.log);
+    assert!(r.findings.is_empty(), "{r:?}");
+
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
+    // ... and the password request takes the server's answer
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_s2c(&info_request(1));
+    s.send_s2c(&[52]);
+    s.send_c2s(&[90]);
+    assert_eq!(findings(&s.log), vec![]);
+}
+
 /// Gemini audit F-05: the answer to a server's queued INFO_RESPONSE judges the window that response
 /// was delivered in, not the window of a later one of the same type (SM2).
 #[test]
