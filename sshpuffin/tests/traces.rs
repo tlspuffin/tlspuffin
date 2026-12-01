@@ -235,13 +235,27 @@ fn server_session_clients_reach_done() {
     }
 }
 
+/// Whether the build `put` serves keyboard-interactive: libssh always, wolfSSH when built with it.
+fn has_kbdint(put: &str) -> bool {
+    if put.starts_with("libssh") {
+        return true;
+    }
+    let vendor = std::env::var("VENDOR_DIR").unwrap_or_else(|_| format!("{}/../vendor", env!("CARGO_MANIFEST_DIR")));
+    std::fs::read_to_string(format!("{vendor}/{put}/include/wolfssh/puffin_features.h"))
+        .is_ok_and(|h| h.lines().any(|l| l.trim() == "#define WOLFSSH_KEYBOARD_INTERACTIVE"))
+}
+
 /// The seeds of the `default` and `with-divergent` corpora are valid starting points on every PUT:
 ///   * each `default` seed runs to its last step;
 ///   * each `with-divergent` seed runs to its last step or stops at an error of the PUT, never at
 ///     one of the trace itself (an unresolvable query, a term that does not evaluate): the PUT may
 ///     reject what diverges (wolfSSH 1.6.0 rejects the KEXINIT of `kexinit_injection`);
 ///   * every agent completed the first key exchange: it emitted its claim with the session id (the
-///     exchange hash H, 32 bytes), which the s2c decryption recipe reads.
+///     exchange hash H, 32 bytes), which the s2c decryption recipe reads. Except the client of
+///     `seed_server_attacker_session_aesgcm_untrusted`, which must refuse the host key: wolfSSH's
+///     refuses it inside the key exchange, before H.
+/// The two-PUT keyboard-interactive seed needs a server that serves it: not the wolfSSH builds without
+/// keyboard-interactive (all but 1.6.0).
 #[test]
 fn corpus_seeds_run_on_every_put() {
     let client = AgentName::first();
@@ -259,6 +273,9 @@ fn corpus_seeds_run_on_every_put() {
             if aborts(name, &put) {
                 continue; // a known crash of the PUT (`seeds::ABORTS`), triage's
             }
+            if *name == "seed_handshake_two_party_kbdint" && !has_kbdint(&put) {
+                continue;
+            }
             let (res, ctx) = execute_on(&put, &[client, server], trace);
             match &res {
                 Ok(()) => {}
@@ -268,6 +285,9 @@ fn corpus_seeds_run_on_every_put() {
             for agent in [client, server] {
                 if ctx.find_agent(agent).is_err() {
                     continue; // a single-agent seed
+                }
+                if *name == "seed_server_attacker_session_aesgcm_untrusted" {
+                    continue; // its client refuses the host key, wolfSSH's before H
                 }
                 let session_id = ctx
                     .find_claim(agent, TypeShape::of::<Box<SshClaimInner>>())
