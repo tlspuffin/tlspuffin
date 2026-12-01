@@ -1518,3 +1518,18 @@ new seeds, 2 is wolfSSH with keyboard-interactive.
   A 2026-11-26 trace goes from ORD to no finding. Its tick has 2 inputs and an UNIMPLEMENTED, and the
   only order that broke SM6 sent the UNIMPLEMENTED before the input it names, which is now
   impossible.
+- **Triage's answer on the libssh guard** (12-01): the kbdint3 witness's middle request is a
+  keyboard-interactive USERAUTH_REQUEST without the language tag and submethods. libssh drops it
+  unparsed, with no callback and no reply. So no harness guard can see it, and triage withdrew the
+  return-value suggestion (that guard stays: it is harmless). Triage's classification: not a libssh
+  bug, not a bypass. Triage recommended an oracle change, the user having the final call:
+  - **R2 now leaves the exchange in place.** In a settled log, a USERAUTH_REQUEST the PUT leaves
+    unanswered until the next delivery was dropped (R2), and it no longer ends the
+    keyboard-interactive exchange it arrived in. Each request keeps the exchange it ended
+    (`Pending.abandoned`), and R2 restores it. Whether the request parses does not matter: the rule
+    keys on the PUT's output.
+  - Unsettled, the oracle cannot tell a dropped request from a slow answer, and the request ends the
+    exchange as before.
+  - Test: `kbdint_a_request_dropped_unanswered_does_not_end_the_exchange` (a dropped request: no
+    finding; answered: SM8 and UA1; unsettled: UA1). Suites: lib 128, wire_oracle_audit 40.
+  - Snapshot: 0 of 37,935 traces differ from the morning's index.

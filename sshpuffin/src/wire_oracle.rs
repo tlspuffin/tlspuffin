@@ -13,10 +13,10 @@
 //! | UA0 | a server sends USERAUTH_SUCCESS at most once (RFC 4252 §5.1) | "Out-of-order message sent" |
 //! | SM2, SM3, SM4 (clients) | a PUT answers positively a message delivered where the RFCs forbid it: in the peer's KEX window (SM2), connection protocol before authentication (SM3, RFC 4252 §6), the other direction's message (SM4). A USERAUTH_FAILURE of partial success answers positively (RFC 4252 §5.1). A server answers its USERAUTH_REQUESTs and INFO_RESPONSEs in order: the one an answer judges is the oldest unanswered, which keeps its own window | "Out-of-order message accepted" |
 //! | SM4 (servers) | a server that was delivered a USERAUTH_SUCCESS (a client never sends one) serves the connection protocol without having sent one itself: it acted on it (the CVE-2018-10933 shape) | "Out-of-order message accepted" |
-//! | UA1 | each USERAUTH_SUCCESS a server sends (O1) answers, in order (RFC 4252 §5.1), a request that proved, under keys, an authorized identity for the connection service (for keyboard-interactive, an INFO_RESPONSE answering with the user's authorized password, in the exchange of a request for that service; the request alone proves nothing. A solicited response that proved it, and that the server answered with a further INFO_REQUEST, proves it for the exchange's later rounds, RFC 4256 §3.3); a server sending a positive connection-protocol message (O2) sent USERAUTH_SUCCESS first. In a settled log, a request the PUT left unanswered until the next delivery was dropped (it was idle with it) and takes no answer (R2) | "User authentication unjustified" |
+//! | UA1 | each USERAUTH_SUCCESS a server sends (O1) answers, in order (RFC 4252 §5.1), a request that proved, under keys, an authorized identity for the connection service (for keyboard-interactive, an INFO_RESPONSE answering with the user's authorized password, in the exchange of a request for that service; the request alone proves nothing. A solicited response that proved it, and that the server answered with a further INFO_REQUEST, proves it for the exchange's later rounds, RFC 4256 §3.3); a server sending a positive connection-protocol message (O2) sent USERAUTH_SUCCESS first. In a settled log, a request the PUT left unanswered until the next delivery was dropped (it was idle with it) and takes no answer (R2), nor ends the keyboard-interactive exchange it arrived in | "User authentication unjustified" |
 //! | UA4 | a server answering USERAUTH_SUCCESS to a publickey request whose algorithm name is not its signature's accepted an algorithm it does not support (RFC 4252 §7: it must reject the request). The signature, over the name as sent, still proves the identity (R3) | "Credential algorithm mismatch accepted" |
 //! | SM5 | a client sending a positive connection-protocol message (O3) got a USERAUTH_SUCCESS answering one of its own outstanding requests, under keys. A keyboard-interactive request stays outstanding through the INFO_REQUESTs of its exchange, which the server may end with a USERAUTH_SUCCESS after any of them (RFC 4256 §3.4); an INFO_RESPONSE is no request | "Authentication success unjustified" |
-//! | SM8 (servers) | a server acts on an INFO_RESPONSE that no INFO_REQUEST of its own solicited: it answers it with USERAUTH_SUCCESS, a further INFO_REQUEST, or a USERAUTH_FAILURE of partial success (RFC 4252 §5.1: the step succeeded). A response is solicited when an INFO_REQUEST of the server's keyboard-interactive exchange awaits one as it arrives; a USERAUTH_SUCCESS or FAILURE, or a new USERAUTH_REQUEST, ends the exchange (RFC 4256 §3.2–§3.4, RFC 4252 §5). Judged on the response, not on the answer: after a solicited response, no INFO_REQUEST is outstanding at an honest USERAUTH_SUCCESS | "Out-of-order message accepted" |
+//! | SM8 (servers) | a server acts on an INFO_RESPONSE that no INFO_REQUEST of its own solicited: it answers it with USERAUTH_SUCCESS, a further INFO_REQUEST, or a USERAUTH_FAILURE of partial success (RFC 4252 §5.1: the step succeeded). A response is solicited when an INFO_REQUEST of the server's keyboard-interactive exchange awaits one as it arrives; a USERAUTH_SUCCESS or FAILURE, or a new USERAUTH_REQUEST, ends the exchange (RFC 4256 §3.2–§3.4, RFC 4252 §5), unless the PUT drops that request unanswered (R2: libssh drops a malformed one). Judged on the response, not on the answer: after a solicited response, no INFO_REQUEST is outstanding at an honest USERAUTH_SUCCESS | "Out-of-order message accepted" |
 //! | SM8 (clients) | a client sends an INFO_RESPONSE only to an INFO_REQUEST of a keyboard-interactive exchange it started (RFC 4256 §3.4) | "Out-of-order message sent" |
 //! | UA6 | a server answering a password-change request (RFC 4252 §8, the boolean TRUE) with USERAUTH_SUCCESS, or with a USERAUTH_FAILURE of partial success, says the password was changed (§8). The deployment changes none: the allow-list is fixed, and the harnesses refuse a change where the library shows it to them (wolfSSH; libssh's server API does not). The old password still proves the identity (R3, UA1) | "Password change claimed" |
 //! | UA5 | a server answering an INFO_RESPONSE whose number of responses is not its INFO_REQUEST's number of prompts (the number it announces, if it does not parse), or a solicited one that does not parse, with anything but a USERAUTH_FAILURE that is not of partial success (RFC 4256 §3.4: it must send a failure) | "Interactive response mismatch accepted" |
@@ -484,6 +484,9 @@ struct Pending {
     /// The rule its delivery broke and the window it was delivered in (SM2–SM4), judged when the
     /// server answers it positively.
     breach: Option<(&'static str, &'static str)>,
+    /// A request: the keyboard-interactive exchange it ended as it arrived, which goes on if the PUT
+    /// drops the request unanswered (R2).
+    abandoned: Option<Exchange>,
     /// A publickey request naming another algorithm than its signature's: (named, signature's).
     mismatch: Option<(Vec<u8>, Vec<u8>)>,
     asked: Asked,
@@ -785,6 +788,9 @@ impl State {
         match (role, t) {
             (Role::Server, USERAUTH_SUCCESS) => self.success_delivered = true,
             (Role::Server, USERAUTH_REQUEST) => {
+                // a new request abandons the attempt before it (RFC 4252 §5), unless the PUT drops it
+                // unanswered (R2)
+                let abandoned = self.exchange.take();
                 // every request is queued, to keep the answers aligned; only one delivered under
                 // keys can prove anything (one delivered out of window is SM2's concern, not a
                 // missing proof)
@@ -804,6 +810,7 @@ impl State {
                         seq: m.seq,
                         parsed: true,
                         breach: rule.map(|r| (r, window)),
+                        abandoned,
                         mismatch: req.algorithm_mismatch(),
                         asked: Asked::Request {
                             interactive: req.interactive(),
@@ -818,13 +825,12 @@ impl State {
                         seq: m.seq,
                         parsed: false,
                         breach: rule.map(|r| (r, window)),
+                        abandoned,
                         mismatch: None,
                         asked: Asked::Request { interactive: false, service_ok: false, change: false },
                     },
                 };
                 self.pending.push_back(pending);
-                // a new request abandons the attempt before it (RFC 4252 §5)
-                self.exchange = None;
             }
             (Role::Server, INFO_RESPONSE) => {
                 // queued as a request is; solicited if an INFO_REQUEST of the exchange awaited it. Its
@@ -856,6 +862,7 @@ impl State {
                     seq: m.seq,
                     parsed: response.is_some(),
                     breach: rule.map(|r| (r, window)),
+                    abandoned: None,
                     mismatch: None,
                     asked: Asked::Response { solicited: awaiting.is_some(), counts },
                 });
@@ -1490,7 +1497,10 @@ fn monitor_and_cacheable(log: &WireLog) -> (Report, bool) {
         // R2: a settled PUT emitted everything it had to say before this delivery: a request still
         // unanswered was dropped, and a later answer is not its
         if log.settled() && n > 0 && !state.pending.is_empty() {
-            for p in std::mem::take(&mut state.pending) {
+            // a dropped request did not end the keyboard-interactive exchange it arrived in: the PUT
+            // never acted on it (libssh drops a malformed one unparsed; triage, 2026-12-01)
+            let mut resumed = None;
+            for mut p in std::mem::take(&mut state.pending) {
                 let q = p.kind() as usize;
                 state.outstanding[q] = state.outstanding[q].saturating_sub(1);
                 state.report.notes.push(format!(
@@ -1498,6 +1508,10 @@ fn monitor_and_cacheable(log: &WireLog) -> (Report, bool) {
                     p.what(),
                     p.event
                 ));
+                resumed = resumed.or(p.abandoned.take());
+            }
+            if state.exchange.is_none() {
+                state.exchange = resumed;
             }
         }
         let recorded = [vec![true; n], vec![false; m]].concat();

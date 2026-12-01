@@ -1973,6 +1973,58 @@ fn kbdint_a_60_that_is_no_info_request_opens_no_exchange() {
     assert_eq!(findings(&s.log), vec![("SM8", ACCEPTED), ("UA1", USER_AUTH)]);
 }
 
+/// R2 and keyboard-interactive (triage, 2026-12-01): in a settled log, a request the server leaves
+/// unanswered while idle was dropped, and does not end the exchange it arrived in: the server never
+/// acted on it (libssh drops a malformed request unparsed, with no reply). The response after it
+/// answers the exchange's INFO_REQUEST. Answered, the request ends the exchange; unsettled, the
+/// oracle cannot tell, and the FIFO decides.
+#[test]
+fn kbdint_a_request_dropped_unanswered_does_not_end_the_exchange() {
+    let wrong = userauth_pw(b"user", b"ssh-connection", 0, b"wrong");
+    let session = |settled: bool, answered: bool| {
+        let mut s = SealedSession::build(Role::Server, Opts { settled, ..Default::default() });
+        s.log.record_tick();
+        s.send_c2s(&userauth_kbdint(b"user"));
+        s.log.record_tick();
+        s.send_s2c(&info_request(1));
+        s.log.record_tick();
+        s.send_c2s(&wrong);
+        s.log.record_tick();
+        if answered {
+            s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+        } else {
+            s.log.record_tick(); // the PUT settles: nothing to say
+        }
+        s.log.record_tick();
+        s.send_c2s(&info_response(&[b"test"]));
+        s.log.record_tick();
+        s.send_s2c(&[52]);
+        monitor(&s.log)
+    };
+    let r = session(true, false);
+    assert!(r.findings.is_empty() && r.justified.len() == 1, "{r:?}");
+    assert!(r.notes.iter().any(|n| n.contains("dropped")), "{r:?}");
+    let r = session(true, true);
+    assert_eq!(r.findings.iter().map(|f| f.rule).collect::<Vec<_>>(), vec!["SM8", "UA1"], "{r:?}");
+    let r = session(false, false);
+    assert!(r.findings.iter().any(|f| f.rule == "UA1"), "{r:?}");
+    // what R2 must not relax (triage, 2026-12-01: the wolfSSH class): a response after the server's
+    // real FAILURE, settled, is still unsolicited
+    let mut s = SealedSession::build(Role::Server, Opts { settled: true, ..Default::default() });
+    for (request, answer) in [
+        (userauth_kbdint(b"user"), info_request(1)),
+        (info_response(&[b"wrong"]), vec![51, 0, 0, 0, 0, 0]),
+        (info_response(&[b"test"]), vec![52]),
+    ] {
+        s.log.record_tick();
+        s.send_c2s(&request);
+        s.log.record_tick();
+        s.send_s2c(&answer);
+    }
+    let r = monitor(&s.log);
+    assert_eq!(r.findings.first().map(|f| f.rule), Some("SM8"), "{r:?}");
+}
+
 /// Gemini audit F-05: the answer to a server's queued INFO_RESPONSE judges the window that response
 /// was delivered in, not the window of a later one of the same type (SM2).
 #[test]
