@@ -165,6 +165,14 @@ pub enum AgentType {
     Client,
 }
 
+/// A user-authentication method a server lists (`SshDescriptorConfig::login_method`).
+#[derive(Serialize, Deserialize, Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum LoginMethod {
+    Password,
+    KeyboardInteractive,
+    Publickey,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Hash)]
 pub struct SshDescriptorConfig {
     /// Whether the agent which holds this descriptor is a server.
@@ -196,6 +204,13 @@ pub struct SshDescriptorConfig {
     /// Ignored for a server.
     #[serde(default)]
     pub trusted_host: crate::put::HostId,
+    /// A server's: the one user-authentication method it lists in USERAUTH_FAILURE (rule coverage,
+    /// 2026-12-01). `None` lists publickey and password, the bytes of the differential corpus. The
+    /// honest client harnesses follow the list (password if listed, then keyboard-interactive, then
+    /// publickey with keyHonest), so a two-PUT seed picks the method of its login with its server's.
+    /// Ignored for a client.
+    #[serde(default)]
+    pub login_method: Option<LoginMethod>,
 }
 
 impl ProtocolDescriptorConfig for SshDescriptorConfig {
@@ -208,6 +223,7 @@ impl ProtocolDescriptorConfig for SshDescriptorConfig {
             && self.hostkey_algos == other.hostkey_algos
             && self.server_sig_algs == other.server_sig_algs
             && self.trusted_host == other.trusted_host
+            && self.login_method == other.login_method
     }
 }
 
@@ -222,6 +238,7 @@ impl Default for SshDescriptorConfig {
             hostkey_algos: None,
             server_sig_algs: None,
             trusted_host: crate::put::HostId::default(),
+            login_method: None,
         }
     }
 }

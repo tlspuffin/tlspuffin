@@ -1753,6 +1753,33 @@ mod tests {
     use super::*;
     use crate::ssh::message::{ServiceRequestMessage, SshMessage};
 
+    /// The client harnesses' copy of keyHonest (`include/puffin/ssh_honest_client_key.h`, for the
+    /// two-PUT publickey seed) is this key: the same OpenSSH text and public-key blob. (The PKCS#1
+    /// form is checked by the seed itself: a wolfSSH client signing with another key is refused.)
+    #[test]
+    fn the_harnesses_hold_key_honest() {
+        let header = include_str!("../../include/puffin/ssh_honest_client_key.h");
+        let array = |name: &str| -> Vec<u8> {
+            let start = header.find(&format!("{name}[]")).expect(name);
+            let body = &header[start..];
+            let body = &body[body.find('{').unwrap() + 1..body.find("};").unwrap()];
+            body.split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(|t| u8::from_str_radix(t.trim_start_matches("0x"), 16).unwrap())
+                .collect()
+        };
+        let start = header.find("SSH_HONEST_CLIENT_KEY_OPENSSH[]").unwrap();
+        let text: String = header[start..header[start..].find(';').unwrap() + start]
+            .lines()
+            .skip(1)
+            .map(|l| l.trim().trim_start_matches('"').trim_end_matches('"').trim_end_matches("\\n").to_string() + "\n")
+            .collect();
+        assert_eq!(text.trim_end(), KEY_HONEST_OPENSSH.trim_end());
+        assert_eq!(array("SSH_HONEST_CLIENT_KEY_BLOB"), fn_client_honest_pubkey_blob().unwrap().0);
+        assert!(array("SSH_HONEST_CLIENT_KEY_DER").len() > 1000, "an RSA-3072 PKCS#1 key");
+    }
+
     #[test]
     fn client_identities_load_and_are_distinct() {
         // Guards against a copy-paste error in the embedded PEMs: each key must parse, yield an

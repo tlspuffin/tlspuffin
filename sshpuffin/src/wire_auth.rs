@@ -44,6 +44,11 @@ impl Authorized {
             .iter()
             .any(|(u, p)| u.as_bytes() == user && p == password)
     }
+
+    /// Whether `user` has any authorized credential.
+    pub fn user(&self, user: &[u8]) -> bool {
+        self.keys.iter().any(|(u, _)| u.as_bytes() == user) || self.passwords.iter().any(|(u, _)| u.as_bytes() == user)
+    }
 }
 
 /// Who holds an identity's secret (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md), from the header's
@@ -459,7 +464,9 @@ pub enum Credential {
     Interactive { submethods: Vec<u8> },
     /// "publickey" without a signature: a query (RFC 4252 §7).
     KeyQuery { algorithm: Vec<u8>, key_blob: Vec<u8> },
-    /// "publickey" with a signature, and the data it must sign (RFC 4252 §7).
+    /// "publickey" with a signature, and the data it must sign (RFC 4252 §7). Also
+    /// "publickey-hostbound-v00@openssh.com" (OpenSSH `PROTOCOL` §2.5, libssh 0.12's client default),
+    /// whose server host key, after the public key, is signed with the rest.
     KeySignature {
         algorithm: Vec<u8>,
         key_blob: Vec<u8>,
@@ -469,6 +476,11 @@ pub enum Credential {
         signed_suffix: Vec<u8>,
     },
 }
+
+/// OpenSSH's host-bound publickey method (`PROTOCOL` §2.5): "publickey" with the server's host key
+/// after the public key, signed with the rest. libssh 0.12's client uses it where the server
+/// announces `publickey-hostbound@openssh.com` in EXT_INFO, as libssh 0.12's server does.
+pub const HOSTBOUND: &[u8] = b"publickey-hostbound-v00@openssh.com";
 
 impl UserauthRequest {
     /// Parse a USERAUTH_REQUEST payload (message number 50 first). `None` if malformed: a field
@@ -491,12 +503,15 @@ impl UserauthRequest {
                 let new = if change { take_string(&mut r).map(<[u8]>::to_vec) } else { None };
                 Credential::Password { password, new, change }
             }
-            b"publickey" => {
+            b"publickey" | HOSTBOUND => {
                 let flag_at = payload.len() - r.len();
                 let has_sig = *r.first()? != 0;
                 r = &r[1..];
                 let algorithm = take_string(&mut r)?.to_vec();
                 let key_blob = take_string(&mut r)?.to_vec();
+                if method == HOSTBOUND {
+                    take_string(&mut r)?; // the server host key, signed with the rest
+                }
                 if has_sig {
                     let signed_len = payload.len() - r.len();
                     let signature = take_string(&mut r)?.to_vec();
@@ -562,6 +577,16 @@ impl UserauthRequest {
                 verify(key_blob, signature, &data)
             }
             _ => SigCheck::Invalid,
+        }
+    }
+
+    /// The method of the identity the request is for: "publickey" for the host-bound variant, whose
+    /// identity is the same (the user and the key), and which the harnesses' completion claims name
+    /// so. The method itself otherwise.
+    pub fn identity_method(&self) -> Vec<u8> {
+        match self.method.as_slice() {
+            HOSTBOUND => b"publickey".to_vec(),
+            m => m.to_vec(),
         }
     }
 
@@ -883,6 +908,51 @@ mod tests {
         let sig = [s(b"rsa-sha2-256"), s(&fn_sign_exchange_hash_attacker_trusted(&h).unwrap().0)].concat();
         assert_eq!(verify(&d, &sig, &h.0), SigCheck::Valid);
         assert_eq!(verify(&host_a, &sig, &h.0), SigCheck::Invalid);
+    }
+
+    /// The host-bound publickey method (OpenSSH `PROTOCOL` §2.5, libssh 0.12's client): the server host
+    /// key after the public key is read and signed with the rest, so a plain publickey signature does
+    /// not prove it; its identity's method is "publickey", as the harnesses claim. (A valid host-bound
+    /// signature is checked on libssh 0.12.2 by the two-PUT publickey seed, `tests/wiretap.rs`.)
+    #[test]
+    fn the_host_bound_publickey_method() {
+        use crate::ssh::fn_impl::fn_crypto::*;
+        use crate::ssh::message::{AlgoName, ServiceName, SessionId, SshPublicKeyBlob, Username};
+        let blob = fn_client_attacker_authorized_pubkey_blob().unwrap().0;
+        let sid = vec![0x22u8; 32];
+        let sig = fn_sign_userauth_attacker_authorized(
+            &AlgoName::new(b"rsa-sha2-256".to_vec()),
+            &SessionId::new(sid.clone()),
+            &Username::new(b"userAttackerAuthorized".to_vec()),
+            &ServiceName::new(b"ssh-connection".to_vec()),
+            &SshPublicKeyBlob::new(blob.clone()),
+        )
+        .unwrap()
+        .0;
+        let request = |method: &[u8], host_key: Option<&[u8]>| {
+            [
+                vec![50],
+                s(b"userAttackerAuthorized"),
+                s(b"ssh-connection"),
+                s(method),
+                vec![1],
+                s(b"rsa-sha2-256"),
+                s(&blob),
+                host_key.map(s).unwrap_or_default(),
+                s(&[s(b"rsa-sha2-256"), s(&sig)].concat()),
+            ]
+            .concat()
+        };
+        let plain = UserauthRequest::parse(&request(b"publickey", None)).unwrap();
+        assert_eq!((plain.proves(&sid), plain.identity_method()), (SigCheck::Valid, b"publickey".to_vec()));
+        let bound = UserauthRequest::parse(&request(HOSTBOUND, Some(b"hostkey"))).unwrap();
+        assert_eq!(bound.trailing, 0, "the host key is read");
+        let Credential::KeySignature { signed_suffix, .. } = &bound.credential else { panic!("{bound:?}") };
+        assert!(signed_suffix.ends_with(&s(b"hostkey")), "the host key is signed");
+        assert_eq!(bound.proves(&sid), SigCheck::Invalid, "a plain publickey signature proves no host-bound request");
+        assert_eq!((bound.identity_method(), bound.key_fingerprint()), (b"publickey".to_vec(), plain.key_fingerprint()));
+        // cut short before the host key: malformed
+        assert_eq!(UserauthRequest::parse(&request(HOSTBOUND, None)[..60]), None);
     }
 
     /// A signature of another algorithm than the name the request gives still proves the identity (the

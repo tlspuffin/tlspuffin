@@ -108,7 +108,7 @@ mod tests {
     use super::*;
 
     fn finding(rule: &'static str, msg_type: u8, detail: &str) -> Finding {
-        Finding { rule, violation: "x", event: 0, msg_type, detail: detail.into() }
+        Finding { rule, violation: "x", event: 0, msg_type, detail: detail.into(), cause: None }
     }
 
     #[test]

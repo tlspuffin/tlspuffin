@@ -42,6 +42,7 @@
 #include "bindings.h"
 #include "rng.h"
 #include <puffin/ssh_authorized_creds.h>
+#include <puffin/ssh_honest_client_key.h>
 
 /*
  * Claim instrumentation (HAS_CLAIMS).
@@ -150,8 +151,9 @@ struct AGENT_TYPE
     char state_desc[256]; /* human-readable state for describe_state */
 
     /* Client-role progress flags (see the SSH_CLIENT branch of libssh_progress). */
-    bool auth_none_done;     /* the "none" probe was refused; now use password */
-    bool use_kbdint;         /* ... or keyboard-interactive: the server lists it, and not password */
+    bool auth_none_done;     /* the "none" probe was refused; now use <login> */
+    SSH_LOGIN_METHOD login;  /* the method after it, from the server's list (see the AUTH state) */
+    ssh_key user_key;        /* keyHonest, imported on the first publickey attempt */
     bool pinned;             /* client: a known_hosts pin is set (Phase 5), checked after KEX */
     bool client_chan_opened; /* CHANNEL_OPEN confirmed; now send the shell request */
 
@@ -546,6 +548,8 @@ static void libssh_destroy(AGENT agent)
 
     ssh_disconnect(agent->session);
     ssh_free(agent->session);
+    if (agent->user_key)
+        ssh_key_free(agent->user_key);
 
     /* ssh_free() closes put_fd in most cases, but not when the session
        errored before its socket layer was fully initialised (e.g. early
@@ -714,8 +718,9 @@ static void cb_global_request(ssh_session session, ssh_message message, void *us
  * libssh leaves a response whose number of answers is not the number of prompts to the
  * application (it logs a warning and passes it on): the harness refuses it itself, below, by
  * accepting exactly one answer (Gemini audit F-12; until 2026-12-01 this comment said libssh did).
- * keyboard-interactive is not added to the methods the server lists (ssh_set_auth_methods), so its
- * USERAUTH_FAILURE bytes stay those of the differential corpus; libssh dispatches the request anyway.
+ * keyboard-interactive is not added to the methods the server lists by default (ssh_set_auth_methods),
+ * so its USERAUTH_FAILURE bytes stay those of the differential corpus; libssh dispatches the request
+ * anyway. A descriptor listing only keyboard-interactive (SSH_LOGIN_KEYBOARD_INTERACTIVE) lists it.
  * On this API the application sends the INFO_REQUEST, and keeps the exchange (the user above), so it
  * also keeps whether its INFO_REQUEST awaits a response (kbdint_asked): a response it did not ask for
  * gets USERAUTH_FAILURE, whatever it holds (RFC 4256 §3.4), as a careful application does. Before
@@ -1242,6 +1247,33 @@ static int client_kbdint(AGENT agent)
     return SSH_AUTH_AGAIN;
 }
 
+/* One step of the client's publickey login (rule coverage, 2026-12-01): userHonest signs with
+ * keyHonest directly, without a query first, as wolfSSH's client does. */
+static int client_publickey(AGENT agent)
+{
+    if (agent->user_key == NULL &&
+        ssh_pki_import_privkey_base64(SSH_HONEST_CLIENT_KEY_OPENSSH, NULL, NULL, NULL, &agent->user_key) !=
+            SSH_OK)
+        return SSH_AUTH_ERROR;
+    return ssh_userauth_publickey(agent->session, NULL, agent->user_key);
+}
+
+/* The methods a server lists in USERAUTH_FAILURE: its descriptor's (see SSH_LOGIN_METHOD). */
+static int listed_methods(SSH_LOGIN_METHOD login)
+{
+    switch (login)
+    {
+    case SSH_LOGIN_PASSWORD:
+        return SSH_AUTH_METHOD_PASSWORD;
+    case SSH_LOGIN_KEYBOARD_INTERACTIVE:
+        return SSH_AUTH_METHOD_INTERACTIVE;
+    case SSH_LOGIN_PUBLICKEY:
+        return SSH_AUTH_METHOD_PUBLICKEY;
+    default:
+        return SSH_AUTH_METHOD_PUBLICKEY | SSH_AUTH_METHOD_PASSWORD;
+    }
+}
+
 static RESULT libssh_progress(AGENT agent)
 {
     /* Record liveness depth for claim-coverage (incl. runs that later abort), after the step
@@ -1304,8 +1336,7 @@ static RESULT libssh_step(AGENT agent)
              * channel open). Server callbacks run first, so existing seeds are
              * unaffected; this only catches the fall-through. */
             ssh_set_message_callback(agent->session, cb_message, agent);
-            ssh_set_auth_methods(agent->session,
-                                 SSH_AUTH_METHOD_PUBLICKEY | SSH_AUTH_METHOD_PASSWORD);
+            ssh_set_auth_methods(agent->session, listed_methods(agent->descriptor.login_method));
             agent->callbacks_ready = true;
         }
 
@@ -1415,8 +1446,9 @@ static RESULT libssh_step(AGENT agent)
             for (int i = 0; i < 4; ++i)
             {
                 int rc = !agent->auth_none_done ? ssh_userauth_none(agent->session, NULL)
-                         : agent->use_kbdint    ? client_kbdint(agent)
-                                                : ssh_userauth_password(agent->session, NULL, "passwordHonest");
+                         : agent->login == SSH_LOGIN_KEYBOARD_INTERACTIVE ? client_kbdint(agent)
+                         : agent->login == SSH_LOGIN_PUBLICKEY ? client_publickey(agent)
+                                                               : ssh_userauth_password(agent->session, NULL, "passwordHonest");
                 if (rc == SSH_AUTH_AGAIN)
                 {
                     continue;
@@ -1431,11 +1463,14 @@ static RESULT libssh_step(AGENT agent)
                 if ((rc == SSH_AUTH_DENIED || rc == SSH_AUTH_PARTIAL) && !agent->auth_none_done)
                 {
                     agent->auth_none_done = true; /* "none" refused: fall back */
-                    /* keyboard-interactive (plan item A) only if the server lists it and not
-                     * password: against every server that lists password, the flow is unchanged */
+                    /* password if the server lists it: against every server that lists password,
+                     * the flow is unchanged. Otherwise keyboard-interactive (plan item A), then
+                     * publickey with keyHonest (rule coverage), whichever it lists. */
                     int methods = ssh_userauth_list(agent->session, NULL);
-                    agent->use_kbdint = !(methods & SSH_AUTH_METHOD_PASSWORD) &&
-                                        (methods & SSH_AUTH_METHOD_INTERACTIVE);
+                    agent->login = (methods & SSH_AUTH_METHOD_PASSWORD)      ? SSH_LOGIN_PASSWORD
+                                   : (methods & SSH_AUTH_METHOD_INTERACTIVE) ? SSH_LOGIN_KEYBOARD_INTERACTIVE
+                                   : (methods & SSH_AUTH_METHOD_PUBLICKEY)   ? SSH_LOGIN_PUBLICKEY
+                                                                             : SSH_LOGIN_PASSWORD;
                     continue;
                 }
                 if (rc == SSH_AUTH_DENIED || rc == SSH_AUTH_PARTIAL)

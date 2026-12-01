@@ -33,9 +33,9 @@ use crate::wiretap::Role;
 /// on its wire). `SSHPUFFIN_WIRE_ORACLE=0` switches it off.
 ///
 /// **Bypass first** (triage, 2026-12-01). Approach 2's message is `[TAG] Category: RULE at event E
-/// (type T): what is wrong`, the tag `[SECURITY]`, `[CONFORMANCE]` or `[??]`. A finding about a server
-/// accepting a login (`Finding::about_a_login`: UA1, and SM3, SM4, SM8 on a server) and UA2 are
-/// decided first: is it an authentication bypass?
+/// (type T): what is wrong`, the tag `[SECURITY]`, `[CONFORMANCE]` or `[OBSERVABILITY]`
+/// (`crate::wire_oracle::Tag`). A finding about a server accepting a login (`Finding::about_a_login`:
+/// UA1, and SM3, SM4, SM8 on a server) and UA2 are decided first: is it an authentication bypass?
 /// - The identity the server authenticated is the one its completion claim names (the harness's
 ///   record of the credential it approved).
 /// - A delivered input proved that identity before the finding (`Report::proven`, anywhere in the
@@ -44,8 +44,14 @@ use crate::wiretap::Role;
 /// - None did: `[SECURITY] Authentication bypass`, naming whether the attacker holds the identity's
 ///   secret. The claim alone proves nothing (a server bug could make one with no proof): the proof on
 ///   the wire is what makes the conformance verdict safe.
-/// - No completion claim: `[??]`, a bypass not ruled out.
-/// Other findings take their rule's class. An acknowledgment (`crate::acknowledged`) never hides a
+/// - No completion claim: the harness approved no credential (it claims with every approval, in the
+///   tick of it). The server logging the client in anyway (a USERAUTH_SUCCESS, a USERAUTH_FAILURE of
+///   partial success, the connection protocol served) is `[SECURITY] Authentication bypass`; a server
+///   that only asked again (SM8 answered by an INFO_REQUEST) authenticated nobody: `[CONFORMANCE] Out
+///   of order`.
+/// ORD (an order the tap lacks decides) takes the verdict of its cause, the finding of the order it
+/// cannot rule out, under its own category "Ambiguous order"; without a cause it is
+/// `[OBSERVABILITY]`. Other findings take their rule's class. An acknowledgment (`crate::acknowledged`) never hides a
 /// login finding decided `[SECURITY]`. Approach 1's messages stay as they are: they are bypasses by
 /// definition, and the vulnerability catalogue matches them exactly.
 pub struct SshSecurityViolationPolicy;
@@ -177,15 +183,27 @@ fn first_message(role: Role, report: &Report, claim: Option<&SshClaimInner>) -> 
 /// Bypass first: the tag and category of finding `f` of a `role` session, and what the policy adds
 /// about the identity the server authenticated.
 fn judge(role: Role, report: &Report, claim: Option<&SshClaimInner>, f: &Finding) -> (Tag, &'static str, String) {
+    if let Some(cause) = &f.cause {
+        let (tag, _, about) = judge(role, report, claim, cause);
+        return (tag, f.category(), about);
+    }
     if !f.about_a_login(role) {
         return (f.default_tag(), f.category(), String::new());
     }
     let Some(c) = claim.filter(|c| !c.auth_method.is_empty()) else {
-        return (
-            Tag::Undecided,
-            "Authentication bypass",
-            "; no completion claim names an identity the server authenticated".into(),
-        );
+        return if f.rule == "SM8" && f.msg_type == crate::wire_auth::INFO_REQUEST {
+            (
+                Tag::Conformance,
+                "Out of order",
+                "; the harness approved no credential, and the server only asked again".into(),
+            )
+        } else {
+            (
+                Tag::Security,
+                "Authentication bypass",
+                "; the harness approved no credential (no completion claim names one)".into(),
+            )
+        };
     };
     let who = who(c);
     match report.proven.iter().find(|(id, at)| names(c, id) && *at < f.event) {
@@ -208,10 +226,15 @@ fn who(c: &SshClaimInner) -> String {
     format!("{} ({})", c.auth_user, c.auth_method)
 }
 
-/// Who holds the secret of user `user` (the header's ownership table), for a bypass message.
+/// Who holds the secret of user `user` (the header's ownership table), and whether the deployment
+/// authorizes it (the allow-list), for a bypass message.
 fn held(user: &str) -> &'static str {
+    let authorized = crate::wire_auth::AUTHORIZED.as_ref().is_some_and(|a| a.user(user.as_bytes()));
     match crate::wire_auth::IDENTITIES.as_ref().and_then(|ids| ids.iter().find(|o| o.id == user)) {
-        Some(o) if o.held_by.iter().any(|h| h == "attacker") => " (an account of the attacker's own)",
+        Some(o) if o.held_by.iter().any(|h| h == "attacker") => match authorized {
+            true => " (an account of the attacker's own, which the deployment authorizes)",
+            false => " (an identity of the attacker's, which the deployment does not authorize)",
+        },
         Some(_) => " (the attacker does not hold its secret)",
         None => " (no identity of the model)",
     }

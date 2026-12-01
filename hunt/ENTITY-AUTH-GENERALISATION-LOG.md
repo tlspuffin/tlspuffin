@@ -1643,3 +1643,88 @@ traces need not load (the user: a work-in-progress branch, campaigns to be relau
     differential corpus's FAILURE bytes);
   - for publickey, keyHonest in the client harnesses.
 - **Suites:** lib 128, wire_oracle_audit 44, wiretap 6.
+
+## 2026-12-01: no undecided tag (the user's note on `[??]`)
+
+The user asked to replace `[??]` with the categories that are missing, without a placeholder. It
+arose in two cases; each has a real verdict.
+
+- **A login finding with no completion claim** (UA1, and SM3, SM4, SM8 accepted, on a server).
+  - Both harnesses make the completion claim with every approval, in the tick of it: libssh after
+    `dispatch_server_events` once a callback set `authenticated`; wolfSSH in its auth callbacks.
+  - So no claim means the harness approved no credential. That is stronger than "no proof": the
+    deployment authenticated nobody.
+  - If the server logged the client in anyway (a USERAUTH_SUCCESS, a USERAUTH_FAILURE of partial
+    success, the connection protocol served), the verdict is `[SECURITY] Authentication bypass`.
+  - If it only asked again (SM8 answered by an INFO_REQUEST), it authenticated nobody:
+    `[CONFORMANCE] Out of order`.
+  - (S1 of approach 1 already covers a library that considers the client authenticated without
+    an approval. This covers the wire side, and builds without the instrument accessor.)
+- **ORD.**
+  - `Finding.cause` keeps the finding of the order the tap cannot rule out: the one that breaks a
+    rule, or the recorded order of a tick with more orders than the monitor tries.
+  - ORD takes its cause's verdict, under its own category "Ambiguous order". A cause about a login
+    is decided like any login, so an ORD hiding an unproven login is `[SECURITY]`. In the
+    pipelined USERAUTH_REQUEST and CHANNEL_OPEN test, it is `[CONFORMANCE]`, because the request in
+    the same input proved the identity.
+  - An ORD has no cause when no order breaks a rule, but two orders leave different states, so the
+    order decides how later ticks are judged. The new tag `[OBSERVABILITY]` covers it: the log does
+    not determine what the PUT did, and nothing is known to be broken. An exact-order replay
+    (`SSHPUFFIN_EXACT_ORDER=1`) settles it, as before.
+- **Triage's nit:** a bypass message now tells the attacker's two user identities apart: "an
+  account of the attacker's own, which the deployment authorizes" against "an identity of the
+  attacker's, which the deployment does not authorize" (`Authorized::user`). A completion claim
+  cannot name userAttackerUnauthorized unless the harness's allow-list check is itself bypassed,
+  because the harnesses approve only allow-listed credentials.
+- **Triage's question:** is a valid proof for userAttackerUnauthorized flagged?
+  - Yes. UA1 requires an *authorized* identity, so that key's valid signature justifies no
+    USERAUTH_SUCCESS.
+  - The harness refuses the key, so there is no completion claim. The finding is therefore
+    `[SECURITY] Authentication bypass … the harness approved no credential`.
+  - If the library still considers the client authenticated, S1 fires first.
+  - Template seed: `seed_client_attacker_unauthorized_key`.
+- **Tests:**
+  - `an_ord_without_a_cause_is_observability` (lib);
+  - the ORD cause in `an_order_that_decides_is_ambiguous_and_exact_order_settles_it`;
+  - the no-claim cases (SUCCESS, partial success, INFO_REQUEST) and the authorized/unauthorized
+    split in `bypass_first_decides_a_login_by_the_proof_of_the_identity_it_authenticated`;
+  - the real-PUT ORD tests expect the cause's tag.
+
+## 2026-12-01: two-PUT seeds per login method (triage's request 2, the rest)
+
+- **The knob.** `SshDescriptorConfig.login_method: Option<LoginMethod>`, passed to the harnesses as
+  `SSH_AGENT_DESCRIPTOR.login_method` (`SSH_LOGIN_*`).
+  - A server lists that one method in USERAUTH_FAILURE: libssh with `ssh_set_auth_methods`, wolfSSH
+    with its auth-types callback, now registered in every build.
+  - `None` lists "publickey,password", the bytes of the differential corpus, unchanged.
+  - A client ignores the knob. The honest clients follow the server's list:
+    - wolfSSH's client does so by itself;
+    - the libssh harness takes password if listed, then keyboard-interactive, then publickey. Only
+      the last is new.
+- **keyHonest in the client harnesses.** `include/puffin/ssh_honest_client_key.h` holds the key as
+  OpenSSH text for libssh, PKCS#1 DER and the ssh-rsa blob for wolfSSH.
+  - The libssh client signs with `ssh_userauth_publickey`; the wolfSSH client callback fills
+    `sf.publicKey`.
+  - A lib test checks that the header is fn_crypto's keyHonest (`the_harnesses_hold_key_honest`).
+  - No symbol of the signature holds it.
+- **The seeds**, in `with-divergent` and in TEMPLATES for SM7, HA3 and UA3:
+  - `seed_handshake_two_party_kbdint`: one more round each way;
+  - `seed_handshake_two_party_publickey`: both clients sign directly, so it has the password
+    rounds.
+- **Checked on every PUT** (`two_party_relays_keep_transport_integrity`): one keyed session, SM7
+  holds, no finding, no policy message, and the server's completion claim names userHonest with the
+  seed's method.
+  - Skipped: libssh 0.8.3, which no relay seed applies to; keyboard-interactive on the wolfSSH
+    builds without it (all but 1.6.0).
+- **Found by the publickey seed: an oracle gap, fixed.**
+  - libssh 0.12's client logs in with `publickey-hostbound-v00@openssh.com` (OpenSSH `PROTOCOL`
+    §2.5), because libssh 0.12's server announces it in EXT_INFO.
+  - The oracle did not read that method, so the honest login was
+    `[SECURITY] Authentication bypass: UA1`, a false positive.
+  - Now `wire_auth` parses it: the server host key after the public key is signed with the rest.
+    The identity's method is "publickey" (`UserauthRequest::identity_method`), as the harnesses
+    claim, for UA1, UA2, the proven list and UA3.
+  - Unit test: `the_host_bound_publickey_method`. A valid host-bound signature is checked on
+    libssh 0.12.2 by the seed.
+  - **Not checked:** that the host key in a host-bound request is the server's own (the extension's
+    point, for agent forwarding). It is a candidate rule for triage, not added.

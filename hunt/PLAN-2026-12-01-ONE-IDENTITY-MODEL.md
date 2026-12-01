@@ -46,10 +46,11 @@ a work-in-progress branch, and the campaigns will be relaunched.
 2. **Triage's request 1, bypass first.** *Done 2026-12-01 (see the log).*
    - UA1 decides on the identity the harness claims: a valid wire proof for it, anywhere before the
      success, gives `[CONFORMANCE] Out of order`; none gives `[SECURITY] Authentication bypass`.
-   - Every finding message becomes `[SECURITY|CONFORMANCE|??] <Category>: <precise what>`. The
+   - Every finding message becomes `[SECURITY|CONFORMANCE|OBSERVABILITY] <Category>: <precise what>`
+     (`[??]` replaced on the user's note, see the log). The
      acknowledgment lists' matchers and golden tests change with it.
    - What to keep: the wolfSSH server's response after a real FAILURE stays SM8.
-3. **Triage's request 2, rule coverage** (the user's reading, 2026-12-01). *Done 2026-12-01 but the two-PUT seed per login method (see the log).*
+3. **Triage's request 2, rule coverage** (the user's reading, 2026-12-01). *Done 2026-12-01, the two-PUT seeds per login method included (see the log); it closes with a campaign run (triage).*
    - for each oracle rule, a **template seed**: an honest trace that places agents, messages and modes
      so that a defect the rule detects can be reached by mutating it, run clean on every PUT;
    - a two-PUT seed per login method (password, publickey, keyboard-interactive);

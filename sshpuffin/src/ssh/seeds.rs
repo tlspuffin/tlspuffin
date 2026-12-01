@@ -283,9 +283,9 @@ pub const TEMPLATES: &[(&str, &[&str])] = &[
     ("FR1", &["seed_client_attacker_full_aesgcm", "seed_server_attacker_session_aesgcm"]),
     ("SEC1", &["seed_server_attacker_session_aesgcm", "seed_server_attacker_kbdint"]),
     ("SM6", &["seed_client_attacker_strict_kex", "seed_server_attacker_strict_kex"]),
-    ("SM7", &["seed_handshake_two_party_packet_complete"]),
-    ("HA3", &["seed_handshake_two_party_packet_complete"]),
-    ("UA3", &["seed_handshake_two_party_packet_complete"]),
+    ("SM7", &["seed_handshake_two_party_packet_complete", "seed_handshake_two_party_kbdint", "seed_handshake_two_party_publickey"]),
+    ("HA3", &["seed_handshake_two_party_packet_complete", "seed_handshake_two_party_kbdint", "seed_handshake_two_party_publickey"]),
+    ("UA3", &["seed_handshake_two_party_packet_complete", "seed_handshake_two_party_kbdint", "seed_handshake_two_party_publickey"]),
     ("ORD", &["seed_client_attacker_flow_control"]),
 ];
 
@@ -389,6 +389,10 @@ pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
             seed_handshake_two_party_packet_complete(client, server),
             "seed_handshake_two_party_packet_complete",
         ),
+        // The same relay with the two other login methods (rule coverage, 2026-12-01: the two-party
+        // rules SM7, HA3 and UA3 on each method), the server listing only that one.
+        (seed_handshake_two_party_kbdint(client, server), "seed_handshake_two_party_kbdint"),
+        (seed_handshake_two_party_publickey(client, server), "seed_handshake_two_party_publickey"),
         // The password-CHANGE request (RFC 4252 §8; issue #1047 item 6), the positive control of its
         // message format: libssh grants it (UA6, acknowledged for libssh), every wolfSSH build
         // refuses it (plan item C, 2026-11-30). It was in the differential corpus before.
@@ -3582,6 +3586,16 @@ fn two_party_descriptors(
     client: AgentName,
     server: AgentName,
 ) -> Vec<AgentDescriptor<SshDescriptorConfig>> {
+    two_party_descriptors_login(client, server, None)
+}
+
+/// The two honest parties, the server listing `login` only (`None`: publickey and password, the
+/// client logging in by password).
+fn two_party_descriptors_login(
+    client: AgentName,
+    server: AgentName,
+    login: Option<crate::protocol::LoginMethod>,
+) -> Vec<AgentDescriptor<SshDescriptorConfig>> {
     [(client, AgentType::Client), (server, AgentType::Server)]
         .into_iter()
         .map(|(name, typ)| {
@@ -3591,6 +3605,7 @@ fn two_party_descriptors(
                     typ,
                     try_reuse: false,
                     trusted_host: crate::put::HostId::Honest,
+                    login_method: login.filter(|_| typ == AgentType::Server),
                     ..Default::default()
                 },
             )
@@ -3838,6 +3853,43 @@ pub fn seed_handshake_two_party_packet_complete(
     Trace {
         prior_traces: vec![],
         descriptors: two_party_descriptors(client, server),
+        steps,
+        ..Default::default()
+    }
+}
+
+/// `seed_handshake_two_party_packet_complete` with a keyboard-interactive login (rule coverage,
+/// 2026-12-01): the server lists only keyboard-interactive, and both client harnesses take it. One
+/// round more each way: the server's INFO_REQUEST, the client's INFO_RESPONSE. A wolfSSH server
+/// built without keyboard-interactive cannot serve it.
+pub fn seed_handshake_two_party_kbdint(client: AgentName, server: AgentName) -> Trace<SshProtocolTypes> {
+    two_party_login(client, server, crate::protocol::LoginMethod::KeyboardInteractive, 0..7, 0..6)
+}
+
+/// `seed_handshake_two_party_packet_complete` with a publickey login (rule coverage, 2026-12-01): the
+/// server lists only publickey, and both client harnesses sign with keyHonest directly (no query
+/// first), so the rounds are the password login's.
+pub fn seed_handshake_two_party_publickey(client: AgentName, server: AgentName) -> Trace<SshProtocolTypes> {
+    two_party_login(client, server, crate::protocol::LoginMethod::Publickey, 0..6, 0..5)
+}
+
+/// The packet-granular honest relay, the server listing `login` only, `s2c` and `c2s` its encrypted
+/// rounds (see `relay_encrypted`).
+fn two_party_login(
+    client: AgentName,
+    server: AgentName,
+    login: crate::protocol::LoginMethod,
+    s2c: std::ops::Range<u16>,
+    c2s: std::ops::Range<u16>,
+) -> Trace<SshProtocolTypes> {
+    use SshQueryMatcher::MsgType;
+    let mut steps = relay_kex_messages(client, server);
+    steps.extend(relay_msg(client, server, MsgType(21), 0)); // server NEWKEYS
+    steps.extend(relay_msg(server, client, MsgType(21), 0)); // client NEWKEYS
+    steps.extend(relay_encrypted(client, server, s2c, c2s));
+    Trace {
+        prior_traces: vec![],
+        descriptors: two_party_descriptors_login(client, server, Some(login)),
         steps,
         ..Default::default()
     }

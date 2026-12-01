@@ -408,21 +408,42 @@ fn the_ctr_seed_decrypts_on_every_put() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// SM7 on the honest two-party relays (the Terrapin substrate, in no corpus): the two logs are
-/// recognised as one session (same session id, packets opened both ways), the accepted packets are
-/// prefixes of the sent ones, and the whole policy stays silent.
+/// Whether the wolfSSH build `put` serves keyboard-interactive (libssh always does).
+fn has_kbdint(put: &str) -> bool {
+    if put.starts_with("libssh") {
+        return true;
+    }
+    let vendor = std::env::var("VENDOR_DIR").unwrap_or_else(|_| format!("{}/../vendor", env!("CARGO_MANIFEST_DIR")));
+    std::fs::read_to_string(format!("{vendor}/{put}/include/wolfssh/puffin_features.h"))
+        .is_ok_and(|h| h.lines().any(|l| l.trim() == "#define WOLFSSH_KEYBOARD_INTERACTIVE"))
+}
+
+/// SM7 on the honest two-party relays (the Terrapin substrate): the two logs are recognised as one
+/// session (same session id, packets opened both ways), the accepted packets are prefixes of the sent
+/// ones, and the whole policy stays silent. Rule coverage (2026-12-01): the packet relay with each
+/// login method, its server listing only that one; the server authenticates userHonest by it (its
+/// completion claim). A wolfSSH build without keyboard-interactive cannot serve that one.
 #[test]
 fn two_party_relays_keep_transport_integrity() {
-    use sshpuffin::ssh::seeds::{seed_handshake_two_party, seed_handshake_two_party_packet_complete};
+    use sshpuffin::ssh::seeds::{
+        seed_handshake_two_party, seed_handshake_two_party_kbdint, seed_handshake_two_party_packet_complete,
+        seed_handshake_two_party_publickey,
+    };
     let client = AgentName::first();
     let server = client.next();
     let _exec = put_exec_lock();
     let mut failures = Vec::new();
     for put in puts() {
-        for (trace, name) in [
-            (seed_handshake_two_party(client, server), "two_party"),
-            (seed_handshake_two_party_packet_complete(client, server), "two_party_packet_complete"),
+        for (trace, name, method) in [
+            (seed_handshake_two_party(client, server), "two_party", "password"),
+            (seed_handshake_two_party_packet_complete(client, server), "two_party_packet_complete", "password"),
+            (seed_handshake_two_party_kbdint(client, server), "two_party_kbdint", "keyboard-interactive"),
+            (seed_handshake_two_party_publickey(client, server), "two_party_publickey", "publickey"),
         ] {
+            if method == "keyboard-interactive" && !has_kbdint(&put) {
+                eprintln!("{put} {name}: skipped, built without keyboard-interactive");
+                continue;
+            }
             let (res, approach1, ctx) = execute_on(&put, &[client, server], &trace);
             // The relay seeds address the peers' flights by number, and libssh 0.8.3 batches its first
             // flights differently: the trace stops at the client's flight 1 (a seed limit, not one of
@@ -457,6 +478,13 @@ fn two_party_relays_keep_transport_integrity() {
             drop((cl, sl));
             if let Err(e) = ctx.verify_security_violations() {
                 failures.push(format!("{put} {name}: the policy reports {e:?}"));
+            }
+            let login = ctx.find_claim(server, TypeShape::of::<Box<SshClaimInner>>()).and_then(|inner| {
+                (*inner).as_any().downcast_ref::<Box<SshClaimInner>>().map(|c| (c.auth_user.clone(), c.auth_method.clone()))
+            });
+            eprintln!("{put} {name}: res {res:?}, the server authenticated {login:?}");
+            if login != Some(("userHonest".to_string(), method.to_string())) {
+                failures.push(format!("{put} {name}: the server authenticated {login:?}, not userHonest by {method}"));
             }
         }
     }

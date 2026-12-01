@@ -16,9 +16,9 @@ use puffin::put_registry::Factory;
 use puffin::stream::Stream;
 
 use crate::claim::{SshClaim, SshClaimInner};
-use crate::protocol::{AgentType, RawSshMessageFlight, SshDescriptorConfig, SshProtocolBehavior};
+use crate::protocol::{AgentType, LoginMethod, RawSshMessageFlight, SshDescriptorConfig, SshProtocolBehavior};
 use crate::put_registry::bindings::{
-    Claim, AGENT, CLAIMER_CB, SSH_AGENT_DESCRIPTOR, SSH_AGENT_ROLE, SSH_PUT_INTERFACE,
+    Claim, AGENT, CLAIMER_CB, SSH_AGENT_DESCRIPTOR, SSH_AGENT_ROLE, SSH_LOGIN_METHOD, SSH_PUT_INTERFACE,
 };
 use crate::ssh::deframe::SshMessageDeframer;
 use crate::wiretap::{Role, WireTap};
@@ -473,6 +473,12 @@ impl CAgent {
             known_hosts: pin.map_or(std::ptr::null(), |id| known_hosts_file(id).as_ptr()),
             host_key_pin: if pin_blob.is_empty() { std::ptr::null() } else { pin_blob.as_ptr() },
             host_key_pin_len: pin_blob.len(),
+            login_method: match cfg.login_method {
+                None => SSH_LOGIN_METHOD::SSH_LOGIN_DEFAULT,
+                Some(LoginMethod::Password) => SSH_LOGIN_METHOD::SSH_LOGIN_PASSWORD,
+                Some(LoginMethod::KeyboardInteractive) => SSH_LOGIN_METHOD::SSH_LOGIN_KEYBOARD_INTERACTIVE,
+                Some(LoginMethod::Publickey) => SSH_LOGIN_METHOD::SSH_LOGIN_PUBLICKEY,
+            },
         };
 
         let c_agent = unsafe { (put.interface.create.unwrap())(&c_descriptor as *const _) };

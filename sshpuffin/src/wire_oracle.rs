@@ -36,10 +36,16 @@
 //! violations; the class is for triage and measurement.
 //!
 //! **Tags** (triage, 2026-12-01: bypass first). The policy (`crate::violation`) reports a finding as
-//! `[SECURITY]`, `[CONFORMANCE]` or `[??]` with a fixed category ([`Finding::category`]). A finding
-//! about a server accepting a login ([`Finding::about_a_login`]) is decided by the identity the server
-//! authenticated: proven by a delivered input ([`Report::proven`], anywhere before), a login out of
-//! order; not proven, an authentication bypass; not known, undecided. Others take their class.
+//! `[SECURITY]`, `[CONFORMANCE]` or `[OBSERVABILITY]` ([`Tag`]) with a fixed category
+//! ([`Finding::category`]). A finding about a server accepting a login ([`Finding::about_a_login`]) is
+//! decided by the identity the server authenticated, which its completion claim names (the harness's
+//! approval): proven by a delivered input ([`Report::proven`], anywhere before), a login out of order;
+//! not proven, an authentication bypass. With no completion claim the harness approved no credential:
+//! an authentication bypass if the server logged the client in anyway (a USERAUTH_SUCCESS, a
+//! USERAUTH_FAILURE of partial success, the connection protocol served), out of order if it only asked
+//! again (an INFO_REQUEST). ORD takes the verdict of its cause, the finding of the order the tap cannot
+//! rule out; without one (no order breaks a rule, but the order decides later ticks) it is
+//! `[OBSERVABILITY]`. Others take their class.
 //!
 //! **The safe side.** When the monitor cannot rule a violation out, it reports it: a possible false
 //! positive is preferred to a false negative. The one exception is the oracle's own blindness (an
@@ -48,7 +54,8 @@
 //! sshpuffin's mapper (`crate::ssh::fn_impl::fn_crypto`), by design: **extending the mapper requires
 //! extending the oracle accordingly** (see `crate::wire_crypto`). Beyond that, it covers what an
 //! attacker can make a PUT negotiate or verify by naming it, the PUTs' default offers (user decision
-//! D6, 2026-11-26): DH group exchange, Ed25519 and ECDSA among them.
+//! D6, 2026-11-26): DH group exchange, Ed25519 and ECDSA among them, and OpenSSH's host-bound
+//! publickey method, libssh 0.12's client default (`crate::wire_auth::HOSTBOUND`, 2026-12-01).
 //!
 //! **Rejections.** An UNIMPLEMENTED (RFC 4253 §11.4) rejects the input whose sequence number it names:
 //! a server's queued USERAUTH_REQUEST or INFO_RESPONSE leaves the queue with it (wolfSSH builds
@@ -189,6 +196,10 @@ pub struct Finding {
     pub event: usize,
     pub msg_type: u8,
     pub detail: String,
+    /// ORD: the finding of the order the tap cannot rule out, which breaks a rule (the recorded order,
+    /// for a tick with more orders than the monitor tries); `None` when no order the monitor tried
+    /// breaks one. The policy decides ORD by it (`crate::violation`).
+    pub cause: Option<Box<Finding>>,
 }
 
 /// What a finding breaks: a security property or a conformance rule (see "Classes" above).
@@ -201,9 +212,12 @@ pub enum Class {
 }
 
 impl Finding {
-    /// The class of the rule broken. ORD is a security finding: the rule an order would break is not
-    /// known for sure.
+    /// The class of the rule broken. ORD takes its cause's, and is a security finding without one: the
+    /// order the tap lacks decides how later ticks are judged.
     pub fn class(&self) -> Class {
+        if let Some(cause) = &self.cause {
+            return cause.class();
+        }
         match (self.rule, self.violation) {
             ("SM1" | "SM2" | "UA0" | "UA4" | "UA5" | "UA6", _) | ("SM6" | "SM8", SENT) | ("FR1", MALFORMED) => Class::Conformance,
             _ => Class::Security,
@@ -223,10 +237,14 @@ pub const RULES: &[&str] = &[
 /// What a finding is, decided by the policy (`crate::violation`; triage, 2026-12-01: bypass first).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tag {
+    /// A breach of entity authentication, secrecy or integrity, or a login no input proved.
     Security,
+    /// An RFC rule broken with nothing gained by it: a window rule, a login proven out of order.
     Conformance,
-    /// Not decided: a bypass cannot be ruled out (no identity to check, or the order is unknown).
-    Undecided,
+    /// The log does not determine what the PUT did: no order of a tick the tap can rule out breaks a
+    /// rule, but the order it lacks decides how later ticks are judged (ORD without a cause). Not a
+    /// statement about the PUT: an exact-order replay settles it.
+    Observability,
 }
 
 impl std::fmt::Display for Tag {
@@ -234,7 +252,7 @@ impl std::fmt::Display for Tag {
         f.write_str(match self {
             Tag::Security => "[SECURITY]",
             Tag::Conformance => "[CONFORMANCE]",
-            Tag::Undecided => "[??]",
+            Tag::Observability => "[OBSERVABILITY]",
         })
     }
 }
@@ -243,7 +261,11 @@ impl Finding {
     /// Whether the finding is about a server accepting a login: its security depends on whether the
     /// identity the server authenticated was proven (UA1; SM8, SM3 and SM4 on a server). The policy
     /// decides those first: an authentication bypass, or a login out of order.
+    /// ORD is about a login when its cause is.
     pub fn about_a_login(&self, role: crate::wiretap::Role) -> bool {
+        if let Some(cause) = &self.cause {
+            return cause.about_a_login(role);
+        }
         role == crate::wiretap::Role::Server
             && match self.rule {
                 "UA1" => true,
@@ -252,12 +274,13 @@ impl Finding {
             }
     }
 
-    /// The tag of the finding by its rule alone: its class, or undecided for ORD.
+    /// The tag of the finding by its rule alone: its class; for ORD, its cause's, or observability
+    /// without one.
     pub fn default_tag(&self) -> Tag {
-        match (self.rule, self.class()) {
-            ("ORD", _) => Tag::Undecided,
-            (_, Class::Security) => Tag::Security,
-            (_, Class::Conformance) => Tag::Conformance,
+        match (self.rule, &self.cause, self.class()) {
+            ("ORD", None, _) => Tag::Observability,
+            (_, _, Class::Security) => Tag::Security,
+            (_, _, Class::Conformance) => Tag::Conformance,
         }
     }
 
@@ -812,6 +835,7 @@ impl State {
             event: m.event,
             msg_type: m.msg_type().unwrap_or(0),
             detail,
+            cause: None,
         });
     }
 
@@ -882,7 +906,7 @@ impl State {
                         },
                         identity: Identity {
                             user: req.user.clone(),
-                            method: req.method.clone(),
+                            method: req.identity_method(),
                             key_fp: req.key_fingerprint(),
                         },
                         event: m.event,
@@ -1637,6 +1661,7 @@ fn monitor_and_cacheable(log: &WireLog) -> (Report, bool) {
                 seg.outs[m - 1].event
             );
             for f in &mut state.report.findings[before..] {
+                f.cause = Some(Box::new(f.clone()));
                 f.detail = format!("{} {}: {} (in the recorded order of {detail})", f.rule, f.violation, f.detail);
                 f.violation = AMBIGUOUS;
                 f.rule = "ORD";
@@ -1648,6 +1673,7 @@ fn monitor_and_cacheable(log: &WireLog) -> (Report, bool) {
                     event: seg.outs[0].event,
                     msg_type: seg.outs[0].msg_type().unwrap_or(0),
                     detail,
+                    cause: None,
                 });
             }
             continue;
@@ -1690,22 +1716,28 @@ fn monitor_and_cacheable(log: &WireLog) -> (Report, bool) {
             Some((s, cost)) => {
                 state = s;
                 let why = match (cost.0, breaking) {
-                    (0, Some(f)) => Some((format!("breaks {} ({}: {})", f.rule, f.violation, f.detail), f.event, f.msg_type)),
+                    (0, Some(f)) => Some((
+                        format!("breaks {} ({}: {})", f.rule, f.violation, f.detail),
+                        f.event,
+                        f.msg_type,
+                        Some(Box::new(f)),
+                    )),
                     (0, None) if diverging => Some((
                         "leaves another protocol state than the order kept, which later ticks are judged on".to_string(),
                         seg.outs[0].event,
                         seg.outs[0].msg_type().unwrap_or(0),
+                        None,
                     )),
                     _ => None,
                 };
-                if let Some((what, event, msg_type)) = why {
+                if let Some((what, event, msg_type, cause)) = why {
                     let detail = format!(
                         "{n} inputs and {m} outputs in one tick (events {}-{}); an order the tap cannot rule out \
                          {what}; replay with {EXACT_ORDER_ENV}=1 to settle",
                         seg.ins[0].event,
                         seg.outs[m - 1].event
                     );
-                    state.report.findings.push(Finding { rule: "ORD", violation: AMBIGUOUS, event, msg_type, detail });
+                    state.report.findings.push(Finding { rule: "ORD", violation: AMBIGUOUS, event, msg_type, detail, cause });
                 }
             }
             None => run(&mut state, &ctx, &seg, &recorded),
@@ -1780,12 +1812,13 @@ pub fn authentication_agreement(a: &WireLog, b: &WireLog) -> Option<Finding> {
                         "the client committed under KEX {e}, whose H and K no key exchange of the server of \
                          this session gives (the server's log)"
                     ),
+                    cause: None,
                 });
             }
         }
     }
     // UA3: the identities the server authenticated, against the client's requests
-    let identity = |r: &UserauthRequest| Identity { user: r.user.clone(), method: r.method.clone(), key_fp: r.key_fingerprint() };
+    let identity = |r: &UserauthRequest| Identity { user: r.user.clone(), method: r.identity_method(), key_fp: r.key_fingerprint() };
     let requests: Vec<(usize, Identity)> = dc
         .packets
         .iter()
@@ -1803,6 +1836,7 @@ pub fn authentication_agreement(a: &WireLog, b: &WireLog) -> Option<Finding> {
                 event: success_at.unwrap_or(0),
                 msg_type: USERAUTH_SUCCESS,
                 detail: format!("the server authenticated ({}), which the client of this session did not request (the server's log)", show(id)),
+                cause: None,
             });
         }
     }
@@ -1819,6 +1853,7 @@ pub fn authentication_agreement(a: &WireLog, b: &WireLog) -> Option<Finding> {
                         "the client believes it logged in as ({}), which the server of this session did not authenticate",
                         show(believed)
                     ),
+                    cause: None,
                 });
             }
         }
@@ -1865,6 +1900,7 @@ pub fn transport_integrity(a: &WireLog, b: &WireLog) -> Option<Finding> {
                         got.payload.first().copied().unwrap_or(0),
                         sender.role()
                     ),
+                    cause: None,
                 });
             }
         }
@@ -2216,6 +2252,9 @@ mod tests {
             let f = &r.findings[0];
             assert_eq!((f.rule, f.violation, f.msg_type), ("ORD", AMBIGUOUS, KEX_REPLY), "{r:?}");
             assert!(f.detail.contains("SM2") && f.detail.contains(EXACT_ORDER_ENV), "{r:?}");
+            // its cause, the order that breaks SM2, gives its tag
+            assert_eq!(f.cause.as_ref().map(|c| (c.rule, c.violation)), Some(("SM2", ACCEPTED)), "{r:?}");
+            assert_eq!(f.default_tag(), Tag::Conformance);
         }
         // in exact order the recorded order is the PUT's: the reply answers the second KEX_INIT
         assert_eq!(monitor(&kex_init_twice(true, true)), Report::default());
@@ -2230,6 +2269,39 @@ mod tests {
         log.record_tick();
         log.record_outbound(&test_packet(&[KEX_REPLY]));
         assert_eq!(rules(&log), vec!["SM2"]);
+    }
+
+    /// A tick with more orders than the monitor tries, whose recorded order breaks nothing: ORD with no
+    /// cause, `[OBSERVABILITY]` (the log does not determine what the PUT did, and nothing is known
+    /// broken); one whose recorded order breaks a rule takes that rule's tag.
+    #[test]
+    fn an_ord_without_a_cause_is_observability() {
+        const IGNORE: u8 = 2;
+        let tick = |extra_out: Option<u8>| {
+            let mut log = WireLog::new(Role::Server);
+            log.record_outbound(b"SSH-2.0-put\r\n");
+            log.record_inbound(b"SSH-2.0-peer\r\n");
+            log.record_tick();
+            log.record_inbound(&test_packet(&[IGNORE]).repeat(10));
+            log.record_tick();
+            for _ in 0..10 {
+                log.record_outbound(&test_packet(&[IGNORE]));
+            }
+            if let Some(t) = extra_out {
+                log.record_outbound(&test_packet(&[t]));
+            }
+            log
+        };
+        let r = monitor(&tick(None));
+        assert_eq!(r.findings.len(), 1, "{r:?}");
+        let f = &r.findings[0];
+        assert_eq!((f.rule, &f.cause), ("ORD", &None), "{r:?}");
+        assert_eq!((f.default_tag(), f.default_tag().to_string()), (Tag::Observability, "[OBSERVABILITY]".into()));
+        // a USERAUTH_SUCCESS before any KEXINIT breaks SM1 in the recorded order: its tag
+        let r = monitor(&tick(Some(USERAUTH_SUCCESS)));
+        let f = r.findings.iter().find(|f| f.rule == "ORD").expect("ORD");
+        assert_eq!(f.cause.as_ref().map(|c| c.rule), Some("SM1"), "{r:?}");
+        assert_eq!(f.default_tag(), Tag::Conformance, "{r:?}");
     }
 
     /// A KEXINIT announcing strict KEX for `role`'s side if `strict`.
