@@ -98,6 +98,7 @@ define_signature!(
     fn_ssh_connection
     fn_method_password
     fn_method_publickey
+    fn_method_publickey_hostbound
     fn_method_none
     fn_method_keyboard_interactive
     fn_auth_name_keyboard_interactive
@@ -360,7 +361,11 @@ define_signature!(
     // stay mutable: ReplaceMatch swaps them (a credential-confusion mutation).
     fn_sign_userauth_attacker_authorized [opaque] [no_gen] // RSA signature
     fn_sign_userauth_attacker_unauthorized [opaque] [no_gen] // RSA signature
+    // The host-bound variant (OpenSSH PROTOCOL §2.5): the signature binds the server host key, which a
+    // mutation can swap for another (UA7).
+    fn_sign_userauth_hostbound_attacker_authorized [opaque] [no_gen] // RSA signature
     fn_userauth_algo_rsa_sha2_256
     fn_publickey_auth_data [opaque] // a length prefix before each field, see the legend
+    fn_publickey_hostbound_auth_data [opaque] // a length prefix before each field, see the legend
     fn_publickey_query_data [opaque] // a length prefix before each field, see the legend
 );

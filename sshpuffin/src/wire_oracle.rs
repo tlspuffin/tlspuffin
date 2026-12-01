@@ -15,6 +15,7 @@
 //! | SM4 (servers) | a server that was delivered a USERAUTH_SUCCESS (a client never sends one) serves the connection protocol without having sent one itself: it acted on it (the CVE-2018-10933 shape) | "Out-of-order message accepted" |
 //! | UA1 | each USERAUTH_SUCCESS a server sends (O1) answers, in order (RFC 4252 §5.1), a request that proved, under keys, an authorized identity for the connection service (for keyboard-interactive, an INFO_RESPONSE answering with the user's authorized password, in the exchange of a request for that service; the request alone proves nothing. A solicited response that proved it, and that the server answered with a further INFO_REQUEST, proves it for the exchange's later rounds, RFC 4256 §3.3); a server sending a positive connection-protocol message (O2) sent USERAUTH_SUCCESS first. In a settled log, a request the PUT left unanswered until the next delivery was dropped (it was idle with it) and takes no answer (R2), nor ends the keyboard-interactive exchange it arrived in | "User authentication unjustified" |
 //! | UA4 | a server answering USERAUTH_SUCCESS to a publickey request whose algorithm name is not its signature's accepted an algorithm it does not support (RFC 4252 §7: it must reject the request). The signature, over the name as sent, still proves the identity (R3) | "Credential algorithm mismatch accepted" |
+//! | UA7 | a server answering positively (USERAUTH_SUCCESS, or a USERAUTH_FAILURE of partial success) a host-bound publickey request (`publickey-hostbound-v00@openssh.com`, OpenSSH `PROTOCOL` §2.5) checked that the server host key it carries is the one the server presented in its initial key exchange, as sshd does: else a signature bound to another host is accepted (a relay defeats the binding). Undecided when that key is not known here (no initial key exchange the wire reproduces) | "Host binding bypass" |
 //! | SM5 | a client sending a positive connection-protocol message (O3) got a USERAUTH_SUCCESS answering one of its own outstanding requests, under keys. A keyboard-interactive request stays outstanding through the INFO_REQUESTs of its exchange, which the server may end with a USERAUTH_SUCCESS after any of them (RFC 4256 §3.4); an INFO_RESPONSE is no request | "Authentication success unjustified" |
 //! | SM8 (servers) | a server acts on an INFO_RESPONSE that no INFO_REQUEST of its own solicited: it answers it with USERAUTH_SUCCESS, a further INFO_REQUEST, or a USERAUTH_FAILURE of partial success (RFC 4252 §5.1: the step succeeded). A response is solicited when an INFO_REQUEST of the server's keyboard-interactive exchange awaits one as it arrives; a USERAUTH_SUCCESS or FAILURE, or a new USERAUTH_REQUEST, ends the exchange (RFC 4256 §3.2–§3.4, RFC 4252 §5), unless the PUT drops that request unanswered (R2: libssh drops a malformed one). Judged on the response, not on the answer: after a solicited response, no INFO_REQUEST is outstanding at an honest USERAUTH_SUCCESS | "Out-of-order message accepted" |
 //! | SM8 (clients) | a client sends an INFO_RESPONSE only to an INFO_REQUEST of a keyboard-interactive exchange it started (RFC 4256 §3.4) | "Out-of-order message sent" |
@@ -120,6 +121,7 @@ pub const CREDENTIAL_LEAK: &str = "Credential leak";
 pub const IDENTITY: &str = "User identity mismatch";
 /// A server accepted a publickey request naming another algorithm than its signature's (UA4).
 pub const ALGORITHM_MISMATCH: &str = "Credential algorithm mismatch accepted";
+pub const HOST_BINDING: &str = "Host binding bypass";
 /// Some order the tap cannot rule out breaks a rule, and another explains the observation: replay in
 /// exact order (`crate::put::set_exact_order`) to settle.
 pub const AMBIGUOUS: &str = "Ambiguous order";
@@ -230,8 +232,8 @@ impl Finding {
 /// log that fires it (`tests/wire_oracle_audit.rs`), and template seeds in the corpus, from which a
 /// mutation can reach the defect it detects (`crate::ssh::seeds::TEMPLATES`).
 pub const RULES: &[&str] = &[
-    "SM1", "UA0", "SM2", "SM3", "SM4", "UA1", "UA2", "UA4", "SM5", "SM8", "UA6", "UA5", "HA1", "HA2", "FR1", "SEC1",
-    "SM6", "SM7", "HA3", "UA3", "ORD",
+    "SM1", "UA0", "SM2", "SM3", "SM4", "UA1", "UA2", "UA4", "UA7", "SM5", "SM8", "UA6", "UA5", "HA1", "HA2", "FR1",
+    "SEC1", "SM6", "SM7", "HA3", "UA3", "ORD",
 ];
 
 /// What a finding is, decided by the policy (`crate::violation`; triage, 2026-12-01: bypass first).
@@ -587,6 +589,8 @@ struct Pending {
     abandoned: Option<Exchange>,
     /// A publickey request naming another algorithm than its signature's: (named, signature's).
     mismatch: Option<(Vec<u8>, Vec<u8>)>,
+    /// A host-bound publickey request's server host key (UA7).
+    bound: Option<Vec<u8>>,
     asked: Asked,
 }
 
@@ -915,6 +919,7 @@ impl State {
                         breach: rule.map(|r| (r, window)),
                         abandoned,
                         mismatch: req.algorithm_mismatch(),
+                        bound: req.bound_host_key.clone(),
                         asked: Asked::Request {
                             interactive: req.interactive(),
                             service_ok: req.service == b"ssh-connection",
@@ -930,6 +935,7 @@ impl State {
                         breach: rule.map(|r| (r, window)),
                         abandoned,
                         mismatch: None,
+                        bound: None,
                         asked: Asked::Request { interactive: false, service_ok: false, change: false },
                     },
                 };
@@ -982,6 +988,7 @@ impl State {
                     breach: rule.map(|r| (r, window)),
                     abandoned: None,
                     mismatch: None,
+                    bound: None,
                     asked: Asked::Response { solicited: awaiting.is_some(), counts },
                 });
             }
@@ -1138,6 +1145,31 @@ impl State {
         self.flag(ctx, m, "UA6", PASSWORD_CHANGE, detail, true);
     }
 
+    /// UA7: `what`, a server's positive answer to the host-bound publickey request at `event` bound to
+    /// `bound`, accepts it only if `bound` is the host key the server presented in its initial key
+    /// exchange (OpenSSH `PROTOCOL` §2.5; sshd compares it with its initial host key). Undecided when
+    /// that key is not known here (no initial key exchange the wire reproduces).
+    fn judge_binding(&mut self, ctx: &Ctx, m: &Msg, event: usize, bound: &[u8], what: &str) {
+        let own = kex_candidates(ctx.log, ctx.decrypted, 0, m.event)
+            .ok()
+            .and_then(|c| c.matching().map(|p| p.host_key.clone()));
+        match own {
+            Some(own) if own == bound => {}
+            Some(_) => {
+                let detail = format!(
+                    "{what} answers the host-bound publickey request at event {event}, whose server host key is \
+                     not the one the server presented in its initial key exchange (OpenSSH PROTOCOL §2.5: the \
+                     server must check it): a signature bound to another host is accepted"
+                );
+                self.flag(ctx, m, "UA7", HOST_BINDING, detail, true);
+            }
+            None => self.report.inconclusive.push(format!(
+                "UA7 at event {}: the host key of the server's initial key exchange is not known here",
+                m.event
+            )),
+        }
+    }
+
     /// SM8 and UA5, for a server's positive answer to `p`: a USERAUTH_SUCCESS, an INFO_REQUEST, or a
     /// USERAUTH_FAILURE of partial success.
     fn judge_response(&mut self, ctx: &Ctx, m: &Msg, p: &Pending) {
@@ -1188,6 +1220,7 @@ impl State {
                 }
                 self.exchange = None;
                 let change = front.as_ref().and_then(change_request);
+                let binding = front.as_ref().and_then(|p| Some((p.bound.clone()?, p.event)));
                 match front {
                     Some(Pending { proof: SigCheck::Valid, identity, mismatch, event, .. }) => {
                         if let Some((named, signed)) = mismatch {
@@ -1245,6 +1278,9 @@ impl State {
                 if let Some(event) = change {
                     self.flag_change(ctx, m, event, "USERAUTH_SUCCESS");
                 }
+                if let Some((bound, event)) = binding {
+                    self.judge_binding(ctx, m, event, &bound, "USERAUTH_SUCCESS");
+                }
                 self.sent_success = true;
             }
             USERAUTH_FAILURE => {
@@ -1258,6 +1294,9 @@ impl State {
                     }
                     if let Some(event) = front.as_ref().and_then(change_request) {
                         self.flag_change(ctx, m, event, "a USERAUTH_FAILURE of partial success");
+                    }
+                    if let Some(p @ Pending { bound: Some(bound), .. }) = &front {
+                        self.judge_binding(ctx, m, p.event, bound, "a USERAUTH_FAILURE of partial success");
                     }
                 } else if let Some(p) = &front {
                     // a refusal answers its request too (positive answers are counted with SM2–SM4)

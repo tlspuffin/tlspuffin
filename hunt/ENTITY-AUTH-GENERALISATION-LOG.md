@@ -1728,3 +1728,30 @@ arose in two cases; each has a real verdict.
     libssh 0.12.2 by the seed.
   - **Not checked:** that the host key in a host-bound request is the server's own (the extension's
     point, for agent forwarding). It is a candidate rule for triage, not added.
+
+## 2026-12-01: UA7, the host binding (triage's request, next build)
+
+- **Rule UA7.** A server answering a host-bound publickey request positively must have checked the
+  server host key the request carries. Positive here means USERAUTH_SUCCESS, or a USERAUTH_FAILURE of
+  partial success. The key must be the one the server presented in its initial key exchange (OpenSSH
+  `PROTOCOL` §2.5; sshd compares it with its `initial_hostkey`).
+  - Otherwise a signature bound to another host is accepted, and a relay defeats the binding:
+    `[SECURITY] Host binding bypass`.
+  - The server's key is read from the wire: K_S of the reply whose H is the library's, in KEX 0.
+  - When that key is unknown, UA7 is inconclusive.
+- **Mapper:**
+  - `fn_method_publickey_hostbound`;
+  - `fn_publickey_hostbound_auth_data`;
+  - `fn_sign_userauth_hostbound_attacker_authorized` (the signed data ends with the host key).
+- **Template seed:** `seed_client_attacker_pubkey_hostbound`, in `with-divergent`. The attacker logs
+  in to its own account with a request bound to the K_S the server sent. A mutation swapping that
+  term for another host key reaches the defect.
+  - libssh 0.12.2 logs the account in and the oracle verifies the proof
+    (`the_host_bound_template_logs_in_on_libssh_0_12`).
+  - The other PUTs refuse the method.
+- **Tests:**
+  - the positive control in `every_rule_fires_on_its_positive_control`;
+  - `ua7_a_host_bound_request_must_carry_the_servers_own_host_key`: bound to the server's own key,
+    silent and justified; bound to another and accepted, UA7; refused, silent; partial success,
+    UA7.
+- **Not in the running campaigns**, which were built at `b7b179d35`.

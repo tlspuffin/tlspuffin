@@ -1669,6 +1669,20 @@ fn sign_userauth_with(
     service: &ServiceName,
     pubkey_blob: &SshPublicKeyBlob,
 ) -> Result<SshBytes, FnError> {
+    sign_userauth_data(key, algorithm, session_id, user, service, pubkey_blob, None)
+}
+
+/// The RFC 4252 §7 signature of a publickey request, or with `host_key` (K_S, already an SSH string)
+/// of a host-bound one (OpenSSH `PROTOCOL` §2.5), whose signed data ends with it.
+fn sign_userauth_data(
+    key: &EmbeddedKey,
+    algorithm: &AlgoName,
+    session_id: &SessionId,
+    user: &Username,
+    service: &ServiceName,
+    pubkey_blob: &SshPublicKeyBlob,
+    host_key: Option<&[u8]>,
+) -> Result<SshBytes, FnError> {
     use rsa::pkcs1v15::SigningKey;
     use rsa::signature::{SignatureEncoding, Signer};
     use sha2::{Sha256, Sha512};
@@ -1678,10 +1692,11 @@ fn sign_userauth_with(
     data.push(50u8); // SSH_MSG_USERAUTH_REQUEST
     push_ssh_string(&mut data, &user.0);
     push_ssh_string(&mut data, &service.0);
-    push_ssh_string(&mut data, b"publickey");
+    push_ssh_string(&mut data, if host_key.is_some() { b"publickey-hostbound-v00@openssh.com".as_slice() } else { b"publickey" });
     data.push(0x01); // has-signature = TRUE
     push_ssh_string(&mut data, &algorithm.0);
     push_ssh_string(&mut data, &pubkey_blob.0);
+    data.extend_from_slice(host_key.unwrap_or_default());
 
     let priv_key = key.rsa()?.clone();
     let signature = if algorithm.0 == b"rsa-sha2-512" {
@@ -1735,6 +1750,19 @@ pub fn fn_sign_userauth_attacker_authorized(
     pubkey_blob: &SshPublicKeyBlob,
 ) -> Result<SshBytes, FnError> {
     sign_userauth_with(&KEY_ATTACKER_AUTHORIZED, algorithm, session_id, user, service, pubkey_blob)
+}
+
+/// Sign a host-bound publickey USERAUTH_REQUEST (OpenSSH `PROTOCOL` §2.5) with the key of
+/// userAttackerAuthorized, bound to the server host key `host_key` (K_S, an SSH string).
+pub fn fn_sign_userauth_hostbound_attacker_authorized(
+    algorithm: &AlgoName,
+    session_id: &SessionId,
+    user: &Username,
+    service: &ServiceName,
+    pubkey_blob: &SshPublicKeyBlob,
+    host_key: &SshBytes,
+) -> Result<SshBytes, FnError> {
+    sign_userauth_data(&KEY_ATTACKER_AUTHORIZED, algorithm, session_id, user, service, pubkey_blob, Some(&host_key.0))
 }
 
 /// Sign a publickey USERAUTH_REQUEST with the key of userAttackerUnauthorized.

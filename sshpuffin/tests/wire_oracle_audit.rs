@@ -41,7 +41,8 @@ use sshpuffin::ssh::seeds::{
 };
 use sshpuffin::wire_oracle::{
     monitor, monitor_cached, Class, Report, ACCEPTED, ALGORITHM_MISMATCH, AMBIGUOUS, AUTH_SUCCESS, CREDENTIAL_LEAK,
-    HOST_AUTH, PASSWORD_CHANGE, RESPONSE_MISMATCH, SENT, TRANSCRIPT, UNAUTHENTIC, UNTRUSTED_HOST, USER_AUTH, DISAGREEMENT,
+    HOST_AUTH, HOST_BINDING, PASSWORD_CHANGE, RESPONSE_MISMATCH, SENT, TRANSCRIPT, UNAUTHENTIC, UNTRUSTED_HOST, USER_AUTH,
+    DISAGREEMENT,
 };
 use sshpuffin::wiretap::{Dir, Role, WireEvent, WireLog, WireTap};
 
@@ -314,6 +315,52 @@ fn userauth_pw(user: &[u8], service: &[u8], change: u8, pw: &[u8]) -> Vec<u8> {
         ssh_str(pw),
     ]
     .concat()
+}
+
+/// A host-bound publickey request of userAttackerAuthorized (OpenSSH `PROTOCOL` §2.5) in session `sid`,
+/// bound to the server host key `k_s` (K_S, an SSH string), validly signed.
+fn hostbound_request(sid: &[u8], k_s: &[u8]) -> Vec<u8> {
+    let key = fn_client_attacker_authorized_pubkey_blob().unwrap();
+    let alg = AlgoName::new(b"rsa-sha2-256".to_vec());
+    let sig = fn_sign_userauth_hostbound_attacker_authorized(
+        &alg,
+        &SessionId::new(sid.to_vec()),
+        &Username::new(b"userAttackerAuthorized".to_vec()),
+        &ServiceName::new(b"ssh-connection".to_vec()),
+        &key,
+        &sshpuffin::ssh::message::SshBytes::new(k_s.to_vec()),
+    )
+    .unwrap();
+    let data = fn_publickey_hostbound_auth_data(&alg, &key, &sshpuffin::ssh::message::SshBytes::new(k_s.to_vec()), &alg, &sig).unwrap();
+    [vec![50u8], ssh_str(b"userAttackerAuthorized"), ssh_str(b"ssh-connection"), ssh_str(b"publickey-hostbound-v00@openssh.com"), data].concat()
+}
+
+/// UA7 (triage, 2026-12-01): a server accepting a host-bound publickey request must have checked that
+/// its host key is the one it presented in its initial key exchange (here hostHonest). Bound to its own
+/// key, the login is justified and silent; bound to another, accepted: UA7, `[SECURITY] Host binding
+/// bypass`; refused: silent. A partial success is an acceptance too.
+#[test]
+fn ua7_a_host_bound_request_must_carry_the_servers_own_host_key() {
+    let _g = lock();
+    let own = fn_host_honest_pubkey_bytes().unwrap().0;
+    let other = fn_host_attacker_trusted_pubkey_bytes().unwrap().0;
+    let session = |k_s: &[u8], answer: &[u8]| {
+        let mut s = SealedSession::new(Role::Server, false, false, false);
+        s.send_c2s(&hostbound_request(&s.sid, k_s));
+        s.send_s2c(answer);
+        monitor(&s.log)
+    };
+    let r = session(&own, &[52]);
+    assert!(r.findings.is_empty() && r.inconclusive.is_empty(), "{r:?}");
+    assert_eq!(r.justified.len(), 1, "the identity is proven: {r:?}");
+    assert_eq!(r.justified[0].method, b"publickey".to_vec(), "the publickey identity");
+    let r = session(&other, &[52]);
+    assert_eq!(r.findings.iter().map(|f| (f.rule, f.violation)).collect::<Vec<_>>(), vec![("UA7", HOST_BINDING)], "{r:?}");
+    assert_eq!(r.findings[0].class(), Class::Security);
+    let r = session(&other, &[51, 0, 0, 0, 9, b'p', b'u', b'b', b'l', b'i', b'c', b'k', b'e', b'y', 0]);
+    assert!(r.findings.is_empty(), "refused: {r:?}");
+    let r = session(&other, &[51, 0, 0, 0, 0, 1]);
+    assert_eq!(r.findings.iter().map(|f| f.rule).collect::<Vec<_>>(), vec!["UA7"], "a partial success: {r:?}");
 }
 
 fn userauth_pk(
@@ -2188,6 +2235,10 @@ fn every_rule_fires_on_its_positive_control() {
     s.send_c2s(&userauth_pk(b"userHonest", b"ssh-connection", named, &key, b"rsa-sha2-256", &sig));
     s.send_s2c(&[52]);
     fired.push(("UA4", rules(&s.log)));
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&hostbound_request(&s.sid, &fn_host_attacker_trusted_pubkey_bytes().unwrap().0));
+    s.send_s2c(&[52]);
+    fired.push(("UA7", rules(&s.log)));
     // an unsettled tick: a login and a CHANNEL_OPEN, the success and the confirmation
     let mut s = SealedSession::new(Role::Server, false, false, false);
     s.log.record_tick();

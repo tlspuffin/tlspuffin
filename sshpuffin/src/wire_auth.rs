@@ -450,6 +450,9 @@ pub struct UserauthRequest {
     /// Bytes after the fields RFC 4252 defines for the method. They do not touch the credential and
     /// no RFC rule refuses them: counted, not refused (R3 of `hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md`).
     pub trailing: usize,
+    /// A host-bound publickey request's server host key (its key blob, as K_S carries it), which the
+    /// server must check is its own (OpenSSH `PROTOCOL` §2.5; UA7).
+    pub bound_host_key: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -493,6 +496,7 @@ impl UserauthRequest {
         let user = take_string(&mut r)?.to_vec();
         let service = take_string(&mut r)?.to_vec();
         let method = take_string(&mut r)?.to_vec();
+        let mut bound_host_key = None;
         let credential = match method.as_slice() {
             b"password" => {
                 let change = *r.first()? != 0;
@@ -510,7 +514,8 @@ impl UserauthRequest {
                 let algorithm = take_string(&mut r)?.to_vec();
                 let key_blob = take_string(&mut r)?.to_vec();
                 if method == HOSTBOUND {
-                    take_string(&mut r)?; // the server host key, signed with the rest
+                    // the server host key, signed with the rest
+                    bound_host_key = Some(take_string(&mut r)?.to_vec());
                 }
                 if has_sig {
                     let signed_len = payload.len() - r.len();
@@ -547,6 +552,7 @@ impl UserauthRequest {
             method,
             credential,
             trailing: r.len(),
+            bound_host_key,
         })
     }
 
@@ -947,6 +953,7 @@ mod tests {
         assert_eq!((plain.proves(&sid), plain.identity_method()), (SigCheck::Valid, b"publickey".to_vec()));
         let bound = UserauthRequest::parse(&request(HOSTBOUND, Some(b"hostkey"))).unwrap();
         assert_eq!(bound.trailing, 0, "the host key is read");
+        assert_eq!(bound.bound_host_key.as_deref(), Some(b"hostkey".as_slice()), "the key blob it is bound to");
         let Credential::KeySignature { signed_suffix, .. } = &bound.credential else { panic!("{bound:?}") };
         assert!(signed_suffix.ends_with(&s(b"hostkey")), "the host key is signed");
         assert_eq!(bound.proves(&sid), SigCheck::Invalid, "a plain publickey signature proves no host-bound request");

@@ -274,6 +274,7 @@ pub const TEMPLATES: &[(&str, &[&str])] = &[
     ("UA1", &["seed_client_attacker_full_aesgcm", "seed_client_attacker_pubkey_aesgcm", "seed_client_attacker_kbdint"]),
     ("UA2", &["seed_client_attacker_impersonate_honest", "seed_client_attacker_unauthorized_key"]),
     ("UA4", &["seed_client_attacker_pubkey_aesgcm"]),
+    ("UA7", &["seed_client_attacker_pubkey_hostbound"]),
     ("SM5", &["seed_server_attacker_session_aesgcm"]),
     ("SM8", &["seed_client_attacker_kbdint", "seed_server_attacker_kbdint"]),
     ("UA6", &["seed_client_attacker_passwd_change"]),
@@ -392,6 +393,8 @@ pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
         // The same relay with the two other login methods (rule coverage, 2026-12-01: the two-party
         // rules SM7, HA3 and UA3 on each method), the server listing only that one.
         (seed_handshake_two_party_kbdint(client, server), "seed_handshake_two_party_kbdint"),
+        // The host-bound publickey method, the template of UA7.
+        (seed_client_attacker_pubkey_hostbound(server), "seed_client_attacker_pubkey_hostbound"),
         (seed_handshake_two_party_publickey(client, server), "seed_handshake_two_party_publickey"),
         // The password-CHANGE request (RFC 4252 §8; issue #1047 item 6), the positive control of its
         // message format: libssh grants it (UA6, acknowledged for libssh), every wolfSSH build
@@ -1983,6 +1986,98 @@ pub fn seed_client_attacker_pubkey_aesgcm(server: AgentName) -> Trace<SshProtoco
             (fn_ssh_connection),
             (fn_method_publickey),
             (fn_publickey_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_attacker_authorized_pubkey_blob), (fn_userauth_algo_rsa_sha2_256), (@sig)))
+        )
+    };
+    // Channel traffic after auth — also pumps extra progress() iterations, which
+    // wolfSSH's single-step accept() needs to finish processing the auth.
+    let chan_open = term! {
+        fn_channel_open((fn_channel_session), (fn_channel_id_0), (fn_window_size_default), (fn_max_packet_size_default),
+                        (fn_empty_bytes_vec))
+    };
+    // The channel the server confirmed (its sender_channel), read from its decrypted
+    // CHANNEL_OPEN_CONFIRMATION: the CHANNEL_REQUEST addresses it (RFC 4254 §5.1).
+    let chan = term! { fn_s2c_confirmation_sender_channel(((server, *)/RawSshMessageFlight), (@key_s2c), (@iv_s2c)) };
+    let chan_req = term! {
+        fn_channel_request((@chan), (fn_channel_exec), (fn_true),
+                           (fn_exec_payload((fn_exec_command_userauth))))
+    };
+
+    Trace {
+        prior_traces: vec![],
+        descriptors: vec![AgentDescriptor::from_config(
+            server,
+            SshDescriptorConfig {
+                typ: AgentType::Server,
+                try_reuse: false,
+                ..Default::default()
+            },
+        )],
+        steps: vec![
+            OutputAction::new_step(server),
+            InputAction::new_step(server, term! { fn_banner(fn_puffin_banner) }),
+            OutputAction::new_step(server), // KEXINIT
+            InputAction::new_step(server, term! { fn_packet((@our_kexinit)) }),
+            InputAction::new_step(
+                server,
+                term! { fn_packet((fn_kex_ecdh_init((fn_client_ecdh_pubkey)))) },
+            ),
+            OutputAction::new_step(server), // KEX_ECDH_REPLY, NEWKEYS
+            InputAction::new_step(server, term! { fn_packet((fn_new_keys)) }),
+            sealed_step(&keys, &svc_req),
+            OutputAction::new_step(server), // SERVICE_ACCEPT
+            sealed_step(&keys, &auth_req),
+            OutputAction::new_step(server), // USERAUTH_SUCCESS / FAILURE
+            sealed_step(&keys, &chan_open),
+            OutputAction::new_step(server), // CHANNEL_OPEN_CONFIRMATION
+            sealed_step(&keys, &chan_req),
+            OutputAction::new_step(server), // CHANNEL_SUCCESS
+        ],
+        ..Default::default()
+    }
+}
+
+/// `seed_client_attacker_pubkey_aesgcm` with OpenSSH's host-bound publickey method (`PROTOCOL` §2.5;
+/// rule coverage, 2026-12-01): the attacker logs in to its own account with a request bound to the
+/// host key the server presented. A server must reject a request bound to another host key (UA7).
+/// libssh 0.12 serves the method; wolfSSH and earlier libssh refuse it (USERAUTH_FAILURE), hence the
+/// `with-divergent` corpus.
+pub fn seed_client_attacker_pubkey_hostbound(server: AgentName) -> Trace<SshProtocolTypes> {
+    let server_banner_id =
+        term! { fn_banner_id(((server, 0)[Some(SshQueryMatcher::Banner)]/RawSshMessage)) };
+    let server_kexinit = term! { (server, 0)[None]/SshMessage };
+    let server_ecdh_reply_msg = term! { (server, 1)[None]/SshMessage };
+    let server_ecdh_reply_raw =
+        term! { (server, 0)[Some(SshQueryMatcher::MsgType(31))]/RawSshMessage };
+    let server_ecdh_pub = term! { fn_server_ecdh_pubkey((@server_ecdh_reply_msg)) };
+    let server_hostkey = term! { fn_server_hostkey_raw((@server_ecdh_reply_raw)) };
+    let shared = term! { fn_ecdh_shared_secret((fn_client_ecdh_privkey), (@server_ecdh_pub)) };
+
+    let our_kexinit = client_kexinit_aesgcm(&term! { fn_placeholder_16bytes });
+    let i_c = term! { fn_kexinit_payload((@our_kexinit)) };
+    let i_s = term! { fn_kexinit_payload((@server_kexinit)) };
+    let exch_hash = term! {
+        fn_kex_exchange_hash(
+            (fn_puffin_id), (@server_banner_id), (@i_c), (@i_s),
+            (@server_hostkey), (fn_client_ecdh_pubkey), (@server_ecdh_pub), (@shared)
+        )
+    };
+    let keys = SealKeys::client(server, &shared, &exch_hash);
+    let sid = keys.sid();
+    let key_s2c = keys.open_key();
+    let iv_s2c = keys.open_iv();
+
+    let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
+    // bound to the host key the server presented (its K_S): a mutation swapping it for another
+    // (fn_host_*_pubkey_bytes) is the defect UA7 detects, if the server accepts it
+    let sig = term! {
+        fn_sign_userauth_hostbound_attacker_authorized((fn_userauth_algo_rsa_sha2_256), (@sid), (fn_username_attacker_authorized), (fn_ssh_connection), (fn_client_attacker_authorized_pubkey_blob), (@server_hostkey))
+    };
+    let auth_req = term! {
+        fn_user_auth_request(
+            (fn_username_attacker_authorized),
+            (fn_ssh_connection),
+            (fn_method_publickey_hostbound),
+            (fn_publickey_hostbound_auth_data((fn_userauth_algo_rsa_sha2_256), (fn_client_attacker_authorized_pubkey_blob), (@server_hostkey), (fn_userauth_algo_rsa_sha2_256), (@sig)))
         )
     };
     // Channel traffic after auth — also pumps extra progress() iterations, which

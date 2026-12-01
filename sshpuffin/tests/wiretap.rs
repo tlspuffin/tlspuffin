@@ -490,3 +490,27 @@ fn two_party_relays_keep_transport_integrity() {
     }
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
+
+/// The template of UA7 (`seed_client_attacker_pubkey_hostbound`): libssh 0.12 serves the host-bound
+/// publickey method, and logs the attacker's own account in with a request bound to its own host key;
+/// the oracle verifies that proof (UA1 justified, no UA7). Other PUTs refuse the method.
+#[test]
+fn the_host_bound_template_logs_in_on_libssh_0_12() {
+    use sshpuffin::ssh::seeds::seed_client_attacker_pubkey_hostbound;
+    let server = AgentName::first();
+    let _exec = put_exec_lock();
+    let mut checked = 0;
+    for put in puts().into_iter().filter(|p| p.starts_with("libssh0122")) {
+        let (res, approach1, ctx) = execute_on(&put, &[server], &seed_client_attacker_pubkey_hostbound(server));
+        let login = ctx.find_claim(server, TypeShape::of::<Box<SshClaimInner>>()).and_then(|inner| {
+            (*inner).as_any().downcast_ref::<Box<SshClaimInner>>().map(|c| (c.auth_user.clone(), c.auth_method.clone()))
+        });
+        let r = monitor(&tap_of(&ctx, server).expect("tap").log());
+        eprintln!("{put}: res {res:?}, the server authenticated {login:?}, findings {:?}", r.findings);
+        assert_eq!(login, Some(("userAttackerAuthorized".to_string(), "publickey".to_string())), "{put}");
+        assert!(r.findings.is_empty() && approach1.is_none(), "{put}: {:?} {approach1:?}", r.findings);
+        assert_eq!(r.justified.len(), 1, "{put}: the host-bound proof is verified: {r:?}");
+        checked += 1;
+    }
+    assert!(checked > 0, "no libssh 0.12 PUT");
+}

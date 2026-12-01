@@ -184,6 +184,10 @@ pub fn fn_method_password() -> Result<SshBytes, FnError> {
 pub fn fn_method_publickey() -> Result<SshBytes, FnError> {
     Ok(SshBytes::new(b"publickey".to_vec()))
 }
+/// OpenSSH's host-bound publickey method (`PROTOCOL` §2.5), libssh 0.12's client default.
+pub fn fn_method_publickey_hostbound() -> Result<SshBytes, FnError> {
+    Ok(SshBytes::new(b"publickey-hostbound-v00@openssh.com".to_vec()))
+}
 pub fn fn_method_none() -> Result<SshBytes, FnError> {
     Ok(SshBytes::new(b"none".to_vec()))
 }
@@ -684,6 +688,30 @@ pub fn fn_publickey_auth_data(
     push_str(&mut data, &algorithm.0);
     push_str(&mut data, &pubkey_blob.0);
     // The signature field is itself an SSH string wrapping [algo][raw sig].
+    let mut sig_blob = Vec::new();
+    push_str(&mut sig_blob, &signature_algorithm.0);
+    push_str(&mut sig_blob, &signature_raw.0);
+    push_str(&mut data, &sig_blob);
+    Ok(data)
+}
+
+/// The method data of a signed host-bound publickey request (OpenSSH `PROTOCOL` §2.5): the publickey
+/// fields, then the server host key `host_key` (K_S, already an SSH string), then the signature.
+pub fn fn_publickey_hostbound_auth_data(
+    algorithm: &AlgoName,
+    pubkey_blob: &SshPublicKeyBlob,
+    host_key: &SshBytes,
+    signature_algorithm: &AlgoName,
+    signature_raw: &SshBytes,
+) -> Result<Vec<u8>, FnError> {
+    fn push_str(buf: &mut Vec<u8>, s: &[u8]) {
+        buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+        buf.extend_from_slice(s);
+    }
+    let mut data = vec![0x01]; // has-signature = TRUE
+    push_str(&mut data, &algorithm.0);
+    push_str(&mut data, &pubkey_blob.0);
+    data.extend_from_slice(&host_key.0);
     let mut sig_blob = Vec::new();
     push_str(&mut sig_blob, &signature_algorithm.0);
     push_str(&mut sig_blob, &signature_raw.0);
