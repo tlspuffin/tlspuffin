@@ -49,7 +49,7 @@ a work-in-progress branch, and the campaigns will be relaunched.
    - Every finding message becomes `[SECURITY|CONFORMANCE|??] <Category>: <precise what>`. The
      acknowledgment lists' matchers and golden tests change with it.
    - What to keep: the wolfSSH server's response after a real FAILURE stays SM8.
-3. **Triage's request 2, rule coverage** (the user's reading, 2026-12-01):
+3. **Triage's request 2, rule coverage** (the user's reading, 2026-12-01). *Done 2026-12-01 but the two-PUT seed per login method (see the log).*
    - for each oracle rule, a **template seed**: an honest trace that places agents, messages and modes
      so that a defect the rule detects can be reached by mutating it, run clean on every PUT;
    - a two-PUT seed per login method (password, publickey, keyboard-interactive);

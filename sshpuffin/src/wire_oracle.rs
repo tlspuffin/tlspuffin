@@ -211,6 +211,15 @@ impl Finding {
     }
 }
 
+/// Every rule the wire oracle and the policy report: the rule table above, and UA2, the policy's
+/// (`crate::violation`). Rule coverage (triage, 2026-12-01): each has a positive control, a hand-built
+/// log that fires it (`tests/wire_oracle_audit.rs`), and template seeds in the corpus, from which a
+/// mutation can reach the defect it detects (`crate::ssh::seeds::TEMPLATES`).
+pub const RULES: &[&str] = &[
+    "SM1", "UA0", "SM2", "SM3", "SM4", "UA1", "UA2", "UA4", "SM5", "SM8", "UA6", "UA5", "HA1", "HA2", "FR1", "SEC1",
+    "SM6", "SM7", "HA3", "UA3", "ORD",
+];
+
 /// What a finding is, decided by the policy (`crate::violation`; triage, 2026-12-01: bypass first).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tag {
@@ -1915,6 +1924,24 @@ mod tests {
 
     fn rules(log: &WireLog) -> Vec<&'static str> {
         monitor(log).findings.iter().map(|f| f.rule).collect()
+    }
+
+    /// `RULES` is the rule table's first column, and UA2.
+    #[test]
+    fn the_rule_list_is_the_tables() {
+        let mut table: Vec<String> = include_str!("wire_oracle.rs")
+            .lines()
+            .filter_map(|l| l.strip_prefix("//! | "))
+            .filter_map(|l| l.split(" | ").next())
+            .filter(|c| *c != "rule" && !c.starts_with('-'))
+            .flat_map(|c| c.split(", ").map(|r| r.split(' ').next().unwrap().to_string()).collect::<Vec<_>>())
+            .collect();
+        table.push("UA2".into());
+        table.sort();
+        table.dedup();
+        let mut rules: Vec<String> = RULES.iter().map(|r| r.to_string()).collect();
+        rules.sort();
+        assert_eq!(table, rules);
     }
 
     #[test]

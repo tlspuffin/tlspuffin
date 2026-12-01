@@ -1617,3 +1617,29 @@ traces need not load (the user: a work-in-progress branch, campaigns to be relau
   wire_oracle_audit 42, traces 16, wiretap 6, catalogue 31, pinning 1, determinism 2, settle 1.
 - The kbdint3 objectives cannot be replayed with this binary, because their traces use the old
   identity symbols. Triage's acceptance on real witnesses comes with the relaunched campaigns.
+
+## 2026-12-01: rule coverage (triage's request 2, first part)
+
+- **`wire_oracle::RULES`**: the 21 rules the oracle and the policy report. A lib test checks that it
+  is the rule table's first column, plus UA2.
+- **Positive controls:** `every_rule_fires_on_its_positive_control` builds the smallest log that
+  breaks each rule and fails if one does not fire, or if a rule has no control. The rules after the
+  key exchange need sealed sessions: after a cleartext NEWKEYS with no keys the oracle is blind, and
+  reports them inconclusive.
+- **Template seeds** (`seeds::TEMPLATES`, the user's reading: honest seeds from which a mutation can
+  reach the defect a rule detects). A lib test checks that every rule has one in the corpora. The
+  wiretap test runs them clean on every PUT. New seeds, in `with-divergent`:
+  - `seed_server_attacker_session_aesgcm_untrusted` (HA2);
+  - `seed_client_attacker_strict_kex` and `seed_server_attacker_strict_kex` (SM6). No seed announced
+    strict KEX before, so SM6 could not fire in a campaign. Both negotiate strict KEX and log in on
+    libssh 0.12.2 and wolfSSH 1.6.0 (`the_strict_kex_templates_negotiate_strict_kex_and_log_in`).
+- **`tools/general/rule_coverage.sh <index.tsv>...`**: the traces per rule in a campaign's corpus
+  index, and the rules that fired on none (exit 1). On the old snapshot, 14 of the 21 fired on no
+  trace. On PUTs without those defects that is expected, and it is what the report is for.
+- **Not done yet:** a two-PUT seed per login method. The honest client harnesses log in by password
+  unless the server lists only keyboard-interactive. Needed:
+  - a login-method field in the client descriptor (password, keyboard-interactive, publickey);
+  - a field in the server descriptor for listing keyboard-interactive (the default keeps the
+    differential corpus's FAILURE bytes);
+  - for publickey, keyHonest in the client harnesses.
+- **Suites:** lib 128, wire_oracle_audit 44, wiretap 6.

@@ -34,7 +34,7 @@ use sshpuffin::ssh::seeds::{
 use sshpuffin::violation::{set_wire_oracle, SshSecurityViolationPolicy};
 use sshpuffin::wire_auth::{verify, SigCheck, UserauthRequest};
 use sshpuffin::wire_crypto::{decrypt, exchange_hashes, negotiate, strict_kex, HashCheck, Kexinit, Tail};
-use sshpuffin::wire_oracle::{authentication_agreement, timeline};
+use sshpuffin::wire_oracle::{authentication_agreement, timeline, transport_integrity};
 use sshpuffin::put_registry::put_names;
 use sshpuffin::ssh::seeds::{
     aborts, seed_client_attacker_kbdint, seed_client_attacker_passwd_change, seed_server_attacker_kbdint,
@@ -2065,6 +2065,189 @@ fn bypass_first_decides_a_login_by_the_proof_of_the_identity_it_authenticated() 
     // no completion claim: not decided
     let m = check(vec![SshClaim::wire(agent, session())]);
     assert!(m.starts_with("[??] Authentication bypass: SM8 at event"), "{m}");
+}
+
+/// Rule coverage (triage, 2026-12-01): every rule of `wire_oracle::RULES` fires on a hand-built
+/// positive control, the smallest log that breaks it, so that no rule dies silently. (The tests above
+/// judge each rule in detail; on an honest PUT a rule fires only on a defect, so its real-PUT
+/// counterpart is a template seed, `seeds::TEMPLATES`.)
+#[test]
+fn every_rule_fires_on_its_positive_control() {
+    use sshpuffin::put::{host_key_blob, HostId};
+    use sshpuffin::wire_oracle::RULES;
+    let _g = lock();
+    set_wire_oracle(true);
+    let (i, o) = (true, false);
+    // a cleartext exchange of a PUT of `role`: (delivered to the PUT, payload)
+    let clear = |role: Role, steps: &[(bool, Vec<u8>)]| {
+        let mut log = WireLog::new(role);
+        log.record_outbound(b"SSH-2.0-put\r\n");
+        log.record_inbound(b"SSH-2.0-peer\r\n");
+        for (to_put, p) in steps {
+            if *to_put {
+                log.record_inbound(&plain_pkt(p));
+            } else {
+                log.record_outbound(&plain_pkt(p));
+            }
+        }
+        log
+    };
+    let rules = |log: &WireLog| monitor(log).findings.iter().map(|f| f.rule).collect::<Vec<_>>();
+    // the same after a sealed key exchange (a cleartext NEWKEYS without keys blinds the oracle)
+    let sealed = |role: Role, steps: Vec<(bool, Vec<u8>)>| {
+        let mut s = SealedSession::new(role, false, false, false);
+        for (to_put, p) in steps {
+            match (role, to_put) {
+                (Role::Server, true) | (Role::Client, false) => s.send_c2s(&p),
+                _ => s.send_s2c(&p),
+            }
+        }
+        s.log
+    };
+    let pw = |user: &[u8], pass: &[u8]| userauth_pw(user, b"ssh-connection", 0, pass);
+    let mut fired: Vec<(&str, Vec<&'static str>)> = vec![];
+
+    fired.push(("SM1", rules(&clear(Role::Client, &[(o, vec![20]), (o, vec![5])]))));
+    let twice = vec![(i, pw(b"userHonest", b"passwordHonest")), (o, vec![52]), (o, vec![52])];
+    fired.push(("UA0", rules(&sealed(Role::Server, twice))));
+    fired.push(("SM2", rules(&clear(Role::Server, &[(o, vec![20]), (i, vec![20]), (i, vec![90]), (o, vec![91])]))));
+    fired.push(("SM3", rules(&sealed(Role::Server, vec![(i, vec![90]), (o, vec![91])]))));
+    let sm4 = [
+        rules(&sealed(Role::Client, vec![(i, vec![5]), (o, vec![6])])),
+        rules(&sealed(Role::Server, vec![(i, vec![52]), (o, vec![94])])),
+    ];
+    fired.push(("SM4", sm4.concat()));
+    fired.push(("UA1", rules(&sealed(Role::Server, vec![(i, pw(b"userHonest", b"wrong")), (o, vec![52])]))));
+    fired.push(("SM5", rules(&sealed(Role::Client, vec![(i, vec![52]), (o, vec![90])]))));
+    let dangling = vec![
+        (i, userauth_kbdint(b"userHonest")),
+        (o, info_request(1)),
+        (i, info_response(&[b"wrong"])),
+        (o, vec![51, 0, 0, 0, 0, 0]),
+        (i, info_response(&[b"passwordHonest"])),
+        (o, vec![52]),
+    ];
+    let unasked = vec![(o, pw(b"userHonest", b"passwordHonest")), (i, vec![51, 0, 0, 0, 0, 0]), (o, info_response(&[b"x"]))];
+    fired.push(("SM8", [rules(&sealed(Role::Server, dangling)), rules(&sealed(Role::Client, unasked))].concat()));
+    let change = [userauth_pw(b"userHonest", b"ssh-connection", 1, b"passwordHonest"), ssh_str(b"new")].concat();
+    fired.push(("UA6", rules(&sealed(Role::Server, vec![(i, change), (o, vec![52])]))));
+    let two_answers = vec![
+        (i, userauth_kbdint(b"userHonest")),
+        (o, info_request(1)),
+        (i, info_response(&[b"passwordHonest", b"x"])),
+        (o, vec![52]),
+    ];
+    fired.push(("UA5", rules(&sealed(Role::Server, two_answers))));
+    let mut fr1 = clear(Role::Server, &[]);
+    fr1.record_inbound(&[0xFF; 40]);
+    fr1.record_outbound(&plain_pkt(&[52]));
+    fired.push(("FR1", rules(&fr1)));
+    fired.push(("SEC1", rules(&clear(Role::Client, &[(o, vec![20]), (o, pw(b"userHonest", b"passwordHonest"))]))));
+
+    // sealed sessions
+    let mut s = SealedSession::new(Role::Client, true, false, false);
+    s.send_c2s(&[vec![5u8], ssh_str(b"ssh-userauth")].concat());
+    fired.push(("HA1", rules(&s.log)));
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.log.set_pin(host_key_blob(HostId::AttackerTrusted));
+    s.send_c2s(&[vec![5u8], ssh_str(b"ssh-userauth")].concat());
+    fired.push(("HA2", rules(&s.log)));
+    let strict = ["curve25519-sha256,kex-strict-c-v00@openssh.com", "curve25519-sha256,kex-strict-s-v00@openssh.com"];
+    let s = SealedSession::build(Role::Server, Opts { kex: Some(strict), extra: &[(false, vec![2, 0, 0, 0, 0])], ..Default::default() });
+    fired.push(("SM6", rules(&s.log)));
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    let key = fn_client_honest_pubkey_blob().unwrap().0;
+    let named = b"aes256-gcm@openssh.com";
+    let sig = sign_userauth_honest(
+        &AlgoName::new(named.to_vec()),
+        &SessionId::new(s.sid.clone()),
+        &Username::new(b"userHonest".to_vec()),
+        &ServiceName::new(b"ssh-connection".to_vec()),
+        &SshPublicKeyBlob::new(key.clone()),
+    )
+    .unwrap()
+    .0;
+    s.send_c2s(&userauth_pk(b"userHonest", b"ssh-connection", named, &key, b"rsa-sha2-256", &sig));
+    s.send_s2c(&[52]);
+    fired.push(("UA4", rules(&s.log)));
+    // an unsettled tick: a login and a CHANNEL_OPEN, the success and the confirmation
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.log.record_tick();
+    s.send_c2s(&pw(b"userHonest", b"passwordHonest"));
+    s.send_c2s(&[90]);
+    s.log.record_tick();
+    s.send_s2c(&[52]);
+    s.send_s2c(&[91]);
+    fired.push(("ORD", rules(&s.log)));
+
+    // two ends of one session
+    let mut c = SealedSession::new(Role::Client, false, false, false);
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    c.send_c2s(&[vec![5u8], ssh_str(b"ssh-userauth")].concat());
+    s.send_c2s(&pw(b"userHonest", b"passwordHonest"));
+    fired.push(("SM7", transport_integrity(&c.log, &s.log).map(|f| f.rule).into_iter().collect()));
+    let pair = |server_request: Vec<u8>, recorded: Option<&[u8]>| {
+        let service = [vec![5u8], ssh_str(b"ssh-userauth")].concat();
+        let mut c = SealedSession::new(Role::Client, false, false, false);
+        let mut s = SealedSession::build(Role::Server, Opts { recorded_shared: recorded, ..Default::default() });
+        c.send_c2s(&service);
+        c.send_c2s(&pw(b"userHonest", b"passwordHonest"));
+        c.send_s2c(&[52]);
+        s.send_c2s(&service);
+        s.send_c2s(&server_request);
+        s.send_s2c(&[52]);
+        authentication_agreement(&c.log, &s.log).map(|f| f.rule).into_iter().collect::<Vec<_>>()
+    };
+    fired.push(("UA3", pair(pw(b"userAttackerAuthorized", b"passwordAttackerAuthorized"), None)));
+    fired.push(("HA3", pair(pw(b"userHonest", b"passwordHonest"), Some(&[0x43u8; 32]))));
+
+    // the policy's UA2: a completion claim naming another identity than the one proven
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&pw(b"userHonest", b"passwordHonest"));
+    s.send_s2c(&[52]);
+    let agent = AgentName::first();
+    let claims = vec![
+        SshClaim::wire(agent, WireTap::from_log(s.log)),
+        SshClaim::new(
+            agent,
+            SshClaimInner { auth_method: "password".into(), auth_user: "userAttackerAuthorized".into(), session_id: vec![1; 32], ..Default::default() },
+        ),
+    ];
+    let m = SshSecurityViolationPolicy::check_violation(&claims).unwrap_or("");
+    fired.push(("UA2", if m.contains(": UA2:") { vec!["UA2"] } else { vec![] }));
+
+    let failures: Vec<String> = fired.iter().filter(|(r, f)| !f.contains(r)).map(|(r, f)| format!("{r}: fired {f:?}")).collect();
+    assert!(failures.is_empty(), "positive controls that do not fire their rule:\n{}", failures.join("\n"));
+    let mut covered: Vec<&str> = fired.iter().map(|(r, _)| *r).collect();
+    covered.sort();
+    let mut all = RULES.to_vec();
+    all.sort();
+    assert_eq!(covered, all, "every rule needs a positive control");
+}
+
+/// SM6's template seeds (`seeds::TEMPLATES`) negotiate strict KEX on the PUTs that offer it and log
+/// in, with no finding: a mutation from them is judged by SM6.
+#[test]
+fn the_strict_kex_templates_negotiate_strict_kex_and_log_in() {
+    use sshpuffin::ssh::seeds::{seed_client_attacker_strict_kex, seed_server_attacker_strict_kex};
+    let _g = lock();
+    set_wire_oracle(true);
+    let a = AgentName::first();
+    for put in ["libssh0122-asan", "wolfssh160-asan"] {
+        for (name, trace, success) in [
+            ("client attacker", seed_client_attacker_strict_kex(a), 52u8),
+            ("server attacker", seed_server_attacker_strict_kex(a), 90u8),
+        ] {
+            let (res, ctx) = run(put, &[a], &trace, true);
+            let tap = tap_of(&ctx, a).expect("tap");
+            let log = tap.log();
+            let d = decrypt(&log);
+            let sent: Vec<u8> = timeline(&log, &d).iter().filter(|m| m.dir == Dir::Out).filter_map(|m| m.payload.first().copied()).collect();
+            assert!(d.strict, "{put} {name}: strict KEX not negotiated");
+            assert!(sent.contains(&success), "{put} {name}: sent {sent:?}");
+            assert!(monitor(&log).findings.is_empty() && res.is_ok(), "{put} {name}: {res:?}");
+        }
+    }
 }
 
 /// Gemini's follow-up (2026-12-01): a USERAUTH_FAILURE before any request is not a possible order.

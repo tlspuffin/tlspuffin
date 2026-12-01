@@ -261,6 +261,75 @@ pub fn aborts(seed: &str, put: &str) -> bool {
     })
 }
 
+/// The template seeds of each oracle rule (`crate::wire_oracle::RULES`; triage, 2026-12-01): honest
+/// traces, in the corpora, that place the agents, messages and modes so that a mutation can reach a
+/// defect the rule detects. The wiretap test runs them clean on every PUT; a lib test checks that
+/// every rule has one.
+pub const TEMPLATES: &[(&str, &[&str])] = &[
+    ("SM1", &["seed_client_attacker_rekey_complete", "seed_server_attacker_full_aesgcm"]),
+    ("UA0", &["seed_client_attacker_full_aesgcm"]),
+    ("SM2", &["seed_client_attacker_kexinit_injection", "seed_client_attacker_rekey_complete"]),
+    ("SM3", &["seed_client_attacker_flow_control"]),
+    ("SM4", &["seed_client_attacker_full_aesgcm", "seed_server_attacker_session_aesgcm"]),
+    ("UA1", &["seed_client_attacker_full_aesgcm", "seed_client_attacker_pubkey_aesgcm", "seed_client_attacker_kbdint"]),
+    ("UA2", &["seed_client_attacker_impersonate_honest", "seed_client_attacker_unauthorized_key"]),
+    ("UA4", &["seed_client_attacker_pubkey_aesgcm"]),
+    ("SM5", &["seed_server_attacker_session_aesgcm"]),
+    ("SM8", &["seed_client_attacker_kbdint", "seed_server_attacker_kbdint"]),
+    ("UA6", &["seed_client_attacker_passwd_change"]),
+    ("UA5", &["seed_client_attacker_kbdint"]),
+    ("HA1", &["seed_server_attacker_full_aesgcm", "seed_server_attacker_session_aesgcm"]),
+    ("HA2", &["seed_server_attacker_session_aesgcm_untrusted"]),
+    ("FR1", &["seed_client_attacker_full_aesgcm", "seed_server_attacker_session_aesgcm"]),
+    ("SEC1", &["seed_server_attacker_session_aesgcm", "seed_server_attacker_kbdint"]),
+    ("SM6", &["seed_client_attacker_strict_kex", "seed_server_attacker_strict_kex"]),
+    ("SM7", &["seed_handshake_two_party_packet_complete"]),
+    ("HA3", &["seed_handshake_two_party_packet_complete"]),
+    ("UA3", &["seed_handshake_two_party_packet_complete"]),
+    ("ORD", &["seed_client_attacker_flow_control"]),
+];
+
+/// The same login with strict KEX announced (`kex-strict-c/-s-v00@openssh.com`, OpenSSH `PROTOCOL`):
+/// the attacker's KEXINIT appends the marker to its KEX list, and the PUTs offer it, so the initial
+/// key exchange is strict (SM6's template).
+pub fn seed_client_attacker_strict_kex(server: AgentName) -> Trace<SshProtocolTypes> {
+    with_strict_kex(seed_client_attacker_full_aesgcm(server), term! { fn_algo_kex_strict_c })
+}
+
+/// The server-attacker session with strict KEX announced (see [`seed_client_attacker_strict_kex`]).
+pub fn seed_server_attacker_strict_kex(client: AgentName) -> Trace<SshProtocolTypes> {
+    with_strict_kex(seed_server_attacker_session_aesgcm(client), term! { fn_algo_kex_strict_s })
+}
+
+/// `trace` with `marker` appended to the attacker's KEX list (curve25519-sha256 alone in the AES-GCM
+/// seeds), everywhere the KEXINIT term occurs (the message and the exchange hash).
+fn with_strict_kex(trace: Trace<SshProtocolTypes>, marker: Term<SshProtocolTypes>) -> Trace<SshProtocolTypes> {
+    let from = term! { fn_kex_algos((fn_namelist_1((fn_algo_curve25519_sha256)))) };
+    let to = term! { fn_kex_algos((fn_namelist_append((fn_namelist_1((fn_algo_curve25519_sha256))), (@marker)))) };
+    fn walk(t: &mut Term<SshProtocolTypes>, from: &Term<SshProtocolTypes>, to: &Term<SshProtocolTypes>, n: &mut usize) {
+        if t == from {
+            *t = to.clone();
+            *n += 1;
+        } else if let DYTerm::Application(_, args) = &mut t.term {
+            for a in args {
+                walk(a, from, to, n);
+            }
+        }
+    }
+    let mut out = trace;
+    let mut n = 0;
+    for step in &mut out.steps {
+        if let Action::Input(input) = &mut step.action {
+            walk(&mut input.recipe, &from, &to, &mut n);
+            for p in &mut input.precomputations {
+                walk(&mut p.recipe, &from, &to, &mut n);
+            }
+        }
+    }
+    assert!(n > 0, "the seed has no AES-GCM KEX list to mark");
+    out
+}
+
 pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
     let client = AgentName::first();
     let server = client.next();
@@ -331,6 +400,11 @@ pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
         // wolfSSH builds made before 2026-11-30 have no keyboard-interactive.
         (seed_client_attacker_kbdint(server), "seed_client_attacker_kbdint"),
         (seed_server_attacker_kbdint(client), "seed_server_attacker_kbdint"),
+        // Rule coverage (triage, 2026-12-01; `TEMPLATES`): a client refusing an untrusted host key
+        // (HA2), and strict KEX announced by the attacker (SM6, which applies only then).
+        (seed_server_attacker_session_aesgcm_untrusted(client), "seed_server_attacker_session_aesgcm_untrusted"),
+        (seed_client_attacker_strict_kex(server), "seed_client_attacker_strict_kex"),
+        (seed_server_attacker_strict_kex(client), "seed_server_attacker_strict_kex"),
         // NOTE: the DIVERGING RFC-conformance PROBE seeds are DELIBERATELY NOT
         // registered here — they diverge BY DESIGN and are kept only as
         // callable, documented reproducers / regression fixtures (see
@@ -4546,6 +4620,21 @@ mod tests {
             AgentType::Client,
             "server-attacker PUT must be the CLIENT role"
         );
+    }
+
+    /// Every oracle rule has template seeds, all of the corpora (triage, 2026-12-01: no rule is dead
+    /// for lack of a seed).
+    #[test]
+    fn every_rule_has_template_seeds() {
+        let names: Vec<&str> = build_corpus().into_iter().chain(divergent_seeds()).map(|(_, n)| n).collect();
+        for rule in crate::wire_oracle::RULES {
+            let seeds = TEMPLATES.iter().find(|(r, _)| r == rule).map(|(_, s)| *s).unwrap_or(&[]);
+            assert!(!seeds.is_empty(), "{rule} has no template seed");
+            for seed in seeds {
+                assert!(names.contains(seed), "{rule}: {seed} is no seed of the corpora");
+            }
+        }
+        assert_eq!(TEMPLATES.len(), crate::wire_oracle::RULES.len(), "a template for a rule that is no rule");
     }
 
     /// No seed of the corpora uses an honest identity's secret (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md):
