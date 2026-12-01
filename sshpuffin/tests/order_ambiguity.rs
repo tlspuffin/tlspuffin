@@ -20,7 +20,9 @@
 //!   "-"); the first finding; the policy's verdict on the whole trace (`SshSecurityViolationPolicy`,
 //!   both approaches, or "-"); the number of wire logs; whether two of them are one session, and SM7's
 //!   verdict on them ("-", "pair", or "pair+finding"); the classes of the monitor's findings
-//!   (`Finding::class`: "Security", "Conformance", both, or "-").
+//!   (`Finding::class`: "Security", "Conformance", both, or "-"); approach 2's full message, its
+//!   positions included (`violation::last_detailed_message`; the policy's verdict, field 4, is its
+//!   signature), or "-".
 //! - `SSHPUFFIN_CORPUS_NO_EXACT=1`: no exact-order replays.
 //! - `SSHPUFFIN_CORPUS_SIGNATURES=<file>`: one line per finding of every trace: role, rule, message
 //!   type and detail (tab-separated), for acknowledgment lists (`sshpuffin::acknowledged`).
@@ -291,11 +293,12 @@ fn corpus_order_ambiguity() {
             let mut classes: Vec<String> = rs.iter().flat_map(|(_, r)| r.findings.iter().map(|f| format!("{:?}", f.class()))).collect();
             classes.sort();
             classes.dedup();
+            let policy = policy_verdict(&ctx).replace(['\t', '\n'], " ");
+            let detailed = sshpuffin::violation::last_detailed_message().unwrap_or_else(|| "-".into()).replace(['\t', '\n'], " ");
             let line = format!(
-                "{}\t{}\t{first}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{first}\t{policy}\t{}\t{}\t{}\t{detailed}\n",
                 path.file_name().unwrap().to_string_lossy(),
                 if flagged { verdict.as_str() } else { "-" },
-                policy_verdict(&ctx).replace(['\t', '\n'], " "),
                 rs.len(),
                 two_party(&rs),
                 if classes.is_empty() { "-".to_string() } else { classes.join("+") }

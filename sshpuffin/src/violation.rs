@@ -51,15 +51,24 @@ use crate::wiretap::Role;
 ///   of order`.
 /// ORD (an order the tap lacks decides) takes the verdict of its cause, the finding of the order it
 /// cannot rule out, under its own category "Ambiguous order"; without a cause it is
-/// `[OBSERVABILITY]`. Other findings take their rule's class. An acknowledgment (`crate::acknowledged`) never hides a
-/// login finding decided `[SECURITY]`. Approach 1's messages stay as they are: they are bypasses by
-/// definition, and the vulnerability catalogue matches them exactly.
+/// `[OBSERVABILITY]`. Other findings take their rule's class. An acknowledgment (`crate::acknowledged`)
+/// never hides a login finding decided `[SECURITY]`. Approach 1's messages stay as they are: they are
+/// bypasses by definition, and the vulnerability catalogue matches them exactly.
+///
+/// **Signatures** (2026-12-01, the user's puffin-bench run; triage). The message puffin reports names
+/// the finding's class, not its trace: [`signature`] replaces the per-trace positions of the full
+/// message (event indices, ORD's event ranges and counts, SM7's packet index, UA1's count of later
+/// requests) and keeps everything categorical: the tag, the category, the rule, the message type, the
+/// wording, proven or not, and who holds the secret. One defect then gives one signature, as an
+/// acknowledgment row names it. The full message, with the positions, is logged (error level) and kept
+/// for the index tool ([`last_detailed_message`]).
 pub struct SshSecurityViolationPolicy;
 
 impl SecurityViolationPolicy for SshSecurityViolationPolicy {
     type C = SshClaim;
 
     fn check_violation(claims: &[SshClaim]) -> Option<&'static str> {
+        LAST.with(|l| *l.borrow_mut() = None);
         approach1(claims).or_else(|| if wire_oracle_on() { approach2(claims) } else { None })
     }
 }
@@ -94,6 +103,27 @@ pub fn set_wire_oracle(on: bool) {
 /// only when the oracle is blind to its proofs: its inputs undecryptable for lack of keys or support,
 /// or the accepted proof of a type not verified here.
 pub fn approach2(claims: &[SshClaim]) -> Option<&'static str> {
+    let full = approach2_detailed(claims);
+    LAST.with(|l| *l.borrow_mut() = full.clone());
+    full.map(|m| {
+        log::error!("wire oracle: {m}");
+        intern(signature(&m))
+    })
+}
+
+thread_local! {
+    /// The full message of the latest approach-2 verdict on this thread, positions included.
+    static LAST: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The full message, positions included, of the latest approach-2 verdict on this thread (`None` when
+/// it found nothing): what [`signature`] reduced, for the index tool and replays.
+pub fn last_detailed_message() -> Option<String> {
+    LAST.with(|l| l.borrow().clone())
+}
+
+/// Approach 2's verdict with its positions: the message of [`approach2`] before [`signature`].
+pub fn approach2_detailed(claims: &[SshClaim]) -> Option<String> {
     let reports: Vec<Option<(Role, Report)>> = claims
         .iter()
         .map(|c| {
@@ -115,11 +145,11 @@ pub fn approach2(claims: &[SshClaim]) -> Option<&'static str> {
     for (i, a) in taps.iter().enumerate() {
         for b in &taps[i + 1..] {
             if let Some(f) = transport_integrity(&a.log(), &b.log()) {
-                return Some(intern(message(&f, f.default_tag(), f.category(), "")));
+                return Some(message(&f, f.default_tag(), f.category(), ""));
             }
             // HA3, UA3 (Phase 5.7)
             if let Some(f) = authentication_agreement(&a.log(), &b.log()) {
-                return Some(intern(message(&f, f.default_tag(), f.category(), "")));
+                return Some(message(&f, f.default_tag(), f.category(), ""));
             }
         }
     }
@@ -150,7 +180,7 @@ pub fn approach2(claims: &[SshClaim]) -> Option<&'static str> {
         }
         if !(fresh.in_blind || fresh.unsupported_proof) && !fresh.justified.iter().any(|id| names(c, id)) {
             let who = who(c);
-            return Some(intern(match fresh.proven.iter().find(|(id, _)| names(c, id)) {
+            return Some(match fresh.proven.iter().find(|(id, _)| names(c, id)) {
                 Some((_, at)) => format!(
                     "{} Out of order: UA2: the server authenticated {who}, proven at event {at}, but by no request \
                      its USERAUTH_SUCCESS answered",
@@ -161,7 +191,7 @@ pub fn approach2(claims: &[SshClaim]) -> Option<&'static str> {
                     Tag::Security,
                     held(&c.auth_user)
                 ),
-            }));
+            });
         }
     }
     None
@@ -169,15 +199,55 @@ pub fn approach2(claims: &[SshClaim]) -> Option<&'static str> {
 
 /// The message of the first finding of a `role` session's `report` the campaign did not
 /// acknowledge, `claim` being the session's completion claim, if any.
-fn first_message(role: Role, report: &Report, claim: Option<&SshClaimInner>) -> Option<&'static str> {
+fn first_message(role: Role, report: &Report, claim: Option<&SshClaimInner>) -> Option<String> {
     for f in &report.findings {
         let (tag, category, about) = judge(role, report, claim, f);
         if acknowledged(role, f) && !(tag == Tag::Security && f.about_a_login(role)) {
             continue;
         }
-        return Some(intern(message(f, tag, category, &about)));
+        return Some(message(f, tag, category, &about));
     }
     None
+}
+
+/// The signature of a full approach-2 message: its per-trace positions replaced by `N`, everything
+/// else kept (see "Signatures" above). A number is a position when it follows "event", "events" or
+/// "packet", or comes before "inputs", "outputs" or "later" (ORD's counts, UA1's later requests); an
+/// event range "a-b" is one. The " at event E" right after the rule goes.
+pub fn signature(message: &str) -> String {
+    let trim = |w: &str| w.trim_end_matches([',', ';', ')', ':', '.']).len();
+    let digits = |w: &str| {
+        let core = &w[..trim(w)];
+        !core.is_empty() && core.split('-').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let words: Vec<&str> = message.split(' ').collect();
+    let mut out: Vec<String> = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        // "[TAG] Category…: RULE at event E (type T)": the rule's own position goes
+        if words[i] == "at"
+            && words.get(i + 1) == Some(&"event")
+            && words.get(i + 2).is_some_and(|n| digits(n))
+            && words.get(i + 3).is_some_and(|t| *t == "(type")
+            && i >= 1
+            && words[i - 1].bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            i += 3;
+            continue;
+        }
+        let w = words[i];
+        let before = i.checked_sub(1).map(|j| words[j].trim_start_matches('('));
+        let after = words.get(i + 1).copied();
+        if digits(w)
+            && (matches!(before, Some("event" | "events" | "packet")) || matches!(after, Some("inputs" | "outputs" | "later")))
+        {
+            out.push(format!("N{}", &w[trim(w)..]));
+        } else {
+            out.push(w.to_string());
+        }
+        i += 1;
+    }
+    out.join(" ")
 }
 
 /// Bypass first: the tag and category of finding `f` of a `role` session, and what the policy adds
@@ -336,6 +406,47 @@ mod tests {
             check(vec![flag(|c| c.user_auth_unapproved = true)]),
             Some("User authentication bypass")
         );
+    }
+
+    /// A signature names the finding's class: the same finding at other positions has the same one, and
+    /// the categorical content stays (tag, category, rule, type, wording, proven or not, the holder).
+    #[test]
+    fn a_signature_drops_positions_only() {
+        use super::signature;
+        let at = |e: usize, p: usize| {
+            format!(
+                "[CONFORMANCE] Out of order: SM8 at event {e} (type 52): USERAUTH_SUCCESS answers the INFO_RESPONSE at \
+                 event {p}, which no INFO_REQUEST of the server's solicited (none awaited a response when it arrived; \
+                 RFC 4256 §3.4); the server authenticated userAttackerAuthorized (keyboard-interactive), proven at event {p}"
+            )
+        };
+        assert_eq!(signature(&at(74, 72)), signature(&at(29, 21)));
+        assert_eq!(
+            signature(&at(74, 72)),
+            "[CONFORMANCE] Out of order: SM8 (type 52): USERAUTH_SUCCESS answers the INFO_RESPONSE at event N, which no \
+             INFO_REQUEST of the server's solicited (none awaited a response when it arrived; RFC 4256 §3.4); the server \
+             authenticated userAttackerAuthorized (keyboard-interactive), proven at event N"
+        );
+        let ord = |n: usize, a: usize, b: usize| {
+            format!(
+                "[SECURITY] Ambiguous order: ORD at event {b} (type 52): {n} inputs and {n} outputs in one tick (events \
+                 {a}-{b}); an order the tap cannot rule out breaks UA1 (User authentication unjustified: x); replay with \
+                 SSHPUFFIN_EXACT_ORDER=1 to settle; the server authenticated userHonest (password), which no input \
+                 before proved (the attacker does not hold its secret)"
+            )
+        };
+        assert_eq!(signature(&ord(2, 9, 12)), signature(&ord(3, 40, 47)));
+        assert!(signature(&ord(2, 9, 12)).contains("N inputs and N outputs in one tick (events N); "));
+        assert!(signature(&ord(2, 9, 12)).contains("EXACT_ORDER=1"));
+        // categorical differences stay
+        let proven = signature(&at(74, 72));
+        let unproven = signature(&at(74, 72).replace("proven at event 72", "which no input before proved"));
+        let security = signature(&at(74, 72).replace("[CONFORMANCE] Out of order", "[SECURITY] Authentication bypass"));
+        assert!(proven != unproven && proven != security);
+        assert_ne!(signature("[SECURITY] X: UA1 at event 3 (type 52): KEX 1 a"), signature("[SECURITY] X: UA1 at event 3 (type 52): KEX 2 a"));
+        // UA2 has no position of its own
+        let ua2 = "[CONFORMANCE] Out of order: UA2: the server authenticated u (password), proven at event 9, but by no request";
+        assert_eq!(signature(ua2), ua2.replace("event 9,", "event N,"));
     }
 
     #[test]

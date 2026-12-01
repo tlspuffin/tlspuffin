@@ -2106,29 +2106,29 @@ fn bypass_first_decides_a_login_by_the_proof_of_the_identity_it_authenticated() 
     let check = |claims: Vec<SshClaim>| SshSecurityViolationPolicy::check_violation(&claims).unwrap_or("").to_string();
     // the dangling response proved the identity the server authenticated: out of order
     let m = check(vec![SshClaim::wire(agent, session()), completion("userAttackerAuthorized", "keyboard-interactive")]);
-    assert!(m.starts_with("[CONFORMANCE] Out of order: SM8 at event"), "{m}");
+    assert!(m.starts_with("[CONFORMANCE] Out of order: SM8 (type"), "{m}");
     assert!(m.contains("userAttackerAuthorized (keyboard-interactive), proven at event"), "{m}");
     // an identity no input proved, whose secret the attacker does not hold: a bypass
     let m = check(vec![SshClaim::wire(agent, session()), completion("userHonest", "password")]);
-    assert!(m.starts_with("[SECURITY] Authentication bypass: SM8 at event"), "{m}");
+    assert!(m.starts_with("[SECURITY] Authentication bypass: SM8 (type"), "{m}");
     assert!(m.contains("userHonest (password), which no input before proved (the attacker does not hold its secret)"), "{m}");
     // the attacker's identities: authorized, or not
     let m = check(vec![SshClaim::wire(agent, session()), completion("userAttackerAuthorized", "password")]);
-    assert!(m.starts_with("[SECURITY] Authentication bypass: SM8 at event"), "{m}");
+    assert!(m.starts_with("[SECURITY] Authentication bypass: SM8 (type"), "{m}");
     assert!(m.ends_with("(an account of the attacker's own, which the deployment authorizes)"), "{m}");
     let m = check(vec![SshClaim::wire(agent, session()), completion("userAttackerUnauthorized", "keyboard-interactive")]);
-    assert!(m.starts_with("[SECURITY] Authentication bypass: SM8 at event"), "{m}");
+    assert!(m.starts_with("[SECURITY] Authentication bypass: SM8 (type"), "{m}");
     assert!(m.ends_with("(an identity of the attacker's, which the deployment does not authorize)"), "{m}");
     // no completion claim, the harness approved no credential: logged in anyway, a bypass
     let m = check(vec![SshClaim::wire(agent, session())]);
-    assert!(m.starts_with("[SECURITY] Authentication bypass: SM8 at event"), "{m}");
+    assert!(m.starts_with("[SECURITY] Authentication bypass: SM8 (type"), "{m}");
     assert!(m.ends_with("; the harness approved no credential (no completion claim names one)"), "{m}");
     // ... and a partial success too (a step passed)
     let m = check(vec![SshClaim::wire(agent, answered(&[51, 0, 0, 0, 0, 1]))]);
-    assert!(m.starts_with("[SECURITY] Authentication bypass: SM8 at event") && m.contains("partial success"), "{m}");
+    assert!(m.starts_with("[SECURITY] Authentication bypass: SM8 (type") && m.contains("partial success"), "{m}");
     // a server that only asked again authenticated nobody: out of order
     let m = check(vec![SshClaim::wire(agent, answered(&info_request(1)))]);
-    assert!(m.starts_with("[CONFORMANCE] Out of order: SM8 at event"), "{m}");
+    assert!(m.starts_with("[CONFORMANCE] Out of order: SM8 (type"), "{m}");
     assert!(m.ends_with("; the harness approved no credential, and the server only asked again"), "{m}");
 }
 

@@ -1755,3 +1755,27 @@ arose in two cases; each has a real verdict.
     silent and justified; bound to another and accepted, UA7; refused, silent; partial success,
     UA7.
 - **Not in the running campaigns**, which were built at `b7b179d35`.
+
+## 2026-12-01: signatures without positions (the user's puffin-bench run; triage)
+
+- **The problem.**
+  - The user's puffin-bench campaigns at `8d43b6aa4` reported "162 new signatures".
+  - The bench signature is the policy's message. Since request 1 that message carries per-trace
+    positions ("at event 29", ORD's event ranges and counts), so one defect gives many signatures.
+  - Against the 675b4a baseline, whose messages were fixed strings, every message is new.
+  - Triage's frozen w160 sample of 1,000 objectives has 30 distinct raw messages but 2 classes.
+- **The change.** The message puffin reports is now `violation::signature` of the full message:
+  - **Replaced by `N`:** event indices, ORD's event ranges and counts, SM7's packet index, UA1's
+    count of later requests. The " at event E" after the rule goes.
+  - **Kept, as triage asked:** the tag, category, rule, message type and wording; proven or not;
+    who holds the secret; KEX epochs.
+  - **The full message** is logged at error level ("wire oracle: …") and kept as
+    `violation::last_detailed_message`. The index tool writes it as a new last field (field 8).
+    Field 4, the policy's verdict, is the signature.
+  - Approach 1's strings are unchanged (the catalogue).
+  - The acknowledgment rows match the findings' details, not the message, so they are unaffected.
+- **Interning:** with signatures, the set of interned messages stays small. With positions, it grew
+  with every distinct trace.
+- **Test:** `a_signature_drops_positions_only`.
+- **For the bench:** re-baseline at this format with the acknowledgment list on, so that the
+  new-signature count means new defect classes (triage, 12-01).
