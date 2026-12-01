@@ -1800,3 +1800,42 @@ arose in two cases; each has a real verdict.
   - The suite now takes 64 s, as before.
   - After a change of the signature, time a few seeds again: the same shift can draw another
     pathological term.
+
+## 2026-12-01: FR1 takes the order of its tick
+
+- **The report** (triage, the full cassis bench of libssh 0.12.2 with bit-level mutations): 11 FR1
+  "Unauthenticated input accepted" [SECURITY], all false positives.
+  - A flipped bit fails an AES-GCM tag, and libssh fails fatally on it (`ssh_packet_decrypt`, "Decryption
+    error"): it does not accept the packet.
+  - The output flagged after it is the client's own USERAUTH_REQUEST, emitted before it read the
+    corrupted packet.
+- **The defect in the code:** FR1 compared log positions (`m.event > f.event`), so it judged the
+  recorded order only, with all the tick's inputs first.
+  - Every other rule treats the order of one tick's inputs and outputs as unknown: it tries the
+    interleavings, and an order that decides becomes ORD.
+  - The unreadable input was not a message of the timeline, so it never took part in that.
+- **The fix:**
+  - The monitor inserts a stand-in for the unreadable input into the timeline, after the messages of
+    its event (`InputFailure::stand_in`: sequence number `UNREADABLE_SEQ`, empty payload).
+  - It takes its place in its tick's delivery. In an order, delivering it sets `unreadable_read`, and
+    FR1 fires on an output only after that.
+- **Results:**
+  - An output of the same tick that may precede the unreadable input: ORD, with FR1 as its cause (the
+    cause gives the tag). An exact-order replay settles it.
+  - A settled PUT whose tick's first or only input is the unreadable one, or an output of a later tick:
+    FR1, as before.
+  - The UNIMPLEMENTED exemption (`explains`) stays.
+- **Not acknowledged:** an acknowledgment row would also hide a PUT that does go on after a forged
+  packet.
+- **Test:** `fr1_takes_the_order_of_its_tick` covers the batch with an earlier input, the lone input,
+  settled or not, a later tick, and a log without ticks.
+- **Triage's retest** (the index tool at this commit, `bin/order_ambiguity-8a92697f3`, `--with-bit`):
+  - All 11 are now ORD with cause FR1, and none stays FR1: "2 inputs and 1 outputs in one tick", the
+    SERVICE_ACCEPT and the corrupted packet in one delivery.
+  - The policy tags them `[SECURITY] Ambiguous order` (the cause's tag). They share one signature.
+  - The exact-order replay (`SSHPUFFIN_EXACT_ORDER=1`) settles all 11 clean, with no FR1 and no ORD:
+    the request goes out before the client reads the corrupted packet. The class is closed, with no
+    acknowledgment.
+- **Not seen:** a corrupted packet alone in a settled delivery, after a separate SERVICE_ACCEPT
+  delivery. That case stays FR1. If it ever appears, it means the settle ended while the client still
+  owed its request: a harness defect, not FR1's.

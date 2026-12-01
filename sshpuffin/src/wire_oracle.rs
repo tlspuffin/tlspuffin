@@ -93,7 +93,9 @@
 //! **Inputs the tap did not see.** After an input direction becomes undecryptable for lack of keys or
 //! of support for its algorithms, beliefs that depend on the inputs are inconclusive. An input that
 //! fails its integrity check, or a frame the tap cannot cut, is reported when the PUT goes on after it
-//! (FR1), and the beliefs after it are inconclusive too: what followed is unknown. (Until R6 the
+//! (FR1), and the beliefs after it are inconclusive too: what followed is unknown. The input takes its
+//! place in its tick, as any input: an output of that tick that may precede it makes FR1 ORD's cause
+//! (unless the PUT was settled and it was the tick's first input). (Until R6 the
 //! monitor judged on what the tap saw after such an input; the failure then surfaced later, as a
 //! misleading UA1 or UA2.) A padding below RFC 4253 §6's minimum of four leaves the frame unambiguous
 //! and is framed (`crate::wiretap`), as the sealed path does.
@@ -171,6 +173,10 @@ const CHANNEL_FAILURE: u8 = 100;
 
 /// The most interleavings of one tick the monitor tries.
 const MAX_INTERLEAVINGS: usize = 512;
+
+/// The sequence number of the unreadable input's stand-in ([`InputFailure::stand_in`]): none, as no
+/// UNIMPLEMENTED can name an input that cannot be read.
+const UNREADABLE_SEQ: u32 = u32::MAX;
 
 /// What a check concluded on one log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -722,6 +728,23 @@ impl InputFailure {
         seqs
     }
 
+    /// The unreadable input as an input of the timeline, after the messages of its event: it takes
+    /// its place in its tick's delivery, whose order with the tick's outputs is unknown: an output of
+    /// that tick may precede it. Until 2026-12-01 FR1 took the recorded order, all inputs first: the
+    /// libssh 0.12.2 client's own USERAUTH_REQUEST before its fatal decryption error was FR1 (the 11
+    /// FR1 "Unauthenticated input accepted" of the cassis bench, triage).
+    fn stand_in(&self) -> Msg {
+        Msg { event: self.event, dir: Dir::In, sealed: false, epoch: 0, seq: UNREADABLE_SEQ, payload: Vec::new() }
+    }
+
+    /// Whether `m` is the stand-in of the unreadable input.
+    fn stands_in(ctx: &Ctx, m: &Msg) -> bool {
+        m.dir == Dir::In
+            && m.seq == UNREADABLE_SEQ
+            && m.payload.is_empty()
+            && ctx.in_failure.as_ref().is_some_and(|f| f.event == m.event)
+    }
+
     /// Whether output `m` answers an input delivered with the unreadable one, before it.
     fn explains(&self, m: &Msg) -> bool {
         match m.payload.as_slice() {
@@ -779,6 +802,9 @@ struct State {
     host_checked: Vec<Option<HostCheck>>,
     /// FR1 fired.
     fr1_done: bool,
+    /// In this order of the tick, the input the tap could not read (FR1) was delivered: an output
+    /// after it goes on after it. An output of the same tick may precede it, as for any input.
+    unreadable_read: bool,
     // strict KEX (SM6)
     inputs_seen: usize,
     outputs_seen: usize,
@@ -814,6 +840,7 @@ impl State {
             info_requested: false,
             host_checked: Vec::new(),
             fr1_done: false,
+            unreadable_read: false,
             inputs_seen: 0,
             outputs_seen: 0,
             strict_breach: None,
@@ -846,6 +873,10 @@ impl State {
     fn input(&mut self, ctx: &Ctx, m: &Msg) {
         if let Some(i) = self.undelivered.iter().position(|s| *s == m.seq) {
             self.undelivered.remove(i);
+        }
+        if InputFailure::stands_in(ctx, m) {
+            self.unreadable_read = true;
+            return;
         }
         let Some(t) = m.msg_type() else { return };
         let role = ctx.role;
@@ -1029,7 +1060,7 @@ impl State {
         let role = ctx.role;
         // FR1: the PUT goes on after an input the tap could not read for what it is
         if let Some(f) = &ctx.in_failure {
-            if !self.fr1_done && m.event > f.event && t != DISCONNECT && !f.explains(m) {
+            if !self.fr1_done && self.unreadable_read && t != DISCONNECT && !f.explains(m) {
                 self.fr1_done = true;
                 let (violation, what) = if f.integrity { (UNAUTHENTIC, "does not authenticate") } else { (MALFORMED, "cannot be framed") };
                 let detail = format!(
@@ -1633,7 +1664,7 @@ pub fn monitor(log: &WireLog) -> Report {
 /// The report, and whether it may be cached (see [`monitor_cached`]).
 fn monitor_and_cacheable(log: &WireLog) -> (Report, bool) {
     let decrypted = decrypt_cached(log);
-    let msgs = timeline(log, &decrypted);
+    let mut msgs = timeline(log, &decrypted);
     let unframed = |dir: Dir| {
         log.events()
             .iter()
@@ -1642,6 +1673,9 @@ fn monitor_and_cacheable(log: &WireLog) -> (Report, bool) {
     // a lack of keys or of support blinds the monitor, and so does an input it could not read for what
     // it is (reported as FR1 when the PUT goes on after it)
     let in_failure = InputFailure::of(log, &decrypted);
+    if let Some(f) = &in_failure {
+        msgs.insert(msgs.partition_point(|m| m.event <= f.event), f.stand_in());
+    }
     let no_keys_from = match decrypted.tail(Dir::In) {
         Tail::NoKeys { .. } => decrypted.stop(Dir::In),
         _ => None,
@@ -2121,6 +2155,49 @@ mod tests {
         assert_eq!(run(vec![UNIMPLEMENTED, 0, 0, 0, 1], None), 1, "it answers the unreadable input");
         assert_eq!(run(vec![UNIMPLEMENTED, 0, 0, 0, 0], Some(vec![KEXINIT])), 1, "and then goes on");
         assert_eq!(run(vec![UNIMPLEMENTED, 0, 0, 0, 0], Some(vec![DISCONNECT, 0, 0, 0, 2])), 0);
+    }
+
+    /// FR1: the unreadable input takes its place in its tick, as any input. An output of that tick
+    /// that may precede it makes FR1 ORD's cause; FR1 is proven when the output cannot precede it (a
+    /// settled PUT and the tick's first input, or a later tick).
+    #[test]
+    fn fr1_takes_the_order_of_its_tick() {
+        const IGNORE: u8 = 2;
+        let unreadable = [0xFF; 40]; // a packet_length beyond any packet
+        let run = |settled: bool, before: bool, later: bool| {
+            let mut log = WireLog::new(Role::Server);
+            if settled {
+                log.mark_settled(false);
+            }
+            log.record_outbound(b"SSH-2.0-put\r\n");
+            log.record_inbound(b"SSH-2.0-peer\r\n");
+            log.record_tick();
+            let mut chunk = if before { test_packet(&[IGNORE]) } else { Vec::new() };
+            chunk.extend(unreadable);
+            log.record_inbound(&chunk);
+            log.record_tick();
+            log.record_outbound(&test_packet(&[IGNORE]));
+            if later {
+                log.record_tick();
+                log.record_outbound(&test_packet(&[IGNORE]));
+            }
+            let r = monitor(&log);
+            r.findings.iter().map(|f| (f.rule, f.cause.as_ref().map(|c| c.rule))).collect::<Vec<_>>()
+        };
+        let ord = ("ORD", Some("FR1"));
+        // an input delivered before it: the output may answer that one first
+        assert_eq!(run(false, true, false), vec![ord]);
+        assert_eq!(run(true, true, false), vec![ord]);
+        // alone: a settled PUT read it before the output; otherwise the output may come first
+        assert_eq!(run(true, false, false), vec![("FR1", None)]);
+        assert_eq!(run(false, false, false), vec![ord]);
+        // an output of a later tick goes on after it
+        assert_eq!(run(false, true, true), vec![ord, ("FR1", None)]);
+        // the recorded order of a log without ticks is exact
+        let mut log = log_of(Role::Server, &[(Dir::In, vec![IGNORE])]);
+        log.record_inbound(&unreadable);
+        log.record_outbound(&test_packet(&[IGNORE]));
+        assert_eq!(monitor(&log).findings.iter().map(|f| f.rule).collect::<Vec<_>>(), vec!["FR1"]);
     }
 
     /// R6: a padding below four (RFC 4253 §6) leaves the frame unambiguous: it is framed, and the
