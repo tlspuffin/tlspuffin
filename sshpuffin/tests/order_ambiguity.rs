@@ -24,6 +24,14 @@
 //! - `SSHPUFFIN_CORPUS_NO_EXACT=1`: no exact-order replays.
 //! - `SSHPUFFIN_CORPUS_SIGNATURES=<file>`: one line per finding of every trace: role, rule, message
 //!   type and detail (tab-separated), for acknowledgment lists (`sshpuffin::acknowledged`).
+//! - `SSHPUFFIN_CORPUS_NEW_SIGNATURES=<file>`: the same lines, for the findings the campaign's
+//!   acknowledgment list leaves reported: those `sshpuffin::acknowledged::acknowledged` refuses, as the
+//!   campaign's policy decides (`SshSecurityViolationPolicy`). It needs the list,
+//!   `SSHPUFFIN_ACKNOWLEDGED=<file>`; `SSHPUFFIN_ACKNOWLEDGED_PUT` is `SSHPUFFIN_CORPUS_PUT` unless
+//!   set, as `campaign.sh` sets it. The two-party findings (SM7, HA3, UA3), which no list
+//!   acknowledges, come as role `Pair`. The file is created even when nothing is new; a summary
+//!   ends the run ("new signatures (unacknowledged)", by role, rule and violation). The request:
+//!   `campaign-runs/triage-tools/REQUEST-corpus-new-signatures-mode.md` (triage, 2026-11-30).
 //! - `SSHPUFFIN_CORPUS_RESEED=1`: reseed every PUT factory before each execution, as the fuzzer does.
 
 use std::collections::BTreeMap;
@@ -32,11 +40,14 @@ use std::time::{Duration, Instant};
 use puffin::algebra::dynamic_function::TypeShape;
 use puffin::put::{PutDescriptor, PutOptions};
 use puffin::trace::{Spawner, Trace, TraceContext};
+use sshpuffin::acknowledged::acknowledged;
 use sshpuffin::protocol::{SshProtocolBehavior, SshProtocolTypes};
 use sshpuffin::put::set_exact_order;
 use sshpuffin::put_registry::ssh_registry;
 use sshpuffin::wire_crypto::decrypt;
-use sshpuffin::wire_oracle::{monitor, timeline, transport_integrity, Report, AMBIGUOUS};
+use sshpuffin::wire_oracle::{
+    authentication_agreement, monitor, timeline, transport_integrity, Finding, Report, AMBIGUOUS,
+};
 use sshpuffin::wiretap::{Dir, WireEvent, WireLog, WireTap};
 
 fn run(put: &str, trace: &Trace<SshProtocolTypes>) -> TraceContext<SshProtocolBehavior> {
@@ -137,6 +148,30 @@ fn two_party(reports: &[(WireTap, Report)]) -> &'static str {
     seen
 }
 
+/// The two-party findings of a trace, as the policy checks them: every two wire logs (SM7, then HA3
+/// and UA3).
+fn pair_findings(reports: &[(WireTap, Report)]) -> Vec<Finding> {
+    let logs: Vec<_> = reports.iter().map(|(t, _)| t.log()).collect();
+    let mut out = Vec::new();
+    for (i, a) in logs.iter().enumerate() {
+        for b in &logs[i + 1..] {
+            out.extend(transport_integrity(a, b));
+            out.extend(authentication_agreement(a, b));
+        }
+    }
+    out
+}
+
+/// A signature line: role, rule, message type, detail (tab-separated).
+fn signature_line(role: &str, f: &Finding) -> String {
+    format!("{role}\t{}\t{}\t{}\n", f.rule, f.msg_type, f.detail.replace(['\t', '\n'], " "))
+}
+
+fn append(file: &str, text: &str) {
+    use std::io::Write;
+    std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap().write_all(text.as_bytes()).unwrap();
+}
+
 #[test]
 #[ignore]
 fn corpus_order_ambiguity() {
@@ -162,6 +197,19 @@ fn corpus_order_ambiguity() {
         _ => files,
     };
     let index_path = std::env::var("SSHPUFFIN_CORPUS_INDEX").ok();
+    let new_signatures = std::env::var("SSHPUFFIN_CORPUS_NEW_SIGNATURES").ok();
+    if let Some(file) = &new_signatures {
+        assert!(
+            std::env::var("SSHPUFFIN_ACKNOWLEDGED").is_ok(),
+            "SSHPUFFIN_CORPUS_NEW_SIGNATURES needs the acknowledgment list: SSHPUFFIN_ACKNOWLEDGED=<file>"
+        );
+        // the campaign's PUT filter, set before the list is first read (`acknowledged::LIST`)
+        if std::env::var("SSHPUFFIN_ACKNOWLEDGED_PUT").is_err() {
+            std::env::set_var("SSHPUFFIN_ACKNOWLEDGED_PUT", &put);
+        }
+        append(file, "");
+    }
+    let mut new_found = BTreeMap::<String, usize>::new();
 
     let (mut traces, mut unreadable, mut logs) = (0usize, 0usize, 0usize);
     let (mut deliveries, mut multi, mut traces_multi) = (0usize, 0usize, 0usize);
@@ -208,14 +256,29 @@ fn corpus_order_ambiguity() {
         let verdict = verdict_of(&ctx, &trace);
         let flagged = !verdict.is_empty();
         if let Ok(file) = std::env::var("SSHPUFFIN_CORPUS_SIGNATURES") {
-            use std::io::Write;
             let mut out = String::new();
             for (tap, r) in reports(&ctx, &trace) {
                 for f in &r.findings {
-                    out += &format!("{:?}\t{}\t{}\t{}\n", tap.log().role(), f.rule, f.msg_type, f.detail.replace(['\t', '\n'], " "));
+                    out += &signature_line(&format!("{:?}", tap.log().role()), f);
                 }
             }
-            std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap().write_all(out.as_bytes()).unwrap();
+            append(&file, &out);
+        }
+        if let Some(file) = &new_signatures {
+            let rs = reports(&ctx, &trace);
+            let mut out = String::new();
+            for (tap, r) in &rs {
+                let role = tap.log().role();
+                for f in r.findings.iter().filter(|f| !acknowledged(role, f)) {
+                    out += &signature_line(&format!("{role:?}"), f);
+                    *new_found.entry(format!("{role:?} {} {}", f.rule, f.violation)).or_default() += 1;
+                }
+            }
+            for f in pair_findings(&rs) {
+                out += &signature_line("Pair", &f);
+                *new_found.entry(format!("Pair {} {}", f.rule, f.violation)).or_default() += 1;
+            }
+            append(file, &out);
         }
         if let Some(index) = &index_path {
             use std::io::Write;
@@ -256,6 +319,9 @@ fn corpus_order_ambiguity() {
         "  deliveries completing messages: {deliveries}; completing 2 or more: {multi} ({traces_multi} traces)"
     );
     eprintln!("  findings: {findings:?}");
+    if new_signatures.is_some() {
+        eprintln!("  new signatures (unacknowledged): {new_found:?}");
+    }
     eprintln!("  traces replayed in exact order (flagged, and every 10th): {}", ambiguous_traces.len());
 
     // the triage: replay those in exact order

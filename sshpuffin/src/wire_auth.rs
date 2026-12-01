@@ -453,8 +453,12 @@ pub struct UserauthRequest {
 pub enum Credential {
     /// "none", or a method that carries no secret the oracle checks.
     None,
-    /// "password" (RFC 4252 §8): the password, and the new one of a change request.
-    Password { password: Vec<u8>, new: Option<Vec<u8>> },
+    /// "password" (RFC 4252 §8): the password, and the new one of a change request. `change`: the
+    /// request's boolean is TRUE, a change request, even if its new password is cut short.
+    Password { password: Vec<u8>, new: Option<Vec<u8>>, change: bool },
+    /// "keyboard-interactive" (RFC 4256 §3.1): the request carries no secret. The answers come in
+    /// INFO_RESPONSEs ([`InfoResponse`]), which the server solicits with INFO_REQUESTs.
+    Interactive { submethods: Vec<u8> },
     /// "publickey" without a signature: a query (RFC 4252 §7).
     KeyQuery { algorithm: Vec<u8>, key_blob: Vec<u8> },
     /// "publickey" with a signature, and the data it must sign (RFC 4252 §7).
@@ -487,7 +491,7 @@ impl UserauthRequest {
                 // a change request's new password cut short leaves the old one, which is what proves the
                 // identity (libssh authenticates on it): the rest is counted in `trailing` (R3)
                 let new = if change { take_string(&mut r).map(<[u8]>::to_vec) } else { None };
-                Credential::Password { password, new }
+                Credential::Password { password, new, change }
             }
             b"publickey" => {
                 let flag_at = payload.len() - r.len();
@@ -509,6 +513,15 @@ impl UserauthRequest {
                 } else {
                     Credential::KeyQuery { algorithm, key_blob }
                 }
+            }
+            b"keyboard-interactive" => {
+                // the language tag, then the submethods. A request cut short is still this method's: no
+                // field of it is a secret, and what follows is read by the method (the rest is counted)
+                let submethods = take_string(&mut r)
+                    .and_then(|_language| take_string(&mut r))
+                    .map(<[u8]>::to_vec)
+                    .unwrap_or_default();
+                Credential::Interactive { submethods }
             }
             _ => {
                 r = &[]; // the method-specific fields are not read
@@ -580,6 +593,82 @@ impl UserauthRequest {
     /// Whether the request carries a secret: a password, or a signature.
     pub fn carries_credential(&self) -> bool {
         matches!(self.credential, Credential::Password { .. } | Credential::KeySignature { .. })
+    }
+
+    /// Whether this is a password-change request (RFC 4252 §8: the boolean is TRUE).
+    pub fn password_change(&self) -> bool {
+        matches!(self.credential, Credential::Password { change: true, .. })
+    }
+
+    /// Whether this is a keyboard-interactive request (RFC 4256 §3.1).
+    pub fn interactive(&self) -> bool {
+        matches!(self.credential, Credential::Interactive { .. })
+    }
+}
+
+// ── Keyboard-interactive (RFC 4256) ──────────────────────────────────────────
+
+/// The message number a server's INFO_REQUEST and a client's INFO_RESPONSE share with other methods'
+/// messages: 60 is also USERAUTH_PK_OK and PASSWD_CHANGEREQ (RFC 4252 §7, §8), 61 also a GSSAPI token
+/// (RFC 4462). The oracle reads a 60 as an INFO_REQUEST only where it answers a keyboard-interactive
+/// request (and parses as one) or a response of the exchange; it reads every 61 as an INFO_RESPONSE,
+/// since no PUT has GSSAPI (libssh is built with WITH_GSSAPI=OFF, wolfSSH has none; Gemini audit F-12).
+pub const INFO_REQUEST: u8 = 60;
+pub const INFO_RESPONSE: u8 = 61;
+
+/// The number of prompts of an INFO_REQUEST payload (RFC 4256 §3.2: name, instruction, language tag,
+/// num-prompts, then each prompt and its echo flag). `None` if it does not parse that far.
+pub fn info_request_prompts(payload: &[u8]) -> Option<u32> {
+    if payload.first() != Some(&INFO_REQUEST) {
+        return None;
+    }
+    let mut r = &payload[1..];
+    for _ in 0..3 {
+        take_string(&mut r)?;
+    }
+    Some(u32::from_be_bytes(r.get(..4)?.try_into().ok()?))
+}
+
+/// An INFO_RESPONSE (RFC 4256 §3.4), as far as the oracle reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InfoResponse {
+    pub answers: Vec<Vec<u8>>,
+    /// Bytes after the answers: counted, as a request's.
+    pub trailing: usize,
+}
+
+impl InfoResponse {
+    /// Parse an INFO_RESPONSE payload (message number 61 first): num-responses, then each response.
+    /// `None` if malformed: fewer responses than it announces.
+    pub fn parse(payload: &[u8]) -> Option<Self> {
+        if payload.first() != Some(&INFO_RESPONSE) {
+            return None;
+        }
+        let mut r = &payload[1..];
+        let n = u32::from_be_bytes(r.get(..4)?.try_into().ok()?);
+        r = &r[4..];
+        // each response takes at least its 4 length bytes: a count beyond that cannot parse
+        if n as usize > r.len() / 4 {
+            return None;
+        }
+        let answers = (0..n).map(|_| take_string(&mut r).map(<[u8]>::to_vec)).collect::<Option<Vec<_>>>()?;
+        Some(Self { answers, trailing: r.len() })
+    }
+
+    /// Whether these answers prove `user`'s authorized identity: one of them is the user's authorized
+    /// password. The harnesses' keyboard-interactive exchange asks one prompt, the password, so that is
+    /// the identity's only secret on this method. The service is the request's, judged by the caller.
+    pub fn proves(&self, user: &[u8]) -> SigCheck {
+        let Some(authorized) = &*AUTHORIZED else {
+            return SigCheck::Unsupported;
+        };
+        valid_if(self.answers.iter().any(|a| authorized.password(user, a)))
+    }
+
+    /// Whether the response carries a secret: any non-empty answer (the oracle cannot tell a secret
+    /// answer from another, so it counts each as one, on the safe side).
+    pub fn carries_credential(&self) -> bool {
+        self.answers.iter().any(|a| !a.is_empty())
     }
 }
 
@@ -686,11 +775,43 @@ mod tests {
     }
 
     #[test]
+    fn parses_keyboard_interactive() {
+        // the request: no secret, read as this method even cut short
+        let kbd = [vec![50], s(b"user"), s(b"ssh-connection"), s(b"keyboard-interactive"), s(b""), s(b"pam")].concat();
+        let r = UserauthRequest::parse(&kbd).unwrap();
+        assert_eq!(r.credential, Credential::Interactive { submethods: b"pam".to_vec() });
+        assert!(r.interactive() && !r.carries_credential());
+        assert_eq!(r.proves(b"sid"), SigCheck::Invalid);
+        let cut = UserauthRequest::parse(&kbd[..kbd.len() - 9]).unwrap();
+        assert!(cut.interactive());
+        assert_eq!(cut.credential, Credential::Interactive { submethods: vec![] });
+        // the INFO_REQUEST's prompt count
+        let req = [vec![60], s(b"name"), s(b""), s(b""), 2u32.to_be_bytes().to_vec(), s(b"a"), vec![0], s(b"b"), vec![1]].concat();
+        assert_eq!(info_request_prompts(&req), Some(2));
+        assert_eq!(info_request_prompts(&req[..10]), None);
+        assert_eq!(info_request_prompts(&[61]), None);
+        // the INFO_RESPONSE: its answers prove the user's password, trailing bytes counted
+        let resp = [vec![61], 1u32.to_be_bytes().to_vec(), s(b"test"), vec![7, 7]].concat();
+        let r = InfoResponse::parse(&resp).unwrap();
+        assert_eq!((r.answers.clone(), r.trailing), (vec![b"test".to_vec()], 2));
+        assert_eq!(r.proves(b"user"), SigCheck::Valid);
+        assert_eq!(r.proves(b"userb"), SigCheck::Invalid);
+        assert!(r.carries_credential());
+        // a count beyond the payload, or a response cut short, does not parse
+        assert_eq!(InfoResponse::parse(&[61, 0xff, 0xff, 0xff, 0xff]), None);
+        assert_eq!(InfoResponse::parse(&resp[..8]), None);
+        // no answers: no credential
+        let empty = InfoResponse::parse(&[61, 0, 0, 0, 0]).unwrap();
+        assert!(!empty.carries_credential() && empty.answers.is_empty());
+    }
+
+    #[test]
     fn parses_userauth_requests() {
         let pw = [vec![50], s(b"user"), s(b"ssh-connection"), s(b"password"), vec![0], s(b"test")].concat();
         let r = UserauthRequest::parse(&pw).unwrap();
-        assert_eq!(r.credential, Credential::Password { password: b"test".to_vec(), new: None });
+        assert_eq!(r.credential, Credential::Password { password: b"test".to_vec(), new: None, change: false });
         assert_eq!((r.proves(b"sid"), r.trailing), (SigCheck::Valid, 0));
+        assert!(!r.password_change());
         // bytes after the password (the 4669-byte objective of 2026-11-26): the same credential
         let padded = UserauthRequest::parse(&[&pw[..], &[0u8; 4600][..]].concat()).unwrap();
         assert_eq!((padded.proves(b"sid"), padded.trailing), (SigCheck::Valid, 4600));
@@ -703,8 +824,10 @@ mod tests {
         // the old one, which proves the identity (the bit-level objectives of 2026-11-26)
         let change = [vec![50], s(b"user"), s(b"ssh-connection"), s(b"password"), vec![1], s(b"test"), s(b"new")].concat();
         assert!(matches!(UserauthRequest::parse(&change).unwrap().credential, Credential::Password { new: Some(_), .. }));
+        assert!(UserauthRequest::parse(&change).unwrap().password_change());
         let cut = UserauthRequest::parse(&change[..change.len() - 1]).unwrap();
-        assert_eq!(cut.credential, Credential::Password { password: b"test".to_vec(), new: None });
+        assert_eq!(cut.credential, Credential::Password { password: b"test".to_vec(), new: None, change: true });
+        assert!(cut.password_change());
         assert_eq!((cut.proves(b"sid"), cut.trailing), (SigCheck::Valid, 6));
         // the old password cut short is no request
         assert_eq!(UserauthRequest::parse(&change[..change.len() - 8]), None);

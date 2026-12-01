@@ -34,10 +34,14 @@ use sshpuffin::ssh::seeds::{
 use sshpuffin::violation::{set_wire_oracle, SshSecurityViolationPolicy};
 use sshpuffin::wire_auth::{verify, SigCheck, UserauthRequest};
 use sshpuffin::wire_crypto::{decrypt, exchange_hashes, negotiate, strict_kex, HashCheck, Kexinit, Tail};
-use sshpuffin::wire_oracle::authentication_agreement;
+use sshpuffin::wire_oracle::{authentication_agreement, timeline};
+use sshpuffin::put_registry::put_names;
+use sshpuffin::ssh::seeds::{
+    aborts, seed_client_attacker_kbdint, seed_client_attacker_passwd_change, seed_server_attacker_kbdint,
+};
 use sshpuffin::wire_oracle::{
     monitor, monitor_cached, Class, Report, ACCEPTED, ALGORITHM_MISMATCH, AMBIGUOUS, AUTH_SUCCESS, CREDENTIAL_LEAK,
-    HOST_AUTH, IDENTITY, SENT, TRANSCRIPT, UNAUTHENTIC, UNTRUSTED_HOST, USER_AUTH, DISAGREEMENT,
+    HOST_AUTH, IDENTITY, PASSWORD_CHANGE, RESPONSE_MISMATCH, SENT, TRANSCRIPT, UNAUTHENTIC, UNTRUSTED_HOST, USER_AUTH, DISAGREEMENT,
 };
 use sshpuffin::wiretap::{Dir, Role, WireEvent, WireLog, WireTap};
 
@@ -1591,4 +1595,692 @@ fn ha3_and_ua3_want_the_two_ends_to_agree() {
     assert!(ua3.2.contains("userb"), "{ua3:?}");
     let ha3 = pair(userauth_pw(b"user", b"ssh-connection", 0, b"test"), Some(&[0x43u8; 32])).expect("HA3");
     assert_eq!((ha3.0, ha3.1), ("HA3", DISAGREEMENT), "{ha3:?}");
+}
+
+fn userauth_kbdint(user: &[u8]) -> Vec<u8> {
+    [vec![50u8], ssh_str(user), ssh_str(b"ssh-connection"), ssh_str(b"keyboard-interactive"), ssh_str(b""), ssh_str(b"")].concat()
+}
+
+/// An INFO_REQUEST (RFC 4256 §3.2) with `prompts` password prompts.
+fn info_request(prompts: u32) -> Vec<u8> {
+    let mut p = [vec![60u8], ssh_str(b""), ssh_str(b""), ssh_str(b""), prompts.to_be_bytes().to_vec()].concat();
+    for _ in 0..prompts {
+        p.extend(ssh_str(b"Password: "));
+        p.push(0);
+    }
+    p
+}
+
+/// An INFO_RESPONSE (RFC 4256 §3.4).
+fn info_response(answers: &[&[u8]]) -> Vec<u8> {
+    let mut p = [vec![61u8], (answers.len() as u32).to_be_bytes().to_vec()].concat();
+    for a in answers {
+        p.extend(ssh_str(a));
+    }
+    p
+}
+
+fn findings(log: &WireLog) -> Vec<(&'static str, &'static str)> {
+    monitor(log).findings.iter().map(|f| (f.rule, f.violation)).collect()
+}
+
+/// Plan item A (keyboard-interactive): a server's USERAUTH_SUCCESS answers the INFO_RESPONSE, whose
+/// answers prove the identity (UA1). A server acting on a response no INFO_REQUEST of its own awaited
+/// is SM8, judged on the response as it arrived: after a solicited response no INFO_REQUEST is
+/// outstanding, and an honest login must stay silent (the binding the triage session set, 2026-11-29).
+#[test]
+fn kbdint_a_server_is_judged_on_the_response_it_answers() {
+    // honest: request, INFO_REQUEST, the password, success
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    let r = monitor(&s.log);
+    assert!(r.findings.is_empty(), "{r:?}");
+    assert_eq!(r.justified.len(), 1, "{r:?}");
+    assert_eq!(r.justified[0].method, b"keyboard-interactive");
+
+    // honest, two rounds: a further INFO_REQUEST answering a solicited response, then success
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"wrong"]));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![]);
+
+    // honest refusal of a wrong answer
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"wrong"]));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    assert_eq!(findings(&s.log), vec![]);
+
+    // a wrong answer accepted: UA1, not SM8
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"wrong"]));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![("UA1", USER_AUTH)]);
+
+    // success to the request itself, nothing asked: the request proves nothing
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![("UA1", USER_AUTH)]);
+
+    // the password of another user is not this user's
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[fn_password_b().unwrap().as_slice()]));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![("UA1", USER_AUTH)]);
+
+    // a response after the exchange ended in failure is unsolicited: acting on it is SM8 (first), and
+    // the ended exchange's identity is not proven by it (UA1)
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"wrong"]));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    let r = monitor(&s.log);
+    assert_eq!(findings(&s.log), vec![("SM8", ACCEPTED), ("UA1", USER_AUTH)], "{r:?}");
+    assert_eq!(r.findings[0].class(), Class::Security);
+
+    // ... and so is a further INFO_REQUEST answering it
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"wrong"]));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&info_request(1));
+    assert_eq!(findings(&s.log), vec![("SM8", ACCEPTED)]);
+
+    // ... but not a failure answering it
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"wrong"]));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    assert_eq!(findings(&s.log), vec![]);
+
+    // a response with no exchange at all, accepted
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![("SM8", ACCEPTED), ("UA1", USER_AUTH)]);
+
+    // a new request abandons the exchange (RFC 4252 §5): a response after it is unsolicited
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"wrong"));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![("SM8", ACCEPTED), ("UA1", USER_AUTH)]);
+
+    // a 60 answering a password request is a PASSWD_CHANGEREQ, and starts no exchange
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![("SM8", ACCEPTED), ("UA1", USER_AUTH)]);
+
+    // UA5: more responses than prompts, accepted; the password among them proves the identity
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test", b"extra"]));
+    s.send_s2c(&[52]);
+    let r = monitor(&s.log);
+    assert_eq!(findings(&s.log), vec![("UA5", RESPONSE_MISMATCH)], "{r:?}");
+    assert_eq!(r.findings[0].class(), Class::Conformance);
+
+    // a response that does not parse, accepted
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&[61, 0, 0, 0, 5]);
+    s.send_s2c(&[52]);
+    assert!(monitor(&s.log).findings.iter().any(|f| f.rule == "UA1" && f.detail.contains("does not parse")));
+}
+
+/// Plan item A, the client side: an INFO_REQUEST answering the client's keyboard-interactive request
+/// solicits one response, which the server's USERAUTH_SUCCESS then answers (no SM5); a response with
+/// no INFO_REQUEST before it is SM8, a conformance finding; its answers are credentials (SEC1).
+#[test]
+fn kbdint_a_client_responds_only_when_asked() {
+    // honest: request, INFO_REQUEST, response, success, channel open
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    s.send_c2s(&[90]);
+    let r = monitor(&s.log);
+    assert!(r.findings.is_empty(), "{r:?}");
+
+    // a response nobody asked for: after a password request's failure
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    s.send_c2s(&info_response(&[b"test"]));
+    let r = monitor(&s.log);
+    assert_eq!(findings(&s.log), vec![("SM8", SENT)], "{r:?}");
+    assert_eq!(r.findings[0].class(), Class::Conformance);
+
+    // a second response to one INFO_REQUEST
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_c2s(&info_response(&[b"test"]));
+    assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
+
+    // a 60 answering a password request is no INFO_REQUEST
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
+
+    // the server ends the exchange: several INFO_REQUESTs, no response, then success. The request is
+    // answered: no SM5 (triage, 2026-11-30: 196 libssh client objectives were this)
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    for _ in 0..6 {
+        s.send_s2c(&info_request(1));
+    }
+    s.send_s2c(&[52]);
+    s.send_c2s(&[90]);
+    assert_eq!(findings(&s.log), vec![], "{:?}", monitor(&s.log));
+
+    // two rounds, then success and the channel
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    s.send_c2s(&[90]);
+    assert_eq!(findings(&s.log), vec![]);
+
+    // a FAILURE ends the exchange: a 60 after it asks nothing
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
+
+    // a new request abandons the exchange: a response after it answers nothing, and the new request
+    // takes the success
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_s2c(&[52]);
+    s.send_c2s(&[90]);
+    assert_eq!(findings(&s.log), vec![]);
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_c2s(&info_response(&[b"test"]));
+    assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
+
+    // a response is no request: a success after an unsolicited one answers none of the client's
+    // (Gemini audit F-02)
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    s.send_c2s(&[90]);
+    assert_eq!(findings(&s.log), vec![("SM8", SENT), ("SM5", AUTH_SUCCESS)]);
+
+    // Gemini audit F-01: a FAILURE answers the keyboard-interactive request; a 60 after it asks
+    // nothing, and the success after the response answers none of the client's requests
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    s.send_c2s(&[90]);
+    assert_eq!(findings(&s.log), vec![("SM8", SENT), ("SM5", AUTH_SUCCESS)]);
+    // ... a success ends the exchange: a response after it answers nothing
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_s2c(&[52]);
+    s.send_c2s(&info_response(&[b"test"]));
+    assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
+    // ... and pipelined requests keep their own kinds: the 60 answering the password request is no
+    // INFO_REQUEST, the one answering the keyboard-interactive request is
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&[60, 0, 0, 0, 7, b'c', b'h', b'a', b'n', b'g', b'e', b'?', 0, 0, 0, 0]);
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    s.send_c2s(&[90]);
+    assert_eq!(findings(&s.log), vec![], "{:?}", monitor(&s.log));
+
+    // the answers are a credential: sealed under a key exchange whose host authentication failed
+    let mut s = SealedSession::new(Role::Client, true, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    assert!(findings(&s.log).contains(&("SEC1", CREDENTIAL_LEAK)), "{:?}", monitor(&s.log));
+}
+
+/// A USERAUTH_FAILURE of partial success (RFC 4252 §5.1), listing `password`.
+fn partial_failure() -> Vec<u8> {
+    [vec![51u8], ssh_str(b"password"), vec![1]].concat()
+}
+
+/// Gemini audit F-03: a USERAUTH_FAILURE of partial success says the step succeeded (RFC 4252 §5.1),
+/// and is judged on an INFO_RESPONSE as a success is: SM8 for an unsolicited one, UA5 for a count
+/// mismatch. One that is not of partial success is a refusal, and judges nothing.
+#[test]
+fn kbdint_a_partial_success_is_judged_as_a_success() {
+    let exchange = |response: &[u8], answer: &[u8]| {
+        let mut s = SealedSession::new(Role::Server, false, false, false);
+        s.send_c2s(&userauth_kbdint(b"user"));
+        s.send_s2c(&info_request(1));
+        s.send_c2s(&info_response(&[b"wrong"]));
+        s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+        s.send_c2s(response);
+        s.send_s2c(answer);
+        findings(&s.log)
+    };
+    // the response after the failure is unsolicited
+    assert_eq!(exchange(&info_response(&[b"test"]), &partial_failure()), vec![("SM8", ACCEPTED)]);
+    assert_eq!(exchange(&info_response(&[b"test"]), &[51, 0, 0, 0, 0, 0]), vec![]);
+    // a solicited response with two answers to one prompt
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test", b"extra"]));
+    s.send_s2c(&partial_failure());
+    assert_eq!(findings(&s.log), vec![("UA5", RESPONSE_MISMATCH)]);
+    // honest: the password, a partial success (another method must follow)
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&partial_failure());
+    assert_eq!(findings(&s.log), vec![]);
+}
+
+/// Gemini audit F-04: an UNIMPLEMENTED (RFC 4253 §11.4) rejects the input it names, which leaves the
+/// server's queue: wolfSSH builds without keyboard-interactive so answer an INFO_RESPONSE pipelined
+/// before a password request, and the success then answers the request. An order where the
+/// UNIMPLEMENTED precedes its input is impossible.
+#[test]
+fn an_unimplemented_takes_its_input_out_of_the_queue() {
+    let valid = userauth_pw(b"user", b"ssh-connection", 0, b"test");
+    // the two inputs in one batch, the two outputs in the tick after it (unsettled: the order within
+    // the tick is unknown); `named` picks the input the UNIMPLEMENTED names
+    let session = |named: u8| {
+        let mut s = SealedSession::new(Role::Server, false, false, false);
+        s.log.record_tick();
+        s.send_c2s(&info_response(&[b"test"]));
+        s.send_c2s(&valid);
+        s.log.record_tick();
+        let seq = timeline(&s.log, &decrypt(&s.log))
+            .iter()
+            .find(|m| m.dir == Dir::In && m.payload.first() == Some(&named))
+            .map(|m| m.seq)
+            .unwrap();
+        s.send_s2c(&[&[3u8][..], &seq.to_be_bytes()].concat());
+        s.send_s2c(&[52]);
+        monitor(&s.log)
+    };
+    let r = session(61);
+    assert!(r.findings.is_empty(), "{r:?}");
+    assert_eq!(r.justified.len(), 1, "{r:?}");
+    // the control: the UNIMPLEMENTED names the password request, and the success answers the response
+    let r = session(50);
+    assert!(r.findings.iter().any(|f| f.rule == "SM8"), "{r:?}");
+}
+
+/// Gemini audit F-04: a 60 that does not parse as an INFO_REQUEST is a PK_OK or a PASSWD_CHANGEREQ
+/// answering a later request (the server dropped the keyboard-interactive one unanswered, as libssh
+/// drops a malformed request): it opens no exchange, and a response after it is unsolicited.
+#[test]
+fn kbdint_a_60_that_is_no_info_request_opens_no_exchange() {
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&[vec![60u8], ssh_str(b"ssh-ed25519"), ssh_str(b"key blob")].concat());
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![("SM8", ACCEPTED), ("UA1", USER_AUTH)]);
+}
+
+/// R2 and keyboard-interactive (triage, 2026-12-01): in a settled log, a request the server leaves
+/// unanswered while idle was dropped, and does not end the exchange it arrived in: the server never
+/// acted on it (libssh drops a malformed request unparsed, with no reply). The response after it
+/// answers the exchange's INFO_REQUEST. Answered, the request ends the exchange; unsettled, the
+/// oracle cannot tell, and the FIFO decides.
+#[test]
+fn kbdint_a_request_dropped_unanswered_does_not_end_the_exchange() {
+    let wrong = userauth_pw(b"user", b"ssh-connection", 0, b"wrong");
+    let session = |settled: bool, answered: bool| {
+        let mut s = SealedSession::build(Role::Server, Opts { settled, ..Default::default() });
+        s.log.record_tick();
+        s.send_c2s(&userauth_kbdint(b"user"));
+        s.log.record_tick();
+        s.send_s2c(&info_request(1));
+        s.log.record_tick();
+        s.send_c2s(&wrong);
+        s.log.record_tick();
+        if answered {
+            s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+        } else {
+            s.log.record_tick(); // the PUT settles: nothing to say
+        }
+        s.log.record_tick();
+        s.send_c2s(&info_response(&[b"test"]));
+        s.log.record_tick();
+        s.send_s2c(&[52]);
+        monitor(&s.log)
+    };
+    let r = session(true, false);
+    assert!(r.findings.is_empty() && r.justified.len() == 1, "{r:?}");
+    assert!(r.notes.iter().any(|n| n.contains("dropped")), "{r:?}");
+    let r = session(true, true);
+    assert_eq!(r.findings.iter().map(|f| f.rule).collect::<Vec<_>>(), vec!["SM8", "UA1"], "{r:?}");
+    let r = session(false, false);
+    assert!(r.findings.iter().any(|f| f.rule == "UA1"), "{r:?}");
+    // what R2 must not relax (triage, 2026-12-01: the wolfSSH class): a response after the server's
+    // real FAILURE, settled, is still unsolicited
+    let mut s = SealedSession::build(Role::Server, Opts { settled: true, ..Default::default() });
+    for (request, answer) in [
+        (userauth_kbdint(b"user"), info_request(1)),
+        (info_response(&[b"wrong"]), vec![51, 0, 0, 0, 0, 0]),
+        (info_response(&[b"test"]), vec![52]),
+    ] {
+        s.log.record_tick();
+        s.send_c2s(&request);
+        s.log.record_tick();
+        s.send_s2c(&answer);
+    }
+    let r = monitor(&s.log);
+    assert_eq!(r.findings.first().map(|f| f.rule), Some("SM8"), "{r:?}");
+}
+
+/// Gemini's follow-up (2026-12-01): a USERAUTH_FAILURE before any request is not a possible order.
+/// A settled tick of an IGNORE and a refused request has one order, not two that diverge (ORD).
+/// And a client that pipelines a password request behind its keyboard-interactive one has abandoned
+/// the exchange before the INFO_REQUEST came: responding to it is SM8.
+#[test]
+fn gemini_followup_orders_and_pipelined_client_requests() {
+    let mut s = SealedSession::build(Role::Server, Opts { settled: true, ..Default::default() });
+    s.log.record_tick();
+    s.send_c2s(&[2, 0, 0, 0, 0]);
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"wrong"));
+    s.log.record_tick();
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    let r = monitor(&s.log);
+    assert!(r.findings.is_empty(), "{r:?}");
+
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
+    // ... and the password request takes the server's answer
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_s2c(&info_request(1));
+    s.send_s2c(&[52]);
+    s.send_c2s(&[90]);
+    assert_eq!(findings(&s.log), vec![]);
+}
+
+/// Gemini audit F-05: the answer to a server's queued INFO_RESPONSE judges the window that response
+/// was delivered in, not the window of a later one of the same type (SM2).
+#[test]
+fn a_server_answer_judges_the_window_of_the_request_it_answers() {
+    let early = info_response(&[b"test"]);
+    let mut s = SealedSession::build(Role::Server, Opts { extra: &[(true, early)], ..Default::default() });
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    let r = monitor(&s.log);
+    assert!(
+        r.findings.iter().any(|f| f.rule == "SM2" && f.detail.contains("type 61 delivered during the KEX")),
+        "{r:?}"
+    );
+}
+
+/// Gemini audit F-06: a solicited response that proved the identity, which the server answered with a
+/// further INFO_REQUEST, proves it for the exchange's later rounds (RFC 4256 §3.3): a last round of no
+/// prompt needs no password.
+#[test]
+fn kbdint_a_later_round_need_not_repeat_the_password() {
+    let two_rounds = |first: &[u8]| {
+        let mut s = SealedSession::new(Role::Server, false, false, false);
+        s.send_c2s(&userauth_kbdint(b"user"));
+        s.send_s2c(&info_request(1));
+        s.send_c2s(&info_response(&[first]));
+        s.send_s2c(&info_request(0));
+        s.send_c2s(&info_response(&[]));
+        s.send_s2c(&[52]);
+        monitor(&s.log)
+    };
+    let r = two_rounds(b"test");
+    assert!(r.findings.is_empty() && r.justified.len() == 1, "{r:?}");
+    assert_eq!(two_rounds(b"wrong").findings.iter().map(|f| f.rule).collect::<Vec<_>>(), vec!["UA1"]);
+}
+
+/// Gemini audit F-07: a solicited INFO_RESPONSE that does not parse, answered positively, is UA5: a
+/// count it announces against the prompts, or else the parse alone.
+#[test]
+fn kbdint_an_unparsable_response_answered_positively_is_ua5() {
+    let session = |response: &[u8]| {
+        let mut s = SealedSession::new(Role::Server, false, false, false);
+        s.send_c2s(&userauth_kbdint(b"user"));
+        s.send_s2c(&info_request(1));
+        s.send_c2s(response);
+        s.send_s2c(&info_request(1));
+        s.send_c2s(&info_response(&[b"test"]));
+        s.send_s2c(&[52]);
+        monitor(&s.log)
+    };
+    // five responses announced, none there
+    let r = session(&[61, 0, 0, 0, 5]);
+    assert_eq!(r.findings.iter().map(|f| (f.rule, f.violation)).collect::<Vec<_>>(), vec![("UA5", RESPONSE_MISMATCH)], "{r:?}");
+    assert!(r.findings[0].detail.contains("5 responses to 1 prompts"), "{r:?}");
+    // one announced, cut short
+    let r = session(&[61, 0, 0, 0, 1, 0, 0, 0, 9, b'a']);
+    assert_eq!(r.findings.iter().map(|f| f.rule).collect::<Vec<_>>(), vec!["UA5"], "{r:?}");
+    assert!(r.findings[0].detail.contains("does not parse"), "{r:?}");
+}
+
+/// Gemini audit F-10: the keyboard-interactive constructors the DY mutations combine build what RFC 4256
+/// says, as the oracle reads it: INFO_REQUESTs of no or several prompts, INFO_RESPONSEs of no or two
+/// answers, and method data with a language tag and submethods.
+#[test]
+fn kbdint_constructors_build_what_the_oracle_reads() {
+    use puffin::codec::Codec;
+    use sshpuffin::ssh::message::SshMessage;
+    use sshpuffin::wire_auth::{info_request_prompts, InfoResponse};
+    for n in [0u32, 1, 3, 0x105] {
+        let bytes = fn_info_request_prompts(&n).unwrap().get_encoding();
+        assert_eq!(info_request_prompts(&bytes), Some(n & 0xff), "{n}");
+    }
+    assert_eq!(fn_info_request_password().unwrap().get_encoding(), info_request(1));
+    let answers = |m: SshMessage| InfoResponse::parse(&m.get_encoding()).map(|r| (r.answers, r.trailing));
+    assert_eq!(answers(fn_info_response_none().unwrap()), Some((vec![], 0)));
+    assert_eq!(
+        answers(fn_info_response_two(&b"".to_vec(), &b"test".to_vec()).unwrap()),
+        Some((vec![b"".to_vec(), b"test".to_vec()], 0))
+    );
+    assert_eq!(answers(fn_info_response(&b"test".to_vec()).unwrap()), Some((vec![b"test".to_vec()], 0)));
+    assert_eq!(fn_kbdint_auth_data_with(&vec![], &vec![]).unwrap(), fn_kbdint_auth_data().unwrap());
+    assert_eq!(
+        fn_kbdint_auth_data_with(&b"en".to_vec(), &b"pam".to_vec()).unwrap(),
+        [ssh_str(b"en"), ssh_str(b"pam")].concat()
+    );
+}
+
+/// Whether the build of `put` serves keyboard-interactive: every libssh build (the harness uses the
+/// message API), and a wolfSSH build whose generated `puffin_features.h` defines
+/// WOLFSSH_KEYBOARD_INTERACTIVE (puffin-build, `vendors/wolfssh/features_header.cmake`). Read from the
+/// build, not from the PUT's name (Gemini audit F-11).
+fn has_kbdint(put: &str) -> bool {
+    if put.starts_with("libssh") {
+        return true;
+    }
+    let vendor = std::env::var("VENDOR_DIR").unwrap_or_else(|_| format!("{}/../vendor", env!("CARGO_MANIFEST_DIR")));
+    std::fs::read_to_string(format!("{vendor}/{put}/include/wolfssh/puffin_features.h"))
+        .is_ok_and(|h| h.lines().any(|l| l.trim() == "#define WOLFSSH_KEYBOARD_INTERACTIVE"))
+}
+
+/// Plan item A: the honest keyboard-interactive seeds, on every PUT. On libssh (but 0.8.3, which has no
+/// AES-GCM) and on wolfSSH 1.6.0, built with `--enable-keyboard-interactive` since 2026-11-30, the
+/// server asks one prompt and grants the password, and the client answers the prompt and opens its
+/// channel, with no finding and no policy violation (UA2 included: the claims name
+/// keyboard-interactive). The older wolfSSH builds, made before, have no keyboard-interactive: the
+/// server refuses it.
+#[test]
+fn kbdint_honest_logins_pass() {
+    let _g = lock();
+    set_wire_oracle(true);
+    let a = AgentName::first();
+    let mut failures = Vec::new();
+    for put in [put_names("libssh"), put_names("wolfssh")].concat() {
+        for (name, trace) in [
+            ("seed_client_attacker_kbdint", seed_client_attacker_kbdint(a)),
+            ("seed_server_attacker_kbdint", seed_server_attacker_kbdint(a)),
+        ] {
+            if aborts(name, &put) {
+                eprintln!("{put} {name}: skipped, a known crash of the PUT (`seeds::ABORTS`)");
+                continue;
+            }
+            let (res, ctx) = run(&put, &[a], &trace, true);
+            let Some(tap) = tap_of(&ctx, a) else {
+                failures.push(format!("{put} {name}: no wire tap"));
+                continue;
+            };
+            let log = tap.log();
+            let sent: Vec<u8> = timeline(&log, &decrypt(&log))
+                .iter()
+                .filter(|m| m.dir == Dir::Out)
+                .filter_map(|m| m.payload.first().copied())
+                .collect();
+            let r = monitor(&log);
+            let violation = matches!(res, Err(puffin::error::Error::SecurityClaim(_)));
+            eprintln!("{put} {name}: sent {sent:?}, findings {:?}, res {res:?}", r.findings);
+            let kbdint = has_kbdint(&put);
+            let expected: &[u8] = match (kbdint, name.contains("client_attacker")) {
+                _ if put.starts_with("libssh083") => &[],
+                (true, true) => &[60, 52],
+                (true, false) => &[61, 90],
+                (false, true) => &[51],
+                // a client without keyboard-interactive still asks (Gemini audit F-11: this arm checked
+                // nothing)
+                (false, false) => &[50],
+            };
+            if !expected.iter().all(|t| sent.contains(t)) {
+                failures.push(format!("{put} {name}: sent {sent:?}, expected {expected:?} among them"));
+            }
+            if violation || !r.findings.is_empty() {
+                failures.push(format!("{put} {name}: {res:?}, {:?}", r.findings));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Plan item C: a server answering a password-change request (RFC 4252 §8) with USERAUTH_SUCCESS, or
+/// with a USERAUTH_FAILURE of partial success, says the password was changed; the deployment changes
+/// none (UA6, a conformance finding). The old password still proves the identity (R3).
+#[test]
+fn ua6_a_success_to_a_password_change_request() {
+    let change = |old: &[u8], new: &[u8]| [userauth_pw(b"user", b"ssh-connection", 1, old), ssh_str(new)].concat();
+    // the old password right, success: UA6 alone, and the identity proven
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&change(b"test", b"newpass"));
+    s.send_s2c(&[52]);
+    let r = monitor(&s.log);
+    assert_eq!(findings(&s.log), vec![("UA6", PASSWORD_CHANGE)], "{r:?}");
+    assert_eq!(r.findings[0].class(), Class::Conformance);
+    assert_eq!(r.justified.len(), 1, "{r:?}");
+    // the old password wrong: UA1 first
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&change(b"wrong", b"newpass"));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![("UA1", USER_AUTH), ("UA6", PASSWORD_CHANGE)]);
+    // a change request with its new password cut short is still one
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 1, b"test"));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![("UA6", PASSWORD_CHANGE)]);
+    // a refusal says the password was not changed; one of partial success says it was
+    let failure = |partial: u8| [vec![51u8], ssh_str(b"password"), vec![partial]].concat();
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&change(b"test", b"newpass"));
+    s.send_s2c(&failure(0));
+    assert_eq!(findings(&s.log), vec![]);
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&change(b"test", b"newpass"));
+    s.send_s2c(&failure(1));
+    assert_eq!(findings(&s.log), vec![("UA6", PASSWORD_CHANGE)]);
+    // a plain password request: neither answer claims a change
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_s2c(&failure(1));
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![]);
+
+    // the real PUTs, on the password-change seed: libssh grants the change request (UA6, which the
+    // registered list acknowledges for it), every wolfSSH build refuses it
+    let _g = lock();
+    set_wire_oracle(true);
+    let a = AgentName::first();
+    let trace = seed_client_attacker_passwd_change(a);
+    let mut failures = Vec::new();
+    for put in [put_names("libssh"), put_names("wolfssh")].concat() {
+        if put.starts_with("libssh083") {
+            continue; // no AES-GCM
+        }
+        let (_res, ctx) = run(&put, &[a], &trace, false);
+        let Some(tap) = tap_of(&ctx, a) else {
+            failures.push(format!("{put}: no wire tap"));
+            continue;
+        };
+        let r = monitor(&tap.log());
+        let got: Vec<_> = r.findings.iter().map(|f| (f.rule, f.msg_type)).collect();
+        eprintln!("{put} passwd_change: {got:?}");
+        if put.starts_with("libssh") {
+            let list = sshpuffin::acknowledged::parse(include_str!("../../tools/general/acknowledged.tsv"), Some(&put)).unwrap();
+            let acked = r.findings.iter().all(|f| list.iter().any(|s| s.matches(Role::Server, f)));
+            if got != vec![("UA6", 52)] || !acked {
+                failures.push(format!("{put}: {:?} (acknowledged: {acked})", r.findings));
+            }
+        } else if !got.is_empty() {
+            failures.push(format!("{put}: {:?}", r.findings));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

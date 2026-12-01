@@ -148,14 +148,14 @@ mod tests {
     }
 
     /// The registered list (`tools/general/acknowledged.tsv`) parses, and holds no rule of the
-    /// security class: only conformance rules (SM1, SM2, UA4: `Finding::class`) and SM5, as
-    /// registered for D2.
+    /// security class: only conformance rules (SM1, SM2, UA4, UA6: `Finding::class`) and SM5, as
+    /// registered for D2 and for libssh's UA6.
     #[test]
     fn the_registered_list_parses() {
         let list = parse(include_str!("../../tools/general/acknowledged.tsv"), None).unwrap();
         assert!(!list.is_empty());
         for s in &list {
-            assert!(matches!(s.rule.as_str(), "SM1" | "SM2" | "SM5" | "UA4"), "{s:?}");
+            assert!(matches!(s.rule.as_str(), "SM1" | "SM2" | "SM5" | "UA4" | "UA6"), "{s:?}");
         }
     }
 }

@@ -80,6 +80,10 @@ autotools_builder(
     # forwarding-authorization callback (issue #1047 items 2-4). The portfwd example
     # it would otherwise pull in is suppressed by suppress_portfwd.cmake above.
     --enable-fwd
+    # Keyboard-interactive authentication (RFC 4256; sshpuffin plan item A, 2026-11-30): off by
+    # default in wolfSSH. Versions whose configure lacks the option ignore it (with a warning);
+    # features_header.cmake records whether the library has it, for the harness.
+    --enable-keyboard-interactive
     --with-wolfssl=${WOLFSSL_PREFIX}
   CFLAGS
     -g
@@ -100,6 +104,9 @@ list(APPEND INSTALL_COMMANDS
   COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_INSTALL_PREFIX}/lib"
   COMMAND ${CMAKE_COMMAND} -E copy "${WOLFSSL_PREFIX}/lib/libwolfssl.a" "${CMAKE_INSTALL_PREFIX}/lib/"
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${WOLFSSL_PREFIX}/include/wolfssl" "${CMAKE_INSTALL_PREFIX}/include/wolfssl"
+  # the library's header-affecting options, for the harness (see features_header.cmake)
+  COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=<SOURCE_DIR> "-DOUT=${CMAKE_INSTALL_PREFIX}/include/wolfssh/puffin_features.h"
+    -P "${CMAKE_CURRENT_LIST_DIR}/features_header.cmake"
 )
 
 # Capabilities advertised in .metadata (none special yet).

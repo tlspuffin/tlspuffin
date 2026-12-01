@@ -133,17 +133,9 @@ pub fn build_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
             seed_client_attacker_full_aesgcm(server),
             "seed_client_attacker_full_aesgcm",
         ),
-        // LEGIT positive control for the password-CHANGE USERAUTH_REQUEST message
-        // format (RFC 4252 §8; issue #1047 item 6). Both stacks parse and accept
-        // the change-request identically (0-diff), so this both (a) proves the
-        // `fn_password_change_auth_data` constructor reaches each stack's password
-        // handler and (b) is the 0-diff baseline the differential campaign explores
-        // FROM — a mutation that makes one stack handle the change-request
-        // differently now surfaces against a known-good control.
-        (
-            seed_client_attacker_passwd_change(server),
-            "seed_client_attacker_passwd_change",
-        ),
+        // (The password-CHANGE positive control, `seed_client_attacker_passwd_change`, moved to
+        // `divergent_seeds` with plan item C, 2026-11-30: libssh grants a change request, every
+        // wolfSSH build refuses it.)
         // TCP/IP forwarding (RFC 4254 §7): an authorized tcpip-forward global
         // request + direct-tcpip channel open, both ACCEPTED by both stacks (shared
         // ssh_creds_forward_authorized boundary; wolfSSH FwdCb + libssh
@@ -291,6 +283,28 @@ pub fn build_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
 /// stack at a time, an injected rekey, the incomplete-rekey window (RFC 4253 §7.1) and
 /// an honest relay between two real stacks. Promote a seed to the differential corpus
 /// once its divergence class is bucketed.
+/// The (seed, PUT) pairs whose execution aborts the process: a crash of the PUT under ASan
+/// (`abort_on_error`), found by running the seeds, not judged here (it is the triage session's). The
+/// tests that run every seed on every PUT skip them ([`aborts`]): an abort ends the whole test binary.
+/// A campaign on such a PUT sees the crash at once, as an objective.
+/// - `seed_client_attacker_kbdint` (and its withheld form) on wolfSSH 1.4.20: an ASan SEGV, a call
+///   through a null pointer, during the keyboard-interactive login (2026-11-30, plan item A; seen on
+///   `wolfssh1420-asan-fix-all`, the other 1.4.20 build is skipped with it). That build has no
+///   keyboard-interactive, and the harness sets no callback for it; 1.4.21 and 1.5.0, built the same
+///   way, refuse the request. (wolfSSH 1.6.0 is built with keyboard-interactive since 2026-11-30.)
+pub const ABORTS: &[(&str, &str)] = &[("seed_client_attacker_kbdint", "wolfssh1420")];
+
+/// Whether running the seed `seed` (or its withheld form, `<seed>_d`, `_e` or `_key_e`) on a build of
+/// the PUT `put` (`<put>` or `<put>-<variant>`) aborts the process ([`ABORTS`]). Whole names only: a
+/// longer seed name sharing the prefix is another seed (Gemini audit F-11).
+pub fn aborts(seed: &str, put: &str) -> bool {
+    ABORTS.iter().any(|(s, p)| {
+        let form = seed.strip_prefix(s).is_some_and(|rest| matches!(rest, "" | "_d" | "_e" | "_key_e"));
+        let build = put.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
+        form && build
+    })
+}
+
 pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
     let client = AgentName::first();
     let server = client.next();
@@ -350,6 +364,17 @@ pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
             seed_handshake_two_party_packet_complete(client, server),
             "seed_handshake_two_party_packet_complete",
         ),
+        // The password-CHANGE request (RFC 4252 §8; issue #1047 item 6), the positive control of its
+        // message format: libssh grants it (UA6, acknowledged for libssh), every wolfSSH build
+        // refuses it (plan item C, 2026-11-30). It was in the differential corpus before.
+        (
+            seed_client_attacker_passwd_change(server),
+            "seed_client_attacker_passwd_change",
+        ),
+        // Plan item A: honest keyboard-interactive logins, one per attacker role. Divergent: the
+        // wolfSSH builds made before 2026-11-30 have no keyboard-interactive.
+        (seed_client_attacker_kbdint(server), "seed_client_attacker_kbdint"),
+        (seed_server_attacker_kbdint(client), "seed_server_attacker_kbdint"),
         // NOTE: the DIVERGING RFC-conformance PROBE seeds are DELIBERATELY NOT
         // registered here — they diverge BY DESIGN and are kept only as
         // callable, documented reproducers / regression fixtures (see
@@ -1599,11 +1624,13 @@ pub fn seed_client_attacker_dh_bad_exponent(server: AgentName) -> Trace<SshProto
 /// without calling the auth callback, hence no authentication claim), and the
 /// seed differs between libssh and wolfSSH 1.6.0.
 ///
-/// REGISTERED in the differential (0-diff) corpus as the LEGIT positive control
-/// for the password-change message format: it proves the constructor reaches both
-/// stacks' password handlers and gives the mutator a known-good baseline. (That
-/// both stacks are equally lax about the change semantics is a shared-conformance
-/// observation a *differential* oracle cannot flag.)
+/// Since plan item C (2026-11-30) the wire oracle judges the change semantics: libssh's
+/// USERAUTH_SUCCESS to the change request is UA6 ("Password change claimed", a conformance
+/// finding acknowledged for libssh in `tools/general/acknowledged.tsv`). The wolfSSH harness refuses
+/// a change request where an older wolfSSH shows it to the application, as an application with a
+/// fixed allow-list must. So the seed diverges on every wolfSSH build, and it moved from the
+/// differential corpus to `divergent_seeds`, where it stays the positive control for the message
+/// format and the baseline the mutator explores from.
 pub fn seed_client_attacker_passwd_change(server: AgentName) -> Trace<SshProtocolTypes> {
     let server_banner_id =
         term! { fn_banner_id(((server, 0)[Some(SshQueryMatcher::Banner)]/RawSshMessage)) };
@@ -1656,6 +1683,73 @@ pub fn seed_client_attacker_passwd_change(server: AgentName) -> Trace<SshProtoco
             sealed_step(&keys, &svc_req),
             OutputAction::new_step(server), // SERVICE_ACCEPT
             sealed_step(&keys, &auth_req),
+            OutputAction::new_step(server), // USERAUTH_SUCCESS / FAILURE
+        ],
+        ..Default::default()
+    }
+}
+
+/// Plan item A (RFC 4256): an honest keyboard-interactive login. After the SERVICE_ACCEPT, a
+/// "keyboard-interactive" USERAUTH_REQUEST; the server's INFO_REQUEST (one prompt, the libssh
+/// harness's); the user's password as the one response; the server's USERAUTH_SUCCESS.
+///
+/// Divergent (`divergent_seeds`): the wolfSSH builds made before 2026-11-30 have no
+/// keyboard-interactive and refuse the request (1.6.0 is rebuilt with it). It is the honest baseline the fuzzer mutates from (the order, the number and the content
+/// of the responses); it triggers nothing by itself.
+pub fn seed_client_attacker_kbdint(server: AgentName) -> Trace<SshProtocolTypes> {
+    let server_banner_id =
+        term! { fn_banner_id(((server, 0)[Some(SshQueryMatcher::Banner)]/RawSshMessage)) };
+    let server_kexinit = term! { (server, 0)[None]/SshMessage };
+    let server_ecdh_reply_msg = term! { (server, 1)[None]/SshMessage };
+    let server_ecdh_reply_raw =
+        term! { (server, 0)[Some(SshQueryMatcher::MsgType(31))]/RawSshMessage };
+    let server_ecdh_pub = term! { fn_server_ecdh_pubkey((@server_ecdh_reply_msg)) };
+    let server_hostkey = term! { fn_server_hostkey_raw((@server_ecdh_reply_raw)) };
+    let shared = term! { fn_ecdh_shared_secret((fn_client_ecdh_privkey), (@server_ecdh_pub)) };
+    let our_kexinit = client_kexinit_aesgcm(&term! { fn_placeholder_16bytes });
+    let i_c = term! { fn_kexinit_payload((@our_kexinit)) };
+    let i_s = term! { fn_kexinit_payload((@server_kexinit)) };
+    let exch_hash = term! {
+        fn_kex_exchange_hash(
+            (fn_puffin_id), (@server_banner_id), (@i_c), (@i_s),
+            (@server_hostkey), (fn_client_ecdh_pubkey), (@server_ecdh_pub), (@shared)
+        )
+    };
+    let keys = SealKeys::client(server, &shared, &exch_hash);
+
+    let svc_req = term! { fn_service_request((fn_ssh_userauth)) };
+    let auth_req = term! {
+        fn_user_auth_request((fn_username), (fn_ssh_connection), (fn_method_keyboard_interactive),
+                             (fn_kbdint_auth_data))
+    };
+    let response = term! { fn_info_response((fn_password)) };
+
+    Trace {
+        prior_traces: vec![],
+        descriptors: vec![AgentDescriptor::from_config(
+            server,
+            SshDescriptorConfig {
+                typ: AgentType::Server,
+                try_reuse: false,
+                ..Default::default()
+            },
+        )],
+        steps: vec![
+            OutputAction::new_step(server),
+            InputAction::new_step(server, term! { fn_banner(fn_puffin_banner) }),
+            OutputAction::new_step(server), // KEXINIT
+            InputAction::new_step(server, term! { fn_packet((@our_kexinit)) }),
+            InputAction::new_step(
+                server,
+                term! { fn_packet((fn_kex_ecdh_init((fn_client_ecdh_pubkey)))) },
+            ),
+            OutputAction::new_step(server), // KEX_ECDH_REPLY, NEWKEYS
+            InputAction::new_step(server, term! { fn_packet((fn_new_keys)) }),
+            sealed_step(&keys, &svc_req),
+            OutputAction::new_step(server), // SERVICE_ACCEPT
+            sealed_step(&keys, &auth_req),
+            OutputAction::new_step(server), // INFO_REQUEST
+            sealed_step(&keys, &response),
             OutputAction::new_step(server), // USERAUTH_SUCCESS / FAILURE
         ],
         ..Default::default()
@@ -3242,6 +3336,81 @@ pub fn seed_server_attacker_full_aesgcm(client: AgentName) -> Trace<SshProtocolT
     }
 }
 
+/// Plan item A (RFC 4256), the server attacker: an honest keyboard-interactive login of the client
+/// PUT. The attacker refuses the client's "none" with a USERAUTH_FAILURE that lists only
+/// keyboard-interactive, so the client asks for it (the libssh client harness takes the password
+/// when it is listed, keyboard-interactive otherwise); it asks one prompt (INFO_REQUEST), reads
+/// nothing of the response, and grants USERAUTH_SUCCESS. The client then opens its channel.
+///
+/// Divergent (`divergent_seeds`): the wolfSSH builds made before 2026-11-30 have no
+/// keyboard-interactive (1.6.0 is rebuilt with it). It is the honest baseline the fuzzer mutates
+/// from; it triggers nothing by itself.
+pub fn seed_server_attacker_kbdint(client: AgentName) -> Trace<SshProtocolTypes> {
+    let client_banner_id = term! { fn_banner_id(((client, 0)[None]/RawSshMessage)) };
+    let client_kexinit = term! { (client, 0)[None]/SshMessage };
+    let q_c = term! { (client, 0)[None]/SshBytes };
+    let our_kexinit = server_kexinit_aesgcm(&term! { fn_placeholder_16bytes });
+    let shared = term! { fn_ecdh_shared_secret((fn_client_ecdh_privkey), (@q_c)) };
+    let i_c = term! { fn_kexinit_payload((@client_kexinit)) };
+    let i_s = term! { fn_kexinit_payload((@our_kexinit)) };
+    let exch_hash = term! {
+        fn_kex_exchange_hash(
+            (@client_banner_id), (fn_puffin_id), (@i_c), (@i_s),
+            (fn_server_rsa_pubkey_bytes), (@q_c), (fn_client_ecdh_pubkey), (@shared)
+        )
+    };
+    let sig = term! { fn_sign_exchange_hash((@exch_hash)) };
+    let keys = SealKeys::server(client, &shared, &exch_hash);
+
+    let svc_accept = term! { fn_service_accept((fn_ssh_userauth)) };
+    let refuse_none = term! {
+        fn_user_auth_failure((fn_namelist_1((fn_auth_name_keyboard_interactive))), (fn_false))
+    };
+    let info_request = term! { fn_info_request_password };
+    let auth_success = term! { fn_user_auth_success };
+
+    Trace {
+        prior_traces: vec![],
+        descriptors: vec![AgentDescriptor::from_config(
+            client,
+            SshDescriptorConfig {
+                typ: AgentType::Client,
+                try_reuse: false,
+                ..Default::default()
+            },
+        )],
+        steps: vec![
+            OutputAction::new_step(client),
+            InputAction::new_step(client, term! { fn_banner(fn_puffin_banner) }),
+            OutputAction::new_step(client), // KEXINIT
+            InputAction::new_step(client, term! { fn_packet((@our_kexinit)) }),
+            OutputAction::new_step(client), // KEX_ECDH_INIT
+            InputAction::new_step(
+                client,
+                term! {
+                    fn_packet((fn_kex_ecdh_reply(
+                        (fn_server_rsa_pubkey),
+                        (fn_client_ecdh_pubkey),
+                        (fn_ssh_signature((fn_algo_rsa_sha2_256), (@sig)))
+                    )))
+                },
+            ),
+            OutputAction::new_step(client), // NEWKEYS
+            InputAction::new_step(client, term! { fn_packet((fn_new_keys)) }),
+            OutputAction::new_step(client), // SERVICE_REQUEST
+            sealed_step(&keys, &svc_accept),
+            OutputAction::new_step(client), // USERAUTH_REQUEST "none"
+            sealed_step(&keys, &refuse_none),
+            OutputAction::new_step(client), // USERAUTH_REQUEST "keyboard-interactive"
+            sealed_step(&keys, &info_request),
+            OutputAction::new_step(client), // INFO_RESPONSE
+            sealed_step(&keys, &auth_success),
+            OutputAction::new_step(client), // CHANNEL_OPEN
+        ],
+        ..Default::default()
+    }
+}
+
 /// SERVER-attacker session: `seed_server_attacker_full_aesgcm` continued into the
 /// connection protocol, driven by what the CLIENT PUT sends after authentication.
 /// Both clients open a "session" channel and then send a want_reply "shell"
@@ -3830,6 +3999,25 @@ mod tests {
     use super::*;
     use crate::put_registry::ssh_registry;
 
+    /// Every seed `ABORTS` names is one of the corpora's, and `aborts` takes whole names: the seed, its
+    /// withheld forms, the builds of the PUT (Gemini audit F-11).
+    #[test]
+    fn aborts_names_existing_seeds_and_whole_names() {
+        let names: Vec<&str> = [build_corpus(), divergent_seeds(), build_withheld_corpus()]
+            .concat()
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        for (seed, _) in ABORTS {
+            assert!(names.contains(seed), "{seed} is no seed");
+        }
+        assert!(aborts("seed_client_attacker_kbdint", "wolfssh1420-asan-fix-all"));
+        assert!(aborts("seed_client_attacker_kbdint_e", "wolfssh1420"));
+        assert!(!aborts("seed_client_attacker_kbdint_2round", "wolfssh1420-asan-fix-all"));
+        assert!(!aborts("seed_client_attacker_kbdint", "wolfssh14201-asan"));
+        assert!(!aborts("seed_client_attacker_kbdint", "wolfssh1421-asan-fix-all"));
+    }
+
     /// Emits the H2/H3 out-of-spec banner probe traces to `/tmp/banner_probe/`
     /// for `differential-execute libssh0114 wolfssh150 <trace>`. `#[ignore]`: run
     /// on demand (`cargo test emit_banner_probe_traces -- --ignored`), not in CI.
@@ -4028,7 +4216,6 @@ mod tests {
         for want in [
             "seed_client_attacker_full_aesgcm",
             "seed_client_attacker_pubkey_aesgcm",
-            "seed_client_attacker_passwd_change", // item-6 positive control
             "seed_client_attacker_forwarding",    // fwd flow (port-echo shadowed)
             "seed_server_attacker_full_aesgcm",   // CLIENT-parser differential (c2s)
             "seed_client_attacker_session_requests", // several dependent round-trips
@@ -4057,6 +4244,10 @@ mod tests {
                  the 0-diff invariant); corpus={names:?}"
             );
         }
+
+        // the password-change positive control is a divergent seed since plan item C
+        assert!(divergent_seeds().iter().any(|(_, n)| *n == "seed_client_attacker_passwd_change"));
+        assert!(!names.contains(&"seed_client_attacker_passwd_change"));
 
         // (3) no duplicate registration (a dup would double-load / skew campaigns).
         let mut sorted = names.clone();
