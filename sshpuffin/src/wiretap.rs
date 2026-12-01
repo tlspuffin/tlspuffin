@@ -300,8 +300,8 @@ pub struct WireLog {
     /// The session was delivered in exact order (`crate::put::set_exact_order`): one byte at a time,
     /// settled before each, so each tick's output follows the tick's input.
     exact_order: bool,
-    /// A client's pinned host key (`crate::put::set_intended_server`, Phase 5): the public-key
-    /// blob it trusts, for HA2. `None` in owned mode.
+    /// A client's pinned host key (its descriptor's `trusted_host`): the public-key
+    /// blob it trusts, for HA2. `None` for a server, and in hand-built test logs.
     pin: Option<Vec<u8>>,
     /// Signature verifications already done on this log, keyed by the length-prefixed (key,
     /// signature, data): the oracle runs after every trace step.

@@ -437,13 +437,13 @@ static AGENT libssh_create(const SSH_AGENT_DESCRIPTOR *descriptor)
         ssh_options_set(session, SSH_OPTIONS_HOST, "puffin-dummy");
         ssh_options_set(session, SSH_OPTIONS_FD, &put_fd);
         /* Pre-set user and ssh_dir to avoid ssh_options_apply failures in
-         * restricted environments. The user is a FIXED "user" — identity A of the
-         * shared allow-list, the seeds' fn_username, and exactly what the wolfSSH
-         * client harness sends (wolfSSH_SetUsername(ssh, "user")). It used to be
+         * restricted environments. The user is a FIXED "userHonest" — the honest
+         * client's account in the shared allow-list, and exactly what the wolfSSH
+         * client harness sends (wolfSSH_SetUsername(ssh, "userHonest")). It used to be
          * getenv("USER"), which made the client's USERAUTH_REQUEST depend on who
          * ran the fuzzer (non-reproducible traces) and showed up as a spurious
          * user-name diff against wolfSSH once the c2s transcript was compared. */
-        ssh_options_set(session, SSH_OPTIONS_USER, "user");
+        ssh_options_set(session, SSH_OPTIONS_USER, "userHonest");
         /* A directory that does not exist: the user's own ~/.ssh (keys, known_hosts) must not
          * influence a trace. */
         ssh_options_set(session, SSH_OPTIONS_SSH_DIR, "/nonexistent");
@@ -592,8 +592,8 @@ static int cb_auth_pubkey(ssh_session session,
 
     /* Compute the key fingerprint and enforce the shared (user, key) allow-list:
      * a valid signature is necessary but not sufficient — the key must be
-     * authorized FOR THIS USER. This rejects unauthorized key C and any cross-
-     * identity pairing (e.g. user "user" presenting key B), which is the credential-
+     * authorized FOR THIS USER. This rejects the key of userAttackerUnauthorized and any cross-
+     * identity pairing (e.g. userHonest presenting the key of userAttackerAuthorized), which is the credential-
      * confusion boundary a differential run can compare against wolfSSH. */
     unsigned char *hash = NULL;
     size_t hlen = 0;
@@ -1238,7 +1238,7 @@ static int client_kbdint(AGENT agent)
         return rc;
     int n = ssh_userauth_kbdint_getnprompts(agent->session);
     for (int k = 0; k < n; ++k)
-        ssh_userauth_kbdint_setanswer(agent->session, (unsigned int)k, "test");
+        ssh_userauth_kbdint_setanswer(agent->session, (unsigned int)k, "passwordHonest");
     return SSH_AUTH_AGAIN;
 }
 
@@ -1416,7 +1416,7 @@ static RESULT libssh_step(AGENT agent)
             {
                 int rc = !agent->auth_none_done ? ssh_userauth_none(agent->session, NULL)
                          : agent->use_kbdint    ? client_kbdint(agent)
-                                                : ssh_userauth_password(agent->session, NULL, "test");
+                                                : ssh_userauth_password(agent->session, NULL, "passwordHonest");
                 if (rc == SSH_AUTH_AGAIN)
                 {
                     continue;

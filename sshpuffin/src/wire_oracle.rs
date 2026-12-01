@@ -21,7 +21,7 @@
 //! | UA6 | a server answering a password-change request (RFC 4252 §8, the boolean TRUE) with USERAUTH_SUCCESS, or with a USERAUTH_FAILURE of partial success, says the password was changed (§8). The deployment changes none: the allow-list is fixed, and the harnesses refuse a change where the library shows it to them (wolfSSH; libssh's server API does not). The old password still proves the identity (R3, UA1) | "Password change claimed" |
 //! | UA5 | a server answering an INFO_RESPONSE whose number of responses is not its INFO_REQUEST's number of prompts (the number it announces, if it does not parse), or a solicited one that does not parse, with anything but a USERAUTH_FAILURE that is not of partial success (RFC 4256 §3.4: it must send a failure) | "Interactive response mismatch accepted" |
 //! | HA1 | a client committing to a key exchange (its first service, user-auth or connection message under its keys, O4) was delivered, *before* that, a KEX reply of that exchange whose H (recomputed from the wire) is the library's and whose signature verifies under its host key | "Host authentication unjustified" |
-//! | HA2 | a client pinned to a host key (`crate::put::set_intended_server`, Phase 5) commits only to a key exchange whose reply, the one HA1 accepted, carries that key | "Untrusted host key accepted" |
+//! | HA2 | a client pinned to a host key (its descriptor's `trusted_host`, hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md) commits only to a key exchange whose reply, the one HA1 accepted, carries that key | "Untrusted host key accepted" |
 //! | HA1 (transcript) | where no delivered reply gives the library's H but one's signature verifies over the library's H itself, the library and the signer agree on an H the wire does not give: the library hashed something the wire did not carry, or reads the transcript otherwise than the oracle (R5) | "Exchange hash not reproducible" |
 //! | FR1 | a PUT going on (any output but DISCONNECT) after an input the tap could not read for what it is: a frame it cannot cut, a sealed packet whose MAC or AEAD tag does not verify, or one that decrypts to a malformed frame. The inputs after it are unknown: the beliefs that depend on them are inconclusive (R6) | "Unauthenticated input accepted" / "Malformed input accepted" |
 //! | SEC1 | a client sends a credential (O5) only under keys, and only where HA1 held for the key exchange it is sealed under | "Credential leak" |
@@ -1807,7 +1807,7 @@ mod tests {
 
     fn userauth(method: &[u8], rest: &[u8]) -> Vec<u8> {
         let mut p = vec![USERAUTH_REQUEST];
-        p.extend(string(b"user"));
+        p.extend(string(b"userHonest"));
         p.extend(string(b"ssh-connection"));
         p.extend(string(method));
         p.extend_from_slice(rest);
@@ -1860,7 +1860,7 @@ mod tests {
 
     #[test]
     fn sec1_flags_a_cleartext_credential_and_not_a_query() {
-        let pw = userauth(b"password", &[[0u8].as_slice(), &string(b"test")].concat());
+        let pw = userauth(b"password", &[[0u8].as_slice(), &string(b"passwordHonest")].concat());
         let log = log_of(Role::Client, &[(Dir::Out, vec![KEXINIT]), (Dir::Out, pw)]);
         assert_eq!(rules(&log), vec!["SM1", "SEC1"]);
         let query = userauth(b"publickey", &[[0u8].as_slice(), &string(b"rsa-sha2-256"), &string(b"k")].concat());
@@ -2209,7 +2209,7 @@ mod tests {
 
     #[test]
     fn delivered_packets_are_not_the_puts_own() {
-        let pw = userauth(b"password", &[[0u8].as_slice(), &string(b"test")].concat());
+        let pw = userauth(b"password", &[[0u8].as_slice(), &string(b"passwordHonest")].concat());
         let log = log_of(Role::Server, &[(Dir::In, pw)]);
         assert!(monitor(&log).findings.is_empty());
     }

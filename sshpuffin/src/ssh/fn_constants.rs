@@ -200,13 +200,15 @@ pub fn fn_auth_name_keyboard_interactive() -> Result<AlgoName, FnError> {
 
 // ── Common field values ──────────────────────────────────────────────────────
 
-pub fn fn_username() -> Result<Username, FnError> {
-    Ok(Username::new(b"user".to_vec()))
+/// userHonest: the honest client PUTs' account (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md). Its name
+/// is public; its password ([`PASSWORD_HONEST`]) and key are not the attacker's.
+pub fn fn_username_honest() -> Result<Username, FnError> {
+    Ok(Username::new(b"userHonest".to_vec()))
 }
-// method_data is raw bytes (not SSH-format string), so Vec<u8>
-pub fn fn_password() -> Result<Vec<u8>, FnError> {
-    Ok(b"test".to_vec())
-}
+
+/// userHonest's password: a secret of the honest PUTs' setup, no symbol of the signature, for tests
+/// that build honest wire logs only.
+pub const PASSWORD_HONEST: &[u8] = b"passwordHonest";
 
 /// "SSH-2.0-puffin" as SshBytes (no \\r\\n) — used as the attacker's banner ID.
 pub fn fn_puffin_id() -> Result<VersionString, FnError> {
@@ -608,30 +610,22 @@ pub fn fn_password_long() -> Result<Vec<u8>, FnError> {
 
 // ── Identities B and C ───────────────────────────────────────────────────────
 //
-// Distinct credentials for credential-confusion / impersonation fuzzing. The
-// harness allow-list (both PUTs) authorizes A ("user"/"test", key A) and B
-// ("userb"/"testb", key B); C ("userc"/"testc", key C) is NOT authorized. The
-// fuzzer swaps a username / pubkey-blob / signature across identities to try to
-// make a stack authenticate the wrong pairing. See fn_client_{b,c}_pubkey_blob
-// and fn_sign_userauth_{b,c} in fn_crypto.rs.
-pub fn fn_username_b() -> Result<Username, FnError> {
-    Ok(Username::new(b"userb".to_vec()))
+// The attacker's accounts (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): one the server allow-list
+// authorizes, one it does not. The fuzzer swaps a username / pubkey blob / signature / password across
+// the identities, the honest one's public data included, to try to make a stack authenticate the
+// wrong pairing. Their keys are in fn_crypto.rs. (Method data is raw bytes, not an SSH string, so the
+// passwords are Vec<u8>.)
+pub fn fn_username_attacker_authorized() -> Result<Username, FnError> {
+    Ok(Username::new(b"userAttackerAuthorized".to_vec()))
 }
-pub fn fn_username_c() -> Result<Username, FnError> {
-    Ok(Username::new(b"userc".to_vec()))
+pub fn fn_password_attacker_authorized() -> Result<Vec<u8>, FnError> {
+    Ok(b"passwordAttackerAuthorized".to_vec())
 }
-pub fn fn_password_b() -> Result<Vec<u8>, FnError> {
-    Ok(b"testb".to_vec())
+pub fn fn_username_attacker_unauthorized() -> Result<Username, FnError> {
+    Ok(Username::new(b"userAttackerUnauthorized".to_vec()))
 }
-/// User `usere`, identity E: the attacker's own authorized account (plan §3, Phase 5).
-pub fn fn_username_e() -> Result<Username, FnError> {
-    Ok(Username::new(b"usere".to_vec()))
-}
-pub fn fn_password_e() -> Result<Vec<u8>, FnError> {
-    Ok(b"teste".to_vec())
-}
-pub fn fn_password_c() -> Result<Vec<u8>, FnError> {
-    Ok(b"testc".to_vec())
+pub fn fn_password_attacker_unauthorized() -> Result<Vec<u8>, FnError> {
+    Ok(b"passwordAttackerUnauthorized".to_vec())
 }
 
 /// A channel payload of exactly `len` bytes (capped at 1 MiB so a mutated length

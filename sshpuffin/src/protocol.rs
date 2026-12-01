@@ -191,6 +191,11 @@ pub struct SshDescriptorConfig {
     /// EXT_INFO no longer diverges on static per-implementation capability.
     #[serde(default)]
     pub server_sig_algs: Option<String>,
+    /// A client's trusted host key (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): hostAttackerTrusted, the
+    /// default, for a client facing the fuzzer; hostHonest where it talks to an honest server PUT.
+    /// Ignored for a server.
+    #[serde(default)]
+    pub trusted_host: crate::put::HostId,
 }
 
 impl ProtocolDescriptorConfig for SshDescriptorConfig {
@@ -202,6 +207,7 @@ impl ProtocolDescriptorConfig for SshDescriptorConfig {
             && self.macs == other.macs
             && self.hostkey_algos == other.hostkey_algos
             && self.server_sig_algs == other.server_sig_algs
+            && self.trusted_host == other.trusted_host
     }
 }
 
@@ -215,6 +221,7 @@ impl Default for SshDescriptorConfig {
             macs: None,
             hostkey_algos: None,
             server_sig_algs: None,
+            trusted_host: crate::put::HostId::default(),
         }
     }
 }
@@ -225,13 +232,8 @@ impl ProtocolTypes for SshProtocolTypes {
     type Matcher = SshQueryMatcher;
     type PUTConfig = SshDescriptorConfig;
 
-    /// Owned mode's signature, or withheld mode's (`SSHPUFFIN_WITHHELD=1`, `crate::ssh::identities`).
     fn signature() -> &'static Signature<Self> {
-        if crate::ssh::identities::withheld() {
-            &crate::ssh::identities::SSH_SIGNATURE_WITHHELD
-        } else {
-            &SSH_SIGNATURE
-        }
+        &SSH_SIGNATURE
     }
 
     fn differential_fuzzing_whitelist() -> Option<Vec<std::any::TypeId>> {
@@ -524,8 +526,6 @@ impl ProtocolBehavior for SshProtocolBehavior {
     /// `default`: the differential corpus, every seed 0-diff on the evaluated PUT pair (libssh
     /// 0.11.4, wolfSSH 1.5.0). `with-divergent`: the same plus the seeds that diverge across
     /// vendors (single-PUT fuzzing; see [`crate::ssh::seeds::create_with_divergent_corpus`]).
-    /// `withheld`: the attacker seeds of `with-divergent` in their withheld forms, for withheld-mode
-    /// campaigns (see [`crate::ssh::seeds::create_withheld_corpus`]).
     fn corpus_registry() -> Vec<(&'static str, CorpusBuilder<Self>)> {
         vec![
             ("default", crate::ssh::seeds::create_corpus),
@@ -533,7 +533,6 @@ impl ProtocolBehavior for SshProtocolBehavior {
                 "with-divergent",
                 crate::ssh::seeds::create_with_divergent_corpus,
             ),
-            ("withheld", crate::ssh::seeds::create_withheld_corpus),
         ]
     }
 

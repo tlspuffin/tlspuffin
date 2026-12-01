@@ -126,7 +126,7 @@ pub fn fn_ssh_bytes_empty() -> Result<SshBytes, FnError> {
 /// A public key of a single-string layout (`string algorithm || string key_data`,
 /// e.g. ssh-ed25519), so the encoding contains both arguments. `ssh-rsa` is refused:
 /// its blob is two mpints, which `SshPublicKey` stores unprefixed, so the result
-/// would not contain `key_data`'s encoding. The RSA host key is `fn_server_rsa_pubkey`.
+/// would not contain `key_data`'s encoding. The RSA host key is `fn_host_honest_pubkey`.
 pub fn fn_ssh_public_key(
     algorithm: &AlgoName,
     key_data: &SshBytes,

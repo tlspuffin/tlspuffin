@@ -155,12 +155,12 @@ static int fwd_callback(WS_FwdCbAction action, void *ctx, const char *address, w
 
 /* ── auth callback: enforce the shared authorization boundary ─────────────── */
 
-/* The CLIENT role logs in as identity A ("user"/"test", the first entry of the
+/* The CLIENT role logs in as the honest client's account ("userHonest"/"passwordHonest", in the
  * shared allow-list), exactly like the libssh client harness, so a real client
  * PUT authenticates against a real server PUT (two-party relay seeds). It was
  * "password" — not authorized — so wolfSSH-client vs wolfSSH-server looped on
  * USERAUTH_FAILURE forever. */
-static const char WOLFSSH_AUTH_PASSWORD[] = "test";
+static const char WOLFSSH_AUTH_PASSWORD[] = "passwordHonest";
 
 static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
 {
@@ -532,7 +532,7 @@ static AGENT wolfssh_create(const SSH_AGENT_DESCRIPTOR *descriptor)
         /* Client also uses the userauth callback — here to PROVIDE a password. */
         wolfSSH_SetUserAuth(ctx, auth_callback);
         /* A username is required before connect. */
-        wolfSSH_SetUsername(ssh, "user");
+        wolfSSH_SetUsername(ssh, "userHonest");
         /* Accept the server's host key (fuzzer-supplied) rather than rejecting. */
         wolfSSH_CTX_SetPublicKeyCheck(ctx, public_key_check_callback);
     }

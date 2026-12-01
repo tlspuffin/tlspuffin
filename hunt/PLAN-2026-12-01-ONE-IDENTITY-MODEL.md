@@ -34,7 +34,7 @@ a work-in-progress branch, and the campaigns will be relaunched.
 
 ## Steps
 
-1. **The identity model** (this plan):
+1. **The identity model** (this plan). *Done 2026-12-01 (see the log).*
    - the credentials header: the identities, the allow-lists, a one-column table of who holds which
      secret;
    - the Rust mapper: names, keys (a new RSA key for `hostAttackerUntrusted`), signers, and the

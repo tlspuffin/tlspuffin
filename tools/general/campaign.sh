@@ -20,11 +20,8 @@
 # MIN_PACKET_LENGTH in sshpuffin/src/wiretap.rs): a PUT that goes on after a cleartext packet below
 # RFC 4253 §6's minimums is FR1 again, as before R6 and R10. Off by default: libssh accepts them.
 #
-# WITHHELD=1 runs withheld mode (Phase 5, SSHPUFFIN_WITHHELD=1): the fuzzer's signature lacks the
-# honest identities' secrets (host key A, users A and B), and the attacker has its own: host key D,
-# user E, key C. It needs the `withheld` corpus (the attacker seeds in their withheld forms), or
-# `seeds` from a withheld run, and pins every client agent to INTENDED_SERVER (default D, the host
-# key the corpus's server-attacker seeds present; A for relays). INTENDED_SERVER also works alone.
+# Identities (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): one model, no mode. Each seed's client
+# trusts the host key its descriptor names (hostAttackerTrusted, or hostHonest in the two-PUT seeds).
 #
 # [corpus] is a corpus list (default with-divergent), or `seeds` to resume from the traces in ./seeds
 # (puffin imports them when no list is given): run from a directory holding them, with experiments/
@@ -52,23 +49,6 @@ fi
 if [ "${STRICT_FRAMING:-0}" = 1 ]; then
   ack_env+=(SSHPUFFIN_STRICT_FRAMING=1)
   desc="$desc, strict framing"
-fi
-if [ "${WITHHELD:-0}" = 1 ]; then
-  case "$corpus" in
-    withheld|seeds) ;;
-    *) echo "WITHHELD=1 needs the withheld corpus (or seeds from a withheld run), not $corpus" >&2; exit 1 ;;
-  esac
-  ack_env+=(SSHPUFFIN_WITHHELD=1)
-  INTENDED_SERVER=${INTENDED_SERVER:-D}
-  desc="$desc, withheld mode"
-fi
-if [ -n "${INTENDED_SERVER:-}" ]; then
-  case "$INTENDED_SERVER" in
-    A|D) ;;
-    *) echo "INTENDED_SERVER is A or D, not $INTENDED_SERVER" >&2; exit 1 ;;
-  esac
-  ack_env+=(SSHPUFFIN_INTENDED_SERVER="$INTENDED_SERVER")
-  desc="$desc, clients pinned to host key $INTENDED_SERVER"
 fi
 if [ "$corpus" = seeds ]; then
   [ -d seeds ] || { echo "no ./seeds to resume from" >&2; exit 1; }

@@ -470,7 +470,7 @@ fn input_with_symbol(trace: &SshTrace, name: &str) -> usize {
 /// verifies, while the request around it is the same.
 fn break_signature(term: &mut SshTerm) {
     if let DYTerm::Application(function, args) = &mut term.term {
-        if function.name().ends_with("fn_sign_userauth") {
+        if function.name().ends_with("fn_sign_userauth_attacker_authorized") {
             let (signed, other): (SshTerm, SshTerm) =
                 (term! { fn_ssh_connection }, term! { fn_ssh_userauth });
             replace_term(&mut args[3], &signed, &other);
@@ -613,7 +613,7 @@ fn harnesses_decide_the_same() {
         term! { fn_exec_payload((fn_exec_command_userauth)) },
     );
     let mut bad_signature = seed_client_attacker_pubkey_aesgcm(server);
-    let signed_request = input_with_symbol(&bad_signature, "fn_sign_userauth");
+    let signed_request = input_with_symbol(&bad_signature, "fn_sign_userauth_attacker_authorized");
     bad_signature.steps.truncate(signed_request + 2);
     if let Action::Input(input) = &mut bad_signature.steps[signed_request].action {
         break_signature(&mut input.recipe);
@@ -673,8 +673,8 @@ fn harnesses_decide_the_same() {
             with_replaced(
                 &seed_client_attacker_pubkey_query(server),
                 &[(
-                    term! { fn_client_a_pubkey_blob },
-                    term! { fn_client_c_pubkey_blob },
+                    term! { fn_client_attacker_authorized_pubkey_blob },
+                    term! { fn_client_attacker_unauthorized_pubkey_blob },
                 )],
             ),
         ),
@@ -851,11 +851,11 @@ fn a_packet_behind_channel_data_is_handled_in_the_same_step() {
 }
 
 fn fn_username_with_nul() -> Result<Username, FnError> {
-    Ok(Username::new(b"user\0x".to_vec()))
+    Ok(Username::new(b"userAttackerAuthorized\0x".to_vec()))
 }
 
 fn fn_username_too_long() -> Result<Username, FnError> {
-    Ok(Username::new([b"user".as_slice(), &[b'x'; 200]].concat()))
+    Ok(Username::new([b"userAttackerAuthorized".as_slice(), &[b'x'; 200]].concat()))
 }
 
 /// The user an agent's last claim says it authenticated, `""` for none.
@@ -878,13 +878,13 @@ fn a_user_name_that_is_not_an_allowed_one_is_refused() {
     let server = AgentName::first();
     let seed = seed_client_attacker_full_aesgcm(server);
     let (_, wolfssh) = libssh_and_wolfssh_puts();
-    let user: SshTerm = term! { fn_username };
+    let user: SshTerm = term! { fn_username_attacker_authorized };
     let with_nul = with_replaced(&seed, &[(user.clone(), term! { fn_username_with_nul })]);
     let too_long = with_replaced(&seed, &[(user, term! { fn_username_too_long })]);
     let _exec = put_exec_lock();
     for put in all_puts() {
         let (_, ctx) = execute_on(&put, &[server], &seed);
-        assert_eq!(authenticated_user(&ctx, server), "user", "{put}: the seed");
+        assert_eq!(authenticated_user(&ctx, server), "userAttackerAuthorized", "{put}: the seed");
         let (_, ctx) = execute_on(&put, &[server], &too_long);
         assert_eq!(authenticated_user(&ctx, server), "", "{put}: a long name");
         let (_, ctx) = execute_on(&put, &[server], &with_nul);
@@ -893,7 +893,7 @@ fn a_user_name_that_is_not_an_allowed_one_is_refused() {
             assert_eq!(claimed, "", "{put}: a name with a NUL");
         } else {
             assert!(
-                claimed.is_empty() || claimed == "user",
+                claimed.is_empty() || claimed == "userAttackerAuthorized",
                 "{put}: a name with a NUL claimed as {claimed:?}"
             );
         }

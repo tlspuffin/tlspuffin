@@ -77,8 +77,7 @@ use crate::protocol::SshProtocolTypes;
 //     ReplaceMatch), yet it stays in the signature's name registry so hand-authored probe /
 //     reproducer seeds that use it still (de)serialize and execute: the AES-GCM counter sentinel,
 //     the out-of-spec banner/version probes, the fixed unknown-message reproducer, the server
-//     host-key exchange-hash signer `fn_sign_exchange_hash` (it embeds a specific private key and
-//     has no ReplaceMatch sibling, so splicing it anywhere only yields useless terms), and the
+//     and the
 //     fixed KEXINIT builders `fn_{client,server}_kexinit_aesgcm` that the seeds used before they
 //     built the KEXINIT from its fields (F-41.1), kept so that stored traces still load;
 //   * [list]    — a list built one element at a time, like tlspuffin's (`fn_namelist_empty`,
@@ -104,8 +103,9 @@ define_signature!(
     fn_auth_name_keyboard_interactive
     fn_kbdint_auth_data
     fn_kbdint_auth_data_with [opaque] // a length prefix before each field, see the legend
-    fn_username
-    fn_password
+    // The identities (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): the honest one's public data, and
+    // the attacker's own, with their secrets. No symbol holds an honest secret.
+    fn_username_honest
     fn_channel_session
     fn_algo_ssh_ed25519
     fn_algo_ecdsa_sha2_nistp256
@@ -137,14 +137,10 @@ define_signature!(
     fn_username_long
     fn_password_empty
     fn_password_long
-    fn_username_b
-    fn_username_c
-    fn_password_b
-    fn_password_c
-    // Phase 5 identities (plan §3): `no_mutate` in this, owned-mode, signature, so that owned-mode
-    // generation is unchanged; the withheld signature (`crate::protocol`) opens the attacker's.
-    fn_username_e [no_mutate]
-    fn_password_e [no_mutate]
+    fn_username_attacker_authorized
+    fn_password_attacker_authorized
+    fn_username_attacker_unauthorized
+    fn_password_attacker_unauthorized
     fn_u32_7
     fn_u32_8
     fn_u32_9
@@ -344,33 +340,26 @@ define_signature!(
     fn_encrypt_packet_ctr [opaque] [no_gen] // encryption + MAC
     fn_decrypt_packet_ctr [opaque] [no_gen] // decryption
     fn_algo_aes256_gcm
-    fn_server_rsa_pubkey
-    fn_server_rsa_pubkey_bytes
-    fn_server_d_rsa_pubkey [no_mutate] // host key D (plan §3), see fn_username_e
-    fn_server_d_rsa_pubkey_bytes [no_mutate]
-    // Signs the exchange hash with the embedded server host key (server-attacker
-    // seeds). `no_mutate`: it embeds a specific host private key and has no
-    // ReplaceMatch sibling, so the fuzzer must never introduce it anywhere (root,
-    // sub-term, or ReplaceMatch); it stays in the name registry for seed load/exec
-    // only. (The userauth signers below keep `no_gen`: a/b/c ARE ReplaceMatch
-    // siblings, so swapping identities is a meaningful credential-confusion mutation.)
-    fn_sign_exchange_hash [opaque] [no_mutate] // RSA signature
-    fn_sign_exchange_hash_d [opaque] [no_mutate] // RSA signature, host key D
+    fn_host_honest_pubkey
+    fn_host_honest_pubkey_bytes
+    fn_host_attacker_trusted_pubkey
+    fn_host_attacker_trusted_pubkey_bytes
+    fn_host_attacker_untrusted_pubkey
+    fn_host_attacker_untrusted_pubkey_bytes
+    // Sign the exchange hash with the attacker's host keys. `no_gen`: each needs its exchange hash,
+    // so the zoo does not root-generate them, but they stay mutable: ReplaceMatch swaps the trusted and
+    // the untrusted one (a host-key confusion mutation). The honest host key signs on the PUTs only.
+    fn_sign_exchange_hash_attacker_trusted [opaque] [no_gen] // RSA signature
+    fn_sign_exchange_hash_attacker_untrusted [opaque] [no_gen] // RSA signature
     fn_rsa_sha2_256_signature
-    fn_client_a_pubkey_blob
-    fn_client_b_pubkey_blob
-    fn_client_c_pubkey_blob
-    fn_client_a2_pubkey_blob [no_mutate] // identities A′ and E (plan §3), see fn_username_e
-    fn_client_e_pubkey_blob [no_mutate]
-    // Sign a USERAUTH_REQUEST for client identity A / B / C with that identity's
-    // private key. `no_gen`: each needs its matching key and the session's
-    // exchange hash, so the zoo does not root-generate them, but they stay
-    // mutable: ReplaceMatch swaps a / b / c (a credential-confusion mutation).
-    fn_sign_userauth [opaque] [no_gen] // RSA signature
-    fn_sign_userauth_b [opaque] [no_gen] // RSA signature
-    fn_sign_userauth_c [opaque] [no_gen] // RSA signature
-    fn_sign_userauth_a2 [opaque] [no_mutate] // RSA signature, identity A′
-    fn_sign_userauth_e [opaque] [no_mutate] // RSA signature, identity E
+    fn_client_honest_pubkey_blob // public: the attacker can present it, not sign with it
+    fn_client_attacker_authorized_pubkey_blob
+    fn_client_attacker_unauthorized_pubkey_blob
+    // Sign a USERAUTH_REQUEST with the key of one of the attacker's accounts. `no_gen`: each needs its
+    // matching key and the session's exchange hash, so the zoo does not root-generate them, but they
+    // stay mutable: ReplaceMatch swaps them (a credential-confusion mutation).
+    fn_sign_userauth_attacker_authorized [opaque] [no_gen] // RSA signature
+    fn_sign_userauth_attacker_unauthorized [opaque] [no_gen] // RSA signature
     fn_userauth_algo_rsa_sha2_256
     fn_publickey_auth_data [opaque] // a length prefix before each field, see the legend
     fn_publickey_query_data [opaque] // a length prefix before each field, see the legend

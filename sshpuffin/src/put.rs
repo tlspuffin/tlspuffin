@@ -347,60 +347,27 @@ pub fn set_exact_order(on: bool) {
     EXACT_ORDER.store(if on { 1 } else { 2 }, Ordering::SeqCst);
 }
 
-/// Host-key pinning of client PUTs (plan §3, Phase 5): which host key a client trusts. Off (owned
-/// mode: a client accepts any host key) unless `SSHPUFFIN_INTENDED_SERVER=A` or `=D`, or set by
-/// [`set_intended_server`]. It is a setting of the process, applied to every client agent, not a
-/// field of the agent descriptor: that would change the serialized form of every existing trace
-/// (postcard). 0 unread, 1 off, 2 A, 3 D.
-static INTENDED_SERVER: AtomicU8 = AtomicU8::new(0);
-
-/// A host identity a client can be pinned to (plan §3): H_A, the servers' key, or H_D, the
-/// attacker's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A host identity (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): hostHonest, the server PUTs' key, or
+/// one of the attacker's. Each client agent trusts one, its descriptor's `trusted_host`: by default
+/// hostAttackerTrusted, the key a client facing the fuzzer trusts; hostHonest in the seeds where it
+/// talks to an honest server PUT. No client trusts hostAttackerUntrusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub enum HostId {
-    A,
-    D,
-}
-
-/// The host key client PUTs are pinned to, if any (see [`INTENDED_SERVER`]).
-pub fn intended_server() -> Option<HostId> {
-    let code = match INTENDED_SERVER.load(Ordering::SeqCst) {
-        0 => {
-            let code = match std::env::var("SSHPUFFIN_INTENDED_SERVER").as_deref() {
-                Ok("A") => 2,
-                Ok("D") => 3,
-                _ => 1,
-            };
-            INTENDED_SERVER.store(code, Ordering::SeqCst);
-            code
-        }
-        c => c,
-    };
-    match code {
-        2 => Some(HostId::A),
-        3 => Some(HostId::D),
-        _ => None,
-    }
-}
-
-/// For tests: pin new client agents to `pin`, or not (see [`INTENDED_SERVER`]).
-pub fn set_intended_server(pin: Option<HostId>) {
-    INTENDED_SERVER.store(
-        match pin {
-            None => 1,
-            Some(HostId::A) => 2,
-            Some(HostId::D) => 3,
-        },
-        Ordering::SeqCst,
-    );
+    Honest,
+    #[default]
+    AttackerTrusted,
+    AttackerUntrusted,
 }
 
 /// The public-key blob of host identity `id`.
 pub fn host_key_blob(id: HostId) -> Vec<u8> {
-    use crate::ssh::fn_impl::fn_crypto::{fn_server_d_rsa_pubkey_bytes, fn_server_rsa_pubkey_bytes};
+    use crate::ssh::fn_impl::fn_crypto::{
+        fn_host_attacker_trusted_pubkey_bytes, fn_host_attacker_untrusted_pubkey_bytes, fn_host_honest_pubkey_bytes,
+    };
     let k_s = match id {
-        HostId::A => fn_server_rsa_pubkey_bytes(),
-        HostId::D => fn_server_d_rsa_pubkey_bytes(),
+        HostId::Honest => fn_host_honest_pubkey_bytes(),
+        HostId::AttackerTrusted => fn_host_attacker_trusted_pubkey_bytes(),
+        HostId::AttackerUntrusted => fn_host_attacker_untrusted_pubkey_bytes(),
     }
     .expect("embedded host key");
     k_s.0[4..].to_vec() // without K_S's outer length
@@ -410,7 +377,7 @@ pub fn host_key_blob(id: HostId) -> Vec<u8> {
 /// ("puffin-dummy"), written once per process and pin.
 fn known_hosts_file(id: HostId) -> &'static std::ffi::CStr {
     use std::sync::OnceLock;
-    static FILES: [OnceLock<std::ffi::CString>; 2] = [OnceLock::new(), OnceLock::new()];
+    static FILES: [OnceLock<std::ffi::CString>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     let i = id as usize;
     FILES[i].get_or_init(|| {
         let path = existing_or_tmp(std::env::temp_dir()).join(format!("puffin-known-hosts-{}-{id:?}", std::process::id()));
@@ -445,8 +412,8 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
-/// Start a session's wire log and claim it for `agent_name`.
-fn claim_new_tap(claims: &GlobalClaimList<SshClaim>, agent_name: AgentName, role: Role) -> WireTap {
+/// Start a session's wire log and claim it for `agent_name`, a client trusting `pin`.
+fn claim_new_tap(claims: &GlobalClaimList<SshClaim>, agent_name: AgentName, role: Role, pin: Option<HostId>) -> WireTap {
     let tap = WireTap::new(role);
     // settling needs the output drained at every tick
     if tap_on() && OUTPUT_DRAIN.load(Ordering::SeqCst) {
@@ -454,7 +421,7 @@ fn claim_new_tap(claims: &GlobalClaimList<SshClaim>, agent_name: AgentName, role
         tap.record(|log| log.mark_settled(exact));
     }
     // the client's pinned host key, for HA2 (Phase 5)
-    if let (Role::Client, Some(id)) = (role, intended_server()) {
+    if let (Role::Client, Some(id)) = (role, pin) {
         tap.record(|log| log.set_pin(host_key_blob(id)));
     }
     claims
@@ -487,7 +454,7 @@ impl CAgent {
             |c: &Option<std::ffi::CString>| c.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
         // host-key pinning, clients only (Phase 5); the blob lives until create() returns
         let pin = match cfg.typ {
-            AgentType::Client => intended_server(),
+            AgentType::Client => Some(cfg.trusted_host),
             AgentType::Server => None,
         };
         let pin_blob = pin.map(host_key_blob).unwrap_or_default();
@@ -539,7 +506,7 @@ impl CAgent {
             unsafe { register(c_agent, &*claimer as *const _) };
         }
 
-        let tap = claim_new_tap(claims, descriptor.name, role_of(descriptor));
+        let tap = claim_new_tap(claims, descriptor.name, role_of(descriptor), pin);
 
         Ok(Self {
             put: put.clone(),
@@ -560,6 +527,14 @@ impl CAgent {
             scratch: vec![0u8; 16 * 1024],
             exact_bytes: 0,
         })
+    }
+}
+
+/// The host key a client agent of `descriptor` trusts (`None` for a server).
+fn pin_of(descriptor: &AgentDescriptor<SshDescriptorConfig>) -> Option<HostId> {
+    match descriptor.protocol_config.typ {
+        AgentType::Client => Some(descriptor.protocol_config.trusted_host),
+        AgentType::Server => None,
     }
 }
 
@@ -643,7 +618,7 @@ impl Put<SshProtocolBehavior> for CAgent {
         self.pending_err = None;
         self.exact_bytes = 0;
         // A new session, so a new wire log under the new name.
-        self.tap = claim_new_tap(&self.claims, new_name, role_of(&self.descriptor));
+        self.tap = claim_new_tap(&self.claims, new_name, role_of(&self.descriptor), pin_of(&self.descriptor));
         // The C side restarts the session (a fresh handshake, plaintext again), so
         // the deframer must drop any buffered bytes AND its post-NewKeys encrypted
         // state — otherwise the new handshake's plaintext KEXINIT would be treated
@@ -911,7 +886,7 @@ mod known_hosts_tests {
         if here.is_dir() {
             assert_eq!(existing_or_tmp(here.clone()), here);
         }
-        let path = known_hosts_file(HostId::D).to_str().unwrap().to_string();
+        let path = known_hosts_file(HostId::AttackerTrusted).to_str().unwrap().to_string();
         assert!(std::fs::read_to_string(&path).unwrap().starts_with("puffin-dummy ssh-rsa "), "{path}");
     }
 }

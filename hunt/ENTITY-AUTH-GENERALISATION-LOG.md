@@ -1551,3 +1551,40 @@ new seeds, 2 is wolfSSH with keyboard-interactive.
     41. Snapshot: 0 differences.
 - **Next:** the user's one identity model (`hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md`), then
   triage's requests 1 and 2 on top of it.
+
+## 2026-12-01: one identity model (the user's design)
+
+The plan is `hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md`. Owned and withheld modes are gone, and old
+traces need not load (the user: a work-in-progress branch, campaigns to be relaunched).
+- **The identities**, named explicitly at the user's request:
+  - honest: `hostHonest` (today's A), `userHonest` (`keyHonest`, today's A′; `passwordHonest`);
+  - the attacker's: `hostAttackerTrusted` (D), `hostAttackerUntrusted` (new RSA-3072 key, generated
+    2026-12-01), `userAttackerAuthorized` (E), `userAttackerUnauthorized` (C).
+  - User B and "user `user` with the host key as its key" are gone.
+- **The header** (`ssh_authorized_creds.h`): the allow-lists grant `userHonest` and
+  `userAttackerAuthorized` (key and password); the ownership table has one column, `held_by`.
+- **The harnesses:** the honest clients log in as `userHonest` with `passwordHonest`.
+- **The signature** holds no honest secret: `sign_exchange_hash_honest` and `sign_userauth_honest`
+  remain as plain functions for tests that build honest wire logs, and `PASSWORD_HONEST` as a
+  constant. The two attacker host signers are ReplaceMatch siblings (`[opaque] [no_gen]`), as the
+  user signers are. The attacker's identities are no longer `no_mutate`.
+- **Pinning** is a field of the agent descriptor, `trusted_host` (default `hostAttackerTrusted`).
+  The two-PUT seeds set `hostHonest`. A process-wide pin would need the two-PUT seeds in a campaign
+  of their own; it was a process setting only so that stored traces would load.
+- **The seeds**:
+  - client-attacker seeds log in as `userAttackerAuthorized`;
+  - server-attacker seeds present and sign with `hostAttackerTrusted`;
+  - `seed_server_attacker_session_aesgcm_untrusted` presents `hostAttackerUntrusted` (HA2's
+    template);
+  - `seed_client_attacker_impersonate_honest` claims `userHonest` with the attacker's key;
+  - `seed_client_attacker_unauthorized_key` replaces `..._key_c`;
+  - `seed_client_attacker_pubkey_b` is removed (it now duplicated the publickey seed).
+  - The withheld corpus, `SSHPUFFIN_WITHHELD`, `SSHPUFFIN_INTENDED_SERVER` and `WITHHELD=1` are
+    gone.
+  - `identities.rs` keeps the trace helpers and a guard: no symbol holds an honest secret, and no
+    corpus seed uses one.
+- **Tests:** `withheld.rs` is removed; `pinning.rs` is rewritten around `trusted_host`. Suites: lib
+  126, wire_oracle_audit 41, traces 16, wiretap 6, pinning 1, catalogue 31, determinism 2, settle 1,
+  term_zoo 6.
+- **The snapshot cannot be compared any more:** its traces use the old symbols. The relaunched
+  campaigns will give the next baseline.

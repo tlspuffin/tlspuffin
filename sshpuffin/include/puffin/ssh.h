@@ -113,9 +113,9 @@ extern "C"
          */
         const char *server_sig_algs;
         /*
-         * Host-key pinning of a CLIENT (hunt/ENTITY-AUTH-GENERALISATION-PLAN.md §3, Phase 5),
-         * through the library's own verification. NULL / 0: the client accepts any host key, as
-         * in owned mode. The pointers are valid during create() only: the harness copies what it
+         * Host-key pinning of a CLIENT (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md: the agent
+         * descriptor's trusted host key), through the library's own verification. NULL / 0: the
+         * client accepts any host key (sshpuffin pins every client). The pointers are valid during create() only: the harness copies what it
          * keeps.
          *   <known_hosts>: a known_hosts file with the pinned key for host "puffin-dummy" (libssh:
          *                  SSH_OPTIONS_KNOWNHOSTS, then ssh_session_is_known_server after KEX);
