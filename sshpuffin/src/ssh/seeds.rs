@@ -294,10 +294,15 @@ pub fn build_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
 ///   way, refuse the request. (wolfSSH 1.6.0 is built with keyboard-interactive since 2026-11-30.)
 pub const ABORTS: &[(&str, &str)] = &[("seed_client_attacker_kbdint", "wolfssh1420")];
 
-/// Whether running the seed `seed` (or a form of it, by name prefix) on the PUT `put` aborts the
-/// process ([`ABORTS`]).
+/// Whether running the seed `seed` (or its withheld form, `<seed>_d`, `_e` or `_key_e`) on a build of
+/// the PUT `put` (`<put>` or `<put>-<variant>`) aborts the process ([`ABORTS`]). Whole names only: a
+/// longer seed name sharing the prefix is another seed (Gemini audit F-11).
 pub fn aborts(seed: &str, put: &str) -> bool {
-    ABORTS.iter().any(|(s, p)| seed.starts_with(s) && put.starts_with(p))
+    ABORTS.iter().any(|(s, p)| {
+        let form = seed.strip_prefix(s).is_some_and(|rest| matches!(rest, "" | "_d" | "_e" | "_key_e"));
+        let build = put.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
+        form && build
+    })
 }
 
 pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
@@ -3993,6 +3998,25 @@ mod tests {
 
     use super::*;
     use crate::put_registry::ssh_registry;
+
+    /// Every seed `ABORTS` names is one of the corpora's, and `aborts` takes whole names: the seed, its
+    /// withheld forms, the builds of the PUT (Gemini audit F-11).
+    #[test]
+    fn aborts_names_existing_seeds_and_whole_names() {
+        let names: Vec<&str> = [build_corpus(), divergent_seeds(), build_withheld_corpus()]
+            .concat()
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        for (seed, _) in ABORTS {
+            assert!(names.contains(seed), "{seed} is no seed");
+        }
+        assert!(aborts("seed_client_attacker_kbdint", "wolfssh1420-asan-fix-all"));
+        assert!(aborts("seed_client_attacker_kbdint_e", "wolfssh1420"));
+        assert!(!aborts("seed_client_attacker_kbdint_2round", "wolfssh1420-asan-fix-all"));
+        assert!(!aborts("seed_client_attacker_kbdint", "wolfssh14201-asan"));
+        assert!(!aborts("seed_client_attacker_kbdint", "wolfssh1421-asan-fix-all"));
+    }
 
     /// Emits the H2/H3 out-of-spec banner probe traces to `/tmp/banner_probe/`
     /// for `differential-execute libssh0114 wolfssh150 <trace>`. `#[ignore]`: run

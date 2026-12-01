@@ -1843,6 +1843,7 @@ fn kbdint_a_client_responds_only_when_asked() {
     assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
 
     // a response is no request: a success after an unsolicited one answers none of the client's
+    // (Gemini audit F-02)
     let mut s = SealedSession::new(Role::Client, false, false, false);
     s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
     s.send_s2c(&[51, 0, 0, 0, 0, 0]);
@@ -1851,12 +1852,224 @@ fn kbdint_a_client_responds_only_when_asked() {
     s.send_c2s(&[90]);
     assert_eq!(findings(&s.log), vec![("SM8", SENT), ("SM5", AUTH_SUCCESS)]);
 
+    // Gemini audit F-01: a FAILURE answers the keyboard-interactive request; a 60 after it asks
+    // nothing, and the success after the response answers none of the client's requests
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    s.send_c2s(&[90]);
+    assert_eq!(findings(&s.log), vec![("SM8", SENT), ("SM5", AUTH_SUCCESS)]);
+    // ... a success ends the exchange: a response after it answers nothing
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_s2c(&[52]);
+    s.send_c2s(&info_response(&[b"test"]));
+    assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
+    // ... and pipelined requests keep their own kinds: the 60 answering the password request is no
+    // INFO_REQUEST, the one answering the keyboard-interactive request is
+    let mut s = SealedSession::new(Role::Client, false, false, false);
+    s.send_c2s(&userauth_pw(b"user", b"ssh-connection", 0, b"test"));
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&[60, 0, 0, 0, 7, b'c', b'h', b'a', b'n', b'g', b'e', b'?', 0, 0, 0, 0]);
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    s.send_c2s(&[90]);
+    assert_eq!(findings(&s.log), vec![], "{:?}", monitor(&s.log));
+
     // the answers are a credential: sealed under a key exchange whose host authentication failed
     let mut s = SealedSession::new(Role::Client, true, false, false);
     s.send_c2s(&userauth_kbdint(b"user"));
     s.send_s2c(&info_request(1));
     s.send_c2s(&info_response(&[b"test"]));
     assert!(findings(&s.log).contains(&("SEC1", CREDENTIAL_LEAK)), "{:?}", monitor(&s.log));
+}
+
+/// A USERAUTH_FAILURE of partial success (RFC 4252 §5.1), listing `password`.
+fn partial_failure() -> Vec<u8> {
+    [vec![51u8], ssh_str(b"password"), vec![1]].concat()
+}
+
+/// Gemini audit F-03: a USERAUTH_FAILURE of partial success says the step succeeded (RFC 4252 §5.1),
+/// and is judged on an INFO_RESPONSE as a success is: SM8 for an unsolicited one, UA5 for a count
+/// mismatch. One that is not of partial success is a refusal, and judges nothing.
+#[test]
+fn kbdint_a_partial_success_is_judged_as_a_success() {
+    let exchange = |response: &[u8], answer: &[u8]| {
+        let mut s = SealedSession::new(Role::Server, false, false, false);
+        s.send_c2s(&userauth_kbdint(b"user"));
+        s.send_s2c(&info_request(1));
+        s.send_c2s(&info_response(&[b"wrong"]));
+        s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+        s.send_c2s(response);
+        s.send_s2c(answer);
+        findings(&s.log)
+    };
+    // the response after the failure is unsolicited
+    assert_eq!(exchange(&info_response(&[b"test"]), &partial_failure()), vec![("SM8", ACCEPTED)]);
+    assert_eq!(exchange(&info_response(&[b"test"]), &[51, 0, 0, 0, 0, 0]), vec![]);
+    // a solicited response with two answers to one prompt
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test", b"extra"]));
+    s.send_s2c(&partial_failure());
+    assert_eq!(findings(&s.log), vec![("UA5", RESPONSE_MISMATCH)]);
+    // honest: the password, a partial success (another method must follow)
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&info_request(1));
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&partial_failure());
+    assert_eq!(findings(&s.log), vec![]);
+}
+
+/// Gemini audit F-04: an UNIMPLEMENTED (RFC 4253 §11.4) rejects the input it names, which leaves the
+/// server's queue: wolfSSH builds without keyboard-interactive so answer an INFO_RESPONSE pipelined
+/// before a password request, and the success then answers the request. An order where the
+/// UNIMPLEMENTED precedes its input is impossible.
+#[test]
+fn an_unimplemented_takes_its_input_out_of_the_queue() {
+    let valid = userauth_pw(b"user", b"ssh-connection", 0, b"test");
+    // the two inputs in one batch, the two outputs in the tick after it (unsettled: the order within
+    // the tick is unknown); `named` picks the input the UNIMPLEMENTED names
+    let session = |named: u8| {
+        let mut s = SealedSession::new(Role::Server, false, false, false);
+        s.log.record_tick();
+        s.send_c2s(&info_response(&[b"test"]));
+        s.send_c2s(&valid);
+        s.log.record_tick();
+        let seq = timeline(&s.log, &decrypt(&s.log))
+            .iter()
+            .find(|m| m.dir == Dir::In && m.payload.first() == Some(&named))
+            .map(|m| m.seq)
+            .unwrap();
+        s.send_s2c(&[&[3u8][..], &seq.to_be_bytes()].concat());
+        s.send_s2c(&[52]);
+        monitor(&s.log)
+    };
+    let r = session(61);
+    assert!(r.findings.is_empty(), "{r:?}");
+    assert_eq!(r.justified.len(), 1, "{r:?}");
+    // the control: the UNIMPLEMENTED names the password request, and the success answers the response
+    let r = session(50);
+    assert!(r.findings.iter().any(|f| f.rule == "SM8"), "{r:?}");
+}
+
+/// Gemini audit F-04: a 60 that does not parse as an INFO_REQUEST is a PK_OK or a PASSWD_CHANGEREQ
+/// answering a later request (the server dropped the keyboard-interactive one unanswered, as libssh
+/// drops a malformed request): it opens no exchange, and a response after it is unsolicited.
+#[test]
+fn kbdint_a_60_that_is_no_info_request_opens_no_exchange() {
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_kbdint(b"user"));
+    s.send_s2c(&[vec![60u8], ssh_str(b"ssh-ed25519"), ssh_str(b"key blob")].concat());
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    assert_eq!(findings(&s.log), vec![("SM8", ACCEPTED), ("UA1", USER_AUTH)]);
+}
+
+/// Gemini audit F-05: the answer to a server's queued INFO_RESPONSE judges the window that response
+/// was delivered in, not the window of a later one of the same type (SM2).
+#[test]
+fn a_server_answer_judges_the_window_of_the_request_it_answers() {
+    let early = info_response(&[b"test"]);
+    let mut s = SealedSession::build(Role::Server, Opts { extra: &[(true, early)], ..Default::default() });
+    s.send_c2s(&info_response(&[b"test"]));
+    s.send_s2c(&[52]);
+    let r = monitor(&s.log);
+    assert!(
+        r.findings.iter().any(|f| f.rule == "SM2" && f.detail.contains("type 61 delivered during the KEX")),
+        "{r:?}"
+    );
+}
+
+/// Gemini audit F-06: a solicited response that proved the identity, which the server answered with a
+/// further INFO_REQUEST, proves it for the exchange's later rounds (RFC 4256 §3.3): a last round of no
+/// prompt needs no password.
+#[test]
+fn kbdint_a_later_round_need_not_repeat_the_password() {
+    let two_rounds = |first: &[u8]| {
+        let mut s = SealedSession::new(Role::Server, false, false, false);
+        s.send_c2s(&userauth_kbdint(b"user"));
+        s.send_s2c(&info_request(1));
+        s.send_c2s(&info_response(&[first]));
+        s.send_s2c(&info_request(0));
+        s.send_c2s(&info_response(&[]));
+        s.send_s2c(&[52]);
+        monitor(&s.log)
+    };
+    let r = two_rounds(b"test");
+    assert!(r.findings.is_empty() && r.justified.len() == 1, "{r:?}");
+    assert_eq!(two_rounds(b"wrong").findings.iter().map(|f| f.rule).collect::<Vec<_>>(), vec!["UA1"]);
+}
+
+/// Gemini audit F-07: a solicited INFO_RESPONSE that does not parse, answered positively, is UA5: a
+/// count it announces against the prompts, or else the parse alone.
+#[test]
+fn kbdint_an_unparsable_response_answered_positively_is_ua5() {
+    let session = |response: &[u8]| {
+        let mut s = SealedSession::new(Role::Server, false, false, false);
+        s.send_c2s(&userauth_kbdint(b"user"));
+        s.send_s2c(&info_request(1));
+        s.send_c2s(response);
+        s.send_s2c(&info_request(1));
+        s.send_c2s(&info_response(&[b"test"]));
+        s.send_s2c(&[52]);
+        monitor(&s.log)
+    };
+    // five responses announced, none there
+    let r = session(&[61, 0, 0, 0, 5]);
+    assert_eq!(r.findings.iter().map(|f| (f.rule, f.violation)).collect::<Vec<_>>(), vec![("UA5", RESPONSE_MISMATCH)], "{r:?}");
+    assert!(r.findings[0].detail.contains("5 responses to 1 prompts"), "{r:?}");
+    // one announced, cut short
+    let r = session(&[61, 0, 0, 0, 1, 0, 0, 0, 9, b'a']);
+    assert_eq!(r.findings.iter().map(|f| f.rule).collect::<Vec<_>>(), vec!["UA5"], "{r:?}");
+    assert!(r.findings[0].detail.contains("does not parse"), "{r:?}");
+}
+
+/// Gemini audit F-10: the keyboard-interactive constructors the DY mutations combine build what RFC 4256
+/// says, as the oracle reads it: INFO_REQUESTs of no or several prompts, INFO_RESPONSEs of no or two
+/// answers, and method data with a language tag and submethods.
+#[test]
+fn kbdint_constructors_build_what_the_oracle_reads() {
+    use puffin::codec::Codec;
+    use sshpuffin::ssh::message::SshMessage;
+    use sshpuffin::wire_auth::{info_request_prompts, InfoResponse};
+    for n in [0u32, 1, 3, 0x105] {
+        let bytes = fn_info_request_prompts(&n).unwrap().get_encoding();
+        assert_eq!(info_request_prompts(&bytes), Some(n & 0xff), "{n}");
+    }
+    assert_eq!(fn_info_request_password().unwrap().get_encoding(), info_request(1));
+    let answers = |m: SshMessage| InfoResponse::parse(&m.get_encoding()).map(|r| (r.answers, r.trailing));
+    assert_eq!(answers(fn_info_response_none().unwrap()), Some((vec![], 0)));
+    assert_eq!(
+        answers(fn_info_response_two(&b"".to_vec(), &b"test".to_vec()).unwrap()),
+        Some((vec![b"".to_vec(), b"test".to_vec()], 0))
+    );
+    assert_eq!(answers(fn_info_response(&b"test".to_vec()).unwrap()), Some((vec![b"test".to_vec()], 0)));
+    assert_eq!(fn_kbdint_auth_data_with(&vec![], &vec![]).unwrap(), fn_kbdint_auth_data().unwrap());
+    assert_eq!(
+        fn_kbdint_auth_data_with(&b"en".to_vec(), &b"pam".to_vec()).unwrap(),
+        [ssh_str(b"en"), ssh_str(b"pam")].concat()
+    );
+}
+
+/// Whether the build of `put` serves keyboard-interactive: every libssh build (the harness uses the
+/// message API), and a wolfSSH build whose generated `puffin_features.h` defines
+/// WOLFSSH_KEYBOARD_INTERACTIVE (puffin-build, `vendors/wolfssh/features_header.cmake`). Read from the
+/// build, not from the PUT's name (Gemini audit F-11).
+fn has_kbdint(put: &str) -> bool {
+    if put.starts_with("libssh") {
+        return true;
+    }
+    let vendor = std::env::var("VENDOR_DIR").unwrap_or_else(|_| format!("{}/../vendor", env!("CARGO_MANIFEST_DIR")));
+    std::fs::read_to_string(format!("{vendor}/{put}/include/wolfssh/puffin_features.h"))
+        .is_ok_and(|h| h.lines().any(|l| l.trim() == "#define WOLFSSH_KEYBOARD_INTERACTIVE"))
 }
 
 /// Plan item A: the honest keyboard-interactive seeds, on every PUT. On libssh (but 0.8.3, which has no
@@ -1894,21 +2107,20 @@ fn kbdint_honest_logins_pass() {
             let r = monitor(&log);
             let violation = matches!(res, Err(puffin::error::Error::SecurityClaim(_)));
             eprintln!("{put} {name}: sent {sent:?}, findings {:?}, res {res:?}", r.findings);
-            let kbdint = put.starts_with("libssh") || put == "wolfssh160-asan";
+            let kbdint = has_kbdint(&put);
             let expected: &[u8] = match (kbdint, name.contains("client_attacker")) {
                 _ if put.starts_with("libssh083") => &[],
                 (true, true) => &[60, 52],
                 (true, false) => &[61, 90],
                 (false, true) => &[51],
-                (false, false) => &[],
+                // a client without keyboard-interactive still asks (Gemini audit F-11: this arm checked
+                // nothing)
+                (false, false) => &[50],
             };
             if !expected.iter().all(|t| sent.contains(t)) {
                 failures.push(format!("{put} {name}: sent {sent:?}, expected {expected:?} among them"));
             }
-            if kbdint && (violation || !r.findings.is_empty()) {
-                failures.push(format!("{put} {name}: {res:?}, {:?}", r.findings));
-            }
-            if !kbdint && name.contains("client_attacker") && (violation || !r.findings.is_empty()) {
+            if violation || !r.findings.is_empty() {
                 failures.push(format!("{put} {name}: {res:?}, {:?}", r.findings));
             }
         }

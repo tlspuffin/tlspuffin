@@ -431,6 +431,17 @@ pub fn fn_kbdint_auth_data() -> Result<Vec<u8>, FnError> {
     Ok(vec![0; 8])
 }
 
+/// The keyboard-interactive method data (RFC 4256 §3.1) with the given language tag and submethods
+/// (Gemini audit F-10: the DY mutations could build only empty ones).
+pub fn fn_kbdint_auth_data_with(language: &Vec<u8>, submethods: &Vec<u8>) -> Result<Vec<u8>, FnError> {
+    let mut data = Vec::new();
+    for field in [language, submethods] {
+        data.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        data.extend_from_slice(field);
+    }
+    Ok(data)
+}
+
 // ── TCP/IP forwarding names + payloads (RFC 4254 §7; issue #1047 items 2-4) ──
 //
 // Global-request / channel-type NAME atoms and their type-specific payload

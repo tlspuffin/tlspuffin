@@ -610,7 +610,9 @@ impl UserauthRequest {
 
 /// The message number a server's INFO_REQUEST and a client's INFO_RESPONSE share with other methods'
 /// messages: 60 is also USERAUTH_PK_OK and PASSWD_CHANGEREQ (RFC 4252 §7, §8), 61 also a GSSAPI token
-/// (RFC 4462). They are read as RFC 4256's only within a keyboard-interactive exchange.
+/// (RFC 4462). The oracle reads a 60 as an INFO_REQUEST only where it answers a keyboard-interactive
+/// request (and parses as one) or a response of the exchange; it reads every 61 as an INFO_RESPONSE,
+/// since no PUT has GSSAPI (libssh is built with WITH_GSSAPI=OFF, wolfSSH has none; Gemini audit F-12).
 pub const INFO_REQUEST: u8 = 60;
 pub const INFO_RESPONSE: u8 = 61;
 

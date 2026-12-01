@@ -184,8 +184,10 @@ static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
            takes this method whenever the server lists it.) */
         if (authType == WOLFSSH_USERAUTH_KEYBOARD && authData != NULL)
         {
-            static byte *answers[WOLFSSH_MAX_PROMPTS];
-            static word32 answer_lengths[WOLFSSH_MAX_PROMPTS];
+            /* wolfSSH reads them after the callback returns; per thread, as the agents of the
+               in-process tests run in several (Gemini audit F-08) */
+            static _Thread_local byte *answers[WOLFSSH_MAX_PROMPTS];
+            static _Thread_local word32 answer_lengths[WOLFSSH_MAX_PROMPTS];
             word32 n = authData->sf.keyboard.promptCount;
             if (n > WOLFSSH_MAX_PROMPTS)
                 return WOLFSSH_USERAUTH_FAILURE;
@@ -818,9 +820,9 @@ static void check_client_safety(AGENT agent)
 /*
  * Server-side safety claim of the entity-authentication oracle (invariant S1): the server's library
  * considers the client authenticated although this harness never approved a credential. The harness
- * approves in exactly two places, after its allow-list: the password branch of auth_callback, and
- * auth_result_callback once wolfSSH verified a publickey signature. Checked around every progress
- * tick, like the client-side flags.
+ * approves in exactly three places, after its allow-list: the password and keyboard-interactive
+ * branches of auth_callback, and auth_result_callback once wolfSSH verified a publickey signature.
+ * Checked around every progress tick, like the client-side flags.
  */
 static void check_server_safety(AGENT agent)
 {

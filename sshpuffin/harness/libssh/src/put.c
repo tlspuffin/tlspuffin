@@ -711,7 +711,9 @@ static void cb_global_request(ssh_session session, ssh_message message, void *us
  * has a server callback for it only from 0.12 (auth_kbdint_function), the message API serves every
  * version. The request is answered with one INFO_REQUEST prompt, the password; the response is
  * checked against the shared (user, password) allow-list, as cb_auth_password checks a password.
- * libssh itself refuses a response whose number of answers is not the number of prompts.
+ * libssh leaves a response whose number of answers is not the number of prompts to the
+ * application (it logs a warning and passes it on): the harness refuses it itself, below, by
+ * accepting exactly one answer (Gemini audit F-12; until 2026-12-01 this comment said libssh did).
  * keyboard-interactive is not added to the methods the server lists (ssh_set_auth_methods), so its
  * USERAUTH_FAILURE bytes stay those of the differential corpus; libssh dispatches the request anyway.
  * On this API the application sends the INFO_REQUEST, and keeps the exchange (the user above), so it
@@ -729,9 +731,11 @@ static int cb_auth_kbdint(ssh_session session, ssh_message message, AGENT agent)
         snprintf(agent->kbdint_user, sizeof(agent->kbdint_user), "%s", user ? user : "");
         const char *prompts[] = {"Password: "};
         char echo[] = {0};
-        ssh_message_auth_interactive_request(message, "", "", 1, prompts, echo);
-        agent->kbdint_asked = true;
-        return 0;
+        /* awaiting a response only if the INFO_REQUEST was sent (libssh fails only on its arguments
+           or memory); a request the harness could not ask on gets USERAUTH_FAILURE */
+        agent->kbdint_asked =
+            ssh_message_auth_interactive_request(message, "", "", 1, prompts, echo) == SSH_OK;
+        return agent->kbdint_asked ? 0 : 1;
     }
     if (!agent->kbdint_asked)
         return 1;
@@ -1078,9 +1082,9 @@ static void notify_safety_claim(AGENT agent, Claim *claim)
 /*
  * Server-side safety claim of the entity-authentication oracle (invariant S1): libssh considers the
  * client authenticated (puffin_ssh_server_authenticated) although this harness's auth callbacks
- * never approved a credential. libssh authenticates a client only when one of its server callbacks
- * returns success, and cb_auth_pubkey / cb_auth_password set <authenticated> before they do, so
- * this never happens on an honest run. Checked after every progress tick; fires once.
+ * never approved a credential. libssh authenticates a client only when the harness answers
+ * success: cb_auth_pubkey / cb_auth_password (server callbacks) and cb_auth_kbdint (message API)
+ * set <authenticated> before they do, so this never happens on an honest run. Checked after every progress tick; fires once.
  */
 static void check_server_safety(AGENT agent)
 {

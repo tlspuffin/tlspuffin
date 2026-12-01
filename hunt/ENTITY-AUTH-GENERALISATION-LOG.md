@@ -1251,7 +1251,9 @@ The user's go came with the triage session's reply ("A is clear to start"). The 
     an exchange it started.
   - **UA5 (conformance).** A server answers, with anything but a failure, a response whose number of
     answers is not its INFO_REQUEST's number of prompts (RFC 4256 §3.4 requires a failure). libssh
-    refuses such a response itself.
+    refuses such a response itself. *(Wrong, corrected 2026-12-01 after the Gemini audit, F-12: libssh
+    logs a warning and passes the response on; the libssh harness refuses it, by accepting exactly
+    one answer.)*
   - A response's answers are credentials for SEC1.
 - **The grammar:**
   - `fn_method_keyboard_interactive`, `fn_kbdint_auth_data`;
@@ -1462,3 +1464,57 @@ new seeds, 2 is wolfSSH with keyboard-interactive.
   report is at the user's discretion.
 - **kbdint2** was stopped at 16:32, after 7 minutes, to take the fix. kbdint3 replaces it at 8 cores
   per run, which keeps 8 of the 40 free for development.
+
+## 2026-12-01: the Gemini audit of 2026-11-30, kbdint3's end, triage's libssh guard report
+
+- **kbdint3 ended** at 04:41 UTC on 12-01, on the timer, with no panic. Its locations went to triage
+  (`campaign-runs/2026-11-30-kbdint3/HANDOVER-2026-11-30-kbdint3.md`, "Finished").
+- **Triage confirmed the client accounting fix** (`675b4a2c7`): the 196 libssh client SM5 are gone.
+- **The Gemini audit** (`campaign-runs/2026-11-30-kbdint/AUDIT-gemini-2026-11-30.md`, F-01 to F-12)
+  reviewed `d09698a38..2953b0d21`. The response, finding by finding, is
+  `campaign-runs/2026-11-30-kbdint/AUDIT-gemini-2026-11-30-RESPONSE.md`. In short:
+  - F-01 and F-02 (client SM8/SM5) were already fixed by `675b4a2c7`; their scenarios are now tests.
+  - **The oracle** (F-03 to F-07):
+    - a USERAUTH_FAILURE of partial success is judged as a success is (SM8, UA5; SM2–SM4 count it
+      positive);
+    - `Msg.seq`: an UNIMPLEMENTED takes the input it names out of the server's queue, and an order
+      where it precedes that input, or follows an answer to it, is impossible;
+    - a 60 that does not parse as an INFO_REQUEST opens no exchange;
+    - each queued request or response keeps its own breach, and an answer judges the one it
+      answers;
+    - a 61 delivered to a client is SM4's wrong direction;
+    - FAILURE, UNIMPLEMENTED and R2 drops count the answered request off `outstanding`;
+    - `Exchange.proved` carries a proven password into the exchange's later rounds (RFC 4256 §3.3);
+    - UA5 takes the count an unparsable response announces, and flags a solicited one that does not
+      parse.
+  - **The harnesses:** the wolfSSH client's answer arrays are `_Thread_local` (F-08); the comments
+    on libssh's answer count and on S1 are corrected (F-12).
+  - **The build:** `features_header.cmake` matches whole tokens on the library's uncommented flag
+    variables, and also detects `WOLFSSH_OSSH_CERTS` (F-09). It reproduces the 1.6.0 header exactly.
+  - **The grammar** (F-10): `fn_info_request_prompts`, `fn_info_response_none`,
+    `fn_info_response_two`, `fn_kbdint_auth_data_with`; three are `[opaque]`. No seed uses them.
+  - **The tests** (F-11): `aborts` takes whole names; the honest-login test's arm for clients without
+    keyboard-interactive checks something; keyboard-interactive support is read from the build.
+  - **The docs** (F-12): `wire_auth.rs` on reading 60 and 61; the 2026-11-30 entry above is annotated
+    where it said libssh checks the answer count. The snapshot has **37,935 traces**: the "37,939"
+    of earlier entries counted the 4 TSV header lines.
+- **Triage's libssh guard report** (kbdint3: libssh Server SM8/UA1 in both modes, 29 owned, 329
+  withheld). Triage proposed that the guard be set from the return value of
+  `ssh_message_auth_interactive_request`, on the reading that libssh no-ops a second request.
+  - libssh 0.12.2 always sends the INFO_REQUEST: the call fails only on its arguments or memory, and
+    returns `SSH_OK` once the packet is buffered. The guard now takes the return value (a request it
+    could not ask on gets FAILURE), but that changes nothing in practice.
+  - Every well-formed USERAUTH_REQUEST reaches the harness: a keyboard-interactive one gets a fresh
+    INFO_REQUEST and sets the flag, and any other clears it. A request libssh fails to parse is freed
+    with no reply and no callback (`messages.c`, `goto error`). libssh's packet callbacks run before
+    any the application adds, so the harness cannot see such a request.
+  - Which case the witness is was asked of triage. The code session does not decode it.
+- **Withheld mode, a correction:** the oracle's rules do not read the mode. Only the signature, the
+  withheld corpus and the clients' host-key pin (HA2) do. The kbdint3 handover said otherwise and is
+  corrected.
+- **Suites:** lib 128, wire_oracle_audit 39, traces 16, wiretap 6, withheld 1, term_zoo 6, catalogue
+  31, determinism 2, pinning 2, settle 1.
+- **The snapshot** (37,935 traces, against the index at `675b4a2c7`): one difference, in `l0122bit`.
+  A 2026-11-26 trace goes from ORD to no finding. Its tick has 2 inputs and an UNIMPLEMENTED, and the
+  only order that broke SM6 sent the UNIMPLEMENTED before the input it names, which is now
+  impossible.
