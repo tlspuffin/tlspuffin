@@ -194,7 +194,13 @@ recreate the worktree.
 - **UA1 and UA4 on a partial success** (`c7a0f1cf0`, open item 5).
 - **Keyboard-interactive as a PUT capability** (`7d33f6038`, open item 6): no vendor rebuild.
 - **Vendor-only execution time:** `feat/vendor-time` (`e97cad953`, on `bb8574845`), `execute
-  --time`, validated (an evaluation-heavy trace: vendor 5 ms of 4 s). Not on this branch.
+  --time`, validated (an evaluation-heavy trace: vendor 5 ms of 4 s). Cherry-picked onto this branch
+  (`e8b5c81ef`) at the user's go.
+- **Campaigns keep security violations only as objectives** (`07b5fd357`, the user's `--greedy`
+  design): minor findings are logged and the trace runs on; `--greedy` (`campaign.sh GREEDY=1`) makes
+  every violation an objective. Checked on a 3-minute libssh run: 0 objectives against 35 with
+  `--greedy`. The campaigns started at 15:59 UTC predate it.
+- **The prompt for Gemini:** `campaign-runs/2026-12-02-fr2/GEMINI-RESPONSE-PROMPT.md`.
 - **The boundaries of approach 2,** in one section of `ENTITY-AUTH-ORACLE.md` (`15d195ad7`).
 - **rustfmt:** the branch's Rust files are formatted (nightly-2026-01-16, edition 2021), in one
   commit that changes nothing else (`2b855adbc`). On it, all suites pass: lib 136,
@@ -207,10 +213,7 @@ recreate the worktree.
 **Open:**
 - The stopped R10 corpora (63 GB, 2.15 M inodes): keep or delete.
 - D3 (record a violation and run the trace on): the user's decision.
-- `feat/vendor-time`: cherry-pick onto this branch or not; its optional steps 4-5 (a libafl
-  observer, the objective timeout on vendor time) wait for the user.
-- The wolfSSH 1.6.0 relaunch waits for triage's classification of two residual classes on the 12-01
-  traces: `[SECURITY]` SM5 type 90 outside the narrowed rows, and `[CONFORMANCE]` UA2 "proven ... but
-  by no request its USERAUTH_SUCCESS answered" (keyboard-interactive), which today's UA1 row for
-  Finding B lets through and no row can acknowledge.
+- `feat/vendor-time`'s optional steps 4-5 (a libafl observer, the objective timeout on vendor time)
+  wait for the user.
+- Whether to relaunch the 15:59 campaigns with `07b5fd357` (security-only objectives).
 - Pushes, upstream reports, the held-out measurement and Phase 6: as in §6.
