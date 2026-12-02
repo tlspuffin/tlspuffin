@@ -5,6 +5,7 @@ use std::fmt::Debug;
 use std::ops::Deref;
 use std::rc::Rc;
 use std::slice::{Iter, IterMut};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use comparable::Comparable;
 use itertools::Itertools;
@@ -23,6 +24,38 @@ pub trait Claim: EvaluatedTerm<Self::PT> + Debug + Comparable + PartialEq {
     fn inner(&self) -> Box<dyn EvaluatedTerm<Self::PT>>;
     fn set_step(&mut self, step: Option<StepNumber>);
     fn get_step(&self) -> Option<StepNumber>;
+}
+
+/// Which violations a fuzzing campaign keeps as objectives.
+///
+/// puffin stops a trace at its first violation, and an objective never enters the corpus: a minor
+/// violation that fires often would hide whatever lies behind it, a security violation included. So
+/// a protocol's policy may tell its minor violations (for sshpuffin, the `[CONFORMANCE]` and
+/// `[OBSERVABILITY]` findings) from its security ones, and under [`Objectives::SecurityOnly`] log
+/// the minor ones instead of reporting them: the trace runs on, and may enter the corpus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Objectives {
+    /// Every violation the policy reports is an objective: the default outside fuzzing (`execute`,
+    /// replays, tests), and in a campaign with `--greedy`.
+    Every,
+    /// Security violations only: the default of a fuzzing campaign (`cli`).
+    SecurityOnly,
+}
+
+static SECURITY_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Set which violations are objectives (the CLI does, for fuzzing).
+pub fn set_objectives(objectives: Objectives) {
+    SECURITY_ONLY.store(objectives == Objectives::SecurityOnly, Ordering::SeqCst);
+}
+
+/// Which violations are objectives in this process: [`Objectives::Every`] unless set.
+pub fn objectives() -> Objectives {
+    if SECURITY_ONLY.load(Ordering::SeqCst) {
+        Objectives::SecurityOnly
+    } else {
+        Objectives::Every
+    }
 }
 
 pub trait SecurityViolationPolicy {
