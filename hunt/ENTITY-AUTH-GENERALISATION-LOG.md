@@ -1854,8 +1854,36 @@ arose in two cases; each has a real verdict.
   - Triage's suggested fragment ("…, proven at event") is text the policy adds, not part of
     `Finding.detail`, so it would never have matched.
 - **The guard, tested:**
-  - `first_message` takes the acknowledgment check as a parameter (`first_message_acknowledging`).
+  - `first_message` takes the acknowledgment check as a parameter.
   - `an_acknowledgment_never_hides_a_bypass` checks the registered row against the oracle's detail
     format. The proven case is hidden. The case no input proved, and the case with no completion claim,
     stay `[SECURITY] Authentication bypass`.
   - `the_registered_list_parses` allows UA1.
+
+## 2026-12-02: the catalogued bugs under the campaigns' acknowledgment lists
+
+- **The question** (the user's): can the bypass rules still fire on a buggy stack? The catalogue suite
+  checks every witness on its vulnerable build, but the policy runs approach 1 (the harness's claims:
+  C1, C2, S1) first, so the catalogue never consults the wire oracle.
+  - Approach 1 hides nothing: when it fires, the run is an objective with its message
+    (`approach1(claims).or_else(approach2)`).
+  - What can hide a finding is the acknowledgment list, which only approach 2 consults.
+- **`dev_witnesses_rows`** (existing) compares the two approaches on the three wolfSSH entries, on every
+  build. Approach 2 fires on the continued witnesses of every vulnerable build and on no fixed build.
+- **`catalogued_bugs_survive_the_campaign_acknowledgments`** (new):
+  - It judges approach 2 without and with each PUT's rows (`violation::approach2_acknowledging`).
+  - It fails if a catalogued bug is reported by neither approach under the campaign's list.
+
+  | entry | vulnerable builds | approach 1 | wire oracle alone | with the campaign's list |
+  |---|---|---|---|---|
+  | CVE-2025-14942 | 1.4.21-only, 1.4.20 (2 builds) | Authentication bypass | `[SECURITY]` SM5 type 90 | the same |
+  | CVE-2025-11625 | 1.4.20-only | Host authentication bypass | `[CONFORMANCE]` SM1 type 5 | the same |
+  | WOLFSSH-F-7628 | 1.5.0-only | Authentication bypass | `[SECURITY]` SM5 types 90, 98 | acknowledged: hidden |
+
+- **Read:**
+  - **The wolfSSH 1.5.0 and 1.6.0 client SM5 rows** (types 90, 91 or 93, 96-99) cover exactly the wire
+    shape of F-7628 and CVE-2025-14942. On those versions, approach 2 cannot report a bug of that shape,
+    known or new. Approach 1 still reports the catalogued ones. The rows are the user's (D2).
+  - **CVE-2025-11625** reaches the wire oracle only as `[CONFORMANCE]` SM1. The client leaves the key
+    exchange with no KEX reply and no host-key signature, but its SERVICE_REQUEST goes out in
+    cleartext. HA1 judges sealed commitments only, so it never sees it.

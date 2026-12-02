@@ -124,6 +124,12 @@ pub fn last_detailed_message() -> Option<String> {
 
 /// Approach 2's verdict with its positions: the message of [`approach2`] before [`signature`].
 pub fn approach2_detailed(claims: &[SshClaim]) -> Option<String> {
+    approach2_acknowledging(claims, &acknowledged)
+}
+
+/// [`approach2_detailed`] with the acknowledgment check `ack`: a campaign's list
+/// (`crate::acknowledged::parse`) for tests that judge several PUTs in one process.
+pub fn approach2_acknowledging(claims: &[SshClaim], ack: &dyn Fn(Role, &Finding) -> bool) -> Option<String> {
     let reports: Vec<Option<(Role, Report)>> = claims
         .iter()
         .map(|c| {
@@ -136,7 +142,7 @@ pub fn approach2_detailed(claims: &[SshClaim]) -> Option<String> {
     // the first finding the campaign did not acknowledge (`crate::acknowledged`, user decision D2)
     for (w, entry) in reports.iter().enumerate() {
         let Some((role, report)) = entry else { continue };
-        if let Some(message) = first_message(*role, report, completion_claim(claims, w)) {
+        if let Some(message) = first_message(*role, report, completion_claim(claims, w), ack) {
             return Some(message);
         }
     }
@@ -175,7 +181,7 @@ pub fn approach2_detailed(claims: &[SshClaim]) -> Option<String> {
         // The cached report may predate the proof (a claim can come with no new output):
         // recompute before flagging, and report a finding the recomputation shows first.
         let fresh = monitor(&claims[w].wire_tap().unwrap().log());
-        if let Some(message) = first_message(*role, &fresh, Some(c)) {
+        if let Some(message) = first_message(*role, &fresh, Some(c), ack) {
             return Some(message);
         }
         if !(fresh.in_blind || fresh.unsupported_proof) && !fresh.justified.iter().any(|id| names(c, id)) {
@@ -197,19 +203,14 @@ pub fn approach2_detailed(claims: &[SshClaim]) -> Option<String> {
     None
 }
 
-/// The message of the first finding of a `role` session's `report` the campaign did not
-/// acknowledge, `claim` being the session's completion claim, if any.
-fn first_message(role: Role, report: &Report, claim: Option<&SshClaimInner>) -> Option<String> {
-    first_message_acknowledging(role, report, claim, acknowledged)
-}
-
-/// [`first_message`], with the acknowledgment check `ack`: it never hides a login finding decided
-/// `[SECURITY]`.
-fn first_message_acknowledging(
+/// The message of the first finding of a `role` session's `report` that `ack` (the campaign's
+/// acknowledgment list) does not acknowledge, `claim` being the session's completion claim, if any.
+/// An acknowledgment never hides a login finding decided `[SECURITY]`.
+fn first_message(
     role: Role,
     report: &Report,
     claim: Option<&SshClaimInner>,
-    ack: impl Fn(Role, &Finding) -> bool,
+    ack: &dyn Fn(Role, &Finding) -> bool,
 ) -> Option<String> {
     for f in &report.findings {
         let (tag, category, about) = judge(role, report, claim, f);
@@ -465,7 +466,7 @@ mod tests {
     /// the one no input proved: an acknowledgment never hides a login finding decided `[SECURITY]`.
     #[test]
     fn an_acknowledgment_never_hides_a_bypass() {
-        use super::first_message_acknowledging;
+        use super::first_message;
         use crate::acknowledged::parse;
         use crate::wire_oracle::{Finding, Identity, Report, USER_AUTH};
         use crate::wiretap::Role;
@@ -491,13 +492,13 @@ mod tests {
             ..Default::default()
         };
         let claim = SshClaimInner { auth_method: "keyboard-interactive".into(), auth_user: user.into(), ..Default::default() };
-        let first = |proven: bool| first_message_acknowledging(Role::Server, &report(proven), Some(&claim), ack);
+        let first = |proven: bool| first_message(Role::Server, &report(proven), Some(&claim), &ack);
         assert!(ack(Role::Server, &report(true).findings[0]), "the registered row matches the detail");
         assert_eq!(first(true), None, "the proven case is acknowledged");
         let bypass = first(false).expect("a bypass stays reported");
         assert!(bypass.starts_with("[SECURITY] Authentication bypass: UA1"), "{bypass}");
         // nor is it acknowledged without a completion claim
-        let bypass = first_message_acknowledging(Role::Server, &report(true), None, ack).expect("no claim");
+        let bypass = first_message(Role::Server, &report(true), None, &ack).expect("no claim");
         assert!(bypass.starts_with("[SECURITY] Authentication bypass: UA1"), "{bypass}");
     }
 

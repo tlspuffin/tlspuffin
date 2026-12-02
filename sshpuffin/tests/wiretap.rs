@@ -243,6 +243,59 @@ fn dev_witnesses_rows() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The catalogued bugs stay reported under the campaigns' configuration: on every build where a
+/// continued witness of `dev_witnesses_rows` gives a finding, the policy reports it, approach 1 or
+/// approach 2 with the campaign's acknowledgment list (`tools/general/acknowledged.tsv`, the PUT's
+/// rows). The rows print which approach carries each bug, all the wire findings with their tags, and
+/// approach 2's verdict without and with the list: an acknowledgment row that also covers a
+/// catalogued bug's wire shape shows there.
+#[test]
+fn catalogued_bugs_survive_the_campaign_acknowledgments() {
+    use sshpuffin::acknowledged::parse;
+    use sshpuffin::claim::SshClaim;
+    use sshpuffin::violation::approach2_acknowledging;
+    let client = AgentName::first();
+    let continued = |injected: puffin::algebra::Term<SshProtocolTypes>| {
+        let mut t = seed_server_attacker_session_aesgcm(client);
+        t.steps.insert(5, InputAction::new_step(client, injected));
+        t
+    };
+    let cases: Vec<(&str, Trace<SshProtocolTypes>)> = vec![
+        ("CVE-2025-14942", continued(term! { fn_packet((fn_user_auth_success)) })),
+        ("CVE-2025-11625", continued(term! { fn_packet((fn_new_keys)) })),
+        ("WOLFSSH-F-7628", continued(term! { fn_packet((fn_channel_success((fn_channel_id_0)))) })),
+    ];
+    let text = include_str!("../../tools/general/acknowledged.tsv");
+    let _exec = put_exec_lock();
+    let mut failures = Vec::new();
+    for (id, trace) in &cases {
+        for put in puts() {
+            let (_res, approach1, ctx) = execute_on(&put, &[client], trace);
+            let Some(tap) = tap_of(&ctx, client) else { continue };
+            let r = monitor(&tap.log());
+            if approach1.is_none() && r.findings.is_empty() {
+                continue; // not this build's bug
+            }
+            let claims = vec![SshClaim::wire(client, tap)];
+            let list = parse(text, Some(&put)).unwrap();
+            let ack = |role, f: &Finding| list.iter().any(|s| s.matches(role, f));
+            let bare = approach2_acknowledging(&claims, &|_, _| false);
+            let campaign = approach2_acknowledging(&claims, &ack);
+            let wire: Vec<String> = r.findings.iter().map(|f| format!("{} {} type {}", f.default_tag(), f.rule, f.msg_type)).collect();
+            eprintln!(
+                "CAMPAIGN {id:15} {put:38} approach1={:28} wire={wire:?}\n         approach2={}\n         approach2+acks={}",
+                approach1.unwrap_or("-"),
+                bare.as_deref().unwrap_or("-"),
+                campaign.as_deref().unwrap_or("-  (acknowledged)")
+            );
+            if approach1.is_none() && campaign.is_none() {
+                failures.push(format!("{id} {put}: neither approach reports it under the campaign's list"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 // The drain's identity check is `wire_oracle_audit::the_output_drain_changes_no_knowledge_byte`: it
 // compares every knowledge encoding with every factory reseeded (`KnowledgeStore::compare` keeps
 // only the differential's whitelisted types, so a comparison through it was vacuous: audit F-05).
