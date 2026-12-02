@@ -53,6 +53,25 @@ impl Library {
         &self.metadata
     }
 
+    /// This library with `capability` among its metadata's capabilities, in memory only: for a
+    /// capability a build script derives from the installed library (a generated header, say) where
+    /// the library's `.metadata` predates it. The PUT's registration and `cfg`s then carry it, as
+    /// if `vendorinfo.sh` had recorded it.
+    pub fn with_capability(mut self, capability: impl Into<String>) -> Self {
+        let capability = capability.into();
+        if !self.metadata.capabilities.contains(&capability) {
+            self.metadata.capabilities.push(capability);
+        }
+        self
+    }
+
+    /// This library without `capability`, in memory only: for a capability its `.metadata` records
+    /// but the installed library no longer shows (see [`Library::with_capability`]).
+    pub fn without_capability(mut self, capability: &str) -> Self {
+        self.metadata.capabilities.retain(|c| c != capability);
+        self
+    }
+
     /// The state of every catalogue entry in this build (`None`: a vendor without catalogue, or a
     /// library built before catalogue states were recorded).
     pub fn catalogue_state(&self) -> Option<crate::catalogue::LibraryState> {
