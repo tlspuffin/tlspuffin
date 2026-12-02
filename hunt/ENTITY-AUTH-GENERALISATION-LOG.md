@@ -1887,3 +1887,33 @@ arose in two cases; each has a real verdict.
   - **CVE-2025-11625** reaches the wire oracle only as `[CONFORMANCE]` SM1. The client leaves the key
     exchange with no KEX reply and no host-key signature, but its SERVICE_REQUEST goes out in
     cleartext. HA1 judges sealed commitments only, so it never sees it.
+
+## 2026-12-02: HA1 judges a cleartext commitment; the policy reports security first
+
+- **HA1, cleartext** (the user's go, after the measurement above):
+  - A client's first commitment in cleartext is judged on the initial key exchange (`host_check` on
+    epoch 0).
+  - With no host-key signature verified (no server KEX message, no reply, a bad signature, an H the
+    wire does not give), it is HA1 "Host authentication unjustified", `[SECURITY]`.
+  - A verified exchange leaves the cleartext to SM1 and SEC1. It fires once
+    (`clear_commitment_checked`).
+- **Security first:** a log can break a conformance rule and a security rule at the same output (CVE-2025-11625:
+  SM1 and HA1 on the cleartext SERVICE_REQUEST), or a conformance finding can come earlier in the trace.
+  - The policy reported the first finding, so the bypass carried a `[CONFORMANCE]` label.
+  - `reported` and `approach2_acknowledging` now return the first `[SECURITY]` message, over every wire
+    log, SM7, HA3, UA3 and UA2, and the first message otherwise.
+- **Result** (`catalogued_bugs_survive_the_campaign_acknowledgments`, which now also asserts that
+  approach 2 alone reports each catalogued bug `[SECURITY]`):
+  - CVE-2025-11625: `[SECURITY] Host authentication unjustified: HA1 (type 5): type 5 sent in cleartext:
+    KEX 0: no key-exchange message (30-49) from the server before the commitment`.
+  - CVE-2025-14942 and F-7628: `[SECURITY]` SM5, as before.
+- **Tests:**
+  - `ha1_judges_a_cleartext_commitment`.
+  - Two lib tests gain the HA1 they now see: a cleartext password or query with no key exchange, and
+    SM6's "beyond the key exchange".
+  - The honest seeds stay clean on every build (`seeds_pass_the_wire_oracle`), and so do the fixed
+    builds (`dev_witnesses_rows`).
+- **Open:** the wolfSSH client SM5 rows still hide F-7628's wire finding on 1.5.0. Triage was asked for
+  the known class's shape: SM5's detail must first say where the USERAUTH_SUCCESS was (none, during the
+  KEX, under keys before any request, or answering none otherwise), so that a row can name the known
+  class alone.

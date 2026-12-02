@@ -21,7 +21,7 @@
 //! | SM8 (clients) | a client sends an INFO_RESPONSE only to an INFO_REQUEST of a keyboard-interactive exchange it started (RFC 4256 §3.4) | "Out-of-order message sent" |
 //! | UA6 | a server answering a password-change request (RFC 4252 §8, the boolean TRUE) with USERAUTH_SUCCESS, or with a USERAUTH_FAILURE of partial success, says the password was changed (§8). The deployment changes none: the allow-list is fixed, and the harnesses refuse a change where the library shows it to them (wolfSSH; libssh's server API does not). The old password still proves the identity (R3, UA1) | "Password change claimed" |
 //! | UA5 | a server answering an INFO_RESPONSE whose number of responses is not its INFO_REQUEST's number of prompts (the number it announces, if it does not parse), or a solicited one that does not parse, with anything but a USERAUTH_FAILURE that is not of partial success (RFC 4256 §3.4: it must send a failure) | "Interactive response mismatch accepted" |
-//! | HA1 | a client committing to a key exchange (its first service, user-auth or connection message under its keys, O4) was delivered, *before* that, a KEX reply of that exchange whose H (recomputed from the wire) is the library's and whose signature verifies under its host key | "Host authentication unjustified" |
+//! | HA1 | a client committing to a key exchange (its first service, user-auth or connection message under its keys, O4) was delivered, *before* that, a KEX reply of that exchange whose H (recomputed from the wire) is the library's and whose signature verifies under its host key. A client's first commitment in cleartext is judged so on the initial key exchange: committing past it with no host-key signature verified is committing to an unauthenticated server (CVE-2025-11625) | "Host authentication unjustified" |
 //! | HA2 | a client pinned to a host key (its descriptor's `trusted_host`, hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md) commits only to a key exchange whose reply, the one HA1 accepted, carries that key | "Untrusted host key accepted" |
 //! | HA1 (transcript) | where no delivered reply gives the library's H but one's signature verifies over the library's H itself, the library and the signer agree on an H the wire does not give: the library hashed something the wire did not carry, or reads the transcript otherwise than the oracle (R5) | "Exchange hash not reproducible" |
 //! | FR1 | a PUT going on (any output but DISCONNECT) after an input the tap could not read for what it is: a frame it cannot cut, a sealed packet whose MAC or AEAD tag does not verify, or one that decrypts to a malformed frame. The inputs after it are unknown: the beliefs that depend on them are inconclusive (R6) | "Unauthenticated input accepted" / "Malformed input accepted" |
@@ -800,6 +800,8 @@ struct State {
     /// An INFO_REQUEST of the client's exchange awaits the client's response (SM8).
     info_requested: bool,
     host_checked: Vec<Option<HostCheck>>,
+    /// HA1 judged the client's first cleartext commitment.
+    clear_commitment_checked: bool,
     /// FR1 fired.
     fr1_done: bool,
     /// In this order of the tick, the input the tap could not read (FR1) was delivered: an output
@@ -839,6 +841,7 @@ impl State {
             legit_success: false,
             info_requested: false,
             host_checked: Vec::new(),
+            clear_commitment_checked: false,
             fr1_done: false,
             unreadable_read: false,
             inputs_seen: 0,
@@ -1502,6 +1505,19 @@ impl State {
                 self.host_checked[epoch] = Some(check);
             }
         }
+        // HA1: a commitment in cleartext, under no key exchange's keys, judged on the initial key
+        // exchange: a client that goes past it with no host-key signature verified commits to an
+        // unauthenticated server (CVE-2025-11625: a NEWKEYS before any KEX reply, then a cleartext
+        // SERVICE_REQUEST). A verified one leaves the cleartext to SM1 and SEC1.
+        if !m.sealed && commits(t) && !std::mem::replace(&mut self.clear_commitment_checked, true) {
+            let what = format!("type {t} sent in cleartext");
+            match self.host_check(ctx, 0, m.event).0 {
+                HostCheck::Valid => {}
+                HostCheck::Failed(why) => self.flag(ctx, m, "HA1", HOST_AUTH, format!("{what}: {why}"), true),
+                HostCheck::NotReproducible(why) => self.flag(ctx, m, "HA1", TRANSCRIPT, format!("{what}: {why}"), true),
+                HostCheck::Undecided(why) => self.report.inconclusive.push(format!("HA1 ({what}): {why}")),
+            }
+        }
         // SEC1
         if t == USERAUTH_REQUEST {
             let parsed = UserauthRequest::parse(&m.payload);
@@ -2082,11 +2098,12 @@ mod tests {
     #[test]
     fn sec1_flags_a_cleartext_credential_and_not_a_query() {
         let pw = userauth(b"password", &[[0u8].as_slice(), &string(b"passwordHonest")].concat());
+        // (a commitment in cleartext with no key exchange: HA1 too)
         let log = log_of(Role::Client, &[(Dir::Out, vec![KEXINIT]), (Dir::Out, pw)]);
-        assert_eq!(rules(&log), vec!["SM1", "SEC1"]);
+        assert_eq!(rules(&log), vec!["SM1", "HA1", "SEC1"]);
         let query = userauth(b"publickey", &[[0u8].as_slice(), &string(b"rsa-sha2-256"), &string(b"k")].concat());
         let log = log_of(Role::Client, &[(Dir::Out, vec![KEXINIT]), (Dir::Out, query)]);
-        assert_eq!(rules(&log), vec!["SM1"]);
+        assert_eq!(rules(&log), vec!["SM1", "HA1"]);
     }
 
     #[test]
@@ -2155,6 +2172,31 @@ mod tests {
         assert_eq!(run(vec![UNIMPLEMENTED, 0, 0, 0, 1], None), 1, "it answers the unreadable input");
         assert_eq!(run(vec![UNIMPLEMENTED, 0, 0, 0, 0], Some(vec![KEXINIT])), 1, "and then goes on");
         assert_eq!(run(vec![UNIMPLEMENTED, 0, 0, 0, 0], Some(vec![DISCONNECT, 0, 0, 0, 2])), 0);
+    }
+
+    /// HA1: a client's first commitment in cleartext is judged on the initial key exchange. Past a
+    /// NEWKEYS with no KEX reply (CVE-2025-11625's shape), a cleartext SERVICE_REQUEST commits to an
+    /// unauthenticated server: HA1, `[SECURITY]`, besides SM1. Once only.
+    #[test]
+    fn ha1_judges_a_cleartext_commitment() {
+        let service = [vec![SERVICE_REQUEST], b"\0\0\0\x0cssh-userauth".to_vec()].concat();
+        let steps = [
+            (Dir::Out, vec![KEXINIT]),
+            (Dir::In, vec![KEXINIT]),
+            (Dir::Out, vec![30]),
+            (Dir::In, vec![NEWKEYS]),
+            (Dir::Out, service.clone()),
+            (Dir::Out, service),
+        ];
+        let r = monitor(&log_of(Role::Client, &steps));
+        let f: Vec<_> = r.findings.iter().map(|f| (f.rule, f.violation, f.class())).collect();
+        assert_eq!(
+            f,
+            vec![("SM1", SENT, Class::Conformance), ("HA1", HOST_AUTH, Class::Security), ("SM1", SENT, Class::Conformance)],
+            "{r:?}"
+        );
+        let ha1 = &r.findings[1].detail;
+        assert!(ha1.starts_with("type 5 sent in cleartext: KEX 0: no key-exchange message (30-49) from the server"), "{ha1}");
     }
 
     /// FR1: the unreadable input takes its place in its tick, as any input. An output of that tick
@@ -2464,10 +2506,11 @@ mod tests {
         assert_eq!(sm6(Role::Client, true, false, &late_newkeys(ignore())), accepted);
         assert_eq!(sm6(Role::Client, true, false, &[&late_newkeys(ignore())[..4], &[(o, vec![DISCONNECT])]].concat()), vec![]);
         assert_eq!(sm6(Role::Client, false, false, &late_newkeys(ignore())), vec![]);
-        // beyond the key exchange before the deadline (SM1 also forbids it in the PUT's window)
+        // beyond the key exchange before the deadline (SM1 also forbids it in the PUT's window, and HA1
+        // a cleartext commitment with no KEX reply)
         let beyond = [(i, ignore()), (o, vec![SERVICE_REQUEST])];
         let f: Vec<_> = sm6(Role::Client, true, false, &beyond).iter().map(|f| (f.0, f.1)).collect();
-        assert_eq!(f, vec![("SM1", SENT), ("SM6", ACCEPTED)]);
+        assert_eq!(f, vec![("SM1", SENT), ("SM6", ACCEPTED), ("HA1", HOST_AUTH)]);
         // a message of another method is a breach (group-exchange messages under curve25519), and so is
         // the other side's own (a client is never sent a KEX_INIT); the method's reply is not
         for unexpected in [33, 32, 34, KEX_INIT, 49] {
