@@ -1976,3 +1976,26 @@ arose in two cases; each has a real verdict.
 - **Tests:** `fr2_reports_undersized_packets_and_judges_on`, `fr2_aligns_each_cipher_as_the_rfcs_say`
   (lib); `fr2_on_a_sealed_packet_leaves_the_beliefs_standing` (audit); the mapper's sealed packets are
   within the bounds for each cipher (`wire_crypto` lib test); `signatures_are_narrow` covers `*`.
+
+## 2026-12-02: UA1 and UA4 judge a partial success (open item 5)
+
+- **RFC 4252 §5.1:** partial_success TRUE says "the authentication request to which this is a response
+  was successful". A server's USERAUTH_FAILURE of partial success now needs the answered request's
+  proof, as a USERAUTH_SUCCESS does: UA1 "User authentication unjustified" when it proves no authorized
+  identity, or when there is no request to answer; UA4 on a publickey algorithm mismatch. SM8, UA5,
+  UA6 and UA7 already judged it so (Gemini F-03, UA7).
+- **It authenticates no one yet:** `sent_success` stays false, so the connection protocol served after
+  it is judged as with no login at all (SM3, UA1's O2). Its identity is not pushed to
+  `Report::justified` (UA2 compares the completion claim with the final login), and a proof not
+  verified here makes only an inconclusive note, not `unsupported_proof` (which would skip UA2).
+- **The policy:** UA1 is about a login, so a partial success answering no proof is decided like a
+  success: `[SECURITY] Authentication bypass` unless the completion claim's identity was proven before
+  it. The detail starts "a USERAUTH_FAILURE of partial success answers, in order (RFC 4252 §5.1), ...",
+  type 51: no acknowledgment row names it (wolfSSH's UA1 row is type 52).
+- **Code:** the success-side judgment moved into `State::judge_login(front, what, last)`, shared by
+  USERAUTH_SUCCESS and the partial success, and the RFC 4256 §3.3 rule into `proved_by_its_exchange`.
+  The USERAUTH_SUCCESS messages are unchanged, so their signatures are too.
+- **Tests:** `ua1_judges_a_partial_success_as_a_success` (password and keyboard-interactive, positive
+  and negative, nothing authenticated before the final USERAUTH_SUCCESS, the policy's verdict);
+  `kbdint_a_partial_success_is_judged_as_a_success` now also sees UA1 on an unsolicited response
+  answered by a partial success, and checks that a USERAUTH_SUCCESS there gives the same findings.

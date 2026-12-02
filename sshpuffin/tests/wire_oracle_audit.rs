@@ -1974,8 +1974,11 @@ fn kbdint_a_partial_success_is_judged_as_a_success() {
         s.send_s2c(answer);
         findings(&s.log)
     };
-    // the response after the failure is unsolicited
-    assert_eq!(exchange(&info_response(&[b"passwordHonest"]), &partial_failure()), vec![("SM8", ACCEPTED)]);
+    // the response after the failure is unsolicited; it proves nothing, so the partial success that
+    // answers it is UA1 too (item 2, 2026-12-02), exactly as a USERAUTH_SUCCESS there is
+    let unsolicited = exchange(&info_response(&[b"passwordHonest"]), &partial_failure());
+    assert_eq!(unsolicited, vec![("SM8", ACCEPTED), ("UA1", USER_AUTH)]);
+    assert_eq!(exchange(&info_response(&[b"passwordHonest"]), &[52]), unsolicited);
     assert_eq!(exchange(&info_response(&[b"passwordHonest"]), &[51, 0, 0, 0, 0, 0]), vec![]);
     // a solicited response with two answers to one prompt
     let mut s = SealedSession::new(Role::Server, false, false, false);
@@ -2146,6 +2149,75 @@ fn bypass_first_decides_a_login_by_the_proof_of_the_identity_it_authenticated() 
     let m = check(vec![SshClaim::wire(agent, answered(&info_request(1)))]);
     assert!(m.starts_with("[CONFORMANCE] Out of order: SM8 (type"), "{m}");
     assert!(m.ends_with("; the harness approved no credential, and the server only asked again"), "{m}");
+}
+
+/// UA1 on a partial success (item 2, 2026-12-02): a USERAUTH_FAILURE of partial success says the
+/// request it answers succeeded (RFC 4252 §5.1), so it needs that request's proof, as a USERAUTH_SUCCESS
+/// does. It authenticates no one yet: the connection protocol after it, before a final
+/// USERAUTH_SUCCESS, is judged as with no login at all, and its identity is not the session's (UA2).
+#[test]
+fn ua1_judges_a_partial_success_as_a_success() {
+    let _g = lock();
+    set_wire_oracle(true);
+    let failure = |partial: u8| [vec![51u8], ssh_str(b"publickey"), vec![partial]].concat();
+    let pw = |p: &[u8]| userauth_pw(b"userHonest", b"ssh-connection", 0, p);
+    let (i, o) = (true, false);
+    let session = |steps: Vec<(bool, Vec<u8>)>| {
+        let mut s = SealedSession::new(Role::Server, false, false, false);
+        for (to_put, p) in steps {
+            if to_put {
+                s.send_c2s(&p)
+            } else {
+                s.send_s2c(&p)
+            }
+        }
+        s.log
+    };
+    let found = |r: &Report| r.findings.iter().map(|f| (f.rule, f.msg_type)).collect::<Vec<_>>();
+    // a wrong password answered by a partial success: UA1, as for a USERAUTH_SUCCESS
+    let r = monitor(&session(vec![(i, pw(b"wrong")), (o, failure(1))]));
+    assert_eq!(found(&r), vec![("UA1", 51)], "{r:?}");
+    let detail = &r.findings[0].detail;
+    assert!(
+        detail.starts_with("a USERAUTH_FAILURE of partial success answers, in order (RFC 4252 §5.1), the request at event "),
+        "{detail}"
+    );
+    assert!(detail.ends_with("which proves no authorized identity (userHonest, password)"), "{detail}");
+    // ... refused by a plain failure: nothing
+    assert!(monitor(&session(vec![(i, pw(b"wrong")), (o, failure(0))])).findings.is_empty());
+    // the right password: nothing, and no one authenticated yet
+    let r = monitor(&session(vec![(i, pw(b"passwordHonest")), (o, failure(1))]));
+    assert!(r.findings.is_empty() && r.justified.is_empty(), "{r:?}");
+    // ... so the connection protocol served after it is judged as with no login at all
+    let served = |login: Vec<(bool, Vec<u8>)>| {
+        let steps = [login, vec![(i, vec![90]), (o, vec![91])]].concat();
+        monitor(&session(steps)).findings.iter().map(|f| (f.rule, f.violation)).collect::<Vec<_>>()
+    };
+    let none = served(vec![]);
+    assert!(none.contains(&("SM3", ACCEPTED)), "{none:?}");
+    assert_eq!(served(vec![(i, pw(b"passwordHonest")), (o, failure(1))]), none);
+    // ... and a final USERAUTH_SUCCESS to a further proven request authenticates
+    let r = monitor(&session(vec![(i, pw(b"passwordHonest")), (o, failure(1)), (i, pw(b"passwordHonest")), (o, vec![52])]));
+    assert!(r.findings.is_empty() && r.justified.len() == 1, "{r:?}");
+    // keyboard-interactive: a wrong response answered by a partial success
+    let kbdint = vec![
+        (i, userauth_kbdint(b"userHonest")),
+        (o, info_request(1)),
+        (i, info_response(&[b"wrong"])),
+        (o, failure(1)),
+    ];
+    let r = monitor(&session(kbdint.clone()));
+    assert_eq!(found(&r), vec![("UA1", 51)], "{r:?}");
+    assert!(r.findings[0].detail.starts_with("a USERAUTH_FAILURE of partial success answers, in order (RFC 4252 §5.1), the INFO_RESPONSE at event "), "{r:?}");
+    // the policy: no completion claim names a credential, so the server's step is a bypass, and the
+    // wolfSSH 1.6.0 UA1 row (type 52, Finding B) does not reach it
+    let claims = vec![SshClaim::wire(AgentName::first(), WireTap::from_log(session(kbdint)))];
+    let m = SshSecurityViolationPolicy::check_violation(&claims).unwrap_or("");
+    assert!(m.starts_with("[SECURITY] Authentication bypass: UA1"), "{m}");
+    assert!(m.contains("(type 51): a USERAUTH_FAILURE of partial success answers"), "{m}");
+    let list = sshpuffin::acknowledged::parse(include_str!("../../tools/general/acknowledged.tsv"), Some("wolfssh160-asan")).unwrap();
+    let f = &r.findings[0];
+    assert!(!list.iter().any(|s| s.matches(Role::Server, f)), "{f:?}");
 }
 
 /// FR2 on the sealed path (plan item D, 2026-12-02): a server that answers a USERAUTH_REQUEST sealed

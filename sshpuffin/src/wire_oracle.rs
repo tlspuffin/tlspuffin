@@ -13,8 +13,8 @@
 //! | UA0 | a server sends USERAUTH_SUCCESS at most once (RFC 4252 §5.1) | "Out-of-order message sent" |
 //! | SM2, SM3, SM4 (clients) | a PUT answers positively a message delivered where the RFCs forbid it: in the peer's KEX window (SM2), connection protocol before authentication (SM3, RFC 4252 §6), the other direction's message (SM4). A USERAUTH_FAILURE of partial success answers positively (RFC 4252 §5.1). A server answers its USERAUTH_REQUESTs and INFO_RESPONSEs in order: the one an answer judges is the oldest unanswered, which keeps its own window | "Out-of-order message accepted" |
 //! | SM4 (servers) | a server that was delivered a USERAUTH_SUCCESS (a client never sends one) serves the connection protocol without having sent one itself: it acted on it (the CVE-2018-10933 shape) | "Out-of-order message accepted" |
-//! | UA1 | each USERAUTH_SUCCESS a server sends (O1) answers, in order (RFC 4252 §5.1), a request that proved, under keys, an authorized identity for the connection service (for keyboard-interactive, an INFO_RESPONSE answering with the user's authorized password, in the exchange of a request for that service; the request alone proves nothing. A solicited response that proved it, and that the server answered with a further INFO_REQUEST, proves it for the exchange's later rounds, RFC 4256 §3.3); a server sending a positive connection-protocol message (O2) sent USERAUTH_SUCCESS first. In a settled log, a request the PUT left unanswered until the next delivery was dropped (it was idle with it) and takes no answer (R2), nor ends the keyboard-interactive exchange it arrived in | "User authentication unjustified" |
-//! | UA4 | a server answering USERAUTH_SUCCESS to a publickey request whose algorithm name is not its signature's accepted an algorithm it does not support (RFC 4252 §7: it must reject the request). The signature, over the name as sent, still proves the identity (R3) | "Credential algorithm mismatch accepted" |
+//! | UA1 | each USERAUTH_SUCCESS a server sends (O1), and each USERAUTH_FAILURE of partial success (RFC 4252 §5.1: "the authentication request to which this is a response was successful"; it authenticates no one yet, only a USERAUTH_SUCCESS does), answers, in order (RFC 4252 §5.1), a request that proved, under keys, an authorized identity for the connection service (for keyboard-interactive, an INFO_RESPONSE answering with the user's authorized password, in the exchange of a request for that service; the request alone proves nothing. A solicited response that proved it, and that the server answered with a further INFO_REQUEST, proves it for the exchange's later rounds, RFC 4256 §3.3); a server sending a positive connection-protocol message (O2) sent USERAUTH_SUCCESS first. In a settled log, a request the PUT left unanswered until the next delivery was dropped (it was idle with it) and takes no answer (R2), nor ends the keyboard-interactive exchange it arrived in | "User authentication unjustified" |
+//! | UA4 | a server answering USERAUTH_SUCCESS (or a USERAUTH_FAILURE of partial success) to a publickey request whose algorithm name is not its signature's accepted an algorithm it does not support (RFC 4252 §7: it must reject the request). The signature, over the name as sent, still proves the identity (R3) | "Credential algorithm mismatch accepted" |
 //! | UA7 | a server answering positively (USERAUTH_SUCCESS, or a USERAUTH_FAILURE of partial success) a host-bound publickey request (`publickey-hostbound-v00@openssh.com`, OpenSSH `PROTOCOL` §2.5) checked that the server host key it carries is the one the server presented in its initial key exchange, as sshd does: else a signature bound to another host is accepted (a relay defeats the binding). Undecided when that key is not known here (no initial key exchange the wire reproduces) | "Host binding bypass" |
 //! | SM5 | a client sending a positive connection-protocol message (O3) got a USERAUTH_SUCCESS answering one of its own outstanding requests, under keys. A keyboard-interactive request stays outstanding through the INFO_REQUESTs of its exchange, which the server may end with a USERAUTH_SUCCESS after any of them (RFC 4256 §3.4); an INFO_RESPONSE is no request. The detail says how the message was sent (under keys, in cleartext) and how the latest USERAUTH_SUCCESS that answered none came (none was delivered; in cleartext, during the key exchange; during a key exchange; under keys, before any request; under keys, every request answered already), which acknowledgment rows name | "Authentication success unjustified" |
 //! | SM8 (servers) | a server acts on an INFO_RESPONSE that no INFO_REQUEST of its own solicited: it answers it with USERAUTH_SUCCESS, a further INFO_REQUEST, or a USERAUTH_FAILURE of partial success (RFC 4252 §5.1: the step succeeded). A response is solicited when an INFO_REQUEST of the server's keyboard-interactive exchange awaits one as it arrives; a USERAUTH_SUCCESS or FAILURE, or a new USERAUTH_REQUEST, ends the exchange (RFC 4256 §3.2–§3.4, RFC 4252 §5), unless the PUT drops that request unanswered (R2: libssh drops a malformed one). Judged on the response, not on the answer: after a solicited response, no INFO_REQUEST is outstanding at an honest USERAUTH_SUCCESS | "Out-of-order message accepted" |
@@ -1313,6 +1313,82 @@ impl State {
         }
     }
 
+    /// A solicited response in an exchange an earlier round of which proved the identity proves it too
+    /// (RFC 4256 §3.3: the later rounds need not repeat the secret).
+    fn proved_by_its_exchange(&self, front: &mut Option<Pending>) {
+        if let Some(p @ Pending { asked: Asked::Response { solicited: true, .. }, .. }) = front {
+            if self.exchange.as_ref().is_some_and(|x| x.proved) && p.proof != SigCheck::Valid {
+                p.proof = SigCheck::Valid;
+            }
+        }
+    }
+
+    /// UA1 and UA4 on a server's positive answer `what` to its oldest pending request `front`: a
+    /// USERAUTH_SUCCESS (`last`), or a USERAUTH_FAILURE of partial success (RFC 4252 §5.1: the request
+    /// it answers succeeded; item 2 of 2026-12-02). Either needs the request's proof. A partial success
+    /// authenticates no one yet: its identity is not the session's (`Report::justified`, for UA2), and
+    /// a proof not verified here leaves UA2 judged.
+    fn judge_login(&mut self, ctx: &Ctx, m: &Msg, front: Option<Pending>, what: &str, last: bool) {
+        match front {
+            Some(Pending { proof: SigCheck::Valid, identity, mismatch, event, .. }) => {
+                if let Some((named, signed)) = mismatch {
+                    let detail = format!(
+                        "{what} answers the request at event {event}, whose public-key algorithm ({}) is not \
+                         its signature's ({}); RFC 4252 §7 requires rejecting an algorithm the server does not \
+                         support (the signature, over the name as sent, proves the identity)",
+                        String::from_utf8_lossy(&named),
+                        String::from_utf8_lossy(&signed)
+                    );
+                    self.flag(ctx, m, "UA4", ALGORITHM_MISMATCH, detail, true);
+                }
+                if last {
+                    self.report.justified.push(identity)
+                }
+            }
+            Some(Pending { proof: SigCheck::Unsupported, .. }) => {
+                if last {
+                    self.report.unsupported_proof = true;
+                }
+                self.report.inconclusive.push(format!(
+                    "UA1 at event {}: the request answered carries a proof not verified here",
+                    m.event
+                ))
+            }
+            Some(p @ Pending { proof: SigCheck::Invalid, .. }) => {
+                let (identity, event, kind) = (&p.identity, p.event, p.what());
+                let request = if p.parsed {
+                    format!(
+                        "the {kind} at event {event}, which proves no authorized identity ({}, {})",
+                        String::from_utf8_lossy(&identity.user),
+                        String::from_utf8_lossy(&identity.method)
+                    )
+                } else {
+                    format!("the {kind} at event {event}, which does not parse")
+                };
+                // A server that drops a request unanswered (some drop malformed ones) shifts the
+                // order: say which later request would justify the answer, for triage.
+                let later = match self.pending.iter().find(|p| p.proof == SigCheck::Valid) {
+                    Some(p) => format!(
+                        "; {} unanswered, and the one at event {} ({}, {}) proves an authorized identity: the \
+                         {} is justified only if the server dropped the requests before it unanswered",
+                        match self.pending.len() {
+                            1 => "1 later request is".to_string(),
+                            n => format!("{n} later requests are"),
+                        },
+                        p.event,
+                        String::from_utf8_lossy(&p.identity.user),
+                        String::from_utf8_lossy(&p.identity.method),
+                        if last { "success" } else { "partial success" }
+                    ),
+                    None => String::new(),
+                };
+                let detail = format!("{what} answers, in order (RFC 4252 §5.1), {request}{later}");
+                self.flag(ctx, m, "UA1", USER_AUTH, detail, true)
+            }
+            None => self.flag(ctx, m, "UA1", USER_AUTH, format!("{what} with no request to answer"), true),
+        }
+    }
+
     fn server_output(&mut self, ctx: &Ctx, m: &Msg, t: u8) {
         match t {
             USERAUTH_SUCCESS => {
@@ -1321,69 +1397,11 @@ impl State {
                 if let Some(p) = &front {
                     self.judge_response(ctx, m, p);
                 }
-                // a solicited response in an exchange an earlier round of which proved the identity
-                if let Some(p @ Pending { asked: Asked::Response { solicited: true, .. }, .. }) = &mut front {
-                    if self.exchange.as_ref().is_some_and(|x| x.proved) && p.proof != SigCheck::Valid {
-                        p.proof = SigCheck::Valid;
-                    }
-                }
+                self.proved_by_its_exchange(&mut front);
                 self.exchange = None;
                 let change = front.as_ref().and_then(change_request);
                 let binding = front.as_ref().and_then(|p| Some((p.bound.clone()?, p.event)));
-                match front {
-                    Some(Pending { proof: SigCheck::Valid, identity, mismatch, event, .. }) => {
-                        if let Some((named, signed)) = mismatch {
-                            let detail = format!(
-                                "USERAUTH_SUCCESS answers the request at event {event}, whose public-key algorithm \
-                                 ({}) is not its signature's ({}); RFC 4252 §7 requires rejecting an algorithm the \
-                                 server does not support (the signature, over the name as sent, proves the identity)",
-                                String::from_utf8_lossy(&named),
-                                String::from_utf8_lossy(&signed)
-                            );
-                            self.flag(ctx, m, "UA4", ALGORITHM_MISMATCH, detail, true);
-                        }
-                        self.report.justified.push(identity)
-                    }
-                    Some(Pending { proof: SigCheck::Unsupported, .. }) => {
-                        self.report.unsupported_proof = true;
-                        self.report.inconclusive.push(format!(
-                            "UA1 at event {}: the request answered carries a proof not verified here",
-                            m.event
-                        ))
-                    }
-                    Some(p @ Pending { proof: SigCheck::Invalid, .. }) => {
-                        let (identity, event, what) = (&p.identity, p.event, p.what());
-                        let request = if p.parsed {
-                            format!(
-                                "the {what} at event {event}, which proves no authorized identity ({}, {})",
-                                String::from_utf8_lossy(&identity.user),
-                                String::from_utf8_lossy(&identity.method)
-                            )
-                        } else {
-                            format!("the {what} at event {event}, which does not parse")
-                        };
-                        // A server that drops a request unanswered (some drop malformed ones) shifts
-                        // the order: say which later request would justify the success, for triage.
-                        let later = match self.pending.iter().find(|p| p.proof == SigCheck::Valid) {
-                            Some(p) => format!(
-                                "; {} unanswered, and the one at event {} ({}, {}) proves an authorized \
-                                 identity: the success is justified only if the server dropped the requests \
-                                 before it unanswered",
-                                match self.pending.len() {
-                                    1 => "1 later request is".to_string(),
-                                    n => format!("{n} later requests are"),
-                                },
-                                p.event,
-                                String::from_utf8_lossy(&p.identity.user),
-                                String::from_utf8_lossy(&p.identity.method)
-                            ),
-                            None => String::new(),
-                        };
-                        let detail = format!("USERAUTH_SUCCESS answers, in order (RFC 4252 §5.1), {request}{later}");
-                        self.flag(ctx, m, "UA1", USER_AUTH, detail, true)
-                    }
-                    None => self.flag(ctx, m, "UA1", USER_AUTH, "USERAUTH_SUCCESS with no request to answer".into(), true),
-                }
+                self.judge_login(ctx, m, front, "USERAUTH_SUCCESS", true);
                 if let Some(event) = change {
                     self.flag_change(ctx, m, event, "USERAUTH_SUCCESS");
                 }
@@ -1393,25 +1411,34 @@ impl State {
                 self.sent_success = true;
             }
             USERAUTH_FAILURE => {
-                let front = self.pending.pop_front();
+                let mut front = self.pending.pop_front();
                 self.answered.extend(front.as_ref().map(|p| p.seq));
-                self.exchange = None;
                 if partial_success(&m.payload) {
-                    // the step succeeded (RFC 4252 §5.1): judged as a success is (SM8, UA5, UA6)
+                    // the step succeeded (RFC 4252 §5.1: "the authentication request to which this is a
+                    // response was successful"): judged as a success is (UA1, UA4, SM8, UA5, UA6, UA7),
+                    // but it authenticates no one yet: only a USERAUTH_SUCCESS does (`sent_success`)
+                    const PARTIAL: &str = "a USERAUTH_FAILURE of partial success";
                     if let Some(p) = &front {
                         self.judge_response(ctx, m, p);
                     }
-                    if let Some(event) = front.as_ref().and_then(change_request) {
-                        self.flag_change(ctx, m, event, "a USERAUTH_FAILURE of partial success");
+                    self.proved_by_its_exchange(&mut front);
+                    self.exchange = None;
+                    let change = front.as_ref().and_then(change_request);
+                    let binding = front.as_ref().and_then(|p| Some((p.bound.clone()?, p.event)));
+                    self.judge_login(ctx, m, front, PARTIAL, false);
+                    if let Some(event) = change {
+                        self.flag_change(ctx, m, event, PARTIAL);
                     }
-                    if let Some(p @ Pending { bound: Some(bound), .. }) = &front {
-                        self.judge_binding(ctx, m, p.event, bound, "a USERAUTH_FAILURE of partial success");
+                    if let Some((bound, event)) = binding {
+                        self.judge_binding(ctx, m, event, &bound, PARTIAL);
                     }
                 } else if let Some(p) = &front {
+                    self.exchange = None;
                     // a refusal answers its request too (positive answers are counted with SM2–SM4)
                     let q = p.kind() as usize;
                     self.outstanding[q] = self.outstanding[q].saturating_sub(1);
                 } else {
+                    self.exchange = None;
                     // a refusal before any request: not a possible order (Gemini, 2026-12-01: else a
                     // settled tick of an IGNORE and a refused request diverged, ORD)
                     self.impossible = true;
