@@ -469,14 +469,25 @@ fn the_ctr_seed_decrypts_on_every_put() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Whether the wolfSSH build `put` serves keyboard-interactive (libssh always does).
-fn has_kbdint(put: &str) -> bool {
-    if put.starts_with("libssh") {
-        return true;
+/// Keyboard-interactive is a PUT capability (open item 6, 2026-12-02): every libssh build has it, and
+/// wolfSSH 1.6.0, built with it since 2026-11-30; the older wolfSSH builds, built without it, do not.
+/// The build derives it from the library (`build.rs`, `with_derived_capabilities`); the tests read it
+/// from the registry.
+#[test]
+fn keyboard_interactive_is_a_put_capability() {
+    let puts = puts();
+    assert!(!puts.is_empty());
+    for put in &puts {
+        let expected = put.starts_with("libssh") || put.starts_with("wolfssh160");
+        assert_eq!(has_kbdint(put), expected, "{put}");
     }
-    let vendor = std::env::var("VENDOR_DIR").unwrap_or_else(|_| format!("{}/../vendor", env!("CARGO_MANIFEST_DIR")));
-    std::fs::read_to_string(format!("{vendor}/{put}/include/wolfssh/puffin_features.h"))
-        .is_ok_and(|h| h.lines().any(|l| l.trim() == "#define WOLFSSH_KEYBOARD_INTERACTIVE"))
+    assert!(!has_kbdint("no-such-put"));
+}
+
+/// Whether the build `put` serves keyboard-interactive: its registered capability (open item 6,
+/// Gemini audit F-11), which the build derives from the library, not from the PUT's name.
+fn has_kbdint(put: &str) -> bool {
+    sshpuffin::put_registry::put_supports(put, sshpuffin::put_registry::KEYBOARD_INTERACTIVE)
 }
 
 /// SM7 on the honest two-party relays (the Terrapin substrate): the two logs are recognised as one

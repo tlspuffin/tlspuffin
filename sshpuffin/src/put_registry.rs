@@ -87,6 +87,17 @@ pub fn put_names(vendor: &str) -> Vec<String> {
         .collect()
 }
 
+/// The capability of a PUT that serves keyboard-interactive (RFC 4256), server and client: every
+/// libssh, and a wolfSSH built with it (wolfSSH 1.6.0 here). puffin-build records it in the build's
+/// metadata, and `build.rs` derives it for older builds (`with_derived_capabilities`).
+pub const KEYBOARD_INTERACTIVE: &str = "keyboard_interactive";
+
+/// Whether the registered PUT `put` has `capability` (`Factory::supports`); false for a PUT this
+/// binary does not have.
+pub fn put_supports(put: &str, capability: &str) -> bool {
+    registration::all().into_iter().any(|f| f.name() == put && f.supports(capability))
+}
+
 pub fn ssh_registry() -> PutRegistry<SshProtocolBehavior> {
     let puts: Vec<_> = registration::all()
         .into_iter()

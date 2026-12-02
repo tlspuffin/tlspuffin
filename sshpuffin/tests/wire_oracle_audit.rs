@@ -2667,17 +2667,10 @@ fn kbdint_constructors_build_what_the_oracle_reads() {
     );
 }
 
-/// Whether the build of `put` serves keyboard-interactive: every libssh build (the harness uses the
-/// message API), and a wolfSSH build whose generated `puffin_features.h` defines
-/// WOLFSSH_KEYBOARD_INTERACTIVE (puffin-build, `vendors/wolfssh/features_header.cmake`). Read from the
-/// build, not from the PUT's name (Gemini audit F-11).
+/// Whether the build `put` serves keyboard-interactive: its registered capability (open item 6,
+/// Gemini audit F-11), which the build derives from the library, not from the PUT's name.
 fn has_kbdint(put: &str) -> bool {
-    if put.starts_with("libssh") {
-        return true;
-    }
-    let vendor = std::env::var("VENDOR_DIR").unwrap_or_else(|_| format!("{}/../vendor", env!("CARGO_MANIFEST_DIR")));
-    std::fs::read_to_string(format!("{vendor}/{put}/include/wolfssh/puffin_features.h"))
-        .is_ok_and(|h| h.lines().any(|l| l.trim() == "#define WOLFSSH_KEYBOARD_INTERACTIVE"))
+    sshpuffin::put_registry::put_supports(put, sshpuffin::put_registry::KEYBOARD_INTERACTIVE)
 }
 
 /// Plan item A: the honest keyboard-interactive seeds, on every PUT. On libssh (but 0.8.3, which has no

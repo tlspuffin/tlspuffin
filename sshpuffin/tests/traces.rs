@@ -235,14 +235,10 @@ fn server_session_clients_reach_done() {
     }
 }
 
-/// Whether the build `put` serves keyboard-interactive: libssh always, wolfSSH when built with it.
+/// Whether the build `put` serves keyboard-interactive: its registered capability (open item 6,
+/// Gemini audit F-11), which the build derives from the library, not from the PUT's name.
 fn has_kbdint(put: &str) -> bool {
-    if put.starts_with("libssh") {
-        return true;
-    }
-    let vendor = std::env::var("VENDOR_DIR").unwrap_or_else(|_| format!("{}/../vendor", env!("CARGO_MANIFEST_DIR")));
-    std::fs::read_to_string(format!("{vendor}/{put}/include/wolfssh/puffin_features.h"))
-        .is_ok_and(|h| h.lines().any(|l| l.trim() == "#define WOLFSSH_KEYBOARD_INTERACTIVE"))
+    sshpuffin::put_registry::put_supports(put, sshpuffin::put_registry::KEYBOARD_INTERACTIVE)
 }
 
 /// The seeds of the `default` and `with-divergent` corpora are valid starting points on every PUT:

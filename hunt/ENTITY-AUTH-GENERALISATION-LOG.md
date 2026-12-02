@@ -2017,3 +2017,22 @@ arose in two cases; each has a real verdict.
   run to its end (the index tool runs without the per-step check), with no crash. With the list, the
   policy reports none of the 1,152.
 - **UA1 on a partial success against FR2's index:** 0 of the 8,614 traces differ.
+
+## 2026-12-02: keyboard-interactive is a PUT capability (open item 6, Gemini F-11)
+
+- **Before:** three test files (`wiretap.rs`, `traces.rs`, `wire_oracle_audit.rs`) each read
+  `<VENDOR_DIR>/<put>/include/wolfssh/puffin_features.h` at run time to decide whether a build serves
+  keyboard-interactive.
+- **Now:** a registered capability, `keyboard_interactive`
+  (`sshpuffin::put_registry::KEYBOARD_INTERACTIVE`). The tests ask the registry
+  (`put_registry::put_supports`, i.e. `Factory::supports`), never the vendor directory.
+  - **New builds** record it in their `.metadata`: puffin-build's `vendors/libssh/vendorinfo.sh` adds it
+    always, `vendors/wolfssh/vendorinfo.sh` when the installed `puffin_features.h` defines
+    WOLFSSH_KEYBOARD_INTERACTIVE (written by `features_header.cmake` at install).
+  - **The existing builds** (vendor2, frozen, `capabilities = []`): `sshpuffin/build.rs`
+    (`with_derived_capabilities`) derives it once, at build time, from the same header, and adds it in
+    memory (`puffin_build::library::Library::with_capability`, new). The registration and the
+    `keyboard_interactive="<put>"` cfg then carry it. No vendor rebuild and no `.metadata` rewrite.
+- **Test:** `keyboard_interactive_is_a_put_capability` (wiretap): every libssh and wolfSSH 1.6.0 have
+  it; wolfSSH 1.4.20, 1.4.21 and 1.5.0 (all variants) do not; an unknown PUT has nothing. The
+  fragments were also checked by sourcing them over the real vendor2 headers.
