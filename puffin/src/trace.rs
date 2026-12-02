@@ -1152,10 +1152,10 @@ impl<PT: ProtocolTypes> Trace<PT> {
                 .find(|existing| existing.is_reusable_with(descriptor))
             {
                 // rename if it already exists and we want to reuse
-                reusable.reset(descriptor.name)?;
+                crate::vendor_time::time(|| reusable.reset(descriptor.name))?;
             } else {
                 // only spawn completely new if not yet existing
-                ctx.spawn(descriptor)?;
+                crate::vendor_time::time(|| ctx.spawn(descriptor))?;
             };
         }
 
@@ -1493,7 +1493,8 @@ impl<PT: ProtocolTypes> OutputAction<PT> {
     where
         PB: ProtocolBehavior<ProtocolTypes = PT>,
     {
-        ctx.find_agent_mut(agent_name)?.progress()?;
+        let agent = ctx.find_agent_mut(agent_name)?;
+        crate::vendor_time::time(|| agent.progress())?;
 
         self.read_state(agent_name, step.clone(), ctx)?;
 
@@ -1514,7 +1515,7 @@ impl<PT: ProtocolTypes> OutputAction<PT> {
 
         let mut flight = None;
 
-        let res = agent.take_message_from_outbound(&mut flight);
+        let res = crate::vendor_time::time(|| agent.take_message_from_outbound(&mut flight));
 
         if let Some(opaque_flight) = flight {
             ctx.knowledge_store.add_raw_knowledge(
@@ -1609,11 +1610,15 @@ impl<PT: ProtocolTypes> InputAction<PT> {
     {
         self.execute_precomputations(ctx)?;
 
+        // term evaluation is puffin's work; delivering and processing, the PUT's
+        // (crate::vendor_time)
         let message = self.recipe.evaluate(ctx)?;
         let agent = ctx.find_agent_mut(agent_name)?;
 
-        agent.add_to_inbound(&message);
-        agent.progress()
+        crate::vendor_time::time(|| {
+            agent.add_to_inbound(&message);
+            agent.progress()
+        })
     }
 }
 

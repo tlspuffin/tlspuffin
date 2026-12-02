@@ -1,7 +1,7 @@
 use std::fmt::{Debug, Display};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::sys::signal::{kill, Signal};
@@ -81,6 +81,64 @@ impl<PB: ProtocolBehavior> TraceRunner for &Runner<PB> {
             })?;
         *executed_until = ctx.executed_until;
         Ok(ctx)
+    }
+}
+
+/// A [`Runner`] that prints, after each execution, the time spent in the PUTs and in the whole
+/// execution (`crate::vendor_time`), on stdout: `vendor=<x>ms total=<y>ms <label>` (`execute
+/// --time`). It prints where the execution runs, in the child of a [`ForkedRunner`] too, where the
+/// per-thread count is.
+#[derive(Debug)]
+pub struct TimedRunner<'a, PB: ProtocolBehavior> {
+    runner: &'a Runner<PB>,
+    label: String,
+}
+
+impl<'a, PB: ProtocolBehavior> TimedRunner<'a, PB> {
+    pub fn new(runner: &'a Runner<PB>, label: impl Into<String>) -> Self {
+        Self {
+            runner,
+            label: label.into(),
+        }
+    }
+}
+
+impl<PB: ProtocolBehavior> Clone for TimedRunner<'_, PB> {
+    fn clone(&self) -> Self {
+        Self::new(self.runner, self.label.clone())
+    }
+}
+
+impl<PB: ProtocolBehavior> TraceRunner for TimedRunner<'_, PB> {
+    type E = Error;
+    type PB = PB;
+    type R = TraceContext<PB>;
+
+    fn execute_config<T>(
+        self,
+        trace: T,
+        config_trace: ConfigTrace,
+        executed_until: &mut usize,
+    ) -> Result<Self::R, Self::E>
+    where
+        T: AsRef<Trace<<Self::PB as ProtocolBehavior>::ProtocolTypes>>,
+    {
+        crate::vendor_time::reset();
+        let start = Instant::now();
+        let result = self
+            .runner
+            .execute_config(trace, config_trace, executed_until);
+        let total = start.elapsed();
+        let vendor = crate::vendor_time::read();
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        println!(
+            "vendor={:.3}ms total={:.3}ms {}",
+            ms(vendor),
+            ms(total),
+            self.label
+        );
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        result
     }
 }
 
