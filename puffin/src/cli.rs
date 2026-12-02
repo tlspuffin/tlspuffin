@@ -46,6 +46,7 @@ where
         .arg(arg!(--"put-use-clear" "Use clearing functionality instead of recreating puts"))
         .arg(arg!(--"no-launcher" "Do not use the convenient launcher"))
         .arg(arg!(--"with-bit" "Enable bit-level mutations"))
+        .arg(arg!(--greedy "Fuzzing: every violation is an objective, minor ones (conformance) included. By default only security violations are, and the protocol's policy logs the minor ones, so the trace runs on and may enter the corpus"))
         .arg(arg!(--"with-trunc" "Enables failed trace steps truncation"))
         .arg(arg!(--"step-lock" "Enable step-locked mutation stacking (disabled by default)"))
         .arg(arg!(--"wo-dy" "Disable DY mutations"))
@@ -788,6 +789,15 @@ where
             log::error!("Failed to create directories: {:?}", err);
             return ExitCode::FAILURE;
         }
+
+        // which violations are objectives: security ones only, unless --greedy
+        let objectives = if matches.get_flag("greedy") {
+            crate::claims::Objectives::Every
+        } else {
+            crate::claims::Objectives::SecurityOnly
+        };
+        crate::claims::set_objectives(objectives);
+        log::info!("Objectives: {objectives:?} (--greedy: every violation)");
 
         // Differential fuzzing
         let target = if let Some(submatches) = matches
