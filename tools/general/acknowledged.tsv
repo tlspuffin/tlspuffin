@@ -130,9 +130,13 @@ wolfssh150	Client	SM5	99	sent under keys, after a USERAUTH_SUCCESS under keys, b
 # note is pending. Until 2026-12-02 it was reported only under SSHPUFFIN_STRICT_FRAMING=1, as an FR1
 # that blinded the oracle; FR2 reports it and the oracle goes on. The rows name the shapes of that class
 # exactly (the detail lists the faults in a fixed order: size, alignment, padding): under 16 bytes
-# (a packet_length of 4 to 11) with or without the padding fault, and a padding below 4 alone. Not
-# acknowledged: a packet of 16 bytes or more off the 8-byte alignment, a sealed packet, and a packet the
-# PUT sends itself (FR2 "sent in").
+# (a packet_length of 4 to 11) with or without the padding fault, and a padding below 4 alone.
+# Added the same day (triage, from source: libssh's cleartext read path checks no minimum size, no
+# padding and no alignment, the same defect): a packet of 16 bytes or more off the 8-byte alignment,
+# with or without short padding. FR2 measured it on 49 of the 1,152 traces of the 2026-12-01 libssh
+# corpus (FR2 alone on each, run to the end, no crash); unacknowledged, each would have stopped there
+# and left the corpus. Not acknowledged: a sealed packet, and a packet the PUT sends itself (FR2 "sent
+# in").
 libssh0122	Server	FR2	*	: a cleartext packet under 16 bytes, with padding under 4 (
 libssh0122	Server	FR2	*	: a cleartext packet under 16 bytes, not a multiple of 8 bytes (
 libssh0122	Server	FR2	*	: a cleartext packet under 16 bytes, not a multiple of 8 bytes, with padding under 4 (
@@ -141,3 +145,7 @@ libssh0122	Client	FR2	*	: a cleartext packet under 16 bytes, with padding under 
 libssh0122	Client	FR2	*	: a cleartext packet under 16 bytes, not a multiple of 8 bytes (
 libssh0122	Client	FR2	*	: a cleartext packet under 16 bytes, not a multiple of 8 bytes, with padding under 4 (
 libssh0122	Client	FR2	*	: a cleartext packet with padding under 4 (
+libssh0122	Server	FR2	*	: a cleartext packet not a multiple of 8 bytes (
+libssh0122	Server	FR2	*	: a cleartext packet not a multiple of 8 bytes, with padding under 4 (
+libssh0122	Client	FR2	*	: a cleartext packet not a multiple of 8 bytes (
+libssh0122	Client	FR2	*	: a cleartext packet not a multiple of 8 bytes, with padding under 4 (

@@ -1999,3 +1999,21 @@ arose in two cases; each has a real verdict.
   and negative, nothing authenticated before the final USERAUTH_SUCCESS, the policy's verdict);
   `kbdint_a_partial_success_is_judged_as_a_success` now also sees UA1 on an unsolicited response
   answered by a partial success, and checks that a USERAUTH_SUCCESS there gives the same findings.
+
+## 2026-12-02: FR2 on the snapshot; libssh's misaligned cleartext acknowledged (triage)
+
+- **The snapshot.** The 37,935-trace snapshot cannot be compared any more (its traces use the symbols
+  before 2026-12-01). Its successor, `snap2` (scratchpad; one trace per name hash): the 2026-12-01
+  identity campaigns' libssh corpus (1,152), wolfSSH w160b corpus and objectives (1,404), and the
+  stopped w160 run's objectives (4,840) and corpus (1,218): 8,614 traces, indexed at `67c9d5548` as
+  the baseline.
+- **FR2 against the baseline:** the wolfSSH traces do not change. 54 libssh traces gain FR2
+  "Undersized packet accepted" and nothing else: 5 with a packet_length of 4 (acknowledged), and 49
+  cleartext packets of 16 bytes or more off the 8-byte alignment (33 with a padding under 4 too). The
+  alignment was never checked before, not even under strict framing.
+- **Triage** (from libssh's source: the cleartext read path checks only the upper bound): the same
+  defect as R6 and R10. Four rows added (Server and Client, `*`): ": a cleartext packet not a multiple
+  of 8 bytes (" with and without ", with padding under 4". Each of the 49 traces carries FR2 alone when
+  run to its end (the index tool runs without the per-step check), with no crash. With the list, the
+  policy reports none of the 1,152.
+- **UA1 on a partial success against FR2's index:** 0 of the 8,614 traces differ.
