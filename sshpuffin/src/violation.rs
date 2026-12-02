@@ -9,9 +9,12 @@ use crate::acknowledged::acknowledged;
 use crate::claim::{SshClaim, SshClaimInner};
 use crate::wire_oracle::{
     authentication_agreement, monitor, monitor_cached, transport_integrity, Finding, Identity,
-    Report, Tag,
+    Report, Tag, IDENTITY,
 };
 use crate::wiretap::Role;
+
+/// SSH_MSG_USERAUTH_SUCCESS (RFC 4252 §6): the type an acknowledgment row of UA2 names.
+const USERAUTH_SUCCESS: u8 = 52;
 
 /// Single-PUT security oracle of sshpuffin: the entity-authentication invariants.
 ///
@@ -224,14 +227,27 @@ pub fn approach2_acknowledging(
         {
             let who = who(c);
             let ua2 = match fresh.proven.iter().find(|(id, _)| names(c, id)) {
-                Some((_, at)) => (
-                    Tag::Conformance,
-                    format!(
-                        "{} Out of order: UA2: the server authenticated {who}, proven at event {at}, but by no \
-                         request its USERAUTH_SUCCESS answered",
-                        Tag::Conformance
-                    ),
-                ),
+                Some((_, at)) => {
+                    let detail = format!(
+                        "the server authenticated {who}, proven at event {at}, but by no request its \
+                         USERAUTH_SUCCESS answered"
+                    );
+                    // This form alone may be acknowledged, as a finding of rule UA2 and type 52 with
+                    // this detail (triage, 2026-12-02: wolfSSH's Finding B, a login proven by a valid
+                    // credential and answered out of order). The bypass form below never is.
+                    let finding = Finding {
+                        rule: "UA2",
+                        violation: IDENTITY,
+                        event: *at,
+                        msg_type: USERAUTH_SUCCESS,
+                        detail: detail.clone(),
+                        cause: None,
+                    };
+                    if ack(*role, &finding) {
+                        continue;
+                    }
+                    (Tag::Conformance, format!("{} Out of order: UA2: {detail}", Tag::Conformance))
+                }
                 None => (
                     Tag::Security,
                     format!(

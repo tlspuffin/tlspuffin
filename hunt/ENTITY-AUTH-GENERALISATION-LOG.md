@@ -2049,3 +2049,27 @@ arose in two cases; each has a real verdict.
   - the first-violation stop (D3 deferred), and what reduces it: [SECURITY] first, narrowed rows,
     and the index tool running to the end.
 - Each was documented before only in the module docs and in dated entries of this log.
+
+## 2026-12-02: wolfSSH's residual classes on the 12-01 traces (triage), before the relaunch
+
+- **Measured** with the list at `af5d3dd1f` on snap2's wolfSSH traces: two classes were still reported.
+  - `[SECURITY]` SM5 type 90, outside the narrowed rows;
+  - `[CONFORMANCE]` UA2 "proven at event N, but by no request its USERAUTH_SUCCESS answered",
+    keyboard-interactive.
+- **Triage's classification:**
+  - **SM5, shape X** ("after a USERAUTH_SUCCESS during a key exchange"): about 88 traces. It carries
+    CVE-2025-14942's shape on the fixed 1.6.0 (a success during a DY-injected rekey). Not
+    acknowledged: it surfaces in the relaunch while triage investigates.
+  - **UA2, proven:** Finding B through UA2. Once its UA1 is acknowledged, the trace runs on and the
+    policy's UA2 reports it. No UA2 of the [SECURITY] form occurs.
+- **UA2 can now be acknowledged, in its `[CONFORMANCE]` form only** (`violation.rs`): it is checked
+  against the list as a finding of rule UA2 and type 52, its detail the message after "UA2: ". The
+  `[SECURITY]` form ("which no input proved") is never checked. One row: wolfSSH 1.6.0 server,
+  "userAttackerAuthorized (keyboard-interactive), proven at event".
+- **Tests:**
+  - `ua2_is_acknowledged_in_its_proven_form_only`: the proven form is hidden by an ack; the bypass
+    form is not, even with every finding acknowledged; the registered row names keyboard-interactive
+    only.
+  - `sm5_says_how_the_success_came_and_the_rows_name_the_known_class_alone`: shape Y is matched on
+    wolfSSH 1.6.0 type 90 alone. F-7628's and CVE-2025-14942's shapes still match no row.
+  - `the_registered_list_parses`: a UA2 row is a server's, of the proven form.

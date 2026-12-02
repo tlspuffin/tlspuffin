@@ -27,8 +27,8 @@
 # client's rekey window, and the server's SM2 52 answering a 61 (an INFO_RESPONSE) delivered during the
 # rekey.
 # Only rekey windows: an initial-KEX window violation is not acknowledged. Of the security rules, only
-# SM5 in the shape above and (below) the server's UA1 whose password was proven are; SEC1, HA1 and the
-# others stay judged on these sessions.
+# SM5 in the shape above (and shape Y, below) and the server's UA1 whose password was proven (and its
+# UA2, proven) are; SEC1, HA1 and the others stay judged on these sessions.
 wolfssh160	Client	SM1	50	sent during the rekey
 wolfssh160	Client	SM1	51	sent during the rekey
 wolfssh160	Client	SM1	61	sent during the rekey
@@ -66,11 +66,19 @@ wolfssh160	Client	SM5	97	sent under keys, after a USERAUTH_SUCCESS under keys, b
 wolfssh160	Client	SM5	98	sent under keys, after a USERAUTH_SUCCESS under keys, before any request of the client's
 wolfssh160	Client	SM5	99	sent under keys, after a USERAUTH_SUCCESS under keys, before any request of the client's
 #
+wolfssh160	Client	SM5	90	sent under keys, after a USERAUTH_SUCCESS under keys, every request of the client's answered already
 wolfssh160	Server	SM8	52	which no INFO_REQUEST of the server's solicited
 # Finding B again, surfaced by UA1 (triage, 2026-12-02: all 141 objectives of the w160b campaign): the
 # USERAUTH_SUCCESS answers an INFO_RESPONSE outside any exchange (the empty user of "(, keyboard-
 # interactive)": no exchange in progress), the password proven. Only the [CONFORMANCE] case is hidden.
 wolfssh160	Server	UA1	52	which proves no authorized identity (, keyboard-interactive)
+# The same Finding B seen through UA2 (triage, 2026-12-02): once its UA1 is acknowledged, the trace runs
+# on and the policy's UA2 says the server authenticated userAttackerAuthorized by keyboard-interactive,
+# proven at an earlier event, but by no request its USERAUTH_SUCCESS answered: a valid credential of the
+# attacker's own authorized account, accepted out of order, [CONFORMANCE]. 40 of the 1,404 traces of
+# the 2026-12-01 w160b run, and all of their UA2 are of this form. The row matches this form only: the
+# policy never checks UA2's [SECURITY] form ("which no input proved") against the list.
+wolfssh160	Server	UA2	52	userAttackerAuthorized (keyboard-interactive), proven at event
 #
 # libssh, plan item C (2026-11-30): libssh grants a password-change request (RFC 4252 §8) on its old
 # password, and its server API does not show the change to the application, so no harness can refuse

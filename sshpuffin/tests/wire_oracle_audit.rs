@@ -3048,6 +3048,96 @@ fn ua1_judges_a_partial_success_as_a_success() {
     assert!(!list.iter().any(|s| s.matches(Role::Server, f)), "{f:?}");
 }
 
+/// UA2's acknowledgment (triage, 2026-12-02): the list may hide UA2 in its `[CONFORMANCE]` form,
+/// the identity proven by an earlier input but by no request the USERAUTH_SUCCESS answered
+/// (wolfSSH's Finding B), and never in its `[SECURITY]` form, the identity no input proved, even
+/// when the acknowledgment says yes to everything. The registered row names keyboard-interactive
+/// only.
+#[test]
+fn ua2_is_acknowledged_in_its_proven_form_only() {
+    use sshpuffin::violation::approach2_acknowledging;
+    let _g = lock();
+    set_wire_oracle(true);
+    let agent = AgentName::first();
+    let failure = [vec![51u8], ssh_str(b"password"), vec![0]].concat();
+    let claims = |log: WireLog, user: &str, method: &str| {
+        vec![
+            SshClaim::wire(agent, WireTap::from_log(log)),
+            SshClaim::new(
+                agent,
+                SshClaimInner {
+                    auth_method: method.into(),
+                    auth_user: user.into(),
+                    session_id: vec![1; 32],
+                    ..Default::default()
+                },
+            ),
+        ]
+    };
+    // userAttackerAuthorized proven (by keyboard-interactive, or by password), refused, then a
+    // USERAUTH_SUCCESS answering userHonest's wrong password; the server names the attacker's login
+    let proven = |kbdint: bool| {
+        let mut s = SealedSession::new(Role::Server, false, false, false);
+        if kbdint {
+            s.send_c2s(&userauth_kbdint(b"userAttackerAuthorized"));
+            s.send_s2c(&info_request(1));
+            s.send_c2s(&info_response(&[b"passwordAttackerAuthorized"]));
+        } else {
+            s.send_c2s(&userauth_pw(
+                b"userAttackerAuthorized",
+                b"ssh-connection",
+                0,
+                b"passwordAttackerAuthorized",
+            ));
+        }
+        s.send_s2c(&failure);
+        s.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"wrong"));
+        s.send_s2c(&[52]);
+        s.log
+    };
+    let ua2 = |f: &sshpuffin::wire_oracle::Finding| f.rule == "UA2";
+    let not_ua2 = |_: Role, f: &sshpuffin::wire_oracle::Finding| !ua2(f);
+    let kbdint = claims(
+        proven(true),
+        "userAttackerAuthorized",
+        "keyboard-interactive",
+    );
+    // the other findings (UA1, out of order) acknowledged: UA2 remains, [CONFORMANCE]
+    let m = approach2_acknowledging(&kbdint, &not_ua2).unwrap_or_default();
+    assert!(m.starts_with("[CONFORMANCE] Out of order: UA2: the server authenticated userAttackerAuthorized (keyboard-interactive), proven at event "), "{m}");
+    assert!(
+        m.ends_with(", but by no request its USERAUTH_SUCCESS answered"),
+        "{m}"
+    );
+    // ... and everything acknowledged: nothing
+    assert_eq!(approach2_acknowledging(&kbdint, &|_, _| true), None);
+    // the registered wolfSSH 1.6.0 row: keyboard-interactive, proven, and nothing else
+    let list = sshpuffin::acknowledged::parse(
+        include_str!("../../tools/general/acknowledged.tsv"),
+        Some("wolfssh160-asan"),
+    )
+    .unwrap();
+    let registered = |role: Role, f: &sshpuffin::wire_oracle::Finding| {
+        !ua2(f) || list.iter().any(|s| s.matches(role, f))
+    };
+    assert_eq!(approach2_acknowledging(&kbdint, &registered), None);
+    let password = claims(proven(false), "userAttackerAuthorized", "password");
+    let m = approach2_acknowledging(&password, &registered).unwrap_or_default();
+    assert!(m.starts_with("[CONFORMANCE] Out of order: UA2: the server authenticated userAttackerAuthorized (password), proven at event "), "{m}");
+    // the bypass form: a server naming an identity no input proved, after an honest login
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&userauth_pw(
+        b"userHonest",
+        b"ssh-connection",
+        0,
+        b"passwordHonest",
+    ));
+    s.send_s2c(&[52]);
+    let bypass = claims(s.log, "userAttackerAuthorized", "keyboard-interactive");
+    let m = approach2_acknowledging(&bypass, &|_, _| true).unwrap_or_default();
+    assert!(m.starts_with("[SECURITY] Authentication bypass: UA2: the server authenticated userAttackerAuthorized (keyboard-interactive), which no input proved"), "{m}");
+}
+
 /// FR2 on the sealed path (plan item D, 2026-12-02): a server that answers a USERAUTH_REQUEST
 /// sealed in a packet below RFC 4253 §6's bounds is reported, and the request is judged all the
 /// same: unlike FR1, the packet framed and authenticated, so UA1 still fires on a wrong password,
@@ -3417,10 +3507,12 @@ fn every_rule_fires_on_its_positive_control() {
 
 /// SM5's detail says how the connection message was sent and how the latest USERAUTH_SUCCESS that
 /// answered none of the client's requests came, so that an acknowledgment row names one class and
-/// not the others. The wolfSSH rows (triage, 2026-12-02) name the known class alone, for every type
-/// they list: a USERAUTH_SUCCESS under keys before the client's first request, the message sent
-/// under keys. They match none of the other shapes, for any type: among them WOLFSSH-F-7628's (none
-/// delivered) and CVE-2025-14942's (in cleartext, during the key exchange). The catalogued
+/// not the others. The wolfSSH rows (triage, 2026-12-02) name the known class, for every type they
+/// list: a USERAUTH_SUCCESS under keys before the client's first request, the message sent under
+/// keys. One more row, on wolfSSH 1.6.0 type 90 alone, names shape Y (every request answered
+/// already), which triage measured as a secondary flag of a known class. No row matches the other
+/// shapes, for any type: among them WOLFSSH-F-7628's (none delivered) and CVE-2025-14942's (in
+/// cleartext, during the key exchange). The catalogued
 /// witnesses send their connection message under keys
 /// (`wiretap::catalogued_bugs_survive_the_campaign_acknowledgments`): where the success came from,
 /// not how the message was sent, tells them from the known class.
@@ -3513,11 +3605,22 @@ fn sm5_says_how_the_success_came_and_the_rows_name_the_known_class_alone() {
                 failures.push(format!("type {t}, {shape}: {}", f.detail));
             }
             for (put, list) in &lists {
-                let listed = list
-                    .iter()
-                    .any(|row| row.rule == "SM5" && row.msg_type == Some(t));
+                let listed = list.iter().any(|row| {
+                    row.rule == "SM5"
+                        && row.msg_type == Some(t)
+                        && row.detail.ends_with("before any request of the client's")
+                });
                 let matched = list.iter().any(|row| row.matches(Role::Client, f));
-                if matched != (shape == "known" && listed) {
+                // the known class where its type is listed; shape Y (triage, 2026-12-02: a
+                // secondary flag of a known class, every one co-occurring with it)
+                // on wolfSSH 1.6.0, type 90, alone; never F-7628's or
+                // CVE-2025-14942's shape
+                let expected = match shape {
+                    "known" => listed,
+                    "answered already" => *put == "wolfssh160-asan" && t == 90,
+                    _ => false,
+                };
+                if matched != expected {
                     failures.push(format!(
                         "{put} type {t}, {shape}: acknowledged {matched}, listed {listed}"
                     ));

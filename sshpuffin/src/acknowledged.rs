@@ -19,6 +19,11 @@
 //!   undersized packet with whatever comes next; the detail then names the packet's shape).
 //! - `detail` is a fixed piece of its detail.
 //!
+//! UA2, the policy's (`crate::violation`), is matched as a finding of rule `UA2` and type 52 whose
+//! detail is its message after "UA2: ", and only in its `[CONFORMANCE]` form ("..., proven at event
+//! N, but by no request its USERAUTH_SUCCESS answered"): the `[SECURITY]` form ("which no input
+//! proved") is never checked against the list (triage, 2026-12-02).
+//!
 //! All must match. A different bug behind the same signature is the price, so the signatures are
 //! narrow. A list that does not parse stops the campaign at its first check (a panic), not
 //! silently.
@@ -264,10 +269,17 @@ mod tests {
             assert!(
                 matches!(
                     s.rule.as_str(),
-                    "SM1" | "SM2" | "SM5" | "SM8" | "UA1" | "UA4" | "UA6" | "FR2"
+                    "SM1" | "SM2" | "SM5" | "SM8" | "UA1" | "UA2" | "UA4" | "UA6" | "FR2"
                 ),
                 "{s:?}"
             );
+            // UA2: a server's, and the proven form only (the policy never checks the bypass form)
+            if s.rule == "UA2" {
+                assert!(
+                    s.role == Role::Server && s.detail.contains(", proven at event"),
+                    "{s:?}"
+                );
+            }
             if s.msg_type.is_none() || s.rule == "FR2" {
                 assert!(
                     s.rule == "FR2"
