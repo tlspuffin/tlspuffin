@@ -17,7 +17,9 @@ use puffin::term;
 use puffin::trace::{Action, Spawner, TraceContext};
 use sshpuffin::protocol::{SshProtocolBehavior, SshProtocolTypes};
 use sshpuffin::put_registry::{put_names, ssh_registry};
-use sshpuffin::ssh::fn_impl::{fn_concat_raw_flights, fn_ignore, fn_packet, fn_placeholder_32bytes, fn_raw_message_flight};
+use sshpuffin::ssh::fn_impl::{
+    fn_concat_raw_flights, fn_ignore, fn_packet, fn_placeholder_32bytes, fn_raw_message_flight,
+};
 use sshpuffin::ssh::seeds::seed_client_attacker_full_aesgcm;
 use sshpuffin::wire_crypto::decrypt;
 use sshpuffin::wire_oracle::{monitor, timeline};
@@ -25,7 +27,8 @@ use sshpuffin::wiretap::{Dir, WireTap};
 
 /// A flight of 2^`k` cleartext SSH_MSG_IGNORE packets, 48 bytes each.
 fn ignores(k: u32) -> Term<SshProtocolTypes> {
-    let mut flight = term! { fn_raw_message_flight((fn_packet((fn_ignore((fn_placeholder_32bytes)))))) };
+    let mut flight =
+        term! { fn_raw_message_flight((fn_packet((fn_ignore((fn_placeholder_32bytes)))))) };
     for _ in 0..k {
         flight = term! { fn_concat_raw_flights((@flight), (@flight)) };
     }
@@ -82,8 +85,15 @@ fn settling_waits_for_the_put_to_read_a_large_delivery() {
         };
         let log = tap.log();
         let msgs = timeline(&log, &decrypt(&log));
-        let first = |dir: Dir, t: u8| msgs.iter().find(|m| m.dir == dir && m.payload.first() == Some(&t)).map(|m| m.event);
-        let ignored = msgs.iter().filter(|m| m.dir == Dir::In && m.payload.first() == Some(&2)).count();
+        let first = |dir: Dir, t: u8| {
+            msgs.iter()
+                .find(|m| m.dir == dir && m.payload.first() == Some(&t))
+                .map(|m| m.event)
+        };
+        let ignored = msgs
+            .iter()
+            .filter(|m| m.dir == Dir::In && m.payload.first() == Some(&2))
+            .count();
         let (reply, newkeys_in) = (first(Dir::Out, 31), first(Dir::In, 21));
         eprintln!("{put}: {ignored} IGNOREs delivered, KEX_ECDH_REPLY at event {reply:?}, the client's NEWKEYS at {newkeys_in:?}");
         if put.starts_with("libssh083") {
@@ -95,7 +105,11 @@ fn settling_waits_for_the_put_to_read_a_large_delivery() {
         };
         assert!(reply < newkeys_in, "{put}: the KEX_ECDH_REPLY (event {reply}) must precede the next delivery (event {newkeys_in})");
         let r = monitor(&log);
-        assert!(r.findings.iter().all(|f| f.rule == "ORD"), "{put}: {:?}", r.findings);
+        assert!(
+            r.findings.iter().all(|f| f.rule == "ORD"),
+            "{put}: {:?}",
+            r.findings
+        );
         checked += 1;
     }
     assert!(checked > 0);

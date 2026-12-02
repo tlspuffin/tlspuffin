@@ -357,7 +357,38 @@ fn fallback(
     library::Config::resolve_named(vendor, &name)
 }
 
+/// The capability of a PUT that serves keyboard-interactive (RFC 4256), server and client: the same
+/// name as `sshpuffin::put_registry::KEYBOARD_INTERACTIVE`.
+const KEYBOARD_INTERACTIVE: &str = "keyboard_interactive";
+
+/// `lib` with the PUT capabilities derived from the installed library, for builds whose `.metadata`
+/// predates them (puffin-build's `vendors/*/vendorinfo.sh` now records them): keyboard-interactive
+/// on every libssh, and on a wolfSSH whose generated `puffin_features.h` defines
+/// WOLFSSH_KEYBOARD_INTERACTIVE (`vendors/wolfssh/features_header.cmake`). Read once, here: the
+/// tests and the seeds ask the registry (`Factory::supports`), never the vendor directory (Gemini
+/// audit F-11; open item 6 of 2026-12-02).
+fn with_derived_capabilities(lib: library::Library) -> library::Library {
+    let kbdint = match lib.metadata().vendor.as_str() {
+        "libssh" => true,
+        "wolfssh" => {
+            let header = lib.path().join("include/wolfssh/puffin_features.h");
+            println!("cargo:rerun-if-changed={}", header.display());
+            std::fs::read_to_string(&header).is_ok_and(|h| {
+                h.lines()
+                    .any(|l| l.trim() == "#define WOLFSSH_KEYBOARD_INTERACTIVE")
+            })
+        }
+        _ => false,
+    };
+    if kbdint {
+        lib.with_capability(KEYBOARD_INTERACTIVE)
+    } else {
+        lib
+    }
+}
+
 fn build_harness(lib: library::Library, out_bundle: &std::path::Path) -> Option<harness::Put> {
+    let lib = with_derived_capabilities(lib);
     let out_dir = out_bundle.join(format!("harness_{}", lib.id()));
     harness::Harness::harness_for("ssh", lib)
         .map(|h| h.wrap(out_dir).expect("failed to compile libssh C harness"))

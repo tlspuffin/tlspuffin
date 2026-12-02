@@ -13,3 +13,8 @@ function detected_version() {
     mic=$(header_define "$h" LIBSSH_VERSION_MICRO)
     [ -n "$maj" ] && [ -n "$min" ] && [ -n "$mic" ] && printf '%s.%s.%s\n' "$maj" "$min" "$mic"
 }
+
+# The PUT capabilities of this build (sshpuffin's registry, `Factory::supports`): every libssh serves
+# keyboard-interactive (RFC 4256), server and client. (sshpuffin's build.rs derives it the same way
+# for builds older than this line.)
+CAPABILITIES+=(keyboard_interactive)

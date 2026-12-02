@@ -2,11 +2,12 @@
 //!
 //! See `hunt/ENTITY-AUTH-GENERALISATION-PLAN.md` (§4.1–§4.2). `CAgent` records every byte delivered
 //! to its PUT (`add_to_inbound`, only what the harness accepted) and every byte the PUT emits (read
-//! from the harness at the end of each `progress`, after a `WireEvent::Tick`, or when the trace takes
-//! it) into one `WireLog` per agent session. The log is the PUT's own view
-//! of the wire, independent of the library, and is read by the wire oracle (`crate::wire_oracle`) and
-//! the tests. It also records the library's key derivations (`CAgent` takes them from the harness's
-//! key log after every progress), so that `crate::wire_crypto` can decrypt the sealed traffic.
+//! from the harness at the end of each `progress`, after a `WireEvent::Tick`, or when the trace
+//! takes it) into one `WireLog` per agent session. The log is the PUT's own view
+//! of the wire, independent of the library, and is read by the wire oracle (`crate::wire_oracle`)
+//! and the tests. It also records the library's key derivations (`CAgent` takes them from the
+//! harness's key log after every progress), so that `crate::wire_crypto` can decrypt the sealed
+//! traffic.
 //!
 //! Each direction is framed by the tap itself:
 //! - identification lines (RFC 4253 §4.2) until the one starting "SSH-";
@@ -40,36 +41,97 @@ const MAX_LINE: usize = 1024;
 /// larger ones; anything above this is treated as a malformed stream.
 const MAX_PACKET: usize = 256 * 1024;
 
-/// What the cleartext framer gives up, and the way back (`hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md`
-/// §12). RFC 4253 §6 asks for a packet of at least 16 bytes (a packet_length of 12) and at least
-/// four bytes of padding. libssh accepts less of both. A tap that refuses such a packet loses the
-/// rest of the direction, so the tap frames it, down to a packet_length of 4 (R10) and a padding of 0
-/// (R6). **The cost: the oracle does not report that a PUT accepts such a packet.**
-///
-/// Strict framing (`SSHPUFFIN_STRICT_FRAMING=1`, or [`WireLog::with_strict_framing`]) brings back the
-/// framing before R6 and R10: a packet_length from 5 and a padding of at least 4. A PUT that goes on
-/// after a packet below either bound is then FR1 "cannot be framed" again, and the oracle is blind
-/// after it. Use strict framing to check a vendor fix, or to watch for the deviation again once the
-/// vendor rejects such packets: for good, make [`STRICT_FRAMING_DEFAULT`] `true`.
+/// What the cleartext framer frames (`hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md` §12). RFC 4253 §6
+/// asks for a packet of at least 16 bytes (a packet_length of 12), a multiple of 8 bytes, with at
+/// least four bytes of padding. libssh accepts less. A tap that refuses such a packet loses the
+/// rest of the direction, so the tap frames it, down to a packet_length of 4 (R10) and any padding
+/// that leaves a message number (R6), and
+/// records how it was framed ([`Frame`]). FR2 (`crate::wire_oracle`) reports a PUT that accepts or
+/// sends a packet below RFC 4253 §6's bounds, and the oracle goes on judging what follows it.
+/// (Until 2026-12-02 the oracle did not report the acceptance, except under a switch,
+/// `SSHPUFFIN_STRICT_FRAMING`, that refused such packets again and blinded the oracle after them:
+/// FR2 replaces it.)
 const MIN_PACKET_LENGTH: usize = 4;
-/// The smallest padding the cleartext framer accepts (R6).
-const MIN_PADDING: usize = 0;
-/// The bounds of strict framing: those before R10 and R6.
-const STRICT_MIN_PACKET_LENGTH: usize = 5;
-const STRICT_MIN_PADDING: usize = 4;
-/// Strict framing when `SSHPUFFIN_STRICT_FRAMING` is not set: `false` while libssh accepts the short
-/// packets (the upstream report is pending, 2026-11-28).
-pub const STRICT_FRAMING_DEFAULT: bool = false;
 
-/// Whether wire logs frame strictly (see [`MIN_PACKET_LENGTH`]): `SSHPUFFIN_STRICT_FRAMING=1` or `0`,
-/// else [`STRICT_FRAMING_DEFAULT`]. Read once per process.
-pub fn strict_framing() -> bool {
-    static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *STRICT.get_or_init(|| match std::env::var("SSHPUFFIN_STRICT_FRAMING").as_deref() {
-        Ok("1") => true,
-        Ok("0") => false,
-        _ => STRICT_FRAMING_DEFAULT,
-    })
+/// How a binary packet was framed (RFC 4253 §6), cleartext or sealed: what FR2 judges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Frame {
+    /// packet_length: the padding_length byte, the payload and the padding.
+    pub length: u32,
+    pub padding: u8,
+    /// The block size the packet aligns to: the cipher's block size or 8, whichever is larger
+    /// (§6).
+    pub block: u8,
+    /// The 4-byte packet_length is outside the alignment: an AEAD cipher (`aes*-gcm@openssh.com`,
+    /// RFC 5647 §7.2; `chacha20-poly1305@openssh.com`) or an encrypt-then-MAC mode, whose length
+    /// is not encrypted with the rest (OpenSSH's `aadlen`). Otherwise the whole packet aligns
+    /// (§6).
+    pub length_outside: bool,
+    /// The cipher that sealed it, `None` in cleartext.
+    pub cipher: Option<&'static str>,
+}
+
+impl Frame {
+    /// A cleartext packet: 8-byte blocks, the whole packet aligned.
+    pub fn cleartext(length: u32, padding: u8) -> Self {
+        Self {
+            length,
+            padding,
+            block: 8,
+            length_outside: false,
+            cipher: None,
+        }
+    }
+
+    /// How the packet breaks RFC 4253 §6's lower bounds, in a fixed order (which acknowledgment
+    /// rows name): its size, its alignment, its padding. `None` within them.
+    ///
+    /// The minimum size (16 bytes, or the block size) applies where the length is aligned with the
+    /// rest. Where it is outside the alignment (AEAD, encrypt-then-MAC) the aligned packet_length
+    /// and the padding of four bound it: OpenSSH sends a 1-byte payload under ChaCha20-Poly1305
+    /// with a packet_length of 8, 12 bytes with the length, and reads a packet_length from 5
+    /// (`packet.c`); libssh 0.12.2 does the same (an honest USERAUTH_SUCCESS, 2026-12-02).
+    pub fn faults(&self) -> Option<String> {
+        let block = usize::from(self.block.max(8));
+        let total = 4 + self.length as usize;
+        let min = block.max(16);
+        let mut faults = Vec::new();
+        if !self.length_outside && total < min {
+            faults.push(format!("under {min} bytes"));
+        }
+        match self.length_outside {
+            false if total % block != 0 => faults.push(format!("not a multiple of {block} bytes")),
+            true if self.length as usize % block != 0 => {
+                faults.push(format!("its packet_length not a multiple of {block}"))
+            }
+            _ => {}
+        }
+        if self.padding < 4 {
+            faults.push("with padding under 4".to_string());
+        }
+        (!faults.is_empty()).then(|| faults.join(", "))
+    }
+
+    /// "a cleartext packet" or "a packet sealed with <cipher>".
+    pub fn kind(&self) -> String {
+        match self.cipher {
+            None => "a cleartext packet".to_string(),
+            Some(c) => format!("a packet sealed with {c}"),
+        }
+    }
+
+    /// The packet and how it breaks the bounds, if it does: "a cleartext packet under 16 bytes,
+    /// with padding under 4 (packet_length 4, padding_length 0; RFC 4253 §6)".
+    pub fn below_bounds(&self) -> Option<String> {
+        self.faults().map(|f| {
+            format!(
+                "{} {f} (packet_length {}, padding_length {}; RFC 4253 §6)",
+                self.kind(),
+                self.length,
+                self.padding
+            )
+        })
+    }
 }
 
 /// Which way the bytes went, seen from the PUT.
@@ -91,7 +153,10 @@ pub enum Role {
 impl Role {
     /// Whether the PUT's `dir` is the client-to-server direction.
     pub fn is_c2s(self, dir: Dir) -> bool {
-        matches!((self, dir), (Role::Client, Dir::Out) | (Role::Server, Dir::In))
+        matches!(
+            (self, dir),
+            (Role::Client, Dir::Out) | (Role::Server, Dir::In)
+        )
     }
 }
 
@@ -125,9 +190,15 @@ impl KeyRecord {
 pub enum WireEvent {
     /// An identification string (RFC 4253 §4.2), or a line before it.
     Banner { dir: Dir, line: Vec<u8> },
-    /// A cleartext binary packet (before its direction's first NEWKEYS, which is the last one): its
-    /// sequence number and its payload (the message number first).
-    Plain { dir: Dir, seq: u32, payload: Vec<u8> },
+    /// A cleartext binary packet (before its direction's first NEWKEYS, which is the last one):
+    /// its sequence number, its payload (the message number first) and its padding_length (the
+    /// packet_length is one more than the payload and the padding: [`WireEvent::frame`]).
+    Plain {
+        dir: Dir,
+        seq: u32,
+        payload: Vec<u8>,
+        padding: u8,
+    },
     /// Bytes after their direction's first NEWKEYS: sealed, decrypted by `crate::wire_crypto`.
     Sealed { dir: Dir, bytes: Vec<u8> },
     /// Bytes the tap could not frame before NEWKEYS (a malformed stream): the direction stays
@@ -151,6 +222,19 @@ impl WireEvent {
             | WireEvent::Sealed { dir, .. }
             | WireEvent::Unframed { dir, .. } => Some(*dir),
             WireEvent::Keys(_) | WireEvent::Tick | WireEvent::Closed => None,
+        }
+    }
+
+    /// How a cleartext packet was framed.
+    pub fn frame(&self) -> Option<Frame> {
+        match self {
+            WireEvent::Plain {
+                payload, padding, ..
+            } => Some(Frame::cleartext(
+                (1 + payload.len() + usize::from(*padding)) as u32,
+                *padding,
+            )),
+            _ => None,
         }
     }
 
@@ -184,8 +268,6 @@ struct DirState {
     pending: Vec<u8>,
     /// The sequence number of the next packet (RFC 4253 §6.4).
     seq: u32,
-    /// Strict framing (see [`MIN_PACKET_LENGTH`]).
-    strict: bool,
 }
 
 impl DirState {
@@ -230,29 +312,26 @@ impl DirState {
                         return;
                     };
                     let packet_length = u32::from_be_bytes(len.try_into().unwrap()) as usize;
-                    let (min_length, min_padding) = if self.strict {
-                        (STRICT_MIN_PACKET_LENGTH, STRICT_MIN_PADDING)
-                    } else {
-                        (MIN_PACKET_LENGTH, MIN_PADDING)
-                    };
-                    // a packet_length below RFC 4253 §6's minimum (a 16-byte packet: 12) is framed as
-                    // long as the packet fills the 8-byte first block a PUT reads in the clear (§6),
-                    // the frame then being the same however the PUT reads it: libssh accepts a
-                    // packet_length of 4, and refusing it lost the whole direction (R10; its cost and
-                    // strict framing: MIN_PACKET_LENGTH). Below 4 the first block reaches into the
-                    // next packet: the tap cannot know which frame the PUT cuts
-                    if !(min_length..=MAX_PACKET).contains(&packet_length) {
+                    // a packet_length below RFC 4253 §6's minimum (a 16-byte packet: 12) is framed
+                    // as long as the packet fills the 8-byte first block a PUT
+                    // reads in the clear (§6), the frame then being the same
+                    // however the PUT reads it: libssh accepts a packet_length
+                    // of 4, and refusing it lost the whole direction (R10; FR2 reports
+                    // it: MIN_PACKET_LENGTH). Below 4 the first block reaches into the next packet:
+                    // the tap cannot know which frame the PUT cuts
+                    if !(MIN_PACKET_LENGTH..=MAX_PACKET).contains(&packet_length) {
                         return self.unframe(dir, events);
                     }
                     if self.pending.len() < 4 + packet_length {
                         return;
                     }
                     let padding = self.pending[4] as usize;
-                    // a payload (its message number) is needed. A padding below RFC 4253 §6's minimum
-                    // of four leaves the frame unambiguous: it is framed, as the sealed path does
-                    // (`wire_crypto`), since libssh accepts it and refusing it lost the whole direction
-                    // (R6 of `hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md`; strict framing refuses it)
-                    if padding < min_padding || padding + 2 > packet_length {
+                    // a payload (its message number) is needed. A padding below RFC 4253 §6's
+                    // minimum of four leaves the frame unambiguous: it is
+                    // framed, as the sealed path does (`wire_crypto`), since
+                    // libssh accepts it and refusing it lost the whole direction
+                    // (R6 of `hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md`; FR2 reports it)
+                    if padding + 2 > packet_length {
                         return self.unframe(dir, events);
                     }
                     let payload = self.pending[5..4 + packet_length - padding].to_vec();
@@ -260,7 +339,12 @@ impl DirState {
                     let seq = self.seq;
                     self.seq = self.seq.wrapping_add(1);
                     let newkeys = payload.first() == Some(&NEWKEYS);
-                    events.push(WireEvent::Plain { dir, seq, payload });
+                    events.push(WireEvent::Plain {
+                        dir,
+                        seq,
+                        payload,
+                        padding: padding as u8,
+                    });
                     if newkeys {
                         self.phase = Phase::Sealed;
                         let rest = std::mem::take(&mut self.pending);
@@ -295,10 +379,11 @@ pub struct WireLog {
     out_events: usize,
     closed: bool,
     /// The PUT was settled before each delivery (`crate::put::CAgent::settle`): it was waiting for
-    /// the input, so it emitted a tick's output after reading the first message of the tick's input.
+    /// the input, so it emitted a tick's output after reading the first message of the tick's
+    /// input.
     settled: bool,
-    /// The session was delivered in exact order (`crate::put::set_exact_order`): one byte at a time,
-    /// settled before each, so each tick's output follows the tick's input.
+    /// The session was delivered in exact order (`crate::put::set_exact_order`): one byte at a
+    /// time, settled before each, so each tick's output follows the tick's input.
     exact_order: bool,
     /// A client's pinned host key (its descriptor's `trusted_host`): the public-key
     /// blob it trusts, for HA2. `None` for a server, and in hand-built test logs.
@@ -319,8 +404,8 @@ impl WireLog {
             events: Vec::new(),
             keys: Vec::new(),
             bad_keys: 0,
-            dir_in: DirState { strict: strict_framing(), ..DirState::default() },
-            dir_out: DirState { strict: strict_framing(), ..DirState::default() },
+            dir_in: DirState::default(),
+            dir_out: DirState::default(),
             out_events: 0,
             closed: false,
             settled: false,
@@ -330,20 +415,6 @@ impl WireLog {
             decrypt_cache: RefCell::new(None),
             report_cache: RefCell::new(None),
         }
-    }
-
-    /// This log with strict framing on or off (see [`MIN_PACKET_LENGTH`]), whatever
-    /// `SSHPUFFIN_STRICT_FRAMING` says. Only before any bytes are recorded.
-    pub fn with_strict_framing(mut self, strict: bool) -> Self {
-        assert!(self.events.is_empty(), "the framing is chosen before any bytes are recorded");
-        self.dir_in.strict = strict;
-        self.dir_out.strict = strict;
-        self
-    }
-
-    /// Whether this log frames strictly (see [`MIN_PACKET_LENGTH`]).
-    pub fn strict_framing(&self) -> bool {
-        self.dir_in.strict
     }
 
     /// How many events of the PUT's output the log holds.
@@ -515,8 +586,8 @@ impl PartialEq for WireTap {
 /// Never compared: the differential leaves wire claims out, and two stacks' wires differ by
 /// construction (their own ephemeral keys).
 impl comparable::Comparable for WireTap {
-    type Desc = ();
     type Change = ();
+    type Desc = ();
 
     fn describe(&self) -> Self::Desc {}
 
@@ -528,11 +599,14 @@ impl comparable::Comparable for WireTap {
 dummy_extract_knowledge!(SshProtocolTypes, WireTap);
 dummy_codec!(SshProtocolTypes, WireTap);
 
-/// A cleartext binary packet (RFC 4253 §6) with the given payload and 4 bytes of padding, for tests.
+/// A cleartext binary packet (RFC 4253 §6) with the given payload, for tests: within §6's bounds, a
+/// multiple of 8 bytes with 4 to 11 bytes of padding.
 #[cfg(test)]
 pub(crate) fn test_packet(payload: &[u8]) -> Vec<u8> {
-    let padding = 4usize;
-    let mut out = ((1 + payload.len() + padding) as u32).to_be_bytes().to_vec();
+    let padding = 4 + (8 - (4 + 1 + payload.len() + 4) % 8) % 8;
+    let mut out = ((1 + payload.len() + padding) as u32)
+        .to_be_bytes()
+        .to_vec();
     out.push(padding as u8);
     out.extend_from_slice(payload);
     out.extend(std::iter::repeat(0).take(padding));

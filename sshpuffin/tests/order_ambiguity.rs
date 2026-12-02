@@ -1,5 +1,5 @@
-//! How often the order within a tick is ambiguous on a fuzzing corpus, and what an exact-order replay
-//! makes of it (the wire oracle's "Ambiguous order", `sshpuffin::wire_oracle::AMBIGUOUS`).
+//! How often the order within a tick is ambiguous on a fuzzing corpus, and what an exact-order
+//! replay makes of it (the wire oracle's "Ambiguous order", `sshpuffin::wire_oracle::AMBIGUOUS`).
 //!
 //! Not run by default: it replays a corpus directory. For example
 //!
@@ -15,26 +15,27 @@
 //! More options:
 //! - `SSHPUFFIN_CORPUS_SHARD=i/n`: only every n-th trace from the i-th, so that n processes share a
 //!   corpus.
-//! - `SSHPUFFIN_CORPUS_INDEX=<file>`: one line per readable trace, to compare two oracles trace by trace.
-//!   The fields, tab-separated: the file name; the monitor's distinct findings ("rule violation", or
-//!   "-"); the first finding; the policy's verdict on the whole trace (`SshSecurityViolationPolicy`,
-//!   both approaches, or "-"); the number of wire logs; whether two of them are one session, and SM7's
-//!   verdict on them ("-", "pair", or "pair+finding"); the classes of the monitor's findings
-//!   (`Finding::class`: "Security", "Conformance", both, or "-"); approach 2's full message, its
-//!   positions included (`violation::last_detailed_message`; the policy's verdict, field 4, is its
-//!   signature), or "-".
+//! - `SSHPUFFIN_CORPUS_INDEX=<file>`: one line per readable trace, to compare two oracles trace by
+//!   trace. The fields, tab-separated: the file name; the monitor's distinct findings ("rule
+//!   violation", or "-"); the first finding; the policy's verdict on the whole trace
+//!   (`SshSecurityViolationPolicy`, both approaches, or "-"); the number of wire logs; whether two
+//!   of them are one session, and SM7's verdict on them ("-", "pair", or "pair+finding"); the
+//!   classes of the monitor's findings (`Finding::class`: "Security", "Conformance", both, or "-");
+//!   approach 2's full message, its positions included (`violation::last_detailed_message`; the
+//!   policy's verdict, field 4, is its signature), or "-".
 //! - `SSHPUFFIN_CORPUS_NO_EXACT=1`: no exact-order replays.
 //! - `SSHPUFFIN_CORPUS_SIGNATURES=<file>`: one line per finding of every trace: role, rule, message
 //!   type and detail (tab-separated), for acknowledgment lists (`sshpuffin::acknowledged`).
 //! - `SSHPUFFIN_CORPUS_NEW_SIGNATURES=<file>`: the same lines, for the findings the campaign's
-//!   acknowledgment list leaves reported: those `sshpuffin::acknowledged::acknowledged` refuses, as the
-//!   campaign's policy decides (`SshSecurityViolationPolicy`). It needs the list,
+//!   acknowledgment list leaves reported: those `sshpuffin::acknowledged::acknowledged` refuses, as
+//!   the campaign's policy decides (`SshSecurityViolationPolicy`). It needs the list,
 //!   `SSHPUFFIN_ACKNOWLEDGED=<file>`; `SSHPUFFIN_ACKNOWLEDGED_PUT` is `SSHPUFFIN_CORPUS_PUT` unless
 //!   set, as `campaign.sh` sets it. The two-party findings (SM7, HA3, UA3), which no list
 //!   acknowledges, come as role `Pair`. The file is created even when nothing is new; a summary
 //!   ends the run ("new signatures (unacknowledged)", by role, rule and violation). The request:
 //!   `campaign-runs/triage-tools/REQUEST-corpus-new-signatures-mode.md` (triage, 2026-11-30).
-//! - `SSHPUFFIN_CORPUS_RESEED=1`: reseed every PUT factory before each execution, as the fuzzer does.
+//! - `SSHPUFFIN_CORPUS_RESEED=1`: reseed every PUT factory before each execution, as the fuzzer
+//!   does.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -58,13 +59,20 @@ fn run(put: &str, trace: &Trace<SshProtocolTypes>) -> TraceContext<SshProtocolBe
         ssh_registry().determinism_reseed_all_factories();
     }
     let desc = PutDescriptor::new(put, PutOptions::default());
-    let mapping: Vec<_> = trace.descriptors.iter().map(|d| (d.name, desc.clone())).collect();
+    let mapping: Vec<_> = trace
+        .descriptors
+        .iter()
+        .map(|d| (d.name, desc.clone()))
+        .collect();
     let mut ctx = TraceContext::new(Spawner::new(ssh_registry()).with_mapping(&mapping));
     let _ = trace.execute(&mut ctx, &mut 0, false);
     ctx
 }
 
-fn reports(ctx: &TraceContext<SshProtocolBehavior>, trace: &Trace<SshProtocolTypes>) -> Vec<(WireTap, Report)> {
+fn reports(
+    ctx: &TraceContext<SshProtocolBehavior>,
+    trace: &Trace<SshProtocolTypes>,
+) -> Vec<(WireTap, Report)> {
     trace
         .descriptors
         .iter()
@@ -89,9 +97,14 @@ fn batches(log: &WireLog) -> (usize, usize) {
         .collect();
     let mut per_tick = BTreeMap::<usize, usize>::new();
     for m in msgs.iter().filter(|m| m.dir == Dir::In) {
-        *per_tick.entry(ticks.partition_point(|t| *t < m.event)).or_default() += 1;
+        *per_tick
+            .entry(ticks.partition_point(|t| *t < m.event))
+            .or_default() += 1;
     }
-    (per_tick.len(), per_tick.values().filter(|n| **n >= 2).count())
+    (
+        per_tick.len(),
+        per_tick.values().filter(|n| **n >= 2).count(),
+    )
 }
 
 /// Copy a flagged trace to `out` and add a line to `out/index.tsv`: file, verdict, first finding.
@@ -102,9 +115,23 @@ fn export(out: &str, path: &std::path::Path, verdict: &str, reports: &[(WireTap,
     std::fs::copy(path, std::path::Path::new(out).join(name)).unwrap();
     let first = reports
         .iter()
-        .find_map(|(tap, r)| r.findings.first().map(|f| format!("{:?} {} at event {}: {}", tap.log().role(), f.rule, f.event, f.detail)))
+        .find_map(|(tap, r)| {
+            r.findings.first().map(|f| {
+                format!(
+                    "{:?} {} at event {}: {}",
+                    tap.log().role(),
+                    f.rule,
+                    f.event,
+                    f.detail
+                )
+            })
+        })
         .unwrap_or_default();
-    let mut index = std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(out).join("index.tsv")).unwrap();
+    let mut index = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::path::Path::new(out).join("index.tsv"))
+        .unwrap();
     writeln!(index, "{}\t{verdict}\t{first}", name.to_string_lossy()).unwrap();
 }
 
@@ -131,7 +158,8 @@ fn policy_verdict(ctx: &TraceContext<SshProtocolBehavior>) -> String {
     }
 }
 
-/// M1: whether two of the trace's wire logs are the two ends of one keyed session, and SM7's verdict.
+/// M1: whether two of the trace's wire logs are the two ends of one keyed session, and SM7's
+/// verdict.
 fn two_party(reports: &[(WireTap, Report)]) -> &'static str {
     let logs: Vec<_> = reports.iter().map(|(t, _)| t.log()).collect();
     let mut seen = "-";
@@ -166,12 +194,23 @@ fn pair_findings(reports: &[(WireTap, Report)]) -> Vec<Finding> {
 
 /// A signature line: role, rule, message type, detail (tab-separated).
 fn signature_line(role: &str, f: &Finding) -> String {
-    format!("{role}\t{}\t{}\t{}\n", f.rule, f.msg_type, f.detail.replace(['\t', '\n'], " "))
+    format!(
+        "{role}\t{}\t{}\t{}\n",
+        f.rule,
+        f.msg_type,
+        f.detail.replace(['\t', '\n'], " ")
+    )
 }
 
 fn append(file: &str, text: &str) {
     use std::io::Write;
-    std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap().write_all(text.as_bytes()).unwrap();
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
 }
 
 #[test]
@@ -182,12 +221,18 @@ fn corpus_order_ambiguity() {
         return;
     };
     let put = std::env::var("SSHPUFFIN_CORPUS_PUT").expect("SSHPUFFIN_CORPUS_PUT");
-    let every: usize = std::env::var("SSHPUFFIN_CORPUS_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let every: usize = std::env::var("SSHPUFFIN_CORPUS_EVERY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
     let mut files: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x == "trace"))
-        .filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
+        .filter(|p| {
+            !p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+        })
         .collect();
     files.sort();
     let files: Vec<_> = files.into_iter().step_by(every).collect();
@@ -195,7 +240,12 @@ fn corpus_order_ambiguity() {
         let (i, n) = v.split_once('/')?;
         Some((i.parse::<usize>().ok()?, n.parse::<usize>().ok()?))
     }) {
-        Some((i, n)) if n > 0 => files.into_iter().enumerate().filter(|(k, _)| k % n == i).map(|(_, f)| f).collect(),
+        Some((i, n)) if n > 0 => files
+            .into_iter()
+            .enumerate()
+            .filter(|(k, _)| k % n == i)
+            .map(|(_, f)| f)
+            .collect(),
         _ => files,
     };
     let index_path = std::env::var("SSHPUFFIN_CORPUS_INDEX").ok();
@@ -219,7 +269,10 @@ fn corpus_order_ambiguity() {
     let mut findings = BTreeMap::<String, usize>::new();
     let mut ambiguous_traces = Vec::new();
     for path in &files {
-        let Ok(trace) = std::fs::read(path).map_err(|_| ()).and_then(|b| Trace::<SshProtocolTypes>::deserialize_postcard(&b).map_err(|_| ())) else {
+        let Ok(trace) = std::fs::read(path)
+            .map_err(|_| ())
+            .and_then(|b| Trace::<SshProtocolTypes>::deserialize_postcard(&b).map_err(|_| ()))
+        else {
             unreadable += 1;
             continue;
         };
@@ -273,12 +326,16 @@ fn corpus_order_ambiguity() {
                 let role = tap.log().role();
                 for f in r.findings.iter().filter(|f| !acknowledged(role, f)) {
                     out += &signature_line(&format!("{role:?}"), f);
-                    *new_found.entry(format!("{role:?} {} {}", f.rule, f.violation)).or_default() += 1;
+                    *new_found
+                        .entry(format!("{role:?} {} {}", f.rule, f.violation))
+                        .or_default() += 1;
                 }
             }
             for f in pair_findings(&rs) {
                 out += &signature_line("Pair", &f);
-                *new_found.entry(format!("Pair {} {}", f.rule, f.violation)).or_default() += 1;
+                *new_found
+                    .entry(format!("Pair {} {}", f.rule, f.violation))
+                    .or_default() += 1;
             }
             append(file, &out);
         }
@@ -287,27 +344,57 @@ fn corpus_order_ambiguity() {
             let rs = reports(&ctx, &trace);
             let first = rs
                 .iter()
-                .find_map(|(tap, r)| r.findings.first().map(|f| format!("{:?} {} at event {}: {}", tap.log().role(), f.rule, f.event, f.detail)))
+                .find_map(|(tap, r)| {
+                    r.findings.first().map(|f| {
+                        format!(
+                            "{:?} {} at event {}: {}",
+                            tap.log().role(),
+                            f.rule,
+                            f.event,
+                            f.detail
+                        )
+                    })
+                })
                 .unwrap_or_else(|| "-".into())
                 .replace(['\t', '\n'], " ");
-            let mut classes: Vec<String> = rs.iter().flat_map(|(_, r)| r.findings.iter().map(|f| format!("{:?}", f.class()))).collect();
+            let mut classes: Vec<String> = rs
+                .iter()
+                .flat_map(|(_, r)| r.findings.iter().map(|f| format!("{:?}", f.class())))
+                .collect();
             classes.sort();
             classes.dedup();
             let policy = policy_verdict(&ctx).replace(['\t', '\n'], " ");
-            let detailed = sshpuffin::violation::last_detailed_message().unwrap_or_else(|| "-".into()).replace(['\t', '\n'], " ");
+            let detailed = sshpuffin::violation::last_detailed_message()
+                .unwrap_or_else(|| "-".into())
+                .replace(['\t', '\n'], " ");
             let line = format!(
                 "{}\t{}\t{first}\t{policy}\t{}\t{}\t{}\t{detailed}\n",
                 path.file_name().unwrap().to_string_lossy(),
                 if flagged { verdict.as_str() } else { "-" },
                 rs.len(),
                 two_party(&rs),
-                if classes.is_empty() { "-".to_string() } else { classes.join("+") }
+                if classes.is_empty() {
+                    "-".to_string()
+                } else {
+                    classes.join("+")
+                }
             );
-            std::fs::OpenOptions::new().create(true).append(true).open(index).unwrap().write_all(line.as_bytes()).unwrap();
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(index)
+                .unwrap()
+                .write_all(line.as_bytes())
+                .unwrap();
         }
         let replay = std::env::var("SSHPUFFIN_CORPUS_NO_EXACT").is_err();
         if let (true, Ok(out)) = (flagged, std::env::var("SSHPUFFIN_CORPUS_EXPORT")) {
-            export(&out, path, &verdict_of(&ctx, &trace), &reports(&ctx, &trace));
+            export(
+                &out,
+                path,
+                &verdict_of(&ctx, &trace),
+                &reports(&ctx, &trace),
+            );
         }
         if replay && (ambiguous || flagged || traces % 10 == 0) {
             ambiguous_traces.push((verdict_of(&ctx, &trace), trace));
@@ -325,7 +412,10 @@ fn corpus_order_ambiguity() {
     if new_signatures.is_some() {
         eprintln!("  new signatures (unacknowledged): {new_found:?}");
     }
-    eprintln!("  traces replayed in exact order (flagged, and every 10th): {}", ambiguous_traces.len());
+    eprintln!(
+        "  traces replayed in exact order (flagged, and every 10th): {}",
+        ambiguous_traces.len()
+    );
 
     // the triage: replay those in exact order
     let mut settled = BTreeMap::<String, usize>::new();
@@ -340,7 +430,9 @@ fn corpus_order_ambiguity() {
         let exact = verdict_of(&ctx, trace);
         for (tap, r) in reports(&ctx, trace) {
             if !tap.log().exact_order() {
-                eprintln!("    a log lost exact order (the PUT did not settle, or past MAX_EXACT_BYTES)");
+                eprintln!(
+                    "    a log lost exact order (the PUT did not settle, or past MAX_EXACT_BYTES)"
+                );
             }
             for f in &r.findings {
                 if shown < 10 && *normal != exact {
@@ -349,8 +441,16 @@ fn corpus_order_ambiguity() {
                 }
             }
         }
-        let show = |v: &String| if v.is_empty() { "-".to_string() } else { v.clone() };
-        *settled.entry(format!("{} => {}", show(normal), show(&exact))).or_default() += 1;
+        let show = |v: &String| {
+            if v.is_empty() {
+                "-".to_string()
+            } else {
+                v.clone()
+            }
+        };
+        *settled
+            .entry(format!("{} => {}", show(normal), show(&exact)))
+            .or_default() += 1;
     }
     if !ambiguous_traces.is_empty() {
         eprintln!(
@@ -369,19 +469,34 @@ fn dump_trace() {
         return;
     };
     let put = std::env::var("SSHPUFFIN_CORPUS_PUT").expect("SSHPUFFIN_CORPUS_PUT");
-    let trace = Trace::<SshProtocolTypes>::deserialize_postcard(&std::fs::read(path).unwrap()).unwrap();
+    let trace =
+        Trace::<SshProtocolTypes>::deserialize_postcard(&std::fs::read(path).unwrap()).unwrap();
     let ctx = run(&put, &trace);
     for (tap, r) in reports(&ctx, &trace) {
         let log = tap.log();
         eprintln!("{:?}: findings {:#?}", log.role(), r.findings);
         eprintln!("  inconclusive {:?}", r.inconclusive);
         for (i, e) in log.events().iter().enumerate() {
-            let show = |b: &[u8]| b.iter().take(48).map(|x| format!("{x:02x}")).collect::<String>();
+            let show = |b: &[u8]| {
+                b.iter()
+                    .take(48)
+                    .map(|x| format!("{x:02x}"))
+                    .collect::<String>()
+            };
             match e {
-                WireEvent::Banner { dir, line } => eprintln!("  event {i:3} {dir:?} banner {:?}", String::from_utf8_lossy(&line[..line.len().min(80)])),
-                WireEvent::Unframed { dir, bytes } => eprintln!("  event {i:3} {dir:?} UNFRAMED {} bytes: {}", bytes.len(), show(bytes)),
+                WireEvent::Banner { dir, line } => eprintln!(
+                    "  event {i:3} {dir:?} banner {:?}",
+                    String::from_utf8_lossy(&line[..line.len().min(80)])
+                ),
+                WireEvent::Unframed { dir, bytes } => eprintln!(
+                    "  event {i:3} {dir:?} UNFRAMED {} bytes: {}",
+                    bytes.len(),
+                    show(bytes)
+                ),
                 WireEvent::Closed { .. } => eprintln!("  event {i:3} closed {e:?}"),
-                WireEvent::Sealed { dir, bytes } => eprintln!("  event {i:3} {dir:?} sealed bytes {}", bytes.len()),
+                WireEvent::Sealed { dir, bytes } => {
+                    eprintln!("  event {i:3} {dir:?} sealed bytes {}", bytes.len())
+                }
                 WireEvent::Tick => eprintln!("  event {i:3} tick"),
                 WireEvent::Keys(k) => eprintln!("  event {i:3} keys {k}"),
                 _ => {}
@@ -422,9 +537,32 @@ fn dump_trace() {
                     _ => {}
                 }
             }
-            let hex: String = m.payload.iter().take(160).map(|b| format!("{b:02x}")).collect();
-            let text: String = m.payload.iter().take(160).map(|b| if b.is_ascii_graphic() { *b as char } else { '.' }).collect();
-            eprintln!("  event {:3} {:?} sealed={} type {:3} len {:4} {hex}\n      {text}", m.event, m.dir, m.sealed, m.payload[0], m.payload.len());
+            let hex: String = m
+                .payload
+                .iter()
+                .take(160)
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let text: String = m
+                .payload
+                .iter()
+                .take(160)
+                .map(|b| {
+                    if b.is_ascii_graphic() {
+                        *b as char
+                    } else {
+                        '.'
+                    }
+                })
+                .collect();
+            eprintln!(
+                "  event {:3} {:?} sealed={} type {:3} len {:4} {hex}\n      {text}",
+                m.event,
+                m.dir,
+                m.sealed,
+                m.payload[0],
+                m.payload.len()
+            );
         }
     }
 }

@@ -16,9 +16,12 @@ use puffin::put_registry::Factory;
 use puffin::stream::Stream;
 
 use crate::claim::{SshClaim, SshClaimInner};
-use crate::protocol::{AgentType, LoginMethod, RawSshMessageFlight, SshDescriptorConfig, SshProtocolBehavior};
+use crate::protocol::{
+    AgentType, LoginMethod, RawSshMessageFlight, SshDescriptorConfig, SshProtocolBehavior,
+};
 use crate::put_registry::bindings::{
-    Claim, AGENT, CLAIMER_CB, SSH_AGENT_DESCRIPTOR, SSH_AGENT_ROLE, SSH_LOGIN_METHOD, SSH_PUT_INTERFACE,
+    Claim, AGENT, CLAIMER_CB, SSH_AGENT_DESCRIPTOR, SSH_AGENT_ROLE, SSH_LOGIN_METHOD,
+    SSH_PUT_INTERFACE,
 };
 use crate::ssh::deframe::SshMessageDeframer;
 use crate::wiretap::{Role, WireTap};
@@ -228,8 +231,8 @@ pub struct CAgent {
     tap: WireTap,
     /// The trace's claim list, where each session's wire claim goes.
     claims: GlobalClaimList<SshClaim>,
-    /// Output drained from the harness at `progress` and not yet taken by the trace: served first by
-    /// `take_message_from_outbound`, so the trace gets the same bytes in the same order.
+    /// Output drained from the harness at `progress` and not yet taken by the trace: served first
+    /// by `take_message_from_outbound`, so the trace gets the same bytes in the same order.
     pending_out: Vec<u8>,
     /// A failure the drain met reading the harness, replayed to the trace once `pending_out` is
     /// consumed (a socket error is reported once, and the trace must see it).
@@ -266,21 +269,22 @@ pub fn set_output_drain(on: bool) {
 /// Whether new sessions are delivered in exact order, to settle the wire oracle's "Ambiguous order"
 /// (`crate::wire_oracle::AMBIGUOUS`). 0: not read yet, 1: on, 2: off.
 ///
-/// By default an input is delivered at once, the PUT settled before it (`CAgent::settle`): the tick's
-/// output follows the input's first message, but the PUT may read several messages of one input in
-/// one tick, and the tap does not see where among them it emitted its output. In exact order,
-/// `add_to_inbound` delivers one byte at a time and lets the PUT settle (progress until it emits
-/// nothing) before each byte. The PUT was then waiting for each byte it is given, so what it emits
-/// after the byte completing a message, it emitted after reading that message: the wire log's order
-/// is the PUT's. It costs a library step per byte, and the PUT never reads two messages at once: a
-/// mode to replay a trace in, not to fuzz in.
+/// By default an input is delivered at once, the PUT settled before it (`CAgent::settle`): the
+/// tick's output follows the input's first message, but the PUT may read several messages of one
+/// input in one tick, and the tap does not see where among them it emitted its output. In exact
+/// order, `add_to_inbound` delivers one byte at a time and lets the PUT settle (progress until it
+/// emits nothing) before each byte. The PUT was then waiting for each byte it is given, so what it
+/// emits after the byte completing a message, it emitted after reading that message: the wire log's
+/// order is the PUT's. It costs a library step per byte, and the PUT never reads two messages at
+/// once: a mode to replay a trace in, not to fuzz in.
 static EXACT_ORDER: AtomicU8 = AtomicU8::new(0);
 
-/// The most ticks of one settle (`CAgent::settle`, before a delivery, or a byte in exact order) that
-/// emit output and read no input: a PUT still emitting after them is not settled. A tick that reads
-/// input does not count: what is unread only shrinks, so those ticks are bounded by it. The libssh
-/// client reads 4 KiB per tick while it waits for a channel reply, so a 64 KiB delivery takes 16
-/// ticks, and a cap on all ticks made such a session lose its mark, and every tick its order.
+/// The most ticks of one settle (`CAgent::settle`, before a delivery, or a byte in exact order)
+/// that emit output and read no input: a PUT still emitting after them is not settled. A tick that
+/// reads input does not count: what is unread only shrinks, so those ticks are bounded by it. The
+/// libssh client reads 4 KiB per tick while it waits for a channel reply, so a 64 KiB delivery
+/// takes 16 ticks, and a cap on all ticks made such a session lose its mark, and every tick its
+/// order.
 pub const MAX_SETTLE: usize = 16;
 
 /// The most ticks of one settle in all, a guard: a PUT still busy after them is not settled.
@@ -299,12 +303,16 @@ pub struct Settling {
 impl Settling {
     /// Before the first tick, `unread` bytes not read yet.
     pub fn new(unread: Option<usize>) -> Self {
-        Settling { unread, emitting: 0, ticks: 0 }
+        Settling {
+            unread,
+            emitting: 0,
+            ticks: 0,
+        }
     }
 
     /// After a tick that `emitted` output or not and left `unread` bytes: `Some(true)` the PUT is
-    /// settled (the tick emitted nothing and read nothing), `Some(false)` it is not and settling gives
-    /// up, `None` tick again.
+    /// settled (the tick emitted nothing and read nothing), `Some(false)` it is not and settling
+    /// gives up, `None` tick again.
     pub fn after_tick(&mut self, emitted: bool, unread: Option<usize>) -> Option<bool> {
         let reading = matches!((self.unread, unread), (Some(u), Some(n)) if n < u);
         self.unread = unread;
@@ -323,9 +331,9 @@ impl Settling {
 }
 
 /// The most bytes of one session delivered one at a time in exact order: past it, the rest goes as
-/// usual (settled before each delivery) and the log loses the exact mark, so the wire oracle searches
-/// its ticks again. A fuzzed trace can carry megabytes, and each byte costs a library step and two
-/// log events.
+/// usual (settled before each delivery) and the log loses the exact mark, so the wire oracle
+/// searches its ticks again. A fuzzed trace can carry megabytes, and each byte costs a library step
+/// and two log events.
 pub const MAX_EXACT_BYTES: usize = 256 * 1024;
 
 /// Whether new sessions are delivered in exact order (see [`EXACT_ORDER`]): off unless
@@ -347,11 +355,13 @@ pub fn set_exact_order(on: bool) {
     EXACT_ORDER.store(if on { 1 } else { 2 }, Ordering::SeqCst);
 }
 
-/// A host identity (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): hostHonest, the server PUTs' key, or
-/// one of the attacker's. Each client agent trusts one, its descriptor's `trusted_host`: by default
-/// hostAttackerTrusted, the key a client facing the fuzzer trusts; hostHonest in the seeds where it
-/// talks to an honest server PUT. No client trusts hostAttackerUntrusted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+/// A host identity (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): hostHonest, the server PUTs' key,
+/// or one of the attacker's. Each client agent trusts one, its descriptor's `trusted_host`: by
+/// default hostAttackerTrusted, the key a client facing the fuzzer trusts; hostHonest in the seeds
+/// where it talks to an honest server PUT. No client trusts hostAttackerUntrusted.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub enum HostId {
     Honest,
     #[default]
@@ -362,7 +372,8 @@ pub enum HostId {
 /// The public-key blob of host identity `id`.
 pub fn host_key_blob(id: HostId) -> Vec<u8> {
     use crate::ssh::fn_impl::fn_crypto::{
-        fn_host_attacker_trusted_pubkey_bytes, fn_host_attacker_untrusted_pubkey_bytes, fn_host_honest_pubkey_bytes,
+        fn_host_attacker_trusted_pubkey_bytes, fn_host_attacker_untrusted_pubkey_bytes,
+        fn_host_honest_pubkey_bytes,
     };
     let k_s = match id {
         HostId::Honest => fn_host_honest_pubkey_bytes(),
@@ -377,10 +388,12 @@ pub fn host_key_blob(id: HostId) -> Vec<u8> {
 /// ("puffin-dummy"), written once per process and pin.
 fn known_hosts_file(id: HostId) -> &'static std::ffi::CStr {
     use std::sync::OnceLock;
-    static FILES: [OnceLock<std::ffi::CString>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    static FILES: [OnceLock<std::ffi::CString>; 3] =
+        [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     let i = id as usize;
     FILES[i].get_or_init(|| {
-        let path = existing_or_tmp(std::env::temp_dir()).join(format!("puffin-known-hosts-{}-{id:?}", std::process::id()));
+        let path = existing_or_tmp(std::env::temp_dir())
+            .join(format!("puffin-known-hosts-{}-{id:?}", std::process::id()));
         let line = format!("puffin-dummy ssh-rsa {}\n", base64(&host_key_blob(id)));
         std::fs::write(&path, line).expect("known_hosts file");
         std::ffi::CString::new(path.to_string_lossy().into_owned()).unwrap()
@@ -403,17 +416,30 @@ fn base64(data: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
         for (k, shift) in [18, 12, 6, 0].into_iter().enumerate() {
-            out.push(if k <= chunk.len() { A[(n >> shift) as usize & 63] as char } else { '=' });
+            out.push(if k <= chunk.len() {
+                A[(n >> shift) as usize & 63] as char
+            } else {
+                '='
+            });
         }
     }
     out
 }
 
 /// Start a session's wire log and claim it for `agent_name`, a client trusting `pin`.
-fn claim_new_tap(claims: &GlobalClaimList<SshClaim>, agent_name: AgentName, role: Role, pin: Option<HostId>) -> WireTap {
+fn claim_new_tap(
+    claims: &GlobalClaimList<SshClaim>,
+    agent_name: AgentName,
+    role: Role,
+    pin: Option<HostId>,
+) -> WireTap {
     let tap = WireTap::new(role);
     // settling needs the output drained at every tick
     if tap_on() && OUTPUT_DRAIN.load(Ordering::SeqCst) {
@@ -471,12 +497,18 @@ impl CAgent {
             hostkey_algos: as_ptr(&hostkey_c),
             server_sig_algs: as_ptr(&server_sig_algs_c),
             known_hosts: pin.map_or(std::ptr::null(), |id| known_hosts_file(id).as_ptr()),
-            host_key_pin: if pin_blob.is_empty() { std::ptr::null() } else { pin_blob.as_ptr() },
+            host_key_pin: if pin_blob.is_empty() {
+                std::ptr::null()
+            } else {
+                pin_blob.as_ptr()
+            },
             host_key_pin_len: pin_blob.len(),
             login_method: match cfg.login_method {
                 None => SSH_LOGIN_METHOD::SSH_LOGIN_DEFAULT,
                 Some(LoginMethod::Password) => SSH_LOGIN_METHOD::SSH_LOGIN_PASSWORD,
-                Some(LoginMethod::KeyboardInteractive) => SSH_LOGIN_METHOD::SSH_LOGIN_KEYBOARD_INTERACTIVE,
+                Some(LoginMethod::KeyboardInteractive) => {
+                    SSH_LOGIN_METHOD::SSH_LOGIN_KEYBOARD_INTERACTIVE
+                }
                 Some(LoginMethod::Publickey) => SSH_LOGIN_METHOD::SSH_LOGIN_PUBLICKEY,
             },
         };
@@ -571,9 +603,9 @@ impl CAgent {
     }
 
     /// Read what the PUT has emitted so far into the wire log and `pending_out` (see
-    /// [`OUTPUT_DRAIN`]), after a tick marker. Stops at the first read that returns nothing or would
-    /// block; a failure is kept for `take_message_from_outbound` to return, after the bytes read
-    /// before it.
+    /// [`OUTPUT_DRAIN`]), after a tick marker. Stops at the first read that returns nothing or
+    /// would block; a failure is kept for `take_message_from_outbound` to return, after the
+    /// bytes read before it.
     fn drain_output(&mut self) {
         if !OUTPUT_DRAIN.load(Ordering::SeqCst) || !tap_on() || self.pending_err.is_some() {
             return;
@@ -624,7 +656,12 @@ impl Put<SshProtocolBehavior> for CAgent {
         self.pending_err = None;
         self.exact_bytes = 0;
         // A new session, so a new wire log under the new name.
-        self.tap = claim_new_tap(&self.claims, new_name, role_of(&self.descriptor), pin_of(&self.descriptor));
+        self.tap = claim_new_tap(
+            &self.claims,
+            new_name,
+            role_of(&self.descriptor),
+            pin_of(&self.descriptor),
+        );
         // The C side restarts the session (a fresh handshake, plaintext again), so
         // the deframer must drop any buffered bytes AND its post-NewKeys encrypted
         // state — otherwise the new handshake's plaintext KEXINIT would be treated
@@ -705,8 +742,8 @@ impl CAgent {
     /// when it is given some (`WireLog::settled`). A tick that emits nothing may still be reading:
     /// libssh reads 4 KiB per poll and the harness bounds its polls per tick, so a large delivery
     /// takes several ticks, and the PUT's answer to it would otherwise follow the next delivery.
-    /// False if a tick failed. A PUT that settling gives up on ([`Settling`]) is not settled: its log
-    /// loses the mark.
+    /// False if a tick failed. A PUT that settling gives up on ([`Settling`]) is not settled: its
+    /// log loses the mark.
     fn settle(&mut self) -> bool {
         let mut settling = Settling::new(self.unread_inbound());
         loop {
@@ -847,7 +884,8 @@ impl<'a> Read for CReader<'a> {
         match result {
             Ok(_) => {
                 if tap_on() {
-                    self.tap.record(|log| log.record_outbound(&buf[..readbytes.min(buf.len())]));
+                    self.tap
+                        .record(|log| log.record_outbound(&buf[..readbytes.min(buf.len())]));
                 }
                 Ok(readbytes)
             }
@@ -892,8 +930,16 @@ mod known_hosts_tests {
         if here.is_dir() {
             assert_eq!(existing_or_tmp(here.clone()), here);
         }
-        let path = known_hosts_file(HostId::AttackerTrusted).to_str().unwrap().to_string();
-        assert!(std::fs::read_to_string(&path).unwrap().starts_with("puffin-dummy ssh-rsa "), "{path}");
+        let path = known_hosts_file(HostId::AttackerTrusted)
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .starts_with("puffin-dummy ssh-rsa "),
+            "{path}"
+        );
     }
 }
 
@@ -901,9 +947,12 @@ mod known_hosts_tests {
 mod settle_tests {
     use super::{Settling, MAX_SETTLE, MAX_SETTLE_TICKS};
 
-    /// The number of ticks until settling decides, and its decision, for ticks that emit (or not) and
-    /// leave the given unread counts.
-    fn run(start: Option<usize>, ticks: impl IntoIterator<Item = (bool, Option<usize>)>) -> (usize, Option<bool>) {
+    /// The number of ticks until settling decides, and its decision, for ticks that emit (or not)
+    /// and leave the given unread counts.
+    fn run(
+        start: Option<usize>,
+        ticks: impl IntoIterator<Item = (bool, Option<usize>)>,
+    ) -> (usize, Option<bool>) {
         let mut s = Settling::new(start);
         for (i, (emitted, unread)) in ticks.into_iter().enumerate() {
             if let Some(d) = s.after_tick(emitted, unread) {
@@ -916,7 +965,11 @@ mod settle_tests {
     #[test]
     fn a_quiet_tick_settles() {
         assert_eq!(run(Some(0), [(false, Some(0))]), (1, Some(true)));
-        assert_eq!(run(None, [(false, None)]), (1, Some(true)), "a harness that does not tell");
+        assert_eq!(
+            run(None, [(false, None)]),
+            (1, Some(true)),
+            "a harness that does not tell"
+        );
     }
 
     /// The libssh client in its channel state: 65,572 bytes, 4 KiB per silent tick, are 17 reading
@@ -924,17 +977,28 @@ mod settle_tests {
     #[test]
     fn reading_ticks_do_not_count() {
         let unread = |i: usize| Some(65_572usize.saturating_sub(4096 * (i + 1)));
-        let ticks = (0..17).map(|i| (false, unread(i))).chain([(true, Some(0)), (false, Some(0))]);
+        let ticks = (0..17)
+            .map(|i| (false, unread(i)))
+            .chain([(true, Some(0)), (false, Some(0))]);
         assert_eq!(run(Some(65_572), ticks), (19, Some(true)));
     }
 
     #[test]
     fn a_put_that_keeps_emitting_is_not_settled() {
-        assert_eq!(run(Some(0), std::iter::repeat((true, Some(0)))), (MAX_SETTLE, Some(false)));
-        assert_eq!(run(None, std::iter::repeat((true, None))), (MAX_SETTLE, Some(false)));
+        assert_eq!(
+            run(Some(0), std::iter::repeat((true, Some(0)))),
+            (MAX_SETTLE, Some(false))
+        );
+        assert_eq!(
+            run(None, std::iter::repeat((true, None))),
+            (MAX_SETTLE, Some(false))
+        );
         // ticks that read are bounded by the guard alone
         let reading = (0..).map(|i: usize| (true, Some(usize::MAX - 1 - i)));
-        assert_eq!(run(Some(usize::MAX), reading), (MAX_SETTLE_TICKS, Some(false)));
+        assert_eq!(
+            run(Some(usize::MAX), reading),
+            (MAX_SETTLE_TICKS, Some(false))
+        );
     }
 }
 
@@ -942,7 +1006,15 @@ mod settle_tests {
 mod pin_tests {
     #[test]
     fn base64_is_rfc_4648() {
-        for (raw, b64) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {
+        for (raw, b64) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
             assert_eq!(super::base64(raw.as_bytes()), b64);
         }
     }

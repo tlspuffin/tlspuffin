@@ -235,14 +235,10 @@ fn server_session_clients_reach_done() {
     }
 }
 
-/// Whether the build `put` serves keyboard-interactive: libssh always, wolfSSH when built with it.
+/// Whether the build `put` serves keyboard-interactive: its registered capability (open item 6,
+/// Gemini audit F-11), which the build derives from the library, not from the PUT's name.
 fn has_kbdint(put: &str) -> bool {
-    if put.starts_with("libssh") {
-        return true;
-    }
-    let vendor = std::env::var("VENDOR_DIR").unwrap_or_else(|_| format!("{}/../vendor", env!("CARGO_MANIFEST_DIR")));
-    std::fs::read_to_string(format!("{vendor}/{put}/include/wolfssh/puffin_features.h"))
-        .is_ok_and(|h| h.lines().any(|l| l.trim() == "#define WOLFSSH_KEYBOARD_INTERACTIVE"))
+    sshpuffin::put_registry::put_supports(put, sshpuffin::put_registry::KEYBOARD_INTERACTIVE)
 }
 
 /// The seeds of the `default` and `with-divergent` corpora are valid starting points on every PUT:
@@ -254,8 +250,8 @@ fn has_kbdint(put: &str) -> bool {
 ///     exchange hash H, 32 bytes), which the s2c decryption recipe reads. Except the client of
 ///     `seed_server_attacker_session_aesgcm_untrusted`, which must refuse the host key: wolfSSH's
 ///     refuses it inside the key exchange, before H.
-/// The two-PUT keyboard-interactive seed needs a server that serves it: not the wolfSSH builds without
-/// keyboard-interactive (all but 1.6.0).
+/// The two-PUT keyboard-interactive seed needs a server that serves it: not the wolfSSH builds
+/// without keyboard-interactive (all but 1.6.0).
 #[test]
 fn corpus_seeds_run_on_every_put() {
     let client = AgentName::first();
@@ -490,7 +486,10 @@ fn input_with_symbol(trace: &SshTrace, name: &str) -> usize {
 /// verifies, while the request around it is the same.
 fn break_signature(term: &mut SshTerm) {
     if let DYTerm::Application(function, args) = &mut term.term {
-        if function.name().ends_with("fn_sign_userauth_attacker_authorized") {
+        if function
+            .name()
+            .ends_with("fn_sign_userauth_attacker_authorized")
+        {
             let (signed, other): (SshTerm, SshTerm) =
                 (term! { fn_ssh_connection }, term! { fn_ssh_userauth });
             replace_term(&mut args[3], &signed, &other);
@@ -500,22 +499,24 @@ fn break_signature(term: &mut SshTerm) {
     }
 }
 
-/// `puts` without the wolfSSH builds before 1.5.0, the held-out 1.4.20 and 1.4.21 builds (added for the
-/// CVE work after the session tests were written). As servers they behave otherwise on three of them
-/// (plan item G of hunt/PLAN-2026-11-28.md, 2026-11-30; held-out builds are on hold):
+/// `puts` without the wolfSSH builds before 1.5.0, the held-out 1.4.20 and 1.4.21 builds (added for
+/// the CVE work after the session tests were written). As servers they behave otherwise on three of
+/// them (plan item G of hunt/PLAN-2026-11-28.md, 2026-11-30; held-out builds are on hold):
 /// - under the differential's uniform configuration they cannot negotiate the host-key algorithm
 ///   (WS_MATCH_KEY_ALGO_E, as `presets.toml` notes);
 /// - wolfSSH 1.4.21 goes on after a SERVICE_REQUEST other than ssh-userauth, and after the peer's
 ///   DISCONNECT once its session is DONE, where 1.5.0 and later end the session.
-/// Seen on 1.4.21, the first of them the tests reached; 1.4.20 is skipped with it. The test names the
-/// builds it skips.
+/// Seen on 1.4.21, the first of them the tests reached; 1.4.20 is skipped with it. The test names
+/// the builds it skips.
 fn without_old_wolfssh(puts: Vec<String>, test: &str) -> Vec<String> {
     let wolfssh = put_names("wolfssh");
     let (old, kept): (Vec<_>, Vec<_>) = puts
         .into_iter()
         .partition(|put| wolfssh.contains(put) && library_version(put) < vec![1, 5]);
     if !old.is_empty() {
-        eprintln!("{test}: skipped, wolfSSH before 1.5.0 behaves otherwise here (plan item G): {old:?}");
+        eprintln!(
+            "{test}: skipped, wolfSSH before 1.5.0 behaves otherwise here (plan item G): {old:?}"
+        );
     }
     kept
 }
@@ -875,7 +876,9 @@ fn fn_username_with_nul() -> Result<Username, FnError> {
 }
 
 fn fn_username_too_long() -> Result<Username, FnError> {
-    Ok(Username::new([b"userAttackerAuthorized".as_slice(), &[b'x'; 200]].concat()))
+    Ok(Username::new(
+        [b"userAttackerAuthorized".as_slice(), &[b'x'; 200]].concat(),
+    ))
 }
 
 /// The user an agent's last claim says it authenticated, `""` for none.
@@ -904,7 +907,11 @@ fn a_user_name_that_is_not_an_allowed_one_is_refused() {
     let _exec = put_exec_lock();
     for put in all_puts() {
         let (_, ctx) = execute_on(&put, &[server], &seed);
-        assert_eq!(authenticated_user(&ctx, server), "userAttackerAuthorized", "{put}: the seed");
+        assert_eq!(
+            authenticated_user(&ctx, server),
+            "userAttackerAuthorized",
+            "{put}: the seed"
+        );
         let (_, ctx) = execute_on(&put, &[server], &too_long);
         assert_eq!(authenticated_user(&ctx, server), "", "{put}: a long name");
         let (_, ctx) = execute_on(&put, &[server], &with_nul);
@@ -937,7 +944,10 @@ fn a_disconnect_after_the_handshake_ends_the_session() {
         args[0] = disconnect;
     }
     let _exec = put_exec_lock();
-    for put in without_old_wolfssh(all_puts(), "a_disconnect_after_the_handshake_ends_the_session") {
+    for put in without_old_wolfssh(
+        all_puts(),
+        "a_disconnect_after_the_handshake_ends_the_session",
+    ) {
         let (res, ctx) = execute_on(&put, &[server], &trace);
         assert!(
             matches!(res, Err(puffin::error::Error::Put(_))),

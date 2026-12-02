@@ -6,24 +6,29 @@
 # A row never hides a finding about a server accepting a login that the policy decides is an
 # authentication bypass ([SECURITY]; bypass first, 2026-12-01, sshpuffin/src/violation.rs).
 #
-# Not in this list, and not reported at all by default: a PUT that accepts a cleartext packet below
-# RFC 4253 §6's minimums (a packet_length below 5, R10; a padding below 4, R6). libssh 0.12.2 does. The
-# tap frames such packets instead of losing the direction; SSHPUFFIN_STRICT_FRAMING=1 (campaign.sh
-# STRICT_FRAMING=1) reports them again as FR1. See hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md §12.
+# The message type may be `*` (any), for FR2 alone: a PUT goes on after an undersized packet with
+# whatever comes next.
 #
 # wolfSSH 1.6.0, from every finding on the four wire-oracle campaigns of 2026-11-26 (31,124 objectives,
 # experiments/wire-oracle-refinement-2026-11-26). Two root causes:
 # - SM1/SM2: wolfSSH sends non-KEX messages inside its own rekey window, and answers messages delivered in
 #   the peer's (RFC 4253 §7.1);
-# - SM5: its client takes a USERAUTH_SUCCESS that answers none of its own requests.
+# - SM5: its client takes a USERAUTH_SUCCESS that answers none of its own requests: one delivered under
+#   keys before the client's first USERAUTH_REQUEST, the connection message then sent under keys
+#   (triage, 2026-12-02: the decrypted 1.6.0 and 1.4.21 objectives). Narrowed on 2026-12-02 to that shape
+#   alone: the rows once named every SM5 of their types, and so hid the wire shape of WOLFSSH-F-7628 (no
+#   USERAUTH_SUCCESS, sent in cleartext) and CVE-2025-14942 (a USERAUTH_SUCCESS in cleartext, during the
+#   key exchange). sshpuffin/tests/wiretap.rs, catalogued_bugs_survive_the_campaign_acknowledgments,
+#   fails if a row hides a catalogued bug again.
 # Two client signatures came from the 2026-11-27 R9 campaign (3 objectives, the same root cause): SM1
 # type 99, and SM2 type 99 answering a 98 delivered during the rekey. Two more from the keyboard-
 # interactive campaigns of 2026-11-30 (triage, campaign-runs/2026-11-30-kbdint/triage/
 # EARLY-LOOK-2026-11-30-kbdint.md): SM1 types 51 and 61, which keyboard-interactive brings into the
 # client's rekey window, and the server's SM2 52 answering a 61 (an INFO_RESPONSE) delivered during the
 # rekey.
-# Only rekey windows: an initial-KEX window violation is not acknowledged. Neither are UA1, SEC1, HA1 or
-# any other security rule, which stay judged on these sessions.
+# Only rekey windows: an initial-KEX window violation is not acknowledged. Of the security rules, only
+# SM5 in the shape above (and shape Y, below) and the server's UA1 whose password was proven (and its
+# UA2, proven) are; SEC1, HA1 and the others stay judged on these sessions.
 wolfssh160	Client	SM1	50	sent during the rekey
 wolfssh160	Client	SM1	51	sent during the rekey
 wolfssh160	Client	SM1	61	sent during the rekey
@@ -54,14 +59,35 @@ wolfssh160	Server	SM2	81	answers the type 80 delivered during the rekey
 wolfssh160	Server	SM2	91	answers the type 90 delivered during the rekey
 wolfssh160	Server	SM2	99	answers the type 98 delivered during the rekey
 wolfssh160	Client	SM2	99	answers the type 98 delivered during the rekey
-wolfssh160	Client	SM5	90	without a USERAUTH_SUCCESS answering its own request
-wolfssh160	Client	SM5	93	without a USERAUTH_SUCCESS answering its own request
-wolfssh160	Client	SM5	96	without a USERAUTH_SUCCESS answering its own request
-wolfssh160	Client	SM5	97	without a USERAUTH_SUCCESS answering its own request
-wolfssh160	Client	SM5	98	without a USERAUTH_SUCCESS answering its own request
-wolfssh160	Client	SM5	99	without a USERAUTH_SUCCESS answering its own request
+wolfssh160	Client	SM5	90	sent under keys, after a USERAUTH_SUCCESS under keys, before any request of the client's
+wolfssh160	Client	SM5	93	sent under keys, after a USERAUTH_SUCCESS under keys, before any request of the client's
+wolfssh160	Client	SM5	96	sent under keys, after a USERAUTH_SUCCESS under keys, before any request of the client's
+wolfssh160	Client	SM5	97	sent under keys, after a USERAUTH_SUCCESS under keys, before any request of the client's
+wolfssh160	Client	SM5	98	sent under keys, after a USERAUTH_SUCCESS under keys, before any request of the client's
+wolfssh160	Client	SM5	99	sent under keys, after a USERAUTH_SUCCESS under keys, before any request of the client's
 #
+wolfssh160	Client	SM5	90	sent under keys, after a USERAUTH_SUCCESS under keys, every request of the client's answered already
+# Shape X (triage, 2026-12-02, from wolfSSH 1.6.0's source): a USERAUTH_SUCCESS delivered sealed inside a
+# rekey window, then CHANNEL_OPEN. The client gates userauth messages on no key exchange in progress
+# (internal.c, IsMessageAllowedClient), so it accepts a success for its own request at the wrong time:
+# RFC 4253 section 9, low severity, sealed, not a bypass. 88 traces of the 2026-12-01 runs, type 90; with
+# that row, 26 of them show the same shape on their next connection message, type 98 (CHANNEL_REQUEST).
+# NEVER acknowledged (triage's tripwire): the success "in cleartext, during the key exchange", the shape
+# of CVE-2025-14942, whose fix 1.6.0 carries; it occurs on none of those traces.
+wolfssh160	Client	SM5	90	sent under keys, after a USERAUTH_SUCCESS during a key exchange
+wolfssh160	Client	SM5	98	sent under keys, after a USERAUTH_SUCCESS during a key exchange
 wolfssh160	Server	SM8	52	which no INFO_REQUEST of the server's solicited
+# Finding B again, surfaced by UA1 (triage, 2026-12-02: all 141 objectives of the w160b campaign): the
+# USERAUTH_SUCCESS answers an INFO_RESPONSE outside any exchange (the empty user of "(, keyboard-
+# interactive)": no exchange in progress), the password proven. Only the [CONFORMANCE] case is hidden.
+wolfssh160	Server	UA1	52	which proves no authorized identity (, keyboard-interactive)
+# The same Finding B seen through UA2 (triage, 2026-12-02): once its UA1 is acknowledged, the trace runs
+# on and the policy's UA2 says the server authenticated userAttackerAuthorized by keyboard-interactive,
+# proven at an earlier event, but by no request its USERAUTH_SUCCESS answered: a valid credential of the
+# attacker's own authorized account, accepted out of order, [CONFORMANCE]. 40 of the 1,404 traces of
+# the 2026-12-01 w160b run, and all of their UA2 are of this form. The row matches this form only: the
+# policy never checks UA2's [SECURITY] form ("which no input proved") against the list.
+wolfssh160	Server	UA2	52	userAttackerAuthorized (keyboard-interactive), proven at event
 #
 # libssh, plan item C (2026-11-30): libssh grants a password-change request (RFC 4252 §8) on its old
 # password, and its server API does not show the change to the application, so no harness can refuse
@@ -76,7 +102,7 @@ libssh0104	Server	UA6	52	USERAUTH_SUCCESS answers the password-change request
 # wolfSSH 1.5.0 (the fix-all build), the same two root causes as 1.6.0 above: the 27,394 objectives of
 # the 2026-11-26 wolfSSH 1.6.0 campaigns replayed on it. 56,003 of their 56,025 findings fall in these
 # 36 signatures. The other 22 are UA1 on the server ("proves no authorized identity"), not acknowledged:
-# to triage.
+# to triage. The SM5 rows are narrowed as 1.6.0's (2026-12-02).
 wolfssh150	Client	SM1	50	sent during the rekey
 wolfssh150	Client	SM1	82	sent during the rekey
 wolfssh150	Client	SM1	90	sent during the rekey
@@ -107,9 +133,36 @@ wolfssh150	Server	SM2	60	answers the type 50 delivered during the rekey
 wolfssh150	Server	SM2	81	answers the type 80 delivered during the rekey
 wolfssh150	Server	SM2	91	answers the type 90 delivered during the rekey
 wolfssh150	Server	SM2	99	answers the type 98 delivered during the rekey
-wolfssh150	Client	SM5	90	without a USERAUTH_SUCCESS answering its own request
-wolfssh150	Client	SM5	91	without a USERAUTH_SUCCESS answering its own request
-wolfssh150	Client	SM5	96	without a USERAUTH_SUCCESS answering its own request
-wolfssh150	Client	SM5	97	without a USERAUTH_SUCCESS answering its own request
-wolfssh150	Client	SM5	98	without a USERAUTH_SUCCESS answering its own request
-wolfssh150	Client	SM5	99	without a USERAUTH_SUCCESS answering its own request
+wolfssh150	Client	SM5	90	sent under keys, after a USERAUTH_SUCCESS under keys, before any request of the client's
+wolfssh150	Client	SM5	91	sent under keys, after a USERAUTH_SUCCESS under keys, before any request of the client's
+wolfssh150	Client	SM5	96	sent under keys, after a USERAUTH_SUCCESS under keys, before any request of the client's
+wolfssh150	Client	SM5	97	sent under keys, after a USERAUTH_SUCCESS under keys, before any request of the client's
+wolfssh150	Client	SM5	98	sent under keys, after a USERAUTH_SUCCESS under keys, before any request of the client's
+wolfssh150	Client	SM5	99	sent under keys, after a USERAUTH_SUCCESS under keys, before any request of the client's
+#
+# libssh 0.12.2, FR2 (plan item D, 2026-12-02): the server and the client accept a cleartext packet below
+# RFC 4253 §6's bounds and answer it (an UNIMPLEMENTED for an unknown type), the class R6 (a padding
+# below 4) and R10 (a packet_length of 4) frame, which triage catalogued on the R9 campaigns (80
+# objectives, packet_length 4, padding_length 0: campaign-runs/2026-11-27-r9/triage/) and whose upstream
+# note is pending. Until 2026-12-02 it was reported only under SSHPUFFIN_STRICT_FRAMING=1, as an FR1
+# that blinded the oracle; FR2 reports it and the oracle goes on. The rows name the shapes of that class
+# exactly (the detail lists the faults in a fixed order: size, alignment, padding): under 16 bytes
+# (a packet_length of 4 to 11) with or without the padding fault, and a padding below 4 alone.
+# Added the same day (triage, from source: libssh's cleartext read path checks no minimum size, no
+# padding and no alignment, the same defect): a packet of 16 bytes or more off the 8-byte alignment,
+# with or without short padding. FR2 measured it on 49 of the 1,152 traces of the 2026-12-01 libssh
+# corpus (FR2 alone on each, run to the end, no crash); unacknowledged, each would have stopped there
+# and left the corpus. Not acknowledged: a sealed packet, and a packet the PUT sends itself (FR2 "sent
+# in").
+libssh0122	Server	FR2	*	: a cleartext packet under 16 bytes, with padding under 4 (
+libssh0122	Server	FR2	*	: a cleartext packet under 16 bytes, not a multiple of 8 bytes (
+libssh0122	Server	FR2	*	: a cleartext packet under 16 bytes, not a multiple of 8 bytes, with padding under 4 (
+libssh0122	Server	FR2	*	: a cleartext packet with padding under 4 (
+libssh0122	Client	FR2	*	: a cleartext packet under 16 bytes, with padding under 4 (
+libssh0122	Client	FR2	*	: a cleartext packet under 16 bytes, not a multiple of 8 bytes (
+libssh0122	Client	FR2	*	: a cleartext packet under 16 bytes, not a multiple of 8 bytes, with padding under 4 (
+libssh0122	Client	FR2	*	: a cleartext packet with padding under 4 (
+libssh0122	Server	FR2	*	: a cleartext packet not a multiple of 8 bytes (
+libssh0122	Server	FR2	*	: a cleartext packet not a multiple of 8 bytes, with padding under 4 (
+libssh0122	Client	FR2	*	: a cleartext packet not a multiple of 8 bytes (
+libssh0122	Client	FR2	*	: a cleartext packet not a multiple of 8 bytes, with padding under 4 (
