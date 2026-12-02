@@ -2036,3 +2036,16 @@ arose in two cases; each has a real verdict.
 - **Test:** `keyboard_interactive_is_a_put_capability` (wiretap): every libssh and wolfSSH 1.6.0 have
   it; wolfSSH 1.4.20, 1.4.21 and 1.5.0 (all variants) do not; an unknown PUT has nothing. The
   fragments were also checked by sourcing them over the real vendor2 headers.
+
+## 2026-12-02: the deliberate boundaries of approach 2, in one place
+
+- `hunt/ENTITY-AUTH-ORACLE.md` has a new section, "Approach 2: its deliberate boundaries". It
+  covers five boundaries:
+  - mapper-scoped cryptography;
+  - causality within a tick, with ORD, exact-order replay, and the shift of FIFO pairing an
+    unsettled silent drop can cause;
+  - the belief cutoff after FR1, and why FR2 has none;
+  - the rules that need two PUTs (SM7, HA3, UA3);
+  - the first-violation stop (D3 deferred), and what reduces it: [SECURITY] first, narrowed rows,
+    and the index tool running to the end.
+- Each was documented before only in the module docs and in dated entries of this log.

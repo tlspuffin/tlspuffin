@@ -148,6 +148,71 @@ The `ClientStates` enum is ordered, so `>=` means "authenticated or beyond".
 - **Elsewhere:** C1 and S1 never fired. Nothing fired on wolfSSH 1.6.0 in the full 12 h (34.6 M
   executions), nor on libssh 0.11.4 (15.6 M) or libssh 0.12.2 (18.2 M), stopped after 4.6 h.
 
+## Approach 2: its deliberate boundaries (2026-12-02)
+
+Approach 2, the wire oracle (`sshpuffin/src/wire_oracle.rs`, on `cves/entity-auth-general-ddyf`; its
+work log is [`ENTITY-AUTH-GENERALISATION-LOG.md`](ENTITY-AUTH-GENERALISATION-LOG.md)), judges what a
+PUT received and sent on the wire, not its library's state. These five boundaries are chosen, not
+accidental. Each names what the oracle does at the boundary and what is lost there.
+
+1. **Cryptography is scoped to the mapper's.** The oracle opens and verifies what sshpuffin's mapper
+   can produce (`crate::ssh::fn_impl::fn_crypto`), plus what a PUT offers by default and an attacker
+   can make it negotiate (decision D6):
+   - ciphers: AES-128/256-GCM, ChaCha20-Poly1305, AES-128/192/256-CTR with HMAC-SHA2-256/512, plain
+     or encrypt-then-MAC;
+   - key exchanges: the one-round methods, fixed-group DH and DH group exchange;
+   - signatures: those `wire_auth` verifies, the host-bound publickey method included.
+
+   Anything else is `Inconclusive`, never a violation. That covers AES-192-GCM, CBC, `hmac-sha1`,
+   compression, other KEX methods and other key types. It is the one exception to "prefer false
+   positives": an algorithm the oracle cannot read would otherwise fire on every honest session that
+   uses it. Extending the mapper means extending the oracle, and the guard is
+   `wire_crypto::tests::the_oracle_opens_everything_the_mapper_seals`.
+2. **Causality within a tick is unknown.** The tap records a whole input, then the output of the
+   progress tick that read it. When one input completes several messages, the monitor tries every
+   interleaving that keeps each side's order.
+   - If the order decides the verdict, the finding is ORD "Ambiguous order", and it takes the tag of
+     its cause.
+   - A settled PUT (waiting before each delivery) reads the tick's first message first, and an
+     exact-order replay (`SSHPUFFIN_EXACT_ORDER=1`, one byte per delivery) settles every tick.
+   - A request the PUT drops silently is recognised only in a settled log (R2: it stayed unanswered
+     through an idle delivery). In an unsettled log it still waits for an answer. The FIFO pairing of
+     answers to requests (RFC 4252 §5.1) can then shift by one, so that a USERAUTH_SUCCESS pairs with
+     the dropped request instead of the later one it answers. The finding is then reported, and its
+     detail names the later request that would justify the answer. The exact-order replay decides it.
+3. **Beliefs stop after an unreadable input (FR1).** After a sealed input whose MAC or AEAD tag fails,
+   or a frame the tap cannot cut, what the PUT read next is unknown.
+   - A PUT that goes on (any output but DISCONNECT) is FR1.
+   - Every belief that depends on later inputs is `Inconclusive`, so a misleading UA1 or UA2 judged
+     on bytes the tap may have mis-cut is not reported (R6).
+   - A packet below RFC 4253 §6's bounds that frames unambiguously is not unreadable. It is FR2, a
+     conformance finding, and the beliefs after it stand.
+4. **Some rules need both ends of a session in one trace.** SM7 (the accepted packets are a prefix of
+   the sent ones), HA3 and UA3 (the two ends agree on the key exchange and on whom the server
+   authenticated) compare two PUTs' logs of one session.
+   - Only the two-party seeds (`seed_handshake_two_party_*`) and their mutants provide that.
+   - Against the attacker as the peer, where the attacker holds the keys, they do not apply. The
+     single-agent rules carry the judgement there.
+5. **puffin stops a trace at its first violation.** The policy runs after every step, and the first
+   violation ends the trace. The input becomes an objective and never enters the corpus, so:
+   - a later finding in the same trace is never reached;
+   - a frequent finding walls off the states behind it, for the whole campaign.
+
+   What reduces this:
+   - **[SECURITY] first** at each check: across every wire log and the two-party rules, the policy
+     reports the first `[SECURITY]` finding, and a conformance finding only otherwise.
+   - **Narrowed acknowledgment rows** (`tools/general/acknowledged.tsv`): a triaged conformance class
+     runs on and stays in the corpus. A row never hides a login decided `[SECURITY]`, and
+     `catalogued_bugs_survive_the_campaign_acknowledgments` checks that no row changes approach 2's
+     verdict on a catalogued bug. Example: FR2 found libssh 0.12.2's misaligned cleartext packets on
+     49 of 1,152 corpus traces. Unacknowledged, each would have stopped there and left the corpus.
+   - **The index tool** (`tests/order_ambiguity.rs`) runs each trace to its end, without the
+     per-step stop, so triage sees every finding.
+
+   The fix, **D3** (record a violation and run the trace on, or let an objective also be a corpus
+   entry), is a puffin core change that touches tlspuffin too. It is deferred and awaits the user's
+   decision.
+
 ## Files
 
 - `sshpuffin/include/puffin/ssh.h`: the `user_auth_unapproved` flag.
