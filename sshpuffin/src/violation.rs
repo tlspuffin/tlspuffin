@@ -200,9 +200,20 @@ pub fn approach2_detailed(claims: &[SshClaim]) -> Option<String> {
 /// The message of the first finding of a `role` session's `report` the campaign did not
 /// acknowledge, `claim` being the session's completion claim, if any.
 fn first_message(role: Role, report: &Report, claim: Option<&SshClaimInner>) -> Option<String> {
+    first_message_acknowledging(role, report, claim, acknowledged)
+}
+
+/// [`first_message`], with the acknowledgment check `ack`: it never hides a login finding decided
+/// `[SECURITY]`.
+fn first_message_acknowledging(
+    role: Role,
+    report: &Report,
+    claim: Option<&SshClaimInner>,
+    ack: impl Fn(Role, &Finding) -> bool,
+) -> Option<String> {
     for f in &report.findings {
         let (tag, category, about) = judge(role, report, claim, f);
-        if acknowledged(role, f) && !(tag == Tag::Security && f.about_a_login(role)) {
+        if ack(role, f) && !(tag == Tag::Security && f.about_a_login(role)) {
             continue;
         }
         return Some(message(f, tag, category, &about));
@@ -447,6 +458,47 @@ mod tests {
         // UA2 has no position of its own
         let ua2 = "[CONFORMANCE] Out of order: UA2: the server authenticated u (password), proven at event 9, but by no request";
         assert_eq!(signature(ua2), ua2.replace("event 9,", "event N,"));
+    }
+
+    /// The registered acknowledgment of wolfSSH 1.6.0's UA1 (Finding B: a USERAUTH_SUCCESS answering an
+    /// INFO_RESPONSE outside any exchange) matches the oracle's detail and hides the proven case, never
+    /// the one no input proved: an acknowledgment never hides a login finding decided `[SECURITY]`.
+    #[test]
+    fn an_acknowledgment_never_hides_a_bypass() {
+        use super::first_message_acknowledging;
+        use crate::acknowledged::parse;
+        use crate::wire_oracle::{Finding, Identity, Report, USER_AUTH};
+        use crate::wiretap::Role;
+        let list = parse(include_str!("../../tools/general/acknowledged.tsv"), Some("wolfssh160-asan")).unwrap();
+        let ack = |role, f: &Finding| list.iter().any(|s| s.matches(role, f));
+        let user = "userAttackerAuthorized";
+        let report = |proven: bool| Report {
+            findings: vec![Finding {
+                rule: "UA1",
+                violation: USER_AUTH,
+                event: 30,
+                msg_type: 52,
+                detail: "USERAUTH_SUCCESS answers, in order (RFC 4252 §5.1), the INFO_RESPONSE at event 28, which proves \
+                         no authorized identity (, keyboard-interactive)"
+                    .into(),
+                cause: None,
+            }],
+            proven: if proven {
+                vec![(Identity { user: user.into(), method: b"keyboard-interactive".to_vec(), key_fp: None }, 28)]
+            } else {
+                vec![]
+            },
+            ..Default::default()
+        };
+        let claim = SshClaimInner { auth_method: "keyboard-interactive".into(), auth_user: user.into(), ..Default::default() };
+        let first = |proven: bool| first_message_acknowledging(Role::Server, &report(proven), Some(&claim), ack);
+        assert!(ack(Role::Server, &report(true).findings[0]), "the registered row matches the detail");
+        assert_eq!(first(true), None, "the proven case is acknowledged");
+        let bypass = first(false).expect("a bypass stays reported");
+        assert!(bypass.starts_with("[SECURITY] Authentication bypass: UA1"), "{bypass}");
+        // nor is it acknowledged without a completion claim
+        let bypass = first_message_acknowledging(Role::Server, &report(true), None, ack).expect("no claim");
+        assert!(bypass.starts_with("[SECURITY] Authentication bypass: UA1"), "{bypass}");
     }
 
     #[test]

@@ -1839,3 +1839,23 @@ arose in two cases; each has a real verdict.
 - **Not seen:** a corrupted packet alone in a settled delivery, after a separate SERVICE_ACCEPT
   delivery. That case stays FR1. If it ever appears, it means the settle ended while the client still
   owed its request: a harness defect, not FR1's.
+
+## 2026-12-02: the identity campaigns' end; Finding B under UA1, acknowledged
+
+- **Triage's results** (the campaigns ended around 03:00 UTC):
+  - l0122 has no objective.
+  - w160b has 141 objectives, all replayed: one class, with no `[SECURITY]` finding and no ASan report:
+    `[CONFORMANCE] Out of order: UA1 (type 52)`. A USERAUTH_SUCCESS answers an INFO_RESPONSE outside any
+    exchange, and the password was proven. This is Finding B again, reached through UA1, which the
+    acknowledged SM8 row does not cover.
+- **The row:** `wolfssh160 Server UA1 52 which proves no authorized identity (, keyboard-interactive)`.
+  - The empty user marks an INFO_RESPONSE outside any exchange (the oracle's `Pending` identity then
+    names no user).
+  - Triage's suggested fragment ("…, proven at event") is text the policy adds, not part of
+    `Finding.detail`, so it would never have matched.
+- **The guard, tested:**
+  - `first_message` takes the acknowledgment check as a parameter (`first_message_acknowledging`).
+  - `an_acknowledgment_never_hides_a_bypass` checks the registered row against the oracle's detail
+    format. The proven case is hidden. The case no input proved, and the case with no completion claim,
+    stay `[SECURITY] Authentication bypass`.
+  - `the_registered_list_parses` allows UA1.
