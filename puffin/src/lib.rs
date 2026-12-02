@@ -22,6 +22,7 @@ pub mod stream;
 pub mod test_utils;
 pub mod trace;
 pub mod trace_helper;
+pub mod vendor_time;
 
 pub use puffin_macros::witness;
 pub use {libafl, libafl_bolts, linkme};

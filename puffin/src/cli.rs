@@ -95,7 +95,8 @@ where
                 .arg(arg!(-s --sort "Sort files in ascending order by the creation date before executing"))
                 .arg(arg!(-u --uniformise "Apply the differential PUT-config uniformisation to each trace first, as differential-execute does (use when batch-triaging differential objectives on one PUT)"))
                 .arg(arg!(--outcome <file> "Write the outcome of each execution (JSON: objective kind, signal, ASan report, claim violation) to <file>"))
-                .arg(arg!(--timeout <seconds> "With --outcome: the time an execution may take before it is a timeout (default 30, 0: none)").value_parser(value_parser!(u64))),
+                .arg(arg!(--timeout <seconds> "With --outcome: the time an execution may take before it is a timeout (default 30, 0: none)").value_parser(value_parser!(u64)))
+                .arg(arg!(--time "Print, per trace, the time spent in the PUTs and in the whole execution: vendor=<x>ms total=<y>ms <file>. Vendor time is the PUT calls (spawn, deliver, progress, read), harness C glue included; term evaluation is not (not with --outcome)")),
             Command::new("witness")
                 .about("Runs the witness traces of a vulnerability catalogue entry on the PUT and reports their outcomes")
                 .arg(arg!(<id> "Id of the catalogue entry (e.g. CVE-2022-39173)"))
@@ -438,6 +439,10 @@ where
         // different path; batch triage of differential objectives should pass --uniformise,
         // exactly as display-execute's -u / differential-execute do.
         let uniformise = matches.get_flag("uniformise");
+        let time = matches.get_flag("time");
+        if time && outcome_file.is_some() {
+            log::warn!("--time is ignored with --outcome");
+        }
         let mut outcomes = vec![];
         for path in lookup_paths {
             log::info!("Executing: {}", path.display());
@@ -450,7 +455,7 @@ where
                     uniformise,
                 ));
             } else {
-                execute(&runner, path, config_trace, uniformise);
+                execute(&runner, path, config_trace, uniformise, time);
             }
         }
         if let Some(file) = outcome_file {
@@ -945,6 +950,7 @@ fn execute<PB: ProtocolBehavior, P: AsRef<Path>>(
     input: P,
     config_trace: ConfigTrace,
     uniformise: bool,
+    time: bool,
 ) {
     let trace = if let Ok(t) = Trace::<PB::ProtocolTypes>::from_file(input.as_ref()) {
         t
@@ -963,7 +969,13 @@ fn execute<PB: ProtocolBehavior, P: AsRef<Path>>(
     // When generating coverage a crash means that no coverage is stored
     // By executing in a fork, even when that process crashes, the other executed code will still
     // yield coverage
-    let status = ForkedRunner::new(runner).execute_config(trace, config_trace, &mut 0);
+    let status = if time {
+        let timed =
+            crate::execution::TimedRunner::new(runner, input.as_ref().display().to_string());
+        ForkedRunner::new(timed).execute_config(trace, config_trace, &mut 0)
+    } else {
+        ForkedRunner::new(runner).execute_config(trace, config_trace, &mut 0)
+    };
 
     match status {
         Ok(s) => log::info!("execution finished with status {s:?}"),
