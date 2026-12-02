@@ -3709,8 +3709,8 @@ fn sm5_says_how_the_success_came_and_the_rows_name_the_known_class_alone() {
                 // CVE-2025-14942's shape
                 let expected = match shape {
                     "known" => listed,
-                    "answered already" => *put == "wolfssh160-asan" && t == 90,
-                    "during a rekey (shape X)" => *put == "wolfssh160-asan" && (t == 90 || t == 98),
+                    // shapes X and Y on every connection message SM5 judges (2026-12-02)
+                    "answered already" | "during a rekey (shape X)" => *put == "wolfssh160-asan",
                     _ => false,
                 };
                 if matched != expected {

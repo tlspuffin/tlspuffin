@@ -2159,3 +2159,14 @@ frozen oracle:
   message-class sweep (it builds trigger variants), and Tier F.
 - **Next:** organic recall, k of 5 campaigns per bug and oracle from `with-divergent`, which holds
   neither witness.
+
+## 2026-12-02: SM5 shapes X and Y on every connection message (triage)
+
+- **What the security-only relaunch showed** (triage, two w160 objectives): shape Y on type 98 and shape
+  X on type 96. Once the client accepted the success, it sends a sequence of connection messages, and
+  SM5 fires again on each type a row does not name.
+- **The rows** now name both shapes on every type SM5 judges (`positive_connection`: 80, 81, 90, 91,
+  93-99), keyed on the shape's detail; 19 rows. The cleartext shape stays unacknowledged on every
+  type (`sm5_says_how...`, which now expects X and Y matched on all its types for wolfSSH 1.6.0).
+- **The running campaigns** keep the list they started with (a list changed mid-run would apply only
+  to clients that restart); the next runs take this one.
