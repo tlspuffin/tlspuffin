@@ -67,6 +67,15 @@ wolfssh160	Client	SM5	98	sent under keys, after a USERAUTH_SUCCESS under keys, b
 wolfssh160	Client	SM5	99	sent under keys, after a USERAUTH_SUCCESS under keys, before any request of the client's
 #
 wolfssh160	Client	SM5	90	sent under keys, after a USERAUTH_SUCCESS under keys, every request of the client's answered already
+# Shape X (triage, 2026-12-02, from wolfSSH 1.6.0's source): a USERAUTH_SUCCESS delivered sealed inside a
+# rekey window, then CHANNEL_OPEN. The client gates userauth messages on no key exchange in progress
+# (internal.c, IsMessageAllowedClient), so it accepts a success for its own request at the wrong time:
+# RFC 4253 section 9, low severity, sealed, not a bypass. 88 traces of the 2026-12-01 runs, type 90; with
+# that row, 26 of them show the same shape on their next connection message, type 98 (CHANNEL_REQUEST).
+# NEVER acknowledged (triage's tripwire): the success "in cleartext, during the key exchange", the shape
+# of CVE-2025-14942, whose fix 1.6.0 carries; it occurs on none of those traces.
+wolfssh160	Client	SM5	90	sent under keys, after a USERAUTH_SUCCESS during a key exchange
+wolfssh160	Client	SM5	98	sent under keys, after a USERAUTH_SUCCESS during a key exchange
 wolfssh160	Server	SM8	52	which no INFO_REQUEST of the server's solicited
 # Finding B again, surfaced by UA1 (triage, 2026-12-02: all 141 objectives of the w160b campaign): the
 # USERAUTH_SUCCESS answers an INFO_RESPONSE outside any exchange (the empty user of "(, keyboard-

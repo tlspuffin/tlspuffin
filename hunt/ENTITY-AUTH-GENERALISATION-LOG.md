@@ -2073,3 +2073,15 @@ arose in two cases; each has a real verdict.
   - `sm5_says_how_the_success_came_and_the_rows_name_the_known_class_alone`: shape Y is matched on
     wolfSSH 1.6.0 type 90 alone. F-7628's and CVE-2025-14942's shapes still match no row.
   - `the_registered_list_parses`: a UA2 row is a server's, of the proven form.
+- **Shape X, revised by triage the same day:** safe to acknowledge. "during a key exchange" is SM5's
+  sealed branch, so it can only be a rekey. CVE-2025-14942's shape is the cleartext branch ("in
+  cleartext, during the key exchange", the initial key exchange), which occurs on none of the 12-01
+  traces, so 1.6.0's fix holds. Triage traced shape X in wolfSSH 1.6.0's source:
+  `IsMessageAllowedClient` puts no keying gate on userauth messages. That is RFC 4253 §9, low
+  severity, sealed, not a bypass.
+  - Two rows: types 90 and 98. Type 98 is the same shape on each trace's next connection message,
+    measured once type 90 was acknowledged: 26 traces.
+  - The cleartext shape stays unacknowledged, as triage's tripwire for a regression, and
+    `sm5_says_how...` asserts that no row matches it.
+- **Result:** under the final list, the policy reports none of snap2's 8,614 traces. The monitor's
+  findings are unchanged from FR2's index.

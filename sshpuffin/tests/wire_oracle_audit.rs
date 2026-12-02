@@ -3510,9 +3510,11 @@ fn every_rule_fires_on_its_positive_control() {
 /// not the others. The wolfSSH rows (triage, 2026-12-02) name the known class, for every type they
 /// list: a USERAUTH_SUCCESS under keys before the client's first request, the message sent under
 /// keys. One more row, on wolfSSH 1.6.0 type 90 alone, names shape Y (every request answered
-/// already), which triage measured as a secondary flag of a known class. No row matches the other
-/// shapes, for any type: among them WOLFSSH-F-7628's (none delivered) and CVE-2025-14942's (in
-/// cleartext, during the key exchange). The catalogued
+/// already), which triage measured as a secondary flag of a known class, and one shape X (a success
+/// delivered sealed, during a rekey: the client accepts userauth messages while keying, a
+/// low-severity conformance deviation). No row matches the other shapes, for any type: among them
+/// WOLFSSH-F-7628's (none delivered) and CVE-2025-14942's (in cleartext, during the key exchange,
+/// triage's tripwire for a regression of its fix). The catalogued
 /// witnesses send their connection message under keys
 /// (`wiretap::catalogued_bugs_survive_the_campaign_acknowledgments`): where the success came from,
 /// not how the message was sent, tells them from the known class.
@@ -3563,6 +3565,24 @@ fn sm5_says_how_the_success_came_and_the_rows_name_the_known_class_alone() {
             s.send_c2s(&message(t));
             s.log
         };
+        // a USERAUTH_SUCCESS delivered sealed inside the peer's rekey window (shape X)
+        let rekey = {
+            let mut s = SealedSession::new(Role::Client, false, false, false);
+            s.send_c2s(&userauth_pw(
+                b"userHonest",
+                b"ssh-connection",
+                0,
+                b"passwordHonest",
+            ));
+            s.send_s2c(&kexinit_payload(
+                "curve25519-sha256",
+                "aes256-gcm@openssh.com",
+                "",
+            ));
+            s.send_s2c(&[52]);
+            s.send_c2s(&message(t));
+            s.log
+        };
         let answered = {
             let mut s = SealedSession::new(Role::Client, false, false, false);
             s.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"wrong"));
@@ -3576,6 +3596,7 @@ fn sm5_says_how_the_success_came_and_the_rows_name_the_known_class_alone() {
             ("none (F-7628's)", none_sealed, "sent under keys, with no USERAUTH_SUCCESS delivered"),
             ("answered already", answered, "sent under keys, after a USERAUTH_SUCCESS under keys, every request of the client's answered already (event"),
             ("none, in cleartext", plain(&[(false, message(t))]), "sent in cleartext, with no USERAUTH_SUCCESS delivered"),
+            ("during a rekey (shape X)", rekey, "sent under keys, after a USERAUTH_SUCCESS during a key exchange (event"),
             (
                 "during the key exchange (CVE-2025-14942's), in cleartext",
                 plain(&[(true, vec![52]), (false, message(t))]),
@@ -3618,6 +3639,7 @@ fn sm5_says_how_the_success_came_and_the_rows_name_the_known_class_alone() {
                 let expected = match shape {
                     "known" => listed,
                     "answered already" => *put == "wolfssh160-asan" && t == 90,
+                    "during a rekey (shape X)" => *put == "wolfssh160-asan" && (t == 90 || t == 98),
                     _ => false,
                 };
                 if matched != expected {
