@@ -2112,3 +2112,23 @@ arose in two cases; each has a real verdict.
 - **Test:** `a_campaign_without_greedy_reports_security_violations_only`: FR2's positive control is
   reported under `Every` and only logged under `SecurityOnly`; a UA1 bypass is reported under both.
 - **Also on the branch now:** `feat/vendor-time` (`execute --time`), cherry-picked as `e8b5c81ef`.
+
+## 2026-12-02: Phase 4, the held-out measurement — freeze and predictions (before any run)
+
+- **The user's go** (2026-12-02): Phase 4 with the two runnable held-out bugs, then Phase 6. Existing
+  witnesses only, unchanged (no new trigger construction): `seed_client_attacker_auth_bypass` for
+  CVE-2018-10933 and `seed_terrapin_s2c` for CVE-2023-48795. CVE-2024-2873 (wolfSSH 1.4.16) has no
+  witness and stays out. The message-class sweep (§7.3) would build trigger variants: not done.
+- **The freeze:** the oracle of this commit, whose code equals `07b5fd357` (the public branch's
+  `5ae26c725`, after the scrub). Nothing in `wire_oracle.rs`, `violation.rs`, `wire_auth.rs`,
+  `wire_crypto.rs` or `wiretap.rs` changes until the measurement is recorded.
+- **The registered predictions** (plan §7.2, unchanged since 2026-11-26):
+  - CVE-2018-10933 on libssh 0.8.3: approach 1, S1 fires (semi-held-out: S1's design note anticipated
+    it); approach 2, UA1 (O2) and SM4.
+  - CVE-2023-48795 on libssh 0.10.4: approach 1 misses; approach 2, SM7.
+  - Negative controls: the same witnesses silent on the fixed builds (libssh 0.10.4, 0.11.4, 0.12.2 for
+    CVE-2018-10933; libssh 0.11.4, 0.12.2 and wolfSSH 1.6.0, strict KEX, and wolfSSH 1.5.0, whose
+    AES-GCM breaks the session, for Terrapin: SM7 silent, SM6 may note).
+  - Known caveat, registered with the prediction: libssh 0.8.3 lacks AES-GCM, so a witness that needs
+    it cannot reach the bug there; that would be a witness limit, reported as such, not fixed.
+- **The test:** `wiretap::held_out_rows` (ignored by default) prints a row per bug and build.
