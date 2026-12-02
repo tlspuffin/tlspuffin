@@ -2132,3 +2132,30 @@ arose in two cases; each has a real verdict.
   - Known caveat, registered with the prediction: libssh 0.8.3 lacks AES-GCM, so a witness that needs
     it cannot reach the bug there; that would be a witness limit, reported as such, not fixed.
 - **The test:** `wiretap::held_out_rows` (ignored by default) prints a row per bug and build.
+
+## 2026-12-02: Phase 4, two-sided witness recall (results)
+
+`wiretap::held_out_rows` on every build (rows in `hunt/phase4-witness-rows-2026-12-02.txt`), at the
+frozen oracle:
+
+| bug | vulnerable build | approach 1 | approach 2 alone | prediction |
+|---|---|---|---|---|
+| CVE-2018-10933 | libssh 0.8.3 | "User authentication bypass" (S1) | `[SECURITY] Authentication bypass: SM3` (type 91 answers the CHANNEL_OPEN; the harness approved no credential); the wire also shows SM4 | approach 1 met. Approach 2: detected, SM4 as predicted, but SM3 where UA1 (O2) was predicted |
+| CVE-2023-48795 (Terrapin) | libssh 0.10.4 | miss | `[SECURITY] Transport integrity violation: SM7` (the client accepted as its packet 0 under KEX 0 a type 6, the peer's packet 0 being a type 7) | both met |
+
+- **Negative controls:** approach 2 is silent on all 20 other rows, and approach 1 on all 21.
+  - CVE-2018-10933 on libssh 0.10.4 and 0.11.4: the packet filter rejects the USERAUTH_SUCCESS.
+    On libssh 0.12.2 the witness stops in the key exchange (its default hybrid ML-KEM method), so
+    the control is vacuous there. On wolfSSH the bug does not apply (the witness does not decrypt).
+  - Terrapin on libssh 0.11.4 and 0.12.2: strict KEX rejects the injection; SM7 silent. On wolfSSH
+    1.6.0 the message is not allowed; SM7 silent. On wolfSSH 1.4.20-1.5.0 the AES-GCM tag fails and
+    the session ends (inconclusive notes only); SM7 silent. On libssh 0.8.3 the relay seed does not
+    apply.
+- **Recall:** approach 1, 1 of 2; approach 2, 2 of 2. On the dev set (CVE-2025-14942,
+  CVE-2025-11625, WOLFSSH-F-7628) both approaches catch 3 of 3 (`dev_witnesses_rows`,
+  `catalogued_bugs_survive_the_campaign_acknowledgments`), so the overfitting gap is 0 for approach
+  2 and 0.5 for approach 1, which was not designed for SM7's class.
+- **Not measured:** CVE-2024-2873 (no witness: none is written, by the no-new-triggers rule), the
+  message-class sweep (it builds trigger variants), and Tier F.
+- **Next:** organic recall, k of 5 campaigns per bug and oracle from `with-divergent`, which holds
+  neither witness.

@@ -341,8 +341,24 @@ fn held_out_rows() {
                 Err(puffin::error::Error::SecurityClaim(m)) => m.to_string(),
                 _ => "-".to_string(),
             };
+            // approach 2 alone, as the policy decides it: each agent's wire claim and its latest
+            // completion claim (the harness's approval), no acknowledgment
+            let mut claims = Vec::new();
+            for agent in agents {
+                if let Some(tap) = tap_of(&ctx, *agent) {
+                    claims.push(sshpuffin::claim::SshClaim::wire(*agent, tap));
+                }
+                let completion = ctx
+                    .find_claim(*agent, TypeShape::of::<Box<sshpuffin::claim::SshClaimInner>>())
+                    .and_then(|c| c.as_any().downcast_ref::<Box<sshpuffin::claim::SshClaimInner>>().cloned());
+                if let Some(inner) = completion {
+                    claims.push(sshpuffin::claim::SshClaim::new(*agent, *inner));
+                }
+            }
+            let alone = sshpuffin::violation::approach2_acknowledging(&claims, &|_, _| false)
+                .unwrap_or_else(|| "-".to_string());
             eprintln!(
-                "HELDOUT {id} {put:38} run={} approach1={} wire={wire:?} sm7={sm7} policy={policy}",
+                "HELDOUT {id} {put:38} run={} approach1={} wire={wire:?} sm7={sm7} policy={policy} approach2={alone}",
                 if res.is_ok() { "complete".to_string() } else { format!("{res:?}").chars().take(80).collect() },
                 approach1.unwrap_or("-"),
             );
