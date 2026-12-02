@@ -2294,6 +2294,97 @@ fn every_rule_fires_on_its_positive_control() {
     assert_eq!(covered, all, "every rule needs a positive control");
 }
 
+/// SM5's detail says how the connection message was sent and how the latest USERAUTH_SUCCESS that
+/// answered none of the client's requests came, so that an acknowledgment row names one class and not
+/// the others. The wolfSSH rows (triage, 2026-12-02) name the known class alone, for every type they
+/// list: a USERAUTH_SUCCESS under keys before the client's first request, the message sent under keys.
+/// They match none of the other shapes, for any type: among them WOLFSSH-F-7628's (none delivered) and
+/// CVE-2025-14942's (in cleartext, during the key exchange). The catalogued witnesses send their
+/// connection message under keys (`wiretap::catalogued_bugs_survive_the_campaign_acknowledgments`):
+/// where the success came from, not how the message was sent, tells them from the known class.
+#[test]
+fn sm5_says_how_the_success_came_and_the_rows_name_the_known_class_alone() {
+    let _g = lock();
+    let types = [90u8, 91, 93, 96, 97, 98, 99];
+    let message = |t: u8| -> Vec<u8> {
+        match t {
+            90 => [vec![90u8], ssh_str(b"session"), vec![0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0, 0x80, 0]].concat(),
+            _ => vec![t, 0, 0, 0, 0],
+        }
+    };
+    let plain = |steps: &[(bool, Vec<u8>)]| {
+        let mut log = WireLog::new(Role::Client);
+        log.record_outbound(b"SSH-2.0-put\r\n");
+        log.record_inbound(b"SSH-2.0-peer\r\n");
+        for (to_put, p) in steps {
+            if *to_put {
+                log.record_inbound(&plain_pkt(p));
+            } else {
+                log.record_outbound(&plain_pkt(p));
+            }
+        }
+        log
+    };
+    // the shapes, each with its connection message of type `t`, and the detail's tail it gives
+    let shapes = |t: u8| -> Vec<(&'static str, WireLog, &'static str)> {
+        let known = {
+            let mut s = SealedSession::new(Role::Client, false, false, false);
+            s.send_s2c(&[52]);
+            s.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest"));
+            s.send_c2s(&message(t));
+            s.log
+        };
+        let none_sealed = {
+            let mut s = SealedSession::new(Role::Client, false, false, false);
+            s.send_c2s(&message(t));
+            s.log
+        };
+        let answered = {
+            let mut s = SealedSession::new(Role::Client, false, false, false);
+            s.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"wrong"));
+            s.send_s2c(&[51, 0, 0, 0, 0, 0]);
+            s.send_s2c(&[52]);
+            s.send_c2s(&message(t));
+            s.log
+        };
+        vec![
+            ("known", known, "sent under keys, after a USERAUTH_SUCCESS under keys, before any request of the client's (event"),
+            ("none (F-7628's)", none_sealed, "sent under keys, with no USERAUTH_SUCCESS delivered"),
+            ("answered already", answered, "sent under keys, after a USERAUTH_SUCCESS under keys, every request of the client's answered already (event"),
+            ("none, in cleartext", plain(&[(false, message(t))]), "sent in cleartext, with no USERAUTH_SUCCESS delivered"),
+            (
+                "during the key exchange (CVE-2025-14942's), in cleartext",
+                plain(&[(true, vec![52]), (false, message(t))]),
+                "sent in cleartext, after a USERAUTH_SUCCESS in cleartext, during the key exchange (event",
+            ),
+        ]
+    };
+    let text = include_str!("../../tools/general/acknowledged.tsv");
+    let lists = ["wolfssh150-asan", "wolfssh160-asan"].map(|put| (put, sshpuffin::acknowledged::parse(text, Some(put)).unwrap()));
+    let mut failures = Vec::new();
+    for t in types {
+        for (shape, log, tail) in shapes(t) {
+            let r = monitor(&log);
+            let Some(f) = r.findings.iter().find(|f| f.rule == "SM5") else {
+                failures.push(format!("type {t}, {shape}: no SM5: {r:?}"));
+                continue;
+            };
+            let head = format!("connection message {t} without a USERAUTH_SUCCESS answering its own request: ");
+            if !f.detail.starts_with(&format!("{head}{tail}")) {
+                failures.push(format!("type {t}, {shape}: {}", f.detail));
+            }
+            for (put, list) in &lists {
+                let listed = list.iter().any(|row| row.rule == "SM5" && row.msg_type == t);
+                let matched = list.iter().any(|row| row.matches(Role::Client, f));
+                if matched != (shape == "known" && listed) {
+                    failures.push(format!("{put} type {t}, {shape}: acknowledged {matched}, listed {listed}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// SM6's template seeds (`seeds::TEMPLATES`) negotiate strict KEX on the PUTs that offer it and log
 /// in, with no finding: a mutation from them is judged by SM6.
 #[test]

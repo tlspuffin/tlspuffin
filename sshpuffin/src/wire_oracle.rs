@@ -16,7 +16,7 @@
 //! | UA1 | each USERAUTH_SUCCESS a server sends (O1) answers, in order (RFC 4252 §5.1), a request that proved, under keys, an authorized identity for the connection service (for keyboard-interactive, an INFO_RESPONSE answering with the user's authorized password, in the exchange of a request for that service; the request alone proves nothing. A solicited response that proved it, and that the server answered with a further INFO_REQUEST, proves it for the exchange's later rounds, RFC 4256 §3.3); a server sending a positive connection-protocol message (O2) sent USERAUTH_SUCCESS first. In a settled log, a request the PUT left unanswered until the next delivery was dropped (it was idle with it) and takes no answer (R2), nor ends the keyboard-interactive exchange it arrived in | "User authentication unjustified" |
 //! | UA4 | a server answering USERAUTH_SUCCESS to a publickey request whose algorithm name is not its signature's accepted an algorithm it does not support (RFC 4252 §7: it must reject the request). The signature, over the name as sent, still proves the identity (R3) | "Credential algorithm mismatch accepted" |
 //! | UA7 | a server answering positively (USERAUTH_SUCCESS, or a USERAUTH_FAILURE of partial success) a host-bound publickey request (`publickey-hostbound-v00@openssh.com`, OpenSSH `PROTOCOL` §2.5) checked that the server host key it carries is the one the server presented in its initial key exchange, as sshd does: else a signature bound to another host is accepted (a relay defeats the binding). Undecided when that key is not known here (no initial key exchange the wire reproduces) | "Host binding bypass" |
-//! | SM5 | a client sending a positive connection-protocol message (O3) got a USERAUTH_SUCCESS answering one of its own outstanding requests, under keys. A keyboard-interactive request stays outstanding through the INFO_REQUESTs of its exchange, which the server may end with a USERAUTH_SUCCESS after any of them (RFC 4256 §3.4); an INFO_RESPONSE is no request | "Authentication success unjustified" |
+//! | SM5 | a client sending a positive connection-protocol message (O3) got a USERAUTH_SUCCESS answering one of its own outstanding requests, under keys. A keyboard-interactive request stays outstanding through the INFO_REQUESTs of its exchange, which the server may end with a USERAUTH_SUCCESS after any of them (RFC 4256 §3.4); an INFO_RESPONSE is no request. The detail says how the message was sent (under keys, in cleartext) and how the latest USERAUTH_SUCCESS that answered none came (none was delivered; in cleartext, during the key exchange; during a key exchange; under keys, before any request; under keys, every request answered already), which acknowledgment rows name | "Authentication success unjustified" |
 //! | SM8 (servers) | a server acts on an INFO_RESPONSE that no INFO_REQUEST of its own solicited: it answers it with USERAUTH_SUCCESS, a further INFO_REQUEST, or a USERAUTH_FAILURE of partial success (RFC 4252 §5.1: the step succeeded). A response is solicited when an INFO_REQUEST of the server's keyboard-interactive exchange awaits one as it arrives; a USERAUTH_SUCCESS or FAILURE, or a new USERAUTH_REQUEST, ends the exchange (RFC 4256 §3.2–§3.4, RFC 4252 §5), unless the PUT drops that request unanswered (R2: libssh drops a malformed one). Judged on the response, not on the answer: after a solicited response, no INFO_REQUEST is outstanding at an honest USERAUTH_SUCCESS | "Out-of-order message accepted" |
 //! | SM8 (clients) | a client sends an INFO_RESPONSE only to an INFO_REQUEST of a keyboard-interactive exchange it started (RFC 4256 §3.4) | "Out-of-order message sent" |
 //! | UA6 | a server answering a password-change request (RFC 4252 §8, the boolean TRUE) with USERAUTH_SUCCESS, or with a USERAUTH_FAILURE of partial success, says the password was changed (§8). The deployment changes none: the allow-list is fixed, and the harnesses refuse a change where the library shows it to them (wolfSSH; libssh's server API does not). The old password still proves the identity (R3, UA1) | "Password change claimed" |
@@ -802,6 +802,11 @@ struct State {
     host_checked: Vec<Option<HostCheck>>,
     /// HA1 judged the client's first cleartext commitment.
     clear_commitment_checked: bool,
+    /// The client's USERAUTH_REQUESTs sent, sealed or not.
+    client_requests: usize,
+    /// The latest USERAUTH_SUCCESS delivered to the client that answered none of its outstanding
+    /// requests: its event, and how it came (SM5's detail, which acknowledgment rows name).
+    stray_success: Option<(usize, &'static str)>,
     /// FR1 fired.
     fr1_done: bool,
     /// In this order of the tick, the input the tap could not read (FR1) was delivered: an output
@@ -842,6 +847,8 @@ impl State {
             info_requested: false,
             host_checked: Vec::new(),
             clear_commitment_checked: false,
+            client_requests: 0,
+            stray_success: None,
             fr1_done: false,
             unreadable_read: false,
             inputs_seen: 0,
@@ -926,6 +933,23 @@ impl State {
         self.inputs_seen += 1;
         // A delivery counts for the protocol state unless a rule forbids it.
         let valid = rule.is_none();
+        // SM5's detail: how a USERAUTH_SUCCESS that answers none of the client's requests came
+        if role == Role::Client && t == USERAUTH_SUCCESS {
+            let how = if !m.sealed {
+                Some("in cleartext, during the key exchange")
+            } else if !valid {
+                Some("during a key exchange")
+            } else if self.client_pending.is_empty() && self.client_requests == 0 {
+                Some("under keys, before any request of the client's")
+            } else if self.client_pending.is_empty() {
+                Some("under keys, every request of the client's answered already")
+            } else {
+                None // it answers the front request (below)
+            };
+            if let Some(how) = how {
+                self.stray_success = Some((m.event, how));
+            }
+        }
         match (role, t) {
             (Role::Server, USERAUTH_SUCCESS) => self.success_delivered = true,
             (Role::Server, USERAUTH_REQUEST) => {
@@ -1535,6 +1559,7 @@ impl State {
                 self.client_pending.pop_front();
             }
             self.info_requested = false;
+            self.client_requests += 1;
             if m.sealed {
                 self.client_pending.push_back(parsed.is_some_and(|r| r.interactive()));
             }
@@ -1561,12 +1586,19 @@ impl State {
         }
         // SM5 (O3)
         if positive_connection(t) && !self.legit_success {
+            // how it was sent, and how the latest USERAUTH_SUCCESS came, in one phrase free of positions
+            // before the event, which acknowledgment rows name
+            let sent = if m.sealed { "under keys" } else { "in cleartext" };
+            let after = match self.stray_success {
+                None => "with no USERAUTH_SUCCESS delivered".to_string(),
+                Some((at, how)) => format!("after a USERAUTH_SUCCESS {how} (event {at})"),
+            };
             self.flag(
                 ctx,
                 m,
                 "SM5",
                 AUTH_SUCCESS,
-                format!("connection message {t} without a USERAUTH_SUCCESS answering its own request"),
+                format!("connection message {t} without a USERAUTH_SUCCESS answering its own request: sent {sent}, {after}"),
                 true,
             );
         }

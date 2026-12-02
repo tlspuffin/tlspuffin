@@ -246,7 +246,7 @@ fn dev_witnesses_rows() {
 /// The catalogued bugs stay reported under the campaigns' configuration: on every build where a
 /// continued witness of `dev_witnesses_rows` gives a finding, the policy reports it, approach 1 or
 /// approach 2 with the campaign's acknowledgment list (`tools/general/acknowledged.tsv`, the PUT's
-/// rows), and approach 2 alone reports it `[SECURITY]`. The rows print which approach carries each bug,
+/// rows), approach 2 alone reports it `[SECURITY]`, and no row of the list hides its wire finding. The rows print which approach carries each bug,
 /// all the wire findings with their tags, and approach 2's verdict without and with the list: an
 /// acknowledgment row that also covers a catalogued bug's wire shape shows there.
 #[test]
@@ -290,6 +290,10 @@ fn catalogued_bugs_survive_the_campaign_acknowledgments() {
             );
             if approach1.is_none() && campaign.is_none() {
                 failures.push(format!("{id} {put}: neither approach reports it under the campaign's list"));
+            }
+            // no acknowledgment row hides a catalogued bug's wire finding
+            if campaign != bare {
+                failures.push(format!("{id} {put}: the campaign's list changes approach 2's verdict to {campaign:?}"));
             }
             // the wire oracle alone reports each catalogued bug at its severity
             if approach1.is_some() && !bare.as_deref().is_some_and(|m| m.starts_with("[SECURITY]")) {

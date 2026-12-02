@@ -1913,7 +1913,30 @@ arose in two cases; each has a real verdict.
     SM6's "beyond the key exchange".
   - The honest seeds stay clean on every build (`seeds_pass_the_wire_oracle`), and so do the fixed
     builds (`dev_witnesses_rows`).
-- **Open:** the wolfSSH client SM5 rows still hide F-7628's wire finding on 1.5.0. Triage was asked for
-  the known class's shape: SM5's detail must first say where the USERAUTH_SUCCESS was (none, during the
-  KEX, under keys before any request, or answering none otherwise), so that a row can name the known
-  class alone.
+- **The wolfSSH client SM5 rows,** narrowed in the next entry.
+
+## 2026-12-02: SM5 says how the success came; the wolfSSH SM5 rows name the known class alone
+
+- **SM5's detail** names how the connection message was sent and how the latest USERAUTH_SUCCESS that
+  answered none of the client's requests came:
+  `connection message T without a USERAUTH_SUCCESS answering its own request: sent {under keys | in
+  cleartext}, {with no USERAUTH_SUCCESS delivered | after a USERAUTH_SUCCESS HOW (event N)}`.
+  - HOW is one of: in cleartext, during the key exchange; during a key exchange; under keys, before any
+    request of the client's; under keys, every request of the client's answered already.
+  - The state behind it: `stray_success`, and `client_requests`.
+- **The known class** (triage, 2026-12-02, from the decrypted 1.6.0 and 1.4.21 objectives): a
+  USERAUTH_SUCCESS under keys before the client's first USERAUTH_REQUEST, then the connection message
+  under keys.
+- **The 12 rows** (wolfSSH 1.5.0 types 90, 91, 96-99; 1.6.0 types 90, 93, 96-99) now name that shape
+  alone: `sent under keys, after a USERAUTH_SUCCESS under keys, before any request of the client's`.
+- **The catalogued shapes,** from the continued witnesses:
+  - F-7628: sent under keys, with no USERAUTH_SUCCESS delivered.
+  - CVE-2025-14942: sent under keys, after a USERAUTH_SUCCESS in cleartext, during the key exchange.
+  - Both send under keys, so where the success came from separates them from the known class, not how
+    the message was sent.
+- **Tests:**
+  - `sm5_says_how_the_success_came_and_the_rows_name_the_known_class_alone` covers every type: each
+    row matches the known shape of its type, and no row matches the other four shapes.
+  - `catalogued_bugs_survive_the_campaign_acknowledgments` now fails if the list changes approach 2's
+    verdict on a catalogued bug.
+  - F-7628 on 1.5.0 is reported under the campaign's list again.
