@@ -183,3 +183,34 @@ Static notes only: sftp, `size_t`, the state machine, GSSAPI.
 **Environment:** cassis is reachable only through the user's reverse tunnel. The worktree lives in
 the session scratchpad. The commits are the source of truth, and the log's Resume section says how to
 recreate the worktree.
+
+## 7. Update, 2026-12-02 afternoon (Gemini's close-out list)
+
+**Done:**
+- **FR2** (`ecf4be592`, item D) replaces `SSHPUFFIN_STRICT_FRAMING`: the acceptance or sending of
+  a packet below RFC 4253 §6's bounds is `[CONFORMANCE]`, and the oracle judges on. libssh 0.12.2's
+  class is acknowledged in eight rows (`ecf4be592`), plus four for its misaligned cleartext packets,
+  which FR2 found on 4% of the corpus and triage classified as the same defect (`af5d3dd1f`).
+- **UA1 and UA4 on a partial success** (`c7a0f1cf0`, open item 5).
+- **Keyboard-interactive as a PUT capability** (`7d33f6038`, open item 6): no vendor rebuild.
+- **Vendor-only execution time:** `feat/vendor-time` (`e97cad953`, on `bb8574845`), `execute
+  --time`, validated (an evaluation-heavy trace: vendor 5 ms of 4 s). Not on this branch.
+- **The boundaries of approach 2,** in one section of `ENTITY-AUTH-ORACLE.md` (`15d195ad7`).
+- **rustfmt:** the branch's Rust files are formatted (nightly-2026-01-16, edition 2021), in one
+  commit that changes nothing else (`2b855adbc`). On it, all suites pass: lib 136,
+  wire_oracle_audit 48, wiretap 9, traces 16, catalogue 31, determinism 2, settle 1, pinning 1, and
+  puffin's lib 67.
+- **A new snapshot,** `snap2` (8,614 traces of the 2026-12-01 campaigns), replaces the 37,935-trace
+  one, whose traces use the old symbols. FR2 changes 54 libssh traces (all FR2 alone); UA1 on a
+  partial success changes none.
+
+**Open:**
+- The stopped R10 corpora (63 GB, 2.15 M inodes): keep or delete.
+- D3 (record a violation and run the trace on): the user's decision.
+- `feat/vendor-time`: cherry-pick onto this branch or not; its optional steps 4-5 (a libafl
+  observer, the objective timeout on vendor time) wait for the user.
+- The wolfSSH 1.6.0 relaunch waits for triage's classification of two residual classes on the 12-01
+  traces: `[SECURITY]` SM5 type 90 outside the narrowed rows, and `[CONFORMANCE]` UA2 "proven ... but
+  by no request its USERAUTH_SUCCESS answered" (keyboard-interactive), which today's UA1 row for
+  Finding B lets through and no row can acknowledge.
+- Pushes, upstream reports, the held-out measurement and Phase 6: as in §6.
