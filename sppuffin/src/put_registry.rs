@@ -420,7 +420,16 @@ use puffin::stream::Stream;
 
 impl Stream<SwissProtocolBehavior> for SppPut {
     fn add_to_inbound(&mut self, message: &ConcreteMessage) {
-        log::debug!("{:?}", message);
+        let json_fields = serde_json::from_slice::<Value>(message).ok().and_then(|value| {
+            value
+                .as_object()
+                .map(|object| object.keys().cloned().collect::<Vec<_>>())
+        });
+        log::debug!(
+            "Outgoing JMS payload: {} bytes, JSON fields: {:?}",
+            message.len(),
+            json_fields
+        );
         // disambiguate the generic Stream impl
         if let Some(jms) = self.jms.as_mut() {
             if let Err(e) = jms.send_bytes(message) {

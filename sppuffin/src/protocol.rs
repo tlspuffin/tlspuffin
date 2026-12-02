@@ -17,10 +17,9 @@ use puffin::trace::Trace;
 use serde::{Deserialize, Serialize};
 
 use crate::message::SwissMessage;
-
 use crate::{seed_simple_three_terms, swisspost::*};
 
-// Provide a signature exposing only two JNI-backed functions for now: new and length
+// Expose the protocol constructors used by the JNI-backed SwissPost harness.
 define_signature!(
     SPP_SIGNATURE<SwissProtocolTypes>,
     fn_new_immutable_byte_array
@@ -44,6 +43,7 @@ define_signature!(
     fn_seq_15
     fn_seq_16
     fn_mix_decrypt_online_request
+    fn_send_vote_request
 );
 
 #[derive(Clone, Debug)]

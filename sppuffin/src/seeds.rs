@@ -7,7 +7,7 @@ use puffin::{input_action, term};
 
 use crate::swisspost::*;
 
-/// Simple seed: one agent with 3 steps
+/// Simple seed: one agent with a single request/response cycle.
 pub fn seed_simple_three_terms() -> Trace<SwissProtocolTypes> {
     let agent = AgentName::first();
 
@@ -18,7 +18,7 @@ pub fn seed_simple_three_terms() -> Trace<SwissProtocolTypes> {
             Step {
                 agent,
                 action: Action::Input(input_action! { term! {
-                        fn_mix_decrypt_online_request
+                        fn_send_vote_request
                     }
                 }),
             },

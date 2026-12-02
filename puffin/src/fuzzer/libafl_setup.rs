@@ -380,7 +380,7 @@ where
             &mut fuzzer,
             &mut state,
             &mut self.event_manager,
-            Duration::new(5, 0),
+            Duration::from_secs(10),
         )?;
 
         // In case the corpus is empty (on first run), reset

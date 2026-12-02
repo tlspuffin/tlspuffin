@@ -1,7 +1,6 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use sppuffin::swisspost::*;
 
-
 fn test_jni() {
     let a = fn_new_immutable_byte_array(black_box(&fn_seq_5().unwrap())).unwrap();
     fn_immutable_byte_array_length(&a).unwrap();

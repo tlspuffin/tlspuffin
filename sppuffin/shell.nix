@@ -53,10 +53,15 @@ pkgs.mkShell {
     export PGDATA="''${PGDATA:-/tmp/pgdata-$(id -u)}"
     export PGHOST="''${PGHOST:-/tmp}"
 
+    export SPP_VOTING_SERVER_KEYSTORE="/home/binj/Documents/these/keystore-ro/..2026_11_30_13_03_30.1679383868/it_direct_trust_keystore_voting_server.p12"
+    export SPP_VOTING_SERVER_KEYSTORE_PASSWORD_FILE="/home/binj/Documents/these/keystore-ro/..2026_11_30_13_03_30.1679383868/it_direct_trust_pw_voting_server.txt"
+
+    echo createdb -h "$PGHOST" -U "$POSTGRES_USER" "$POSTGRES_DB"
     if [ ! -s "$PGDATA/PG_VERSION" ]; then
       initdb -D "$PGDATA" -U "$POSTGRES_USER" --auth=trust >/dev/null
       pg_ctl -D "$PGDATA" -l /tmp/pg.log -o "-k $PGHOST" -w start >/dev/null
       createdb -h "$PGHOST" -U "$POSTGRES_USER" "$POSTGRES_DB"
+      echo createdb -h "$PGHOST" -U "$POSTGRES_USER" "$POSTGRES_DB"
     elif ! pg_ctl -D "$PGDATA" status >/dev/null 2>&1; then
       pg_ctl -D "$PGDATA" -l /tmp/pg.log -o "-k $PGHOST" -w start >/dev/null
     fi

@@ -35,7 +35,8 @@ impl JmsConfig {
             username: env::var("SPP_JMS_USERNAME").unwrap_or_else(|_| "artemis".to_string()),
             password: env::var("SPP_JMS_PASSWORD").unwrap_or_else(|_| "artemis".to_string()),
             message_type: env::var("SPP_JMS_MESSAGE_TYPE").unwrap_or_else(|_| {
-                "ch.post.it.evoting.domain.tally.MixDecryptOnlineRequestPayload".to_string()
+                "ch.post.it.evoting.domain.voting.sendvote.VotingServerEncryptedVotePayload"
+                    .to_string()
             }),
             tenant_id: env::var("SPP_JMS_TENANT_ID").unwrap_or_else(|_| "test".to_string()),
             correlation_id: env::var("SPP_JMS_CORRELATION_ID")
@@ -157,7 +158,7 @@ impl JmsProducer {
     }
 
     pub fn send_bytes(&mut self, payload: &[u8]) -> Result<(), FnError> {
-        let duplicate_id = self.next_duplicate_detection_id();
+        let message_id = self.next_message_id();
         let vm = get_jvm()?;
         vm.attach_current_thread(|env| -> JniResult<()> {
             let create_message_sig =
@@ -181,14 +182,14 @@ impl JmsProducer {
                 &[JValue::Object(&body_obj)],
             )?;
 
-            self.set_jms_correlation_id(env, &message)?;
+            self.set_jms_correlation_id(env, &message, &message_id)?;
             self.set_string_property(env, &message, "message_type", &self.config.message_type)?;
             self.set_string_property(env, &message, "tenantId", &self.config.tenant_id)?;
             self.set_string_property(
                 env,
                 &message,
                 &self.config.duplicate_detection_header,
-                &duplicate_id,
+                &message_id,
             )?;
             if let Some(node_id) = &self.config.node_id {
                 self.set_string_property(env, &message, "nodeId", node_id)?;
@@ -226,17 +227,22 @@ impl JmsProducer {
         }
     }
 
-    fn next_duplicate_detection_id(&mut self) -> String {
+    fn next_message_id(&mut self) -> String {
         self.send_count += 1;
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or_default();
-        format!("sppuffin-{nanos}-{}", self.send_count)
+        format!("{}-{nanos}-{}", self.config.correlation_id, self.send_count)
     }
 
-    fn set_jms_correlation_id(&self, env: &mut jni::Env, message: &JObject) -> JniResult<()> {
-        let correlation_id = env.new_string(&self.config.correlation_id)?;
+    fn set_jms_correlation_id(
+        &self,
+        env: &mut jni::Env,
+        message: &JObject,
+        correlation_id: &str,
+    ) -> JniResult<()> {
+        let correlation_id = env.new_string(correlation_id)?;
         let correlation_id_obj = JObject::from(correlation_id);
         env.call_method(
             message,
