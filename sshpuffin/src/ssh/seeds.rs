@@ -282,6 +282,7 @@ pub const TEMPLATES: &[(&str, &[&str])] = &[
     ("HA1", &["seed_server_attacker_full_aesgcm", "seed_server_attacker_session_aesgcm"]),
     ("HA2", &["seed_server_attacker_session_aesgcm_untrusted"]),
     ("FR1", &["seed_client_attacker_full_aesgcm", "seed_server_attacker_session_aesgcm"]),
+    ("FR2", &["seed_client_attacker_full_aesgcm", "seed_server_attacker_session_aesgcm"]),
     ("SEC1", &["seed_server_attacker_session_aesgcm", "seed_server_attacker_kbdint"]),
     ("SM6", &["seed_client_attacker_strict_kex", "seed_server_attacker_strict_kex"]),
     ("SM7", &["seed_handshake_two_party_packet_complete", "seed_handshake_two_party_kbdint", "seed_handshake_two_party_publickey"]),

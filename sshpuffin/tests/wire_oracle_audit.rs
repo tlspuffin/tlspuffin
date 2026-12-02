@@ -41,7 +41,7 @@ use sshpuffin::ssh::seeds::{
 };
 use sshpuffin::wire_oracle::{
     monitor, monitor_cached, Class, Report, ACCEPTED, ALGORITHM_MISMATCH, AMBIGUOUS, AUTH_SUCCESS, CREDENTIAL_LEAK,
-    HOST_AUTH, HOST_BINDING, PASSWORD_CHANGE, RESPONSE_MISMATCH, SENT, TRANSCRIPT, UNAUTHENTIC, UNTRUSTED_HOST, USER_AUTH,
+    FRAMING_ACCEPTED, HOST_AUTH, HOST_BINDING, PASSWORD_CHANGE, RESPONSE_MISMATCH, SENT, TRANSCRIPT, UNAUTHENTIC, UNTRUSTED_HOST, USER_AUTH,
     DISAGREEMENT,
 };
 use sshpuffin::wiretap::{Dir, Role, WireEvent, WireLog, WireTap};
@@ -119,6 +119,11 @@ fn make_key_record(shared: &[u8], h: &[u8], session_id: &[u8]) -> Vec<u8> {
 }
 
 fn seal_aesgcm(payload: &[u8], shared: &[u8], h: &[u8], sid: &[u8], c2s: bool, counter: u32) -> Vec<u8> {
+    seal_aesgcm_padded(payload, shared, h, sid, c2s, counter, None)
+}
+
+/// [`seal_aesgcm`] with a padding_length of `pad` instead of RFC 4253 §6's (FR2).
+fn seal_aesgcm_padded(payload: &[u8], shared: &[u8], h: &[u8], sid: &[u8], c2s: bool, counter: u32, pad: Option<usize>) -> Vec<u8> {
     let k = SharedSecret::new(shared.to_vec());
     let eh = ExchangeHash::new(h.to_vec());
     let s = SessionId::new(sid.to_vec());
@@ -135,8 +140,14 @@ fn seal_aesgcm(payload: &[u8], shared: &[u8], h: &[u8], sid: &[u8], c2s: bool, c
     };
     // Build raw AES-256-GCM packet directly so arbitrary payloads work (even non-SshMessage)
     use aes_gcm::aead::{Aead, KeyInit, Payload};
-    let pad = 16 - ((1 + payload.len()) % 16);
-    let pad = if pad < 4 { pad + 16 } else { pad };
+    let pad = pad.unwrap_or_else(|| {
+        let pad = 16 - ((1 + payload.len()) % 16);
+        if pad < 4 {
+            pad + 16
+        } else {
+            pad
+        }
+    });
     let mut clear = Vec::with_capacity(1 + payload.len() + pad);
     clear.push(pad as u8);
     clear.extend_from_slice(payload);
@@ -287,7 +298,12 @@ impl SealedSession {
     }
 
     fn send_c2s(&mut self, payload: &[u8]) {
-        let wire = seal_aesgcm(payload, &self.shared, &self.h, &self.sid, true, self.c2s_ctr);
+        self.send_c2s_padded(payload, None);
+    }
+
+    /// [`Self::send_c2s`] with a padding_length of `pad` (FR2).
+    fn send_c2s_padded(&mut self, payload: &[u8], pad: Option<usize>) {
+        let wire = seal_aesgcm_padded(payload, &self.shared, &self.h, &self.sid, true, self.c2s_ctr, pad);
         self.c2s_ctr += 1;
         match self.log.role() {
             Role::Client => self.log.record_outbound(&wire),
@@ -2132,6 +2148,54 @@ fn bypass_first_decides_a_login_by_the_proof_of_the_identity_it_authenticated() 
     assert!(m.ends_with("; the harness approved no credential, and the server only asked again"), "{m}");
 }
 
+/// FR2 on the sealed path (plan item D, 2026-12-02): a server that answers a USERAUTH_REQUEST sealed
+/// in a packet below RFC 4253 §6's bounds is reported, and the request is judged all the same: unlike
+/// FR1, the packet framed and authenticated, so UA1 still fires on a wrong password, and a right one
+/// still proves the identity.
+#[test]
+fn fr2_on_a_sealed_packet_leaves_the_beliefs_standing() {
+    let _g = lock();
+    set_wire_oracle(true);
+    // the padding_length that aligns a body of `payload` on 16 bytes with fewer than 4 bytes
+    let short_pad = |payload: &[u8]| (16 - (1 + payload.len()) % 16) % 16;
+    let wrong = (0..16)
+        .map(|k| userauth_pw(b"userHonest", b"ssh-connection", 0, &[&b"wrong"[..], &vec![b'x'; k]].concat()))
+        .find(|p| short_pad(p) < 4)
+        .unwrap();
+    let right = userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest");
+    let run = |request: &[u8], pad: usize| {
+        let mut s = SealedSession::new(Role::Server, false, false, false);
+        s.send_c2s_padded(request, Some(pad));
+        s.send_s2c(&[52]);
+        monitor(&s.log)
+    };
+    let found = |r: &Report| r.findings.iter().map(|f| (f.rule, f.violation)).collect::<Vec<_>>();
+    // a wrong password, padding under 4: FR2, and UA1 on the same answer
+    let r = run(&wrong, short_pad(&wrong));
+    assert_eq!(found(&r), vec![("FR2", FRAMING_ACCEPTED), ("UA1", USER_AUTH)], "{r:?}");
+    let detail = &r.findings[0].detail;
+    assert!(detail.starts_with("type 52 sent after the input at event "), "{detail}");
+    assert!(detail.contains(": a packet sealed with aes256-gcm@openssh.com with padding under 4 (packet_length "), "{detail}");
+    assert!(!r.in_blind && r.inconclusive.is_empty(), "{r:?}");
+    // the right password: FR2 alone, the identity proven (a padding of 2, aligned or not)
+    let r = run(&right, 2);
+    assert_eq!(found(&r), vec![("FR2", FRAMING_ACCEPTED)], "{r:?}");
+    assert_eq!(r.justified.len(), 1, "{r:?}");
+    // off AES-GCM's 16-byte alignment (RFC 5647 §7.2), with 4 bytes of padding
+    let pad = (4..20).find(|p| (1 + right.len() + p) % 16 != 0).unwrap();
+    let r = run(&right, pad);
+    assert_eq!(found(&r), vec![("FR2", FRAMING_ACCEPTED)], "{r:?}");
+    assert!(r.findings[0].detail.contains(": a packet sealed with aes256-gcm@openssh.com its packet_length not a multiple of 16 ("), "{r:?}");
+    // the policy: the bypass first, and libssh's acknowledged cleartext rows do not reach it
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s_padded(&wrong, Some(short_pad(&wrong)));
+    s.send_s2c(&[52]);
+    let claims = vec![SshClaim::wire(AgentName::first(), WireTap::from_log(s.log))];
+    let list = sshpuffin::acknowledged::parse(include_str!("../../tools/general/acknowledged.tsv"), Some("libssh0122-asan")).unwrap();
+    let m = sshpuffin::violation::approach2_acknowledging(&claims, &|role, f| list.iter().any(|s| s.matches(role, f))).unwrap();
+    assert!(m.starts_with("[SECURITY] Authentication bypass: UA1"), "{m}");
+}
+
 /// Rule coverage (triage, 2026-12-01): every rule of `wire_oracle::RULES` fires on a hand-built
 /// positive control, the smallest log that breaks it, so that no rule dies silently. (The tests above
 /// judge each rule in detail; on an honest PUT a rule fires only on a defect, so its real-PUT
@@ -2207,6 +2271,10 @@ fn every_rule_fires_on_its_positive_control() {
     fr1.record_inbound(&[0xFF; 40]);
     fr1.record_outbound(&plain_pkt(&[52]));
     fired.push(("FR1", rules(&fr1)));
+    let mut fr2 = clear(Role::Server, &[]);
+    fr2.record_inbound(&[0, 0, 0, 4, 0, 191, 1, 2]);
+    fr2.record_outbound(&plain_pkt(&[3, 0, 0, 0, 0]));
+    fired.push(("FR2", rules(&fr2)));
     fired.push(("SEC1", rules(&clear(Role::Client, &[(o, vec![20]), (o, pw(b"userHonest", b"passwordHonest"))]))));
 
     // sealed sessions
@@ -2374,7 +2442,7 @@ fn sm5_says_how_the_success_came_and_the_rows_name_the_known_class_alone() {
                 failures.push(format!("type {t}, {shape}: {}", f.detail));
             }
             for (put, list) in &lists {
-                let listed = list.iter().any(|row| row.rule == "SM5" && row.msg_type == t);
+                let listed = list.iter().any(|row| row.rule == "SM5" && row.msg_type == Some(t));
                 let matched = list.iter().any(|row| row.matches(Role::Client, f));
                 if matched != (shape == "known" && listed) {
                     failures.push(format!("{put} type {t}, {shape}: acknowledged {matched}, listed {listed}"));

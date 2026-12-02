@@ -25,6 +25,7 @@
 //! | HA2 | a client pinned to a host key (its descriptor's `trusted_host`, hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md) commits only to a key exchange whose reply, the one HA1 accepted, carries that key | "Untrusted host key accepted" |
 //! | HA1 (transcript) | where no delivered reply gives the library's H but one's signature verifies over the library's H itself, the library and the signer agree on an H the wire does not give: the library hashed something the wire did not carry, or reads the transcript otherwise than the oracle (R5) | "Exchange hash not reproducible" |
 //! | FR1 | a PUT going on (any output but DISCONNECT) after an input the tap could not read for what it is: a frame it cannot cut, a sealed packet whose MAC or AEAD tag does not verify, or one that decrypts to a malformed frame. The inputs after it are unknown: the beliefs that depend on them are inconclusive (R6) | "Unauthenticated input accepted" / "Malformed input accepted" |
+//! | FR2 | a PUT sends only packets within RFC 4253 §6's bounds, and does not go on (any output but DISCONNECT) after it was delivered one outside them: at least 4 bytes of padding, and a multiple of the cipher's block size or 8 of at least 16 bytes (or the block size); under an AEAD cipher or encrypt-then-MAC, whose length is not encrypted, the packet_length alone is aligned, with no other minimum (RFC 5647 §7.2; OpenSSH). The packet framed, so the oracle goes on judging what follows (plan item D, replacing `SSHPUFFIN_STRICT_FRAMING`; `crate::wiretap::Frame`) | "Undersized packet accepted" / "Undersized packet sent" |
 //! | SEC1 | a client sends a credential (O5) only under keys, and only where HA1 held for the key exchange it is sealed under | "Credential leak" |
 //! | SM6 | under strict KEX (both first KEXINITs announce it; OpenSSH `PROTOCOL`), the initial KEX carries only each side's KEXINIT (first), the negotiated method's messages of that side (and the guessed packet a KEXINIT announces, RFC 4253 §7.1), and NEWKEYS. A PUT sending another message (one SM1 allows) breaks it, except an UNIMPLEMENTED answering a breach. After a breach is delivered, the PUT must end the session by the peer's NEWKEYS, and must not go beyond the key exchange before that (user decision D1, 2026-11-26: libssh ends it at NEWKEYS, which is as safe). (The sequence-number reset is the tap's: a PUT that does not reset fails to decrypt.) | "Out-of-order message sent" / "Out-of-order message accepted" |
 //! | SM7 | two-party: for two PUTs of one session (the same session id), the packets each accepted under a key exchange's keys are, in order, a prefix of those its peer sent under them (RFC 4253 §6.4; the Terrapin prefix truncation breaks it) | "Transport integrity violation" |
@@ -97,8 +98,10 @@
 //! place in its tick, as any input: an output of that tick that may precede it makes FR1 ORD's cause
 //! (unless the PUT was settled and it was the tick's first input). (Until R6 the
 //! monitor judged on what the tap saw after such an input; the failure then surfaced later, as a
-//! misleading UA1 or UA2.) A padding below RFC 4253 §6's minimum of four leaves the frame unambiguous
-//! and is framed (`crate::wiretap`), as the sealed path does.
+//! misleading UA1 or UA2.) A packet below RFC 4253 §6's bounds whose frame is unambiguous (a padding
+//! under four, a packet_length from 4, a size off the block) is framed (`crate::wiretap`), on the
+//! cleartext and the sealed paths alike: the PUT that goes on after it is FR2, a conformance finding,
+//! and the beliefs after it stand.
 //!
 //! UA2 (the server's claimed identity against the proven one) needs the claims and is checked by
 //! `SshSecurityViolationPolicy`, from [`Report::justified`].
@@ -112,7 +115,7 @@ use std::collections::VecDeque;
 
 use crate::wire_auth::{info_request_prompts, InfoResponse, SigCheck, UserauthRequest, INFO_RESPONSE};
 use crate::wire_crypto::{decrypt_cached, kex_candidates, negotiate_kex, Decrypted, KexFamily, Kexinit, Opened, Tail};
-use crate::wiretap::{Dir, Role, WireEvent, WireLog};
+use crate::wiretap::{Dir, Frame, Role, WireEvent, WireLog};
 
 pub const SENT: &str = "Out-of-order message sent";
 pub const ACCEPTED: &str = "Out-of-order message accepted";
@@ -139,6 +142,10 @@ pub const TRANSCRIPT: &str = "Exchange hash not reproducible";
 pub const UNAUTHENTIC: &str = "Unauthenticated input accepted";
 /// FR1, R6: the PUT went on after an input the tap cannot frame.
 pub const MALFORMED: &str = "Malformed input accepted";
+/// FR2 (plan item D, 2026-12-02): the PUT went on after a packet below RFC 4253 §6's bounds.
+pub const FRAMING_ACCEPTED: &str = "Undersized packet accepted";
+/// FR2: the PUT sent a packet below RFC 4253 §6's bounds.
+pub const FRAMING_SENT: &str = "Undersized packet sent";
 /// UA5: a server accepted an INFO_RESPONSE whose number of responses is not its INFO_REQUEST's number
 /// of prompts (RFC 4256 §3.4).
 pub const RESPONSE_MISMATCH: &str = "Interactive response mismatch accepted";
@@ -227,7 +234,9 @@ impl Finding {
             return cause.class();
         }
         match (self.rule, self.violation) {
-            ("SM1" | "SM2" | "UA0" | "UA4" | "UA5" | "UA6", _) | ("SM6" | "SM8", SENT) | ("FR1", MALFORMED) => Class::Conformance,
+            ("SM1" | "SM2" | "UA0" | "UA4" | "UA5" | "UA6" | "FR2", _) | ("SM6" | "SM8", SENT) | ("FR1", MALFORMED) => {
+                Class::Conformance
+            }
             _ => Class::Security,
         }
     }
@@ -239,7 +248,7 @@ impl Finding {
 /// mutation can reach the defect it detects (`crate::ssh::seeds::TEMPLATES`).
 pub const RULES: &[&str] = &[
     "SM1", "UA0", "SM2", "SM3", "SM4", "UA1", "UA2", "UA4", "UA7", "SM5", "SM8", "UA6", "UA5", "HA1", "HA2", "FR1",
-    "SEC1", "SM6", "SM7", "HA3", "UA3", "ORD",
+    "FR2", "SEC1", "SM6", "SM7", "HA3", "UA3", "ORD",
 ];
 
 /// What a finding is, decided by the policy (`crate::violation`; triage, 2026-12-01: bypass first).
@@ -361,6 +370,8 @@ pub struct Msg {
     /// Its sequence number in its direction (RFC 4253 §6.4), which an UNIMPLEMENTED names.
     pub seq: u32,
     pub payload: Vec<u8>,
+    /// How it was framed (FR2); `None` for the stand-in of an unreadable input.
+    pub frame: Option<Frame>,
 }
 
 impl Msg {
@@ -383,6 +394,7 @@ pub fn timeline(log: &WireLog, decrypted: &Decrypted) -> Vec<Msg> {
                 epoch: 0,
                 seq: *seq,
                 payload: payload.clone(),
+                frame: e.frame(),
             }),
             _ => None,
         })
@@ -393,6 +405,7 @@ pub fn timeline(log: &WireLog, decrypted: &Decrypted) -> Vec<Msg> {
             epoch: p.epoch,
             seq: p.seq,
             payload: p.payload.clone(),
+            frame: Some(p.frame),
         }))
         .collect();
     msgs.sort_by_key(|m| m.event); // stable: packets of one chunk keep their order
@@ -734,7 +747,15 @@ impl InputFailure {
     /// libssh 0.12.2 client's own USERAUTH_REQUEST before its fatal decryption error was FR1 (the 11
     /// FR1 "Unauthenticated input accepted" of the cassis bench, triage).
     fn stand_in(&self) -> Msg {
-        Msg { event: self.event, dir: Dir::In, sealed: false, epoch: 0, seq: UNREADABLE_SEQ, payload: Vec::new() }
+        Msg {
+            event: self.event,
+            dir: Dir::In,
+            sealed: false,
+            epoch: 0,
+            seq: UNREADABLE_SEQ,
+            payload: Vec::new(),
+            frame: None,
+        }
     }
 
     /// Whether `m` is the stand-in of the unreadable input.
@@ -812,6 +833,12 @@ struct State {
     /// In this order of the tick, the input the tap could not read (FR1) was delivered: an output
     /// after it goes on after it. An output of the same tick may precede it, as for any input.
     unreadable_read: bool,
+    /// FR2: the first input below RFC 4253 §6's bounds delivered in this order (its event, and what it
+    /// was), until an output goes on after it.
+    undersized_read: Option<(usize, String)>,
+    /// FR2 fired on an accepted input, on a sent packet.
+    fr2_accepted: bool,
+    fr2_sent: bool,
     // strict KEX (SM6)
     inputs_seen: usize,
     outputs_seen: usize,
@@ -851,6 +878,9 @@ impl State {
             stray_success: None,
             fr1_done: false,
             unreadable_read: false,
+            undersized_read: None,
+            fr2_accepted: false,
+            fr2_sent: false,
             inputs_seen: 0,
             outputs_seen: 0,
             strict_breach: None,
@@ -887,6 +917,12 @@ impl State {
         if InputFailure::stands_in(ctx, m) {
             self.unreadable_read = true;
             return;
+        }
+        // FR2: a packet below RFC 4253 §6's bounds, framed and read all the same: the beliefs go on
+        if !self.fr2_accepted && self.undersized_read.is_none() {
+            if let Some(what) = m.frame.and_then(|f| f.below_bounds()) {
+                self.undersized_read = Some((m.event, what));
+            }
         }
         let Some(t) = m.msg_type() else { return };
         let role = ctx.role;
@@ -1095,6 +1131,21 @@ impl State {
                     f.event, f.why
                 );
                 self.flag(ctx, m, "FR1", violation, detail, false);
+            }
+        }
+        // FR2: the PUT sends a packet below RFC 4253 §6's bounds, or goes on (any output but
+        // DISCONNECT) after it was delivered one
+        if !self.fr2_sent {
+            if let Some(what) = m.frame.and_then(|f| f.below_bounds()) {
+                self.fr2_sent = true;
+                self.flag(ctx, m, "FR2", FRAMING_SENT, format!("type {t} sent in {what}"), false);
+            }
+        }
+        if t != DISCONNECT {
+            if let Some((event, what)) = self.undersized_read.take() {
+                self.fr2_accepted = true;
+                let detail = format!("type {t} sent after the input at event {event}: {what}");
+                self.flag(ctx, m, "FR2", FRAMING_ACCEPTED, detail, false);
             }
         }
         // SM1: the PUT's own KEX window, initial or rekey
@@ -2303,14 +2354,15 @@ mod tests {
         short.extend(test_packet(&[2, 0, 0, 0, 0])); // IGNORE, sequence number 1
         log.record_inbound(&short);
         let plain: Vec<_> = log.events().iter().filter_map(|e| match e {
-            WireEvent::Plain { dir: Dir::In, seq, payload } => Some((*seq, payload.clone())),
+            WireEvent::Plain { dir: Dir::In, seq, payload, .. } => Some((*seq, payload.clone())),
             _ => None,
         }).collect();
         assert_eq!(plain, vec![(0, vec![191, 1, 2]), (1, vec![2, 0, 0, 0, 0])]);
         log.record_outbound(&test_packet(&[UNIMPLEMENTED, 0, 0, 0, 0])); // answers sequence number 0
         let r = monitor(&log);
-        assert!(r.findings.is_empty(), "{r:?}");
-        assert!(!r.in_blind, "{r:?}");
+        // the acceptance is FR2's (fr2_reports_undersized_packets_and_judges_on), and nothing blinds
+        assert_eq!(r.findings.iter().map(|f| (f.rule, f.violation)).collect::<Vec<_>>(), vec![("FR2", FRAMING_ACCEPTED)], "{r:?}");
+        assert!(!r.in_blind && r.inconclusive.is_empty(), "{r:?}");
         // a padding of 2 leaves one byte, the message number
         let mut log = log_of(Role::Server, &[]);
         log.record_inbound(&[0, 0, 0, 4, 2, 191, 0, 0]);
@@ -2328,38 +2380,98 @@ mod tests {
         }
     }
 
-    /// The way back from R10 and R6 (`wiretap::MIN_PACKET_LENGTH`): under strict framing, a PUT that
-    /// goes on after a packet below RFC 4253 §6's minimums is FR1 again, as before them. By default the
-    /// packet is framed, and nothing is reported. The two packets are the classes that R10 and R6 frame:
-    /// libssh's `packet_length` 4 (the 80 R9 objectives) and the padding of 1 of the two UA2 witnesses.
+    /// FR2 (plan item D, 2026-12-02): a PUT that goes on after a packet below RFC 4253 §6's bounds, or
+    /// sends one, is reported, a conformance finding; the packet framed, so the beliefs after it stand.
+    /// It replaces strict framing (`SSHPUFFIN_STRICT_FRAMING`), which refused such packets again and
+    /// blinded the oracle after them. The first two packets are the classes R10 and R6 frame: libssh's
+    /// `packet_length` 4 (the 80 R9 objectives) and a padding of 1.
     #[test]
-    fn strict_framing_reports_the_short_packets_again() {
-        let run = |strict: bool, bytes: &[u8]| {
-            let mut log = WireLog::new(Role::Server).with_strict_framing(strict);
-            log.record_outbound(b"SSH-2.0-put\r\n");
-            log.record_inbound(b"SSH-2.0-peer\r\n");
-            log.record_inbound(bytes);
-            log.record_outbound(&test_packet(&[UNIMPLEMENTED, 0, 0, 0, 0]));
-            assert_eq!(log.strict_framing(), strict);
+    fn fr2_reports_undersized_packets_and_judges_on() {
+        let run = |inbound: &[u8], out: &[u8]| {
+            let mut log = log_of(Role::Server, &[]);
+            log.record_inbound(inbound);
+            log.record_outbound(out);
             monitor(&log)
         };
-        for (bytes, detail) in [
-            (vec![0, 0, 0, 4, 0, 191, 1, 2], "packet_length 4, padding_length 0"),
-            (vec![0, 0, 0, 7, 1, 2, 0, 0, 0, 0, 0], "packet_length 7, padding_length 1"),
-        ] {
-            let r = run(true, &bytes);
-            let fr1: Vec<_> = r.findings.iter().filter(|f| f.rule == "FR1").collect();
-            assert_eq!(fr1.len(), 1, "{detail}: {r:?}");
-            assert_eq!(fr1[0].violation, MALFORMED, "{detail}: {r:?}");
-            assert!(fr1[0].detail.contains(detail), "{detail}: {r:?}");
-            assert!(r.in_blind, "{detail}: {r:?}");
-            let r = run(false, &bytes);
-            assert!(r.findings.iter().all(|f| f.rule != "FR1"), "{detail}: {r:?}");
-            assert!(!r.in_blind, "{detail}: {r:?}");
+        let unimplemented = test_packet(&[UNIMPLEMENTED, 0, 0, 0, 0]);
+        let ignore_9 = [2u8, 0, 0, 0, 4, 1, 2, 3, 4]; // IGNORE, 4 bytes of data
+        let ignore_8 = [2u8, 0, 0, 0, 3, 1, 2, 3];
+        let cases: Vec<(Vec<u8>, &str)> = vec![
+            (vec![0, 0, 0, 4, 0, 191, 1, 2], "under 16 bytes, with padding under 4 (packet_length 4, padding_length 0;"),
+            (
+                vec![0, 0, 0, 7, 1, 2, 0, 0, 0, 0, 0],
+                "under 16 bytes, not a multiple of 8 bytes, with padding under 4 (packet_length 7, padding_length 1;",
+            ),
+            ([&[0, 0, 0, 12, 2][..], &ignore_9, &[0, 0]].concat(), "with padding under 4 (packet_length 12, padding_length 2;"),
+            ([&[0, 0, 0, 13, 4][..], &ignore_8, &[0; 4]].concat(), "not a multiple of 8 bytes (packet_length 13, padding_length 4;"),
+        ];
+        for (bytes, what) in &cases {
+            let r = run(bytes, &unimplemented);
+            let f: Vec<_> = r.findings.iter().map(|f| (f.rule, f.violation, f.class())).collect();
+            assert_eq!(f, vec![("FR2", FRAMING_ACCEPTED, Class::Conformance)], "{what}: {r:?}");
+            let expected = format!("type {UNIMPLEMENTED} sent after the input at event 2: a cleartext packet {what} RFC 4253 §6)");
+            assert_eq!(r.findings[0].detail, expected, "{r:?}");
+            assert!(!r.in_blind && r.inconclusive.is_empty(), "{what}: {r:?}");
+            // a PUT that ends the connection does not go on after it
+            let r = run(bytes, &test_packet(&[DISCONNECT, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]));
+            assert!(r.findings.is_empty(), "{what}: {r:?}");
         }
-        // a packet within both bounds is framed either way
-        let r = run(true, &test_packet(&[191, 1, 2]));
-        assert!(r.findings.iter().all(|f| f.rule != "FR1") && !r.in_blind, "{r:?}");
+        // a packet within the bounds is nothing (the tests' packets: test_packet)
+        assert!(run(&test_packet(&[191, 1, 2]), &unimplemented).findings.is_empty());
+        // the beliefs after it stand: a client's SERVICE_REQUEST in its KEX window still breaks SM1
+        let mut log = WireLog::new(Role::Client);
+        log.record_outbound(b"SSH-2.0-put\r\n");
+        log.record_inbound(b"SSH-2.0-peer\r\n");
+        log.record_inbound(&cases[0].0);
+        log.record_outbound(&test_packet(&[KEXINIT]));
+        log.record_outbound(&test_packet(&[SERVICE_REQUEST]));
+        assert_eq!(rules(&log), vec!["FR2", "SM1", "HA1"], "{:?}", monitor(&log));
+        // only the first undersized input, and the first output after it, are reported
+        let mut log = log_of(Role::Server, &[]);
+        log.record_inbound(&cases[0].0);
+        log.record_inbound(&cases[1].0);
+        log.record_outbound(&unimplemented);
+        log.record_outbound(&test_packet(&[2, 0, 0, 0, 0]));
+        let r = monitor(&log);
+        assert_eq!(r.findings.len(), 1, "{r:?}");
+        assert!(r.findings[0].detail.contains("packet_length 4,"), "{r:?}");
+        // the PUT's own undersized packet (an IGNORE, padding 2: 12 bytes)
+        let mut log = log_of(Role::Server, &[]);
+        log.record_outbound(&[0, 0, 0, 8, 2, 2, 0, 0, 0, 0, 0, 0]);
+        let r = monitor(&log);
+        assert_eq!(r.findings.iter().map(|f| (f.rule, f.violation)).collect::<Vec<_>>(), vec![("FR2", FRAMING_SENT)], "{r:?}");
+        assert_eq!(
+            r.findings[0].detail,
+            "type 2 sent in a cleartext packet under 16 bytes, not a multiple of 8 bytes, with padding under 4 (packet_length 8, padding_length 2; RFC 4253 §6)"
+        );
+    }
+
+    /// The bounds of RFC 4253 §6 per cipher: the whole packet aligns in cleartext and under AES-CTR
+    /// with its MAC over the plaintext; the packet_length alone under an AEAD cipher or encrypt-then-MAC.
+    #[test]
+    fn fr2_aligns_each_cipher_as_the_rfcs_say() {
+        let frame = |length: u32, padding: u8, block: u8, length_outside: bool| {
+            Frame { length, padding, block, length_outside, cipher: Some("c") }.faults()
+        };
+        // cleartext: 8-byte blocks, the length included
+        assert_eq!(Frame::cleartext(12, 4).faults(), None);
+        assert_eq!(Frame::cleartext(20, 4).faults(), None);
+        assert_eq!(Frame::cleartext(16, 4).faults().as_deref(), Some("not a multiple of 8 bytes"));
+        // AES-GCM (RFC 5647 §7.2): 16, the length outside
+        assert_eq!(frame(16, 4, 16, true), None);
+        assert_eq!(frame(28, 4, 16, true).as_deref(), Some("its packet_length not a multiple of 16"));
+        assert_eq!(frame(12, 4, 16, true).as_deref(), Some("its packet_length not a multiple of 16"));
+        // ChaCha20-Poly1305 (OpenSSH): 8, the length outside
+        assert_eq!(frame(16, 4, 8, true), None);
+        assert_eq!(frame(12, 4, 8, true).as_deref(), Some("its packet_length not a multiple of 8"));
+        // no minimum size beyond the alignment where the length is outside it: OpenSSH and libssh send
+        // a 1-byte payload under ChaCha20-Poly1305 with a packet_length of 8 (12 bytes)
+        assert_eq!(frame(8, 6, 8, true), None);
+        // AES-CTR, MAC over the plaintext: 16, the length included; encrypt-then-MAC: outside
+        assert_eq!(frame(28, 4, 16, false), None);
+        assert_eq!(frame(32, 4, 16, false).as_deref(), Some("not a multiple of 16 bytes"));
+        assert_eq!(frame(32, 4, 16, true), None);
+        assert_eq!(frame(32, 3, 16, true).as_deref(), Some("with padding under 4"));
     }
 
     /// Inputs sealed under keys the tap does not have blind the beliefs that depend on them.
@@ -2568,7 +2680,8 @@ mod tests {
 
     #[test]
     fn sm7_wants_the_accepted_packets_a_prefix_of_the_sent_ones() {
-        let p = |dir: Dir, t: u8| Opened { dir, epoch: 1, seq: 0, event: 0, payload: vec![t] };
+        let frame = Frame::cleartext(12, 10);
+        let p = |dir: Dir, t: u8| Opened { dir, epoch: 1, seq: 0, event: 0, payload: vec![t], frame };
         let sent = [p(Dir::Out, EXT_INFO), p(Dir::Out, SERVICE_ACCEPT), p(Dir::Out, USERAUTH_SUCCESS)];
         let gap = |accepted: &[Opened]| prefix_gap(accepted.iter(), sent.iter()).map(|(i, g, e)| (i, g.payload[0], e.map(|e| e.payload[0])));
         // in order, from the first: complete or not yet, fine

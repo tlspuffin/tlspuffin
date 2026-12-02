@@ -34,7 +34,7 @@ use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
-use crate::wiretap::{Dir, KeyRecord, Role, WireEvent, WireLog};
+use crate::wiretap::{Dir, Frame, KeyRecord, Role, WireEvent, WireLog};
 
 const KEXINIT: u8 = 20;
 const NEWKEYS: u8 = 21;
@@ -270,6 +270,14 @@ enum CtrCipher {
 }
 
 impl CtrCipher {
+    fn name(&self) -> &'static str {
+        match self {
+            CtrCipher::A128(_) => "aes128-ctr",
+            CtrCipher::A192(_) => "aes192-ctr",
+            CtrCipher::A256(_) => "aes256-ctr",
+        }
+    }
+
     fn apply(&mut self, buf: &mut [u8]) {
         match self {
             CtrCipher::A128(c) => c.apply_keystream(buf),
@@ -316,14 +324,17 @@ enum Opener {
     Ctr { cipher: CtrCipher, mac: MacAlg, mac_key: Vec<u8>, etm: bool },
 }
 
-/// The payload of a decrypted `padding_length || payload || padding`.
-fn unpad(body: &[u8]) -> Result<Vec<u8>, String> {
-    let pad = *body.first().ok_or("empty packet")? as usize;
-    if pad + 1 > body.len() {
+/// The payload of a decrypted `padding_length || payload || padding`, and its padding_length.
+fn unpad(body: &[u8]) -> Result<(Vec<u8>, u8), String> {
+    let pad = *body.first().ok_or("empty packet")?;
+    if usize::from(pad) + 1 > body.len() {
         return Err("invalid padding length".into());
     }
-    Ok(body[1..body.len() - pad].to_vec())
+    Ok((body[1..body.len() - usize::from(pad)].to_vec(), pad))
 }
+
+/// A sealed packet opened: its length on the wire, its payload and how it was framed.
+type OpenedPacket = (usize, Vec<u8>, Frame);
 
 fn length(bytes: &[u8]) -> Result<usize, String> {
     let len = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
@@ -384,9 +395,33 @@ impl Opener {
         }
     }
 
-    /// Open the packet at the front of `buf`, sequence number `seq`: its length on the wire and its
-    /// payload, `Ok(None)` if `buf` does not hold all of it yet, or why it does not authenticate.
-    fn open(&mut self, buf: &[u8], seq: u32) -> Result<Option<(usize, Vec<u8>)>, String> {
+    /// How this cipher frames a packet (RFC 4253 §6, for FR2): its name, the block size a packet aligns
+    /// to (the cipher's, or 8), and whether the packet_length is outside the alignment (AEAD, EtM).
+    /// AES-GCM aligns on 16 bytes without the length (RFC 5647 §7.2); ChaCha20-Poly1305 on 8 (OpenSSH,
+    /// its block size); AES-CTR on 16, the length included unless the MAC is encrypt-then-MAC.
+    fn framing(&self) -> (&'static str, u8, bool) {
+        match self {
+            Opener::Gcm { key, .. } if key.len() == 16 => ("aes128-gcm@openssh.com", 16, true),
+            Opener::Gcm { .. } => ("aes256-gcm@openssh.com", 16, true),
+            Opener::ChaCha { .. } => ("chacha20-poly1305@openssh.com", 8, true),
+            Opener::Ctr { cipher, etm, .. } => (cipher.name(), 16, *etm),
+        }
+    }
+
+    /// The frame of an opened packet of `body` (its packet_length bytes) and padding `padding`.
+    fn frame(&self, body_len: usize, padding: u8) -> Frame {
+        let (cipher, block, length_outside) = self.framing();
+        Frame { length: body_len as u32, padding, block, length_outside, cipher: Some(cipher) }
+    }
+
+    /// Open the packet at the front of `buf`, sequence number `seq`: its length on the wire, its
+    /// payload and its frame, `Ok(None)` if `buf` does not hold all of it yet, or why it does not
+    /// authenticate.
+    fn open(&mut self, buf: &[u8], seq: u32) -> Result<Option<OpenedPacket>, String> {
+        let opened = |this: &Self, total: usize, body: &[u8]| -> Result<Option<OpenedPacket>, String> {
+            let (payload, pad) = unpad(body)?;
+            Ok(Some((total, payload, this.frame(body.len(), pad))))
+        };
         match self {
             Opener::Gcm { key, iv } => {
                 if buf.len() < 4 {
@@ -410,7 +445,7 @@ impl Opener {
                 // RFC 5647 §7.1: the invocation counter (the IV's last 8 bytes) increments per packet.
                 let counter = u64::from_be_bytes(iv[4..].try_into().unwrap()).wrapping_add(1);
                 iv[4..].copy_from_slice(&counter.to_be_bytes());
-                Ok(Some((total, unpad(&body)?)))
+                opened(self, total, &body)
             }
             Opener::ChaCha { main, header } => {
                 if buf.len() < 4 {
@@ -438,7 +473,7 @@ impl Opener {
                 let mut body = buf[4..4 + len].to_vec();
                 payload_cipher.seek(64u64);
                 payload_cipher.apply_keystream(&mut body);
-                Ok(Some((total, unpad(&body)?)))
+                opened(self, total, &body)
             }
             Opener::Ctr { cipher, mac, mac_key, etm } => {
                 let mac_len = mac.len();
@@ -457,7 +492,7 @@ impl Opener {
                     }
                     let mut body = buf[4..4 + len].to_vec();
                     cipher.apply(&mut body);
-                    Ok(Some((total, unpad(&body)?)))
+                    opened(self, total, &body)
                 } else {
                     if buf.len() < 16 {
                         return Ok(None);
@@ -468,8 +503,12 @@ impl Opener {
                     let mut first: [u8; 16] = buf[..16].try_into().unwrap();
                     trial.apply(&mut first);
                     let len = length(&first)?;
-                    if (4 + len) % 16 != 0 || len < 12 {
-                        return Err(format!("packet length {len} not block-aligned"));
+                    // the packet must cover the first block the length came from: otherwise the tap
+                    // cannot know where the PUT cuts it. A packet that covers it but is not a
+                    // multiple of 16 bytes frames the same however it is read (a stream cipher): it
+                    // is opened, and FR2 judges its alignment
+                    if len < 12 {
+                        return Err(format!("packet length {len} shorter than the first block"));
                     }
                     let total = 4 + len + mac_len;
                     if buf.len() < total {
@@ -484,7 +523,7 @@ impl Opener {
                         return Err("HMAC does not verify".into());
                     }
                     *cipher = trial;
-                    Ok(Some((total, unpad(&clear[4..])?)))
+                    opened(self, total, &clear[4..])
                 }
             }
         }
@@ -503,6 +542,8 @@ pub struct Opened {
     /// The index in `WireLog::events()` of the sealed chunk holding the packet's last byte.
     pub event: usize,
     pub payload: Vec<u8>,
+    /// How it was framed (FR2).
+    pub frame: Frame,
 }
 
 /// How a direction's sealed bytes ended.
@@ -707,7 +748,7 @@ pub fn decrypt(log: &WireLog) -> Decrypted {
             let opener = s.opener.as_mut().unwrap();
             while !s.at_newkeys {
                 match opener.open(&s.stream.bytes[s.pos..], s.seq) {
-                    Ok(Some((n, payload))) => {
+                    Ok(Some((n, payload, frame))) => {
                         let event = s.stream.event_at(s.pos + n - 1);
                         match payload.first() {
                             Some(&KEXINIT) => {
@@ -728,6 +769,7 @@ pub fn decrypt(log: &WireLog) -> Decrypted {
                             seq: s.seq,
                             event,
                             payload,
+                            frame,
                         });
                         s.pos += n;
                         s.seq = if strict && s.at_newkeys { 0 } else { s.seq.wrapping_add(1) };
@@ -1153,9 +1195,12 @@ mod tests {
 
         let check = |name: &str, mac: &str, wire: Vec<u8>, first_len: usize| {
             let mut opener = Opener::new(name, mac, Hash::Sha256, &rec, false).unwrap();
-            let (n, first) = opener.open(&wire, seq0).unwrap().unwrap_or_else(|| panic!("{name}: incomplete"));
+            let (n, first, frame) = opener.open(&wire, seq0).unwrap().unwrap_or_else(|| panic!("{name}: incomplete"));
             assert_eq!((n, first), (first_len, payload.clone()), "{name}: first packet");
-            let (_, second) = opener.open(&wire[n..], seq0 + 1).unwrap().unwrap();
+            // the mapper's packets are within RFC 4253 §6's bounds for each cipher (FR2)
+            assert_eq!(frame.faults(), None, "{name}: {frame:?}");
+            assert_eq!(frame.cipher, Some(name), "{name}");
+            let (_, second, _) = opener.open(&wire[n..], seq0 + 1).unwrap().unwrap();
             assert_eq!(second, payload, "{name}: second packet");
             assert_eq!(opener.open(&wire[n..n + 10], seq0 + 1), Ok(None), "{name}: partial");
         };

@@ -1940,3 +1940,39 @@ arose in two cases; each has a real verdict.
   - `catalogued_bugs_survive_the_campaign_acknowledgments` now fails if the list changes approach 2's
     verdict on a catalogued bug.
   - F-7628 on 1.5.0 is reported under the campaign's list again.
+
+## 2026-12-02: FR2, the framing-conformance rule (plan item D), replaces strict framing
+
+- **The rule.** A PUT sends only packets within RFC 4253 §6's bounds, and does not go on (any output
+  but DISCONNECT) after it was delivered one outside them:
+  - at least 4 bytes of padding;
+  - a multiple of the block size (the cipher's, or 8), of at least 16 bytes, where the 4-byte length
+    is aligned with the rest (cleartext; AES-CTR with its MAC over the plaintext);
+  - where the length is outside the alignment (AES-GCM, RFC 5647 §7.2; ChaCha20-Poly1305;
+    encrypt-then-MAC), the packet_length alone is aligned, with no other minimum. OpenSSH and libssh
+    send a 1-byte payload under ChaCha20-Poly1305 with a packet_length of 8 (12 bytes): a 16-byte
+    minimum there fired on libssh's honest USERAUTH_SUCCESS (`honest_dh_gex_sessions_pass...`).
+  - `[CONFORMANCE]`, "Undersized packet accepted" or "Undersized packet sent". Once per log for each.
+- **Unlike FR1, it does not blind the oracle.** The packet framed (and authenticated, if sealed), so
+  every belief after it stands: a wrong password in an undersized sealed request is still UA1
+  `[SECURITY]`, a right one still proves the identity (`fr2_on_a_sealed_packet_leaves_the_beliefs_standing`).
+- **What the tap records:** `wiretap::Frame` (packet_length, padding, block, whether the length is
+  outside the alignment, the cipher), from `WireEvent::Plain`'s new `padding` and `Opened::frame`.
+  `Frame::faults` lists the faults in a fixed order (size, alignment, padding), so acknowledgment rows
+  can name a shape exactly.
+- **The sealed AES-CTR path** (MAC over the plaintext) refused a packet_length off the 16-byte
+  alignment as unframable (FR1). Such a packet still frames the same however it is read, since CTR is
+  a stream cipher: it is now opened, and FR2 judges it. A packet shorter than the first block stays
+  FR1.
+- **Gone:** `SSHPUFFIN_STRICT_FRAMING`, `WireLog::with_strict_framing`, `campaign.sh STRICT_FRAMING=1`
+  (it now exits with a message), and `strict_framing_reports_the_short_packets_again`.
+- **Acknowledgments.** The type column may be `*` (any), for FR2 only: a PUT goes on after an undersized
+  packet with whatever comes next. Eight libssh 0.12.2 rows (server and client) name the class R6 and
+  R10 framed, exactly: an accepted cleartext packet under 16 bytes (with or without short padding,
+  aligned or not), or with a padding under 4 alone. Not acknowledged: a cleartext packet of 16 bytes
+  or more off the alignment, any sealed packet, any packet the PUT sends itself.
+- **Coverage:** FR2 is in `RULES`, with a positive control and the template seeds of FR1 (the honest
+  full seeds, from which the R9 campaigns reached the class). No hand-written undersized seed.
+- **Tests:** `fr2_reports_undersized_packets_and_judges_on`, `fr2_aligns_each_cipher_as_the_rfcs_say`
+  (lib); `fr2_on_a_sealed_packet_leaves_the_beliefs_standing` (audit); the mapper's sealed packets are
+  within the bounds for each cipher (`wire_crypto` lib test); `signatures_are_narrow` covers `*`.

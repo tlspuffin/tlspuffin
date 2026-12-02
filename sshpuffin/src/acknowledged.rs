@@ -15,7 +15,8 @@
 //! - `put` is a prefix of the campaign's PUT name. With `SSHPUFFIN_ACKNOWLEDGED_PUT` set (the
 //!   campaign's PUT), the lines of other PUTs are left out.
 //! - `role` is `Client` or `Server`.
-//! - `type` is the finding's message type.
+//! - `type` is the finding's message type, or `*` for any (FR2, 2026-12-02: a PUT goes on after an
+//!   undersized packet with whatever comes next; the detail then names the packet's shape).
 //! - `detail` is a fixed piece of its detail.
 //!
 //! All must match. A different bug behind the same signature is the price, so the signatures are
@@ -33,14 +34,18 @@ use crate::wiretap::Role;
 pub struct Signature {
     pub role: Role,
     pub rule: String,
-    pub msg_type: u8,
+    /// `None` for any type (`*`).
+    pub msg_type: Option<u8>,
     /// A fixed piece of the finding's detail.
     pub detail: String,
 }
 
 impl Signature {
     pub fn matches(&self, role: Role, f: &Finding) -> bool {
-        self.role == role && self.rule == f.rule && self.msg_type == f.msg_type && f.detail.contains(&self.detail)
+        self.role == role
+            && self.rule == f.rule
+            && self.msg_type.is_none_or(|t| t == f.msg_type)
+            && f.detail.contains(&self.detail)
     }
 }
 
@@ -61,7 +66,10 @@ pub fn parse(text: &str, put: Option<&str>) -> Result<Vec<Signature>, String> {
             "Server" => Role::Server,
             other => return Err(format!("line {n}: role {other:?}, not Client or Server")),
         };
-        let msg_type: u8 = msg_type.parse().map_err(|_| format!("line {n}: type {msg_type:?}"))?;
+        let msg_type: Option<u8> = match msg_type {
+            "*" => None,
+            t => Some(t.parse().map_err(|_| format!("line {n}: type {msg_type:?}"))?),
+        };
         if prefix.is_empty() || rule.is_empty() || detail.is_empty() {
             return Err(format!("line {n}: an empty PUT, rule or detail"));
         }
@@ -131,6 +139,19 @@ mod tests {
         assert!(parse("wolfssh\tPeer\tSM1\t51\tx", None).is_err());
         assert!(parse("wolfssh\tServer\tSM1\t300\tx", None).is_err());
         assert!(parse("wolfssh\tServer\tSM1\t51\t", None).is_err());
+        assert!(parse("wolfssh\tServer\tSM1\t**\tx", None).is_err());
+        // `*`: any type, the rest as narrow
+        let list = parse("libssh\tServer\tFR2\t*\t: a cleartext packet with padding under 4 (\n", None).unwrap();
+        let checks = Mutex::new(vec![0; list.len()]);
+        let ack = |role, f: &Finding| acknowledged_in(&list, &checks, role, f);
+        let accepted = |t| finding("FR2", t, &format!("type {t} sent after the input at event 2: a cleartext packet with padding under 4 (packet_length 12, padding_length 2; RFC 4253 §6)"));
+        assert!(ack(Role::Server, &accepted(3)) && ack(Role::Server, &accepted(52)));
+        assert!(!ack(Role::Client, &accepted(3)));
+        assert!(!ack(Role::Server, &finding("FR1", 3, ": a cleartext packet with padding under 4 (")));
+        let sent = finding("FR2", 2, "type 2 sent in a cleartext packet with padding under 4 (packet_length 12, padding_length 2; RFC 4253 §6)");
+        assert!(!ack(Role::Server, &sent), "the PUT's own undersized packet is another class");
+        let misaligned = finding("FR2", 3, "type 3 sent after the input at event 2: a cleartext packet not a multiple of 8 bytes, with padding under 4 (packet_length 13, padding_length 2; RFC 4253 §6)");
+        assert!(!ack(Role::Server, &misaligned), "another shape");
     }
 
     /// The registered SM2 signatures are a rekey's: an answer to a message delivered during the
@@ -152,13 +173,18 @@ mod tests {
     /// libssh's UA6; and SM8 (triage, 2026-12-01: wolfSSH's keyboard-interactive Finding
     /// B) and UA1 (triage, 2026-12-02: Finding B again). A client's SM8 is conformance; a server's SM8
     /// and UA1 are about a login, which an acknowledgment never hides when the policy decides it
-    /// `[SECURITY]` (bypass first, `crate::violation`).
+    /// `[SECURITY]` (bypass first, `crate::violation`). FR2 (2026-12-02, plan item D): libssh 0.12.2's
+    /// acceptance of undersized cleartext packets, the class R6 and R10 framed; only FR2's rows may
+    /// take any type, and only for an accepted cleartext packet.
     #[test]
     fn the_registered_list_parses() {
         let list = parse(include_str!("../../tools/general/acknowledged.tsv"), None).unwrap();
         assert!(!list.is_empty());
         for s in &list {
-            assert!(matches!(s.rule.as_str(), "SM1" | "SM2" | "SM5" | "SM8" | "UA1" | "UA4" | "UA6"), "{s:?}");
+            assert!(matches!(s.rule.as_str(), "SM1" | "SM2" | "SM5" | "SM8" | "UA1" | "UA4" | "UA6" | "FR2"), "{s:?}");
+            if s.msg_type.is_none() || s.rule == "FR2" {
+                assert!(s.rule == "FR2" && s.detail.starts_with(": a cleartext packet ") && s.detail.ends_with(" ("), "{s:?}");
+            }
         }
     }
 }

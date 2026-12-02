@@ -16,10 +16,6 @@
 #
 # BIT=1 adds puffin's bit-level mutations (--with-bit; the experiment's name then carries _with-bit).
 #
-# STRICT_FRAMING=1 runs the wire tap with strict framing (SSHPUFFIN_STRICT_FRAMING=1, see
-# MIN_PACKET_LENGTH in sshpuffin/src/wiretap.rs): a PUT that goes on after a cleartext packet below
-# RFC 4253 §6's minimums is FR1 again, as before R6 and R10. Off by default: libssh accepts them.
-#
 # Identities (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): one model, no mode. Each seed's client
 # trusts the host key its descriptor names (hostAttackerTrusted, or hostHonest in the two-PUT seeds).
 #
@@ -46,9 +42,9 @@ if [ "${BIT:-0}" = 1 ]; then
   bit_args=(--with-bit)
   desc="$desc, bit-level mutations"
 fi
-if [ "${STRICT_FRAMING:-0}" = 1 ]; then
-  ack_env+=(SSHPUFFIN_STRICT_FRAMING=1)
-  desc="$desc, strict framing"
+if [ -n "${STRICT_FRAMING:-}" ]; then
+  echo "STRICT_FRAMING is gone (2026-12-02): FR2 reports undersized packets in every campaign" >&2
+  exit 2
 fi
 if [ "$corpus" = seeds ]; then
   [ -d seeds ] || { echo "no ./seeds to resume from" >&2; exit 1; }
