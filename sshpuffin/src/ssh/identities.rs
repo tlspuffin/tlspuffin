@@ -23,7 +23,10 @@ pub fn bare(name: &str) -> &str {
 
 /// The full name of the symbol `bare_name` in `sig`, if it has it.
 pub fn full_name(sig: &Signature<SshProtocolTypes>, bare_name: &str) -> Option<&'static str> {
-    sig.functions_by_name.keys().find(|k| bare(k) == bare_name).copied()
+    sig.functions_by_name
+        .keys()
+        .find(|k| bare(k) == bare_name)
+        .copied()
 }
 
 /// The bare names of the function symbols a trace uses, in its recipes and precomputations, prior
@@ -68,10 +71,12 @@ pub fn rewrite(
     fn walk(t: &mut Term<SshProtocolTypes>, map: &[(&str, &str)]) {
         if let DYTerm::Application(f, args) = &mut t.term {
             if let Some((_, to)) = map.iter().find(|(from, _)| *from == bare(f.name())) {
-                let full = full_name(&SSH_SIGNATURE, to).unwrap_or_else(|| panic!("{to} is no symbol"));
+                let full =
+                    full_name(&SSH_SIGNATURE, to).unwrap_or_else(|| panic!("{to} is no symbol"));
                 let (shape, dynamic_fn) = &SSH_SIGNATURE.functions_by_name[full];
                 assert!(
-                    shape.argument_types == f.shape().argument_types && shape.return_type == f.shape().return_type,
+                    shape.argument_types == f.shape().argument_types
+                        && shape.return_type == f.shape().return_type,
                     "{to} has not the shape of {}",
                     f.name()
                 );
@@ -108,7 +113,10 @@ mod tests {
     #[test]
     fn the_signature_holds_no_honest_secret() {
         for name in SSH_SIGNATURE.functions_by_name.keys() {
-            assert!(!HONEST_SECRETS.contains(&bare(name)), "{name} uses an honest secret");
+            assert!(
+                !HONEST_SECRETS.contains(&bare(name)),
+                "{name} uses an honest secret"
+            );
         }
     }
 }

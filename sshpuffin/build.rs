@@ -362,19 +362,21 @@ fn fallback(
 const KEYBOARD_INTERACTIVE: &str = "keyboard_interactive";
 
 /// `lib` with the PUT capabilities derived from the installed library, for builds whose `.metadata`
-/// predates them (puffin-build's `vendors/*/vendorinfo.sh` now records them): keyboard-interactive on
-/// every libssh, and on a wolfSSH whose generated `puffin_features.h` defines
-/// WOLFSSH_KEYBOARD_INTERACTIVE (`vendors/wolfssh/features_header.cmake`). Read once, here: the tests
-/// and the seeds ask the registry (`Factory::supports`), never the vendor directory (Gemini audit
-/// F-11; open item 6 of 2026-12-02).
+/// predates them (puffin-build's `vendors/*/vendorinfo.sh` now records them): keyboard-interactive
+/// on every libssh, and on a wolfSSH whose generated `puffin_features.h` defines
+/// WOLFSSH_KEYBOARD_INTERACTIVE (`vendors/wolfssh/features_header.cmake`). Read once, here: the
+/// tests and the seeds ask the registry (`Factory::supports`), never the vendor directory (Gemini
+/// audit F-11; open item 6 of 2026-12-02).
 fn with_derived_capabilities(lib: library::Library) -> library::Library {
     let kbdint = match lib.metadata().vendor.as_str() {
         "libssh" => true,
         "wolfssh" => {
             let header = lib.path().join("include/wolfssh/puffin_features.h");
             println!("cargo:rerun-if-changed={}", header.display());
-            std::fs::read_to_string(&header)
-                .is_ok_and(|h| h.lines().any(|l| l.trim() == "#define WOLFSSH_KEYBOARD_INTERACTIVE"))
+            std::fs::read_to_string(&header).is_ok_and(|h| {
+                h.lines()
+                    .any(|l| l.trim() == "#define WOLFSSH_KEYBOARD_INTERACTIVE")
+            })
         }
         _ => false,
     };

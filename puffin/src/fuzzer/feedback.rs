@@ -69,12 +69,12 @@ where
         _: &OT,
         _: &ExitKind,
     ) -> Result<bool, Error> {
-        // Consumed: the flag belongs to the execution the harness just ran. LibAFL also evaluates the
-        // testcases another client sends without executing them (the sender's observers are reused
-        // when the event configurations match, as the launcher's do): read with `get`, such a
-        // testcase took the flag of the receiver's own last execution, and became a spurious,
-        // non-reproducing objective after each violation (13 of 27,394 wolfSSH objectives,
-        // 2026-11-26; hunt/ENTITY-AUTH-GENERALISATION-LOG.md, R8).
+        // Consumed: the flag belongs to the execution the harness just ran. LibAFL also evaluates
+        // the testcases another client sends without executing them (the sender's observers
+        // are reused when the event configurations match, as the launcher's do): read with
+        // `get`, such a testcase took the flag of the receiver's own last execution, and
+        // became a spurious, non-reproducing objective after each violation (13 of 27,394
+        // wolfSSH objectives, 2026-11-26; hunt/ENTITY-AUTH-GENERALISATION-LOG.md, R8).
         if OBJECTIVE_TRIGGERED.replace(false) {
             match OBJECTIVE_HASH.get() {
                 Some(hash) => {

@@ -11,8 +11,8 @@
 
 use puffin::algebra::dynamic_function::FunctionAttributes;
 pub mod deframe;
-pub mod identities;
 pub(crate) mod differential;
+pub mod identities;
 pub mod message;
 pub mod seeds;
 pub mod transcript;
@@ -76,10 +76,9 @@ use crate::protocol::SshProtocolTypes;
 //   * [no_mutate] — the fuzzer never introduces it ANYWHERE (not a root, not a sub-term, not via
 //     ReplaceMatch), yet it stays in the signature's name registry so hand-authored probe /
 //     reproducer seeds that use it still (de)serialize and execute: the AES-GCM counter sentinel,
-//     the out-of-spec banner/version probes, the fixed unknown-message reproducer, the server
-//     and the
-//     fixed KEXINIT builders `fn_{client,server}_kexinit_aesgcm` that the seeds used before they
-//     built the KEXINIT from its fields (F-41.1), kept so that stored traces still load;
+//     the out-of-spec banner/version probes, the fixed unknown-message reproducer, the server and
+//     the fixed KEXINIT builders `fn_{client,server}_kexinit_aesgcm` that the seeds used before
+//     they built the KEXINIT from its fields (F-41.1), kept so that stored traces still load;
 //   * [list]    — a list built one element at a time, like tlspuffin's (`fn_namelist_empty`,
 //     `fn_namelist_append`); puffin finds the appended element at the end of the list.
 define_signature!(

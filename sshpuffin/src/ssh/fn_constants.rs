@@ -186,7 +186,9 @@ pub fn fn_method_publickey() -> Result<SshBytes, FnError> {
 }
 /// OpenSSH's host-bound publickey method (`PROTOCOL` §2.5), libssh 0.12's client default.
 pub fn fn_method_publickey_hostbound() -> Result<SshBytes, FnError> {
-    Ok(SshBytes::new(b"publickey-hostbound-v00@openssh.com".to_vec()))
+    Ok(SshBytes::new(
+        b"publickey-hostbound-v00@openssh.com".to_vec(),
+    ))
 }
 pub fn fn_method_none() -> Result<SshBytes, FnError> {
     Ok(SshBytes::new(b"none".to_vec()))
@@ -196,16 +198,16 @@ pub fn fn_method_keyboard_interactive() -> Result<SshBytes, FnError> {
     Ok(SshBytes::new(b"keyboard-interactive".to_vec()))
 }
 /// The auth-method name "keyboard-interactive" as a name-list entry: what a USERAUTH_FAILURE lists
-/// among the authentications that can continue. An [`AlgoName`], the name-lists' element type, so the
-/// mutator also swaps it with the other names a list may carry.
+/// among the authentications that can continue. An [`AlgoName`], the name-lists' element type, so
+/// the mutator also swaps it with the other names a list may carry.
 pub fn fn_auth_name_keyboard_interactive() -> Result<AlgoName, FnError> {
     Ok(AlgoName::new(b"keyboard-interactive".to_vec()))
 }
 
 // ── Common field values ──────────────────────────────────────────────────────
 
-/// userHonest: the honest client PUTs' account (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md). Its name
-/// is public; its password ([`PASSWORD_HONEST`]) and key are not the attacker's.
+/// userHonest: the honest client PUTs' account (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md). Its
+/// name is public; its password ([`PASSWORD_HONEST`]) and key are not the attacker's.
 pub fn fn_username_honest() -> Result<Username, FnError> {
     Ok(Username::new(b"userHonest".to_vec()))
 }
@@ -432,14 +434,17 @@ pub fn fn_none_auth_data() -> Result<Vec<u8>, FnError> {
 }
 
 pub fn fn_kbdint_auth_data() -> Result<Vec<u8>, FnError> {
-    // RFC 4256 §3.1: string language tag (empty: deprecated), string submethods (empty: the server's
-    // choice)
+    // RFC 4256 §3.1: string language tag (empty: deprecated), string submethods (empty: the
+    // server's choice)
     Ok(vec![0; 8])
 }
 
 /// The keyboard-interactive method data (RFC 4256 §3.1) with the given language tag and submethods
 /// (Gemini audit F-10: the DY mutations could build only empty ones).
-pub fn fn_kbdint_auth_data_with(language: &Vec<u8>, submethods: &Vec<u8>) -> Result<Vec<u8>, FnError> {
+pub fn fn_kbdint_auth_data_with(
+    language: &Vec<u8>,
+    submethods: &Vec<u8>,
+) -> Result<Vec<u8>, FnError> {
     let mut data = Vec::new();
     for field in [language, submethods] {
         data.extend_from_slice(&(field.len() as u32).to_be_bytes());
@@ -615,10 +620,10 @@ pub fn fn_password_long() -> Result<Vec<u8>, FnError> {
 // ── Identities B and C ───────────────────────────────────────────────────────
 //
 // The attacker's accounts (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): one the server allow-list
-// authorizes, one it does not. The fuzzer swaps a username / pubkey blob / signature / password across
-// the identities, the honest one's public data included, to try to make a stack authenticate the
-// wrong pairing. Their keys are in fn_crypto.rs. (Method data is raw bytes, not an SSH string, so the
-// passwords are Vec<u8>.)
+// authorizes, one it does not. The fuzzer swaps a username / pubkey blob / signature / password
+// across the identities, the honest one's public data included, to try to make a stack authenticate
+// the wrong pairing. Their keys are in fn_crypto.rs. (Method data is raw bytes, not an SSH string,
+// so the passwords are Vec<u8>.)
 pub fn fn_username_attacker_authorized() -> Result<Username, FnError> {
     Ok(Username::new(b"userAttackerAuthorized".to_vec()))
 }
@@ -695,8 +700,9 @@ pub fn fn_publickey_auth_data(
     Ok(data)
 }
 
-/// The method data of a signed host-bound publickey request (OpenSSH `PROTOCOL` §2.5): the publickey
-/// fields, then the server host key `host_key` (K_S, already an SSH string), then the signature.
+/// The method data of a signed host-bound publickey request (OpenSSH `PROTOCOL` §2.5): the
+/// publickey fields, then the server host key `host_key` (K_S, already an SSH string), then the
+/// signature.
 pub fn fn_publickey_hostbound_auth_data(
     algorithm: &AlgoName,
     pubkey_blob: &SshPublicKeyBlob,

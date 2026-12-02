@@ -55,8 +55,8 @@ impl Library {
 
     /// This library with `capability` among its metadata's capabilities, in memory only: for a
     /// capability a build script derives from the installed library (a generated header, say) where
-    /// the library's `.metadata` predates it. The PUT's registration and `cfg`s then carry it, as if
-    /// `vendorinfo.sh` had recorded it.
+    /// the library's `.metadata` predates it. The PUT's registration and `cfg`s then carry it, as
+    /// if `vendorinfo.sh` had recorded it.
     pub fn with_capability(mut self, capability: impl Into<String>) -> Self {
         let capability = capability.into();
         if !self.metadata.capabilities.contains(&capability) {

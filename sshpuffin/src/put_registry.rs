@@ -95,7 +95,9 @@ pub const KEYBOARD_INTERACTIVE: &str = "keyboard_interactive";
 /// Whether the registered PUT `put` has `capability` (`Factory::supports`); false for a PUT this
 /// binary does not have.
 pub fn put_supports(put: &str, capability: &str) -> bool {
-    registration::all().into_iter().any(|f| f.name() == put && f.supports(capability))
+    registration::all()
+        .into_iter()
+        .any(|f| f.name() == put && f.supports(capability))
 }
 
 pub fn ssh_registry() -> PutRegistry<SshProtocolBehavior> {

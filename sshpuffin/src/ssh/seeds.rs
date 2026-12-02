@@ -133,10 +133,11 @@ pub fn build_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
             seed_client_attacker_pubkey_aesgcm(server),
             "seed_client_attacker_pubkey_aesgcm",
         ),
-        // It is also the credential-confusion entry point (2026-12-01: the separate login as user B
-        // went with the identity model, hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md). From here the DY
-        // mutator explores the credential space under differential comparison — swapping the
-        // username / pubkey blob / signature across the identities — so a mutation that makes one stack AUTHENTICATE a pairing the other
+        // It is also the credential-confusion entry point (2026-12-01: the separate login as user
+        // B went with the identity model, hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md).
+        // From here the DY mutator explores the credential space under differential
+        // comparison — swapping the username / pubkey blob / signature across the
+        // identities — so a mutation that makes one stack AUTHENTICATE a pairing the other
         // rejects surfaces as a real accept/reject (UserAuthSuccess vs Failure)
         // divergence. The explicit *rejection* seeds (impersonate / unauthorized
         // key) stay single-PUT only: both stacks correctly reject, but they flush
@@ -201,12 +202,12 @@ pub fn build_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
             seed_client_attacker_flow_control(server),
             "seed_client_attacker_flow_control",
         ),
-        // Credential-confusion REJECTION seeds (impersonation: userHonest's name with the attacker's
-        // authorized key; and userAttackerUnauthorized's key). PROMOTED: 0-diff cross-vendor. Both stacks
-        // correctly reject the same (user, key) pairing, and — now that the
-        // post-KEX claim exposes the session id (H) even when auth is rejected —
-        // both decode the encrypted SERVICE_ACCEPT + USERAUTH_FAILURE, which the
-        // key-aligned transcript compares position-independently. (The earlier
+        // Credential-confusion REJECTION seeds (impersonation: userHonest's name with the
+        // attacker's authorized key; and userAttackerUnauthorized's key). PROMOTED: 0-diff
+        // cross-vendor. Both stacks correctly reject the same (user, key) pairing, and —
+        // now that the post-KEX claim exposes the session id (H) even when auth is
+        // rejected — both decode the encrypted SERVICE_ACCEPT + USERAUTH_FAILURE, which
+        // the key-aligned transcript compares position-independently. (The earlier
         // "flush-timing wall, single-PUT only" note is stale: the wall was a
         // positional-alignment artifact the AlignedTranscript removes, and the
         // no-decryption-on-failed-auth gap is closed by the post-KEX claim.)
@@ -241,22 +242,25 @@ pub fn build_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
 /// an honest relay between two real stacks. Promote a seed to the differential corpus
 /// once its divergence class is bucketed.
 /// The (seed, PUT) pairs whose execution aborts the process: a crash of the PUT under ASan
-/// (`abort_on_error`), found by running the seeds, not judged here (it is the triage session's). The
-/// tests that run every seed on every PUT skip them ([`aborts`]): an abort ends the whole test binary.
-/// A campaign on such a PUT sees the crash at once, as an objective.
-/// - `seed_client_attacker_kbdint` on wolfSSH 1.4.20: an ASan SEGV, a call
-///   through a null pointer, during the keyboard-interactive login (2026-11-30, plan item A; seen on
+/// (`abort_on_error`), found by running the seeds, not judged here (it is the triage session's).
+/// The tests that run every seed on every PUT skip them ([`aborts`]): an abort ends the whole test
+/// binary. A campaign on such a PUT sees the crash at once, as an objective.
+/// - `seed_client_attacker_kbdint` on wolfSSH 1.4.20: an ASan SEGV, a call through a null pointer,
+///   during the keyboard-interactive login (2026-11-30, plan item A; seen on
 ///   `wolfssh1420-asan-fix-all`, the other 1.4.20 build is skipped with it). That build has no
-///   keyboard-interactive, and the harness sets no callback for it; 1.4.21 and 1.5.0, built the same
-///   way, refuse the request. (wolfSSH 1.6.0 is built with keyboard-interactive since 2026-11-30.)
+///   keyboard-interactive, and the harness sets no callback for it; 1.4.21 and 1.5.0, built the
+///   same way, refuse the request. (wolfSSH 1.6.0 is built with keyboard-interactive since
+///   2026-11-30.)
 pub const ABORTS: &[(&str, &str)] = &[("seed_client_attacker_kbdint", "wolfssh1420")];
 
-/// Whether running the seed `seed` on a build of the PUT `put` (`<put>` or `<put>-<variant>`) aborts
-/// the process ([`ABORTS`]). Whole names only: a longer seed name sharing the prefix is another seed
-/// (Gemini audit F-11).
+/// Whether running the seed `seed` on a build of the PUT `put` (`<put>` or `<put>-<variant>`)
+/// aborts the process ([`ABORTS`]). Whole names only: a longer seed name sharing the prefix is
+/// another seed (Gemini audit F-11).
 pub fn aborts(seed: &str, put: &str) -> bool {
     ABORTS.iter().any(|(s, p)| {
-        let build = put.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
+        let build = put
+            .strip_prefix(p)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
         seed == *s && build
     })
 }
@@ -266,49 +270,148 @@ pub fn aborts(seed: &str, put: &str) -> bool {
 /// defect the rule detects. The wiretap test runs them clean on every PUT; a lib test checks that
 /// every rule has one.
 pub const TEMPLATES: &[(&str, &[&str])] = &[
-    ("SM1", &["seed_client_attacker_rekey_complete", "seed_server_attacker_full_aesgcm"]),
+    (
+        "SM1",
+        &[
+            "seed_client_attacker_rekey_complete",
+            "seed_server_attacker_full_aesgcm",
+        ],
+    ),
     ("UA0", &["seed_client_attacker_full_aesgcm"]),
-    ("SM2", &["seed_client_attacker_kexinit_injection", "seed_client_attacker_rekey_complete"]),
+    (
+        "SM2",
+        &[
+            "seed_client_attacker_kexinit_injection",
+            "seed_client_attacker_rekey_complete",
+        ],
+    ),
     ("SM3", &["seed_client_attacker_flow_control"]),
-    ("SM4", &["seed_client_attacker_full_aesgcm", "seed_server_attacker_session_aesgcm"]),
-    ("UA1", &["seed_client_attacker_full_aesgcm", "seed_client_attacker_pubkey_aesgcm", "seed_client_attacker_kbdint"]),
-    ("UA2", &["seed_client_attacker_impersonate_honest", "seed_client_attacker_unauthorized_key"]),
+    (
+        "SM4",
+        &[
+            "seed_client_attacker_full_aesgcm",
+            "seed_server_attacker_session_aesgcm",
+        ],
+    ),
+    (
+        "UA1",
+        &[
+            "seed_client_attacker_full_aesgcm",
+            "seed_client_attacker_pubkey_aesgcm",
+            "seed_client_attacker_kbdint",
+        ],
+    ),
+    (
+        "UA2",
+        &[
+            "seed_client_attacker_impersonate_honest",
+            "seed_client_attacker_unauthorized_key",
+        ],
+    ),
     ("UA4", &["seed_client_attacker_pubkey_aesgcm"]),
     ("UA7", &["seed_client_attacker_pubkey_hostbound"]),
     ("SM5", &["seed_server_attacker_session_aesgcm"]),
-    ("SM8", &["seed_client_attacker_kbdint", "seed_server_attacker_kbdint"]),
+    (
+        "SM8",
+        &["seed_client_attacker_kbdint", "seed_server_attacker_kbdint"],
+    ),
     ("UA6", &["seed_client_attacker_passwd_change"]),
     ("UA5", &["seed_client_attacker_kbdint"]),
-    ("HA1", &["seed_server_attacker_full_aesgcm", "seed_server_attacker_session_aesgcm"]),
+    (
+        "HA1",
+        &[
+            "seed_server_attacker_full_aesgcm",
+            "seed_server_attacker_session_aesgcm",
+        ],
+    ),
     ("HA2", &["seed_server_attacker_session_aesgcm_untrusted"]),
-    ("FR1", &["seed_client_attacker_full_aesgcm", "seed_server_attacker_session_aesgcm"]),
-    ("FR2", &["seed_client_attacker_full_aesgcm", "seed_server_attacker_session_aesgcm"]),
-    ("SEC1", &["seed_server_attacker_session_aesgcm", "seed_server_attacker_kbdint"]),
-    ("SM6", &["seed_client_attacker_strict_kex", "seed_server_attacker_strict_kex"]),
-    ("SM7", &["seed_handshake_two_party_packet_complete", "seed_handshake_two_party_kbdint", "seed_handshake_two_party_publickey"]),
-    ("HA3", &["seed_handshake_two_party_packet_complete", "seed_handshake_two_party_kbdint", "seed_handshake_two_party_publickey"]),
-    ("UA3", &["seed_handshake_two_party_packet_complete", "seed_handshake_two_party_kbdint", "seed_handshake_two_party_publickey"]),
+    (
+        "FR1",
+        &[
+            "seed_client_attacker_full_aesgcm",
+            "seed_server_attacker_session_aesgcm",
+        ],
+    ),
+    (
+        "FR2",
+        &[
+            "seed_client_attacker_full_aesgcm",
+            "seed_server_attacker_session_aesgcm",
+        ],
+    ),
+    (
+        "SEC1",
+        &[
+            "seed_server_attacker_session_aesgcm",
+            "seed_server_attacker_kbdint",
+        ],
+    ),
+    (
+        "SM6",
+        &[
+            "seed_client_attacker_strict_kex",
+            "seed_server_attacker_strict_kex",
+        ],
+    ),
+    (
+        "SM7",
+        &[
+            "seed_handshake_two_party_packet_complete",
+            "seed_handshake_two_party_kbdint",
+            "seed_handshake_two_party_publickey",
+        ],
+    ),
+    (
+        "HA3",
+        &[
+            "seed_handshake_two_party_packet_complete",
+            "seed_handshake_two_party_kbdint",
+            "seed_handshake_two_party_publickey",
+        ],
+    ),
+    (
+        "UA3",
+        &[
+            "seed_handshake_two_party_packet_complete",
+            "seed_handshake_two_party_kbdint",
+            "seed_handshake_two_party_publickey",
+        ],
+    ),
     ("ORD", &["seed_client_attacker_flow_control"]),
 ];
 
-/// The same login with strict KEX announced (`kex-strict-c/-s-v00@openssh.com`, OpenSSH `PROTOCOL`):
-/// the attacker's KEXINIT appends the marker to its KEX list, and the PUTs offer it, so the initial
-/// key exchange is strict (SM6's template).
+/// The same login with strict KEX announced (`kex-strict-c/-s-v00@openssh.com`, OpenSSH
+/// `PROTOCOL`): the attacker's KEXINIT appends the marker to its KEX list, and the PUTs offer it,
+/// so the initial key exchange is strict (SM6's template).
 pub fn seed_client_attacker_strict_kex(server: AgentName) -> Trace<SshProtocolTypes> {
-    with_strict_kex(seed_client_attacker_full_aesgcm(server), term! { fn_algo_kex_strict_c })
+    with_strict_kex(
+        seed_client_attacker_full_aesgcm(server),
+        term! { fn_algo_kex_strict_c },
+    )
 }
 
 /// The server-attacker session with strict KEX announced (see [`seed_client_attacker_strict_kex`]).
 pub fn seed_server_attacker_strict_kex(client: AgentName) -> Trace<SshProtocolTypes> {
-    with_strict_kex(seed_server_attacker_session_aesgcm(client), term! { fn_algo_kex_strict_s })
+    with_strict_kex(
+        seed_server_attacker_session_aesgcm(client),
+        term! { fn_algo_kex_strict_s },
+    )
 }
 
-/// `trace` with `marker` appended to the attacker's KEX list (curve25519-sha256 alone in the AES-GCM
-/// seeds), everywhere the KEXINIT term occurs (the message and the exchange hash).
-fn with_strict_kex(trace: Trace<SshProtocolTypes>, marker: Term<SshProtocolTypes>) -> Trace<SshProtocolTypes> {
+/// `trace` with `marker` appended to the attacker's KEX list (curve25519-sha256 alone in the
+/// AES-GCM seeds), everywhere the KEXINIT term occurs (the message and the exchange hash).
+fn with_strict_kex(
+    trace: Trace<SshProtocolTypes>,
+    marker: Term<SshProtocolTypes>,
+) -> Trace<SshProtocolTypes> {
     let from = term! { fn_kex_algos((fn_namelist_1((fn_algo_curve25519_sha256)))) };
     let to = term! { fn_kex_algos((fn_namelist_append((fn_namelist_1((fn_algo_curve25519_sha256))), (@marker)))) };
-    fn walk(t: &mut Term<SshProtocolTypes>, from: &Term<SshProtocolTypes>, to: &Term<SshProtocolTypes>, n: &mut usize) {
+    fn walk(
+        t: &mut Term<SshProtocolTypes>,
+        from: &Term<SshProtocolTypes>,
+        to: &Term<SshProtocolTypes>,
+        n: &mut usize,
+    ) {
         if t == from {
             *t = to.clone();
             *n += 1;
@@ -391,28 +494,54 @@ pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
             seed_handshake_two_party_packet_complete(client, server),
             "seed_handshake_two_party_packet_complete",
         ),
-        // The same relay with the two other login methods (rule coverage, 2026-12-01: the two-party
-        // rules SM7, HA3 and UA3 on each method), the server listing only that one.
-        (seed_handshake_two_party_kbdint(client, server), "seed_handshake_two_party_kbdint"),
+        // The same relay with the two other login methods (rule coverage, 2026-12-01: the
+        // two-party rules SM7, HA3 and UA3 on each method), the server listing only that
+        // one.
+        (
+            seed_handshake_two_party_kbdint(client, server),
+            "seed_handshake_two_party_kbdint",
+        ),
         // The host-bound publickey method, the template of UA7.
-        (seed_client_attacker_pubkey_hostbound(server), "seed_client_attacker_pubkey_hostbound"),
-        (seed_handshake_two_party_publickey(client, server), "seed_handshake_two_party_publickey"),
-        // The password-CHANGE request (RFC 4252 §8; issue #1047 item 6), the positive control of its
-        // message format: libssh grants it (UA6, acknowledged for libssh), every wolfSSH build
-        // refuses it (plan item C, 2026-11-30). It was in the differential corpus before.
+        (
+            seed_client_attacker_pubkey_hostbound(server),
+            "seed_client_attacker_pubkey_hostbound",
+        ),
+        (
+            seed_handshake_two_party_publickey(client, server),
+            "seed_handshake_two_party_publickey",
+        ),
+        // The password-CHANGE request (RFC 4252 §8; issue #1047 item 6), the positive control of
+        // its message format: libssh grants it (UA6, acknowledged for libssh), every
+        // wolfSSH build refuses it (plan item C, 2026-11-30). It was in the differential
+        // corpus before.
         (
             seed_client_attacker_passwd_change(server),
             "seed_client_attacker_passwd_change",
         ),
         // Plan item A: honest keyboard-interactive logins, one per attacker role. Divergent: the
         // wolfSSH builds made before 2026-11-30 have no keyboard-interactive.
-        (seed_client_attacker_kbdint(server), "seed_client_attacker_kbdint"),
-        (seed_server_attacker_kbdint(client), "seed_server_attacker_kbdint"),
+        (
+            seed_client_attacker_kbdint(server),
+            "seed_client_attacker_kbdint",
+        ),
+        (
+            seed_server_attacker_kbdint(client),
+            "seed_server_attacker_kbdint",
+        ),
         // Rule coverage (triage, 2026-12-01; `TEMPLATES`): a client refusing an untrusted host key
         // (HA2), and strict KEX announced by the attacker (SM6, which applies only then).
-        (seed_server_attacker_session_aesgcm_untrusted(client), "seed_server_attacker_session_aesgcm_untrusted"),
-        (seed_client_attacker_strict_kex(server), "seed_client_attacker_strict_kex"),
-        (seed_server_attacker_strict_kex(client), "seed_server_attacker_strict_kex"),
+        (
+            seed_server_attacker_session_aesgcm_untrusted(client),
+            "seed_server_attacker_session_aesgcm_untrusted",
+        ),
+        (
+            seed_client_attacker_strict_kex(server),
+            "seed_client_attacker_strict_kex",
+        ),
+        (
+            seed_server_attacker_strict_kex(client),
+            "seed_server_attacker_strict_kex",
+        ),
         // NOTE: the DIVERGING RFC-conformance PROBE seeds are DELIBERATELY NOT
         // registered here — they diverge BY DESIGN and are kept only as
         // callable, documented reproducers / regression fixtures (see
@@ -1664,9 +1793,9 @@ pub fn seed_client_attacker_dh_bad_exponent(server: AgentName) -> Trace<SshProto
 ///
 /// Since plan item C (2026-11-30) the wire oracle judges the change semantics: libssh's
 /// USERAUTH_SUCCESS to the change request is UA6 ("Password change claimed", a conformance
-/// finding acknowledged for libssh in `tools/general/acknowledged.tsv`). The wolfSSH harness refuses
-/// a change request where an older wolfSSH shows it to the application, as an application with a
-/// fixed allow-list must. So the seed diverges on every wolfSSH build, and it moved from the
+/// finding acknowledged for libssh in `tools/general/acknowledged.tsv`). The wolfSSH harness
+/// refuses a change request where an older wolfSSH shows it to the application, as an application
+/// with a fixed allow-list must. So the seed diverges on every wolfSSH build, and it moved from the
 /// differential corpus to `divergent_seeds`, where it stays the positive control for the message
 /// format and the baseline the mutator explores from.
 pub fn seed_client_attacker_passwd_change(server: AgentName) -> Trace<SshProtocolTypes> {
@@ -1732,8 +1861,9 @@ pub fn seed_client_attacker_passwd_change(server: AgentName) -> Trace<SshProtoco
 /// harness's); the user's password as the one response; the server's USERAUTH_SUCCESS.
 ///
 /// Divergent (`divergent_seeds`): the wolfSSH builds made before 2026-11-30 have no
-/// keyboard-interactive and refuse the request (1.6.0 is rebuilt with it). It is the honest baseline the fuzzer mutates from (the order, the number and the content
-/// of the responses); it triggers nothing by itself.
+/// keyboard-interactive and refuse the request (1.6.0 is rebuilt with it). It is the honest
+/// baseline the fuzzer mutates from (the order, the number and the content of the responses); it
+/// triggers nothing by itself.
 pub fn seed_client_attacker_kbdint(server: AgentName) -> Trace<SshProtocolTypes> {
     let server_banner_id =
         term! { fn_banner_id(((server, 0)[Some(SshQueryMatcher::Banner)]/RawSshMessage)) };
@@ -2037,11 +2167,11 @@ pub fn seed_client_attacker_pubkey_aesgcm(server: AgentName) -> Trace<SshProtoco
     }
 }
 
-/// `seed_client_attacker_pubkey_aesgcm` with OpenSSH's host-bound publickey method (`PROTOCOL` §2.5;
-/// rule coverage, 2026-12-01): the attacker logs in to its own account with a request bound to the
-/// host key the server presented. A server must reject a request bound to another host key (UA7).
-/// libssh 0.12 serves the method; wolfSSH and earlier libssh refuse it (USERAUTH_FAILURE), hence the
-/// `with-divergent` corpus.
+/// `seed_client_attacker_pubkey_aesgcm` with OpenSSH's host-bound publickey method (`PROTOCOL`
+/// §2.5; rule coverage, 2026-12-01): the attacker logs in to its own account with a request bound
+/// to the host key the server presented. A server must reject a request bound to another host key
+/// (UA7). libssh 0.12 serves the method; wolfSSH and earlier libssh refuse it (USERAUTH_FAILURE),
+/// hence the `with-divergent` corpus.
 pub fn seed_client_attacker_pubkey_hostbound(server: AgentName) -> Trace<SshProtocolTypes> {
     let server_banner_id =
         term! { fn_banner_id(((server, 0)[Some(SshQueryMatcher::Banner)]/RawSshMessage)) };
@@ -2214,7 +2344,8 @@ pub fn seed_client_attacker_impersonate_honest(server: AgentName) -> Trace<SshPr
 
 /// Credential-confusion **unauthorized-key** seed: authenticate as userAttackerUnauthorized with a
 /// valid signature by its key. That key is deliberately absent from the allow-list, so a correct
-/// server rejects despite the valid signature. A stack that accepts — or a cross-vendor disagreement — is a finding.
+/// server rejects despite the valid signature. A stack that accepts — or a cross-vendor
+/// disagreement — is a finding.
 pub fn seed_client_attacker_unauthorized_key(server: AgentName) -> Trace<SshProtocolTypes> {
     let server_banner_id =
         term! { fn_banner_id(((server, 0)[Some(SshQueryMatcher::Banner)]/RawSshMessage)) };
@@ -2663,8 +2794,8 @@ fn seed_client_attacker_rekey_impl(
 }
 
 /// Publickey "query, then sign" (RFC 4252 §7), the flow real clients use: first a
-/// USERAUTH_REQUEST WITHOUT signature asking whether the attacker's authorized key is acceptable; the
-/// server answers USERAUTH_PK_OK echoing the algorithm and key blob; the client
+/// USERAUTH_REQUEST WITHOUT signature asking whether the attacker's authorized key is acceptable;
+/// the server answers USERAUTH_PK_OK echoing the algorithm and key blob; the client
 /// then signs for exactly the blob the server echoed (read back from the
 /// decrypted s2c stream with `fn_decrypted_message` + `fn_pk_ok_blob`) and sends
 /// the signed request. A mutated PK_OK or query therefore changes what gets
@@ -3472,11 +3603,20 @@ pub fn seed_server_attacker_session_aesgcm_untrusted(client: AgentName) -> Trace
     seed_server_attacker_session_aesgcm_with(client, crate::put::HostId::AttackerUntrusted)
 }
 
-fn seed_server_attacker_session_aesgcm_with(client: AgentName, host: crate::put::HostId) -> Trace<SshProtocolTypes> {
+fn seed_server_attacker_session_aesgcm_with(
+    client: AgentName,
+    host: crate::put::HostId,
+) -> Trace<SshProtocolTypes> {
     use crate::put::HostId;
     let (host_key_bytes, host_key) = match host {
-        HostId::AttackerUntrusted => (term! { fn_host_attacker_untrusted_pubkey_bytes }, term! { fn_host_attacker_untrusted_pubkey }),
-        _ => (term! { fn_host_attacker_trusted_pubkey_bytes }, term! { fn_host_attacker_trusted_pubkey }),
+        HostId::AttackerUntrusted => (
+            term! { fn_host_attacker_untrusted_pubkey_bytes },
+            term! { fn_host_attacker_untrusted_pubkey },
+        ),
+        _ => (
+            term! { fn_host_attacker_trusted_pubkey_bytes },
+            term! { fn_host_attacker_trusted_pubkey },
+        ),
     };
     let client_banner_id = term! { fn_banner_id(((client, 0)[None]/RawSshMessage)) };
     let client_kexinit = term! { (client, 0)[None]/SshMessage };
@@ -3493,7 +3633,9 @@ fn seed_server_attacker_session_aesgcm_with(client: AgentName, host: crate::put:
         )
     };
     let sig = match host {
-        HostId::AttackerUntrusted => term! { fn_sign_exchange_hash_attacker_untrusted((@exch_hash)) },
+        HostId::AttackerUntrusted => {
+            term! { fn_sign_exchange_hash_attacker_untrusted((@exch_hash)) }
+        }
         _ => term! { fn_sign_exchange_hash_attacker_trusted((@exch_hash)) },
     };
     let keys = SealKeys::server(client, &shared, &exch_hash);
@@ -3676,8 +3818,8 @@ fn seed_server_attacker_session_aesgcm_with(client: AgentName, host: crate::put:
 // `tests::two_party_seeds_reach_their_verdict` locks each seed's outcome on
 // both PUTs.
 
-/// Client + server descriptors shared by the two-party seeds: the client trusts hostHonest, the key of
-/// the honest server PUT it talks to (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md).
+/// Client + server descriptors shared by the two-party seeds: the client trusts hostHonest, the key
+/// of the honest server PUT it talks to (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md).
 fn two_party_descriptors(
     client: AgentName,
     server: AgentName,
@@ -3958,15 +4100,33 @@ pub fn seed_handshake_two_party_packet_complete(
 /// 2026-12-01): the server lists only keyboard-interactive, and both client harnesses take it. One
 /// round more each way: the server's INFO_REQUEST, the client's INFO_RESPONSE. A wolfSSH server
 /// built without keyboard-interactive cannot serve it.
-pub fn seed_handshake_two_party_kbdint(client: AgentName, server: AgentName) -> Trace<SshProtocolTypes> {
-    two_party_login(client, server, crate::protocol::LoginMethod::KeyboardInteractive, 0..7, 0..6)
+pub fn seed_handshake_two_party_kbdint(
+    client: AgentName,
+    server: AgentName,
+) -> Trace<SshProtocolTypes> {
+    two_party_login(
+        client,
+        server,
+        crate::protocol::LoginMethod::KeyboardInteractive,
+        0..7,
+        0..6,
+    )
 }
 
-/// `seed_handshake_two_party_packet_complete` with a publickey login (rule coverage, 2026-12-01): the
-/// server lists only publickey, and both client harnesses sign with keyHonest directly (no query
-/// first), so the rounds are the password login's.
-pub fn seed_handshake_two_party_publickey(client: AgentName, server: AgentName) -> Trace<SshProtocolTypes> {
-    two_party_login(client, server, crate::protocol::LoginMethod::Publickey, 0..6, 0..5)
+/// `seed_handshake_two_party_packet_complete` with a publickey login (rule coverage, 2026-12-01):
+/// the server lists only publickey, and both client harnesses sign with keyHonest directly (no
+/// query first), so the rounds are the password login's.
+pub fn seed_handshake_two_party_publickey(
+    client: AgentName,
+    server: AgentName,
+) -> Trace<SshProtocolTypes> {
+    two_party_login(
+        client,
+        server,
+        crate::protocol::LoginMethod::Publickey,
+        0..6,
+        0..5,
+    )
 }
 
 /// The packet-granular honest relay, the server listing `login` only, `s2c` and `c2s` its encrypted
@@ -4090,8 +4250,8 @@ mod tests {
     use super::*;
     use crate::put_registry::ssh_registry;
 
-    /// Every seed `ABORTS` names is one of the corpora's, and `aborts` takes whole names: the seed, and
-    /// the builds of the PUT (Gemini audit F-11).
+    /// Every seed `ABORTS` names is one of the corpora's, and `aborts` takes whole names: the seed,
+    /// and the builds of the PUT (Gemini audit F-11).
     #[test]
     fn aborts_names_existing_seeds_and_whole_names() {
         let names: Vec<&str> = [build_corpus(), divergent_seeds()]
@@ -4102,10 +4262,19 @@ mod tests {
         for (seed, _) in ABORTS {
             assert!(names.contains(seed), "{seed} is no seed");
         }
-        assert!(aborts("seed_client_attacker_kbdint", "wolfssh1420-asan-fix-all"));
-        assert!(!aborts("seed_client_attacker_kbdint_2round", "wolfssh1420-asan-fix-all"));
+        assert!(aborts(
+            "seed_client_attacker_kbdint",
+            "wolfssh1420-asan-fix-all"
+        ));
+        assert!(!aborts(
+            "seed_client_attacker_kbdint_2round",
+            "wolfssh1420-asan-fix-all"
+        ));
         assert!(!aborts("seed_client_attacker_kbdint", "wolfssh14201-asan"));
-        assert!(!aborts("seed_client_attacker_kbdint", "wolfssh1421-asan-fix-all"));
+        assert!(!aborts(
+            "seed_client_attacker_kbdint",
+            "wolfssh1421-asan-fix-all"
+        ));
     }
 
     /// Emits the H2/H3 out-of-spec banner probe traces to `/tmp/banner_probe/`
@@ -4306,13 +4475,13 @@ mod tests {
         for want in [
             "seed_client_attacker_full_aesgcm",
             "seed_client_attacker_pubkey_aesgcm",
-            "seed_client_attacker_forwarding",    // fwd flow (port-echo shadowed)
-            "seed_server_attacker_full_aesgcm",   // CLIENT-parser differential (c2s)
+            "seed_client_attacker_forwarding", // fwd flow (port-echo shadowed)
+            "seed_server_attacker_full_aesgcm", // CLIENT-parser differential (c2s)
             "seed_client_attacker_session_requests", // several dependent round-trips
             "seed_client_attacker_rekey_complete", // keys from the server's rekey replies
             "seed_server_attacker_session_aesgcm", // replies built from the client's c2s
-            "seed_client_attacker_pubkey_query",  // signs the blob echoed in PK_OK
-            "seed_client_attacker_flow_control",  // data sized from the server's window
+            "seed_client_attacker_pubkey_query", // signs the blob echoed in PK_OK
+            "seed_client_attacker_flow_control", // data sized from the server's window
         ] {
             assert!(
                 names.contains(&want),
@@ -4336,7 +4505,9 @@ mod tests {
         }
 
         // the password-change positive control is a divergent seed since plan item C
-        assert!(divergent_seeds().iter().any(|(_, n)| *n == "seed_client_attacker_passwd_change"));
+        assert!(divergent_seeds()
+            .iter()
+            .any(|(_, n)| *n == "seed_client_attacker_passwd_change"));
         assert!(!names.contains(&"seed_client_attacker_passwd_change"));
 
         // (3) no duplicate registration (a dup would double-load / skew campaigns).
@@ -4770,24 +4941,40 @@ mod tests {
         );
     }
 
-    /// Every oracle rule has template seeds, all of the corpora (triage, 2026-12-01: no rule is dead
-    /// for lack of a seed).
+    /// Every oracle rule has template seeds, all of the corpora (triage, 2026-12-01: no rule is
+    /// dead for lack of a seed).
     #[test]
     fn every_rule_has_template_seeds() {
-        let names: Vec<&str> = build_corpus().into_iter().chain(divergent_seeds()).map(|(_, n)| n).collect();
+        let names: Vec<&str> = build_corpus()
+            .into_iter()
+            .chain(divergent_seeds())
+            .map(|(_, n)| n)
+            .collect();
         for rule in crate::wire_oracle::RULES {
-            let seeds = TEMPLATES.iter().find(|(r, _)| r == rule).map(|(_, s)| *s).unwrap_or(&[]);
+            let seeds = TEMPLATES
+                .iter()
+                .find(|(r, _)| r == rule)
+                .map(|(_, s)| *s)
+                .unwrap_or(&[]);
             assert!(!seeds.is_empty(), "{rule} has no template seed");
             for seed in seeds {
-                assert!(names.contains(seed), "{rule}: {seed} is no seed of the corpora");
+                assert!(
+                    names.contains(seed),
+                    "{rule}: {seed} is no seed of the corpora"
+                );
             }
         }
-        assert_eq!(TEMPLATES.len(), crate::wire_oracle::RULES.len(), "a template for a rule that is no rule");
+        assert_eq!(
+            TEMPLATES.len(),
+            crate::wire_oracle::RULES.len(),
+            "a template for a rule that is no rule"
+        );
     }
 
-    /// No seed of the corpora uses an honest identity's secret (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md):
-    /// every symbol it uses is one of the signature's. The server-attacker seeds present the
-    /// attacker's host keys, the client-attacker seeds log in as the attacker's accounts.
+    /// No seed of the corpora uses an honest identity's secret
+    /// (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): every symbol it uses is one of the
+    /// signature's. The server-attacker seeds present the attacker's host keys, the
+    /// client-attacker seeds log in as the attacker's accounts.
     #[test]
     fn no_seed_uses_an_honest_secret() {
         use crate::ssh::identities::{full_name, symbols_of, HONEST_SECRETS};
@@ -4795,7 +4982,10 @@ mod tests {
         for (trace, name) in build_corpus().into_iter().chain(divergent_seeds()) {
             for symbol in symbols_of(&trace) {
                 assert!(!HONEST_SECRETS.contains(&symbol), "{name} uses {symbol}");
-                assert!(full_name(&SSH_SIGNATURE, symbol).is_some(), "{name}: {symbol} is no symbol");
+                assert!(
+                    full_name(&SSH_SIGNATURE, symbol).is_some(),
+                    "{name}: {symbol} is no symbol"
+                );
             }
         }
     }
