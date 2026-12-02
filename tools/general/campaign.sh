@@ -16,6 +16,11 @@
 #
 # BIT=1 adds puffin's bit-level mutations (--with-bit; the experiment's name then carries _with-bit).
 #
+# GREEDY=1 makes every violation an objective (--greedy), minor ones ([CONFORMANCE], [OBSERVABILITY])
+# included. By default only security violations are: the policy logs a minor one ("minor violation,
+# not an objective" in the campaign log, once per signature and every 10,000th check) and the trace runs
+# on, so a frequent conformance finding no longer stops traces and keeps them out of the corpus.
+#
 # Identities (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): one model, no mode. Each seed's client
 # trusts the host key its descriptor names (hostAttackerTrusted, or hostHonest in the two-PUT seeds).
 #
@@ -37,6 +42,12 @@ if [ -n "${ACK:-}" ]; then
   echo "acknowledged: $n signatures of $ack apply to $put"
   ack_env=(SSHPUFFIN_ACKNOWLEDGED="$ack" SSHPUFFIN_ACKNOWLEDGED_PUT="$put")
   desc="$desc, $n acknowledged signatures ($(basename "$ack"))"
+fi
+if [ "${GREEDY:-0}" = 1 ]; then
+  bit_args+=(--greedy)
+  desc="$desc, greedy (every violation an objective)"
+else
+  desc="$desc, security violations only as objectives"
 fi
 if [ "${BIT:-0}" = 1 ]; then
   bit_args=(--with-bit)

@@ -2085,3 +2085,30 @@ arose in two cases; each has a real verdict.
     `sm5_says_how...` asserts that no row matches it.
 - **Result:** under the final list, the policy reports none of snap2's 8,614 traces. The monitor's
   findings are unchanged from FR2's index.
+
+## 2026-12-02: campaigns keep security violations only as objectives (`--greedy` for all)
+
+- **The user's proposal**, after asking whether a minor conformance finding could hide a security bug
+  (it can: puffin stops at the first violation, and an objective never enters the corpus).
+- **`puffin::claims::Objectives`** (protocol-agnostic): `Every` or `SecurityOnly`, set per process.
+  - The CLI sets `SecurityOnly` for fuzzing (`experiment`, `quick-experiment`, `differential`, plain
+    fuzzing), or `Every` with the new top-level flag `--greedy`, and logs which.
+  - Everything else keeps the default, `Every`: `execute` (and `--outcome`, `--time`), `witness`, the
+    catalogue, the index tool and the tests.
+- **sshpuffin's policy:**
+  - Under `SecurityOnly`, a `[CONFORMANCE]` or `[OBSERVABILITY]` message (`violation::minor`) is not
+    reported. It is logged as "minor violation, not an objective (--greedy makes it one; N checks)"
+    with its full message, the first time per signature and every 10,000th check (`note_minor`), and
+    the trace runs on.
+  - Approach 1's bypasses and approach 2's `[SECURITY]` messages are objectives as before. Security
+    first means a `[SECURITY]` finding anywhere in the logs is the one reported.
+  - The "wire oracle: ..." error line is now written only for a reported violation.
+- **`campaign.sh`:** `GREEDY=1` passes `--greedy`. The description says which.
+- **What it changes:**
+  - A frequent conformance finding no longer stops traces or keeps them out of the corpus, so the
+    acknowledgment rows matter now for `[SECURITY]` shapes (SM5 c, X, Y; UA1 and UA2 of Finding B).
+  - Minor findings are kept only in the log and, for the traces that entered the corpus, in the
+    corpus index (field 2, the monitor's findings).
+- **Test:** `a_campaign_without_greedy_reports_security_violations_only`: FR2's positive control is
+  reported under `Every` and only logged under `SecurityOnly`; a UA1 bypass is reported under both.
+- **Also on the branch now:** `feat/vendor-time` (`execute --time`), cherry-picked as `e8b5c81ef`.

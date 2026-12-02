@@ -209,9 +209,18 @@ accidental. Each names what the oracle does at the boundary and what is lost the
    - **The index tool** (`tests/order_ambiguity.rs`) runs each trace to its end, without the
      per-step stop, so triage sees every finding.
 
-   The fix, **D3** (record a violation and run the trace on, or let an objective also be a corpus
-   entry), is a puffin core change that touches tlspuffin too. It is deferred and awaits the user's
-   decision.
+   - **Security violations only, by default** (the user's `--greedy`, 2026-12-02): a fuzzing campaign
+     keeps only security violations as objectives. A `[CONFORMANCE]` or `[OBSERVABILITY]` message is
+     logged ("minor violation, not an objective", per signature) and the trace runs on, so it can reach
+     a security violation behind it and enter the corpus. `--greedy` (`campaign.sh GREEDY=1`) makes
+     every violation an objective again. `execute`, the replays, the index tool and the tests report
+     every violation.
+
+   What remains of the boundary: a security violation still stops its trace, so a second security
+   violation behind the first is not reached in that trace, and minor findings are no longer kept as
+   reproducers (the corpus index shows those that entered the corpus). The full fix, **D3** (record a
+   violation and run the trace on, or let an objective also be a corpus entry), is a puffin core change
+   that touches tlspuffin too. It is deferred and awaits the user's decision.
 
 ## Files
 

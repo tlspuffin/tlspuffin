@@ -3048,6 +3048,77 @@ fn ua1_judges_a_partial_success_as_a_success() {
     assert!(!list.iter().any(|s| s.matches(Role::Server, f)), "{f:?}");
 }
 
+/// Objectives (2026-12-02, `--greedy`): a fuzzing campaign keeps only security violations as
+/// objectives; the policy logs a minor one (`[CONFORMANCE]`, `[OBSERVABILITY]`) and reports
+/// nothing, so the trace runs on. With `--greedy`, and outside fuzzing (the default), it reports
+/// every one.
+#[test]
+fn a_campaign_without_greedy_reports_security_violations_only() {
+    use puffin::claims::{objectives, set_objectives, Objectives};
+    let _g = lock();
+    set_wire_oracle(true);
+    assert_eq!(
+        objectives(),
+        Objectives::Every,
+        "outside fuzzing, every violation is reported"
+    );
+    let agent = AgentName::first();
+    // a security finding: a server's USERAUTH_SUCCESS to a wrong password (UA1, no completion
+    // claim)
+    let mut security = SealedSession::new(Role::Server, false, false, false);
+    security.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"wrong"));
+    security.send_s2c(&[52]);
+    let check = |log: WireLog| {
+        SshSecurityViolationPolicy::check_violation(&[SshClaim::wire(
+            agent,
+            WireTap::from_log(log),
+        )])
+    };
+    // a conformance finding alone: a server going on after an undersized packet (FR2)
+    let fr2 = {
+        let mut log = WireLog::new(Role::Server);
+        log.record_outbound(b"SSH-2.0-put\r\n");
+        log.record_inbound(b"SSH-2.0-peer\r\n");
+        log.record_inbound(&[0, 0, 0, 4, 0, 191, 1, 2]);
+        log.record_outbound(&plain_pkt(&[3, 0, 0, 0, 0]));
+        log
+    };
+    let m = check(fr2).unwrap_or("");
+    assert!(
+        sshpuffin::violation::minor(m) && m.contains(": FR2 "),
+        "{m}"
+    );
+    let ua1 = check(security.log).unwrap_or("");
+    assert!(
+        ua1.starts_with("[SECURITY] Authentication bypass: UA1"),
+        "{ua1}"
+    );
+    set_objectives(Objectives::SecurityOnly);
+    let fr2 = {
+        let mut log = WireLog::new(Role::Server);
+        log.record_outbound(b"SSH-2.0-put\r\n");
+        log.record_inbound(b"SSH-2.0-peer\r\n");
+        log.record_inbound(&[0, 0, 0, 4, 0, 191, 1, 2]);
+        log.record_outbound(&plain_pkt(&[3, 0, 0, 0, 0]));
+        log
+    };
+    let minor_reported = check(fr2);
+    let mut security = SealedSession::new(Role::Server, false, false, false);
+    security.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"wrong"));
+    security.send_s2c(&[52]);
+    let security_reported = check(security.log);
+    set_objectives(Objectives::Every);
+    assert_eq!(
+        minor_reported, None,
+        "a minor violation is logged, not reported"
+    );
+    assert_eq!(
+        security_reported,
+        Some(ua1),
+        "a security violation is reported as before"
+    );
+}
+
 /// UA2's acknowledgment (triage, 2026-12-02): the list may hide UA2 in its `[CONFORMANCE]` form,
 /// the identity proven by an earlier input but by no request the USERAUTH_SUCCESS answered
 /// (wolfSSH's Finding B), and never in its `[SECURITY]` form, the identity no input proved, even
