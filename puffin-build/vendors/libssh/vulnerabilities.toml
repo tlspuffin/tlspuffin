@@ -59,3 +59,39 @@ asan = true # a heap over-read: no signal without ASan, and with ASan only recor
 versions = ">= 0.9.1, < 0.9.6"
 files = ["patches/fix-CVE-2021-3634.patch"]
 upstream = "https://gitlab.com/libssh/libssh-mirror/-/commit/d3060bc84ed4e160082e819b4d404f76df7c8063"
+
+[CVE-2026-59847]
+alias = "GCMTAG"
+summary = "libssh with the OpenSSL backend does not check the AES-GCM tag: evp_cipher_aead_decrypt tests EVP_DecryptFinal's result with rc < 0, but it returns 0 on a tag mismatch, so a packet whose tag does not verify is decrypted and processed (integrity downgrade: an in-path attacker alters AES-GCM-protected bytes undetected)"
+category = "downgrade"
+cwe = "CWE-253"
+# The vector of the CNA (Red Hat) as NVD lists it; NIST's own assessment was pending on 2026-12-03.
+cvss = { version = "3.1", score = 5.9, vector = "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:H/A:N", source = "nvd" }
+# The advisory: >= 0.9.0, fixed in 0.11.5 and 0.12.1. Checked here on 0.10.4 and 0.11.4 (0.12.2 has
+# the fix; 0.8.3 predates the AES-GCM path). 0.11.4 is the clean positive control: CVE-2023-1667 and
+# CVE-2021-3634 are both fixed by then, so this is the only bug active there (on 0.10.4 CVE-2023-1667
+# is active too, so the oracle message there carries no isolation guarantee).
+affected = ">= 0.9.0, < 0.11.5 || >= 0.12.0, < 0.12.1"
+oracle = { kind = "claim", violation = "[SECURITY] Unauthenticated input accepted: FR1 (type 3): type 3 sent after the input at event N, which does not authenticate (epoch 0, seq 3: AES-GCM tag does not verify); the inputs after it are not known" }
+reference = "0.11.4,asan"
+references = [
+    "https://nvd.nist.gov/vuln/detail/CVE-2026-59847",
+    "https://www.libssh.org/security/advisories/CVE-2026-59847.txt",
+]
+
+[CVE-2026-59847.find]
+by_puffin = true # the wire oracle's FR1 on libssh 0.10.4, Phase 4 held-out runs, 2026-12-02
+asan = false # a missing check: no memory error, the claim oracle sees it
+
+[[CVE-2026-59847.patches]]
+# The upstream predicate (libssh 0.12.1, "CVE-2026-59847 libcrypto: Fix tag verification of AES-GCM
+# ciphers"): rc != 1 || outlen != 0. One patch per series: their log levels differ in the context.
+versions = ">= 0.10.0, < 0.11.0"
+files = ["patches/fix-CVE-2026-59847.patch"]
+upstream = "https://www.libssh.org/security/advisories/CVE-2026-59847.txt"
+
+[[CVE-2026-59847.patches]]
+versions = ">= 0.11.0, < 0.11.5"
+files = ["patches/fix-CVE-2026-59847-0.11.patch"]
+upstream = "https://www.libssh.org/security/advisories/CVE-2026-59847.txt"
+
