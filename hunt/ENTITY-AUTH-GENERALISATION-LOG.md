@@ -2170,3 +2170,36 @@ frozen oracle:
   type (`sm5_says_how...`, which now expects X and Y matched on all its types for wolfSSH 1.6.0).
 - **The running campaigns** keep the list they started with (a list changed mid-run would apply only
   to clients that restart); the next runs take this one.
+
+## 2026-12-03: Phase 4, organic recall (results); Phase 4 closed
+
+- **Setup:**
+  - Runs: `campaign-runs/2026-12-02-phase4/` (`lane2.sh`), at the frozen oracle.
+  - Corpus: fresh `with-divergent`, which holds neither witness. DY only, 4 cores per run.
+    Security-only objectives, the list of the frozen commit.
+  - Configurations: approach 1 alone (`SSHPUFFIN_WIRE_ORACLE=0`) and both approaches, 5 runs each.
+  - Budget T: 600 s for CVE-2018-10933 and 3,600 s for Terrapin. A 1.5-minute pilot found
+    CVE-2018-10933 within seconds, so all ten of its runs were redone at 600 s.
+- **Detection:** the first time a run's logs carry the bug's signature.
+  - CVE-2018-10933: approach 1's "User authentication bypass", approach 2's `[SECURITY]
+    Authentication bypass`.
+  - Terrapin: SM7. Both SM7 hits have the witness's exact shape: the client accepted as its packet 0
+    a type 6, the server's packet 0 being a type 7.
+- **Results** (per run: `hunt/phase4-organic-recall-2026-12-03.tsv`):
+
+| bug | approach 1 alone | both: approach 1 | both: approach 2 |
+|---|---|---|---|
+| CVE-2018-10933 (libssh 0.8.3, T = 600 s) | 5/5, first find 4.8-8.4 s | 5/5, 4.4-7.0 s | 5/5, 4.2-6.0 s |
+| CVE-2023-48795 (libssh 0.10.4, T = 3,600 s) | 0/5 (no rule for it, as predicted) | — | 2/5 (SM7), 50 s and 545 s |
+
+- **What limits Terrapin's recall** (a measurement, not a classification): with approach 2 on, its runs
+  hold 27,322 to 67,556 objectives. They are mostly `[SECURITY]` FR1 "Unauthenticated input accepted",
+  with some HA1 "Exchange hash not reproducible", on libssh 0.10.4. Each is a security violation, so
+  it stops its trace even under security-only objectives. The first-violation stop (D3) is the likely
+  cost. Handed to triage; this build is held out.
+- **Phase 4, overall:**
+  - **Witness recall:** approach 1, 1/2; approach 2, 2/2.
+  - **Organic recall:** both approaches find CVE-2018-10933 within seconds. Approach 2 alone finds
+    Terrapin, in 2 of 5 one-hour runs.
+  - **Not measured:** CVE-2024-2873 (no witness), the message-class sweep, Tier F.
+  - **Phase 6** is pre-registered (`hunt/PHASE6-PAIRED-MUTANTS.md`), and kept for later by the user.
