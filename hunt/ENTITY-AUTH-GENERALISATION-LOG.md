@@ -2253,3 +2253,24 @@ honest seeds as FR2's templates.
 - **So:** FR1's `[SECURITY]` "Unauthenticated input accepted" is right, and the oracle is unchanged.
   The flood is this held-out, upstream-fixed bug, and it is what cost Terrapin's SM7 recall (each
   accepted bad-tag packet stops its trace). Triage maps it to the upstream fix.
+
+## 2026-12-03: CVE-2026-59847 added to the libssh catalogue (the user's go)
+
+- The FR1 flood of Phase 4 is an organic rediscovery of a public, fixed libssh bug, so it goes in the
+  catalogue (the user: "definitely add a catalogue entry with witness and vendor patch"). Not a new
+  trigger: the witness reuses an honest handshake and flips one tag bit (reproduction for detection).
+- **Entry** (`puffin-build/vendors/libssh/vulnerabilities.toml`): CVE-2026-59847, alias GCMTAG,
+  category `downgrade`, CWE-253, CVSS 5.9 (`AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:H/A:N`, the CNA's as NVD
+  lists it), affected `>= 0.9.0, < 0.11.5 || >= 0.12.0, < 0.12.1`, `by_puffin = true`, oracle a
+  claim of FR1's `[SECURITY] Unauthenticated input accepted` message. Reference `0.11.4,asan` (the
+  clean positive control: on 0.10.4 CVE-2023-1667 is active too).
+- **Patches:** `patches/fix-CVE-2026-59847.patch` (0.10 series) and `-0.11.patch` (0.11 series; the
+  context's log level differs), the upstream predicate `rc != 1 || outlen != 0`.
+- **Witness** (`ssh/vulnerabilities.rs`, `witness_cve_2026_59847`): the honest AES-GCM handshake of
+  `seed_client_attacker_full_aesgcm`, its first sealed packet resealed with the last tag bit flipped
+  (`fn_flip_last_bit`, a new `[opaque] [no_gen]` mapper symbol), then the server's answer.
+- **Catalogue test:** fires on 0.10.4 and 0.11.4 (affected), silent on 0.12.2 (fixed) and 0.8.3
+  (predates the path): 35 passed. Suites: lib 136, term_zoo 6, traces 16.
+- **Not here:** the `hunt/CVE-2026-59847.md` write-up and the CVSS/impact note are triage's (it
+  offered). The Terrapin recall was measured on a build with this bug live; a clean figure would need
+  a `0.10.4,fix-CVE-2026-59847` modifier (the user's call).
