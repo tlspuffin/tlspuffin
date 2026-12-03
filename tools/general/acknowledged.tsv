@@ -76,6 +76,30 @@ wolfssh160	Client	SM5	90	sent under keys, after a USERAUTH_SUCCESS under keys, e
 # of CVE-2025-14942, whose fix 1.6.0 carries; it occurs on none of those traces.
 wolfssh160	Client	SM5	90	sent under keys, after a USERAUTH_SUCCESS during a key exchange
 wolfssh160	Client	SM5	98	sent under keys, after a USERAUTH_SUCCESS during a key exchange
+# Shapes X and Y on every connection message (triage, 2026-12-02, the security-only relaunch): once the
+# client accepted the success, it sends a sequence of connection messages (90, 92, 98, 99, 97, 96, ...),
+# and SM5 fires again on each type a row does not name. The rows name each shape on every type SM5
+# judges (wire_oracle::positive_connection: 80, 81, 90, 91, 93-99), keyed on the shape's detail; the
+# cleartext shape ("in cleartext, during the key exchange") stays unacknowledged on every type.
+wolfssh160	Client	SM5	80	sent under keys, after a USERAUTH_SUCCESS under keys, every request of the client's answered already
+wolfssh160	Client	SM5	81	sent under keys, after a USERAUTH_SUCCESS under keys, every request of the client's answered already
+wolfssh160	Client	SM5	91	sent under keys, after a USERAUTH_SUCCESS under keys, every request of the client's answered already
+wolfssh160	Client	SM5	93	sent under keys, after a USERAUTH_SUCCESS under keys, every request of the client's answered already
+wolfssh160	Client	SM5	94	sent under keys, after a USERAUTH_SUCCESS under keys, every request of the client's answered already
+wolfssh160	Client	SM5	95	sent under keys, after a USERAUTH_SUCCESS under keys, every request of the client's answered already
+wolfssh160	Client	SM5	96	sent under keys, after a USERAUTH_SUCCESS under keys, every request of the client's answered already
+wolfssh160	Client	SM5	97	sent under keys, after a USERAUTH_SUCCESS under keys, every request of the client's answered already
+wolfssh160	Client	SM5	98	sent under keys, after a USERAUTH_SUCCESS under keys, every request of the client's answered already
+wolfssh160	Client	SM5	99	sent under keys, after a USERAUTH_SUCCESS under keys, every request of the client's answered already
+wolfssh160	Client	SM5	80	sent under keys, after a USERAUTH_SUCCESS during a key exchange
+wolfssh160	Client	SM5	81	sent under keys, after a USERAUTH_SUCCESS during a key exchange
+wolfssh160	Client	SM5	91	sent under keys, after a USERAUTH_SUCCESS during a key exchange
+wolfssh160	Client	SM5	93	sent under keys, after a USERAUTH_SUCCESS during a key exchange
+wolfssh160	Client	SM5	94	sent under keys, after a USERAUTH_SUCCESS during a key exchange
+wolfssh160	Client	SM5	95	sent under keys, after a USERAUTH_SUCCESS during a key exchange
+wolfssh160	Client	SM5	96	sent under keys, after a USERAUTH_SUCCESS during a key exchange
+wolfssh160	Client	SM5	97	sent under keys, after a USERAUTH_SUCCESS during a key exchange
+wolfssh160	Client	SM5	99	sent under keys, after a USERAUTH_SUCCESS during a key exchange
 wolfssh160	Server	SM8	52	which no INFO_REQUEST of the server's solicited
 # Finding B again, surfaced by UA1 (triage, 2026-12-02: all 141 objectives of the w160b campaign): the
 # USERAUTH_SUCCESS answers an INFO_RESPONSE outside any exchange (the empty user of "(, keyboard-

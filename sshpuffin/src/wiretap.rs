@@ -84,7 +84,10 @@ impl Frame {
     }
 
     /// How the packet breaks RFC 4253 §6's lower bounds, in a fixed order (which acknowledgment
-    /// rows name): its size, its alignment, its padding. `None` within them.
+    /// rows name): its size, its alignment, its padding, an empty payload. `None` within them. A
+    /// payload holds at least its message number (RFC 4253 §6): the cleartext framer leaves an
+    /// empty one unframed (FR1), a sealed one is framed and reported here (Gemini review F2,
+    /// 2026-12-03).
     ///
     /// The minimum size (16 bytes, or the block size) applies where the length is aligned with the
     /// rest. Where it is outside the alignment (AEAD, encrypt-then-MAC) the aligned packet_length
@@ -108,6 +111,9 @@ impl Frame {
         }
         if self.padding < 4 {
             faults.push("with padding under 4".to_string());
+        }
+        if self.length as usize <= usize::from(self.padding) + 1 {
+            faults.push("with an empty payload".to_string());
         }
         (!faults.is_empty()).then(|| faults.join(", "))
     }

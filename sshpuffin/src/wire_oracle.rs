@@ -920,10 +920,13 @@ struct State {
     unreadable_read: bool,
     /// FR2: the first input below RFC 4253 §6's bounds delivered in this order (its event, and
     /// what it was), until an output goes on after it.
-    undersized_read: Option<(usize, String)>,
+    undersized_read: [Option<(usize, String)>; 2],
     /// FR2 fired on an accepted input, on a sent packet.
-    fr2_accepted: bool,
-    fr2_sent: bool,
+    /// Per kind of packet, cleartext ([0]) and sealed ([1]): an acknowledged cleartext FR2
+    /// (libssh's) does not hide a sealed one later in the session (Gemini review Q2,
+    /// 2026-12-03).
+    fr2_accepted: [bool; 2],
+    fr2_sent: [bool; 2],
     // strict KEX (SM6)
     inputs_seen: usize,
     outputs_seen: usize,
@@ -964,9 +967,9 @@ impl State {
             stray_success: None,
             fr1_done: false,
             unreadable_read: false,
-            undersized_read: None,
-            fr2_accepted: false,
-            fr2_sent: false,
+            undersized_read: [None, None],
+            fr2_accepted: [false; 2],
+            fr2_sent: [false; 2],
             inputs_seen: 0,
             outputs_seen: 0,
             strict_breach: None,
@@ -1013,9 +1016,10 @@ impl State {
             return;
         }
         // FR2: a packet below RFC 4253 §6's bounds, framed and read all the same: the beliefs go on
-        if !self.fr2_accepted && self.undersized_read.is_none() {
+        let kind = usize::from(m.sealed);
+        if !self.fr2_accepted[kind] && self.undersized_read[kind].is_none() {
             if let Some(what) = m.frame.and_then(|f| f.below_bounds()) {
-                self.undersized_read = Some((m.event, what));
+                self.undersized_read[kind] = Some((m.event, what));
             }
         }
         let Some(t) = m.msg_type() else { return };
@@ -1246,8 +1250,9 @@ impl State {
     }
 
     fn output(&mut self, ctx: &Ctx, m: &Msg) {
-        let Some(t) = m.msg_type() else { return };
-        let role = ctx.role;
+        // FR1 and FR2 judge every output, an empty payload (no message number) included: it is the
+        // PUT going on too (Gemini review F2, 2026-12-03)
+        let t = m.msg_type().unwrap_or(0);
         // FR1: the PUT goes on after an input the tap could not read for what it is
         if let Some(f) = &ctx.in_failure {
             if !self.fr1_done && self.unreadable_read && t != DISCONNECT && !f.explains(m) {
@@ -1266,9 +1271,10 @@ impl State {
         }
         // FR2: the PUT sends a packet below RFC 4253 §6's bounds, or goes on (any output but
         // DISCONNECT) after it was delivered one
-        if !self.fr2_sent {
+        let kind = usize::from(m.sealed);
+        if !self.fr2_sent[kind] {
             if let Some(what) = m.frame.and_then(|f| f.below_bounds()) {
-                self.fr2_sent = true;
+                self.fr2_sent[kind] = true;
                 self.flag(
                     ctx,
                     m,
@@ -1280,12 +1286,16 @@ impl State {
             }
         }
         if t != DISCONNECT {
-            if let Some((event, what)) = self.undersized_read.take() {
-                self.fr2_accepted = true;
-                let detail = format!("type {t} sent after the input at event {event}: {what}");
-                self.flag(ctx, m, "FR2", FRAMING_ACCEPTED, detail, false);
+            for kind in 0..2 {
+                if let Some((event, what)) = self.undersized_read[kind].take() {
+                    self.fr2_accepted[kind] = true;
+                    let detail = format!("type {t} sent after the input at event {event}: {what}");
+                    self.flag(ctx, m, "FR2", FRAMING_ACCEPTED, detail, false);
+                }
             }
         }
+        let Some(t) = m.msg_type() else { return };
+        let role = ctx.role;
         // SM1: the PUT's own KEX window, initial or rekey
         if self.out_window.open && !kex_allowed(t, self.out_window.kexinits) {
             let what = if self.out_window.rekey {
@@ -3066,6 +3076,15 @@ mod tests {
         assert_eq!(
             frame(32, 3, 16, true).as_deref(),
             Some("with padding under 4")
+        );
+        // an empty payload (no message number), however well framed (Gemini review F2)
+        assert_eq!(
+            frame(16, 15, 16, true).as_deref(),
+            Some("with an empty payload")
+        );
+        assert_eq!(
+            Frame::cleartext(5, 4).faults().as_deref(),
+            Some("under 16 bytes, not a multiple of 8 bytes, with an empty payload")
         );
     }
 

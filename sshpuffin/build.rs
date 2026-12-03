@@ -372,7 +372,16 @@ fn with_derived_capabilities(lib: library::Library) -> library::Library {
         "libssh" => true,
         "wolfssh" => {
             let header = lib.path().join("include/wolfssh/puffin_features.h");
-            println!("cargo:rerun-if-changed={}", header.display());
+            // a path that does not exist makes cargo rerun this script on every build (the wolfSSH
+            // builds before 1.6.0 have no such header): watch its directory then (Gemini review F4)
+            if header.exists() {
+                println!("cargo:rerun-if-changed={}", header.display());
+            } else {
+                println!(
+                    "cargo:rerun-if-changed={}",
+                    lib.path().join("include/wolfssh").display()
+                );
+            }
             std::fs::read_to_string(&header).is_ok_and(|h| {
                 h.lines()
                     .any(|l| l.trim() == "#define WOLFSSH_KEYBOARD_INTERACTIVE")
@@ -380,10 +389,12 @@ fn with_derived_capabilities(lib: library::Library) -> library::Library {
         }
         _ => false,
     };
+    // the header decides, both ways: a `.metadata` recording the capability for a library rebuilt
+    // without it does not keep it (Gemini review F4)
     if kbdint {
         lib.with_capability(KEYBOARD_INTERACTIVE)
     } else {
-        lib
+        lib.without_capability(KEYBOARD_INTERACTIVE)
     }
 }
 
