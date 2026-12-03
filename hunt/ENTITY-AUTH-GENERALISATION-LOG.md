@@ -2237,3 +2237,19 @@ honest seeds as FR2's templates.
   - Q5: under security-only objectives, an ORD without a cause (a tick of more than 256 orders whose
     recorded order breaks nothing) is `[OBSERVABILITY]` and only logged.
   - Q6: vendor time counts neither the reseed nor `CAgent::drop` on an error.
+
+## 2026-12-03: Phase 4's FR1 flood is a true positive (libssh before 0.12 accepts a failed AES-GCM tag)
+
+- **Triage's first reading** was an oracle false positive: a nonce miscount, or a relay desync.
+  Measured on its witness (`campaign-runs/2026-12-02-phase4/for-triage/`, 6ce0c6fb), it is neither.
+  - The session is single-PUT: a libssh 0.10.4 server, aes256-gcm, one key record.
+  - The first sealed input (seq 3) fails its tag under the key and IV derived from the library's own
+    record, at no offset and no counter from +0 to +5. Being the first, it has no counter to drift.
+  - The server answers UNIMPLEMENTED naming seq 3: it processed that very packet. A later delivery
+    then ends in libssh's "Invalid padding".
+- **The cause, in libssh 0.10.4 and 0.11.4** (`libcrypto.c`, `evp_cipher_aead_decrypt`):
+  `if (rc < 0)` after `EVP_DecryptFinal`, which returns 0 on a tag mismatch. The failed tag is never
+  caught. libssh 0.12.2 checks `rc != 1 || outlen != 0`.
+- **So:** FR1's `[SECURITY]` "Unauthenticated input accepted" is right, and the oracle is unchanged.
+  The flood is this held-out, upstream-fixed bug, and it is what cost Terrapin's SM7 recall (each
+  accepted bad-tag packet stops its trace). Triage maps it to the upstream fix.
