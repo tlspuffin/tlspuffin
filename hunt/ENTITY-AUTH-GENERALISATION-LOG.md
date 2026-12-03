@@ -2203,3 +2203,37 @@ frozen oracle:
     Terrapin, in 2 of 5 one-hour runs.
   - **Not measured:** CVE-2024-2873 (no witness), the message-class sweep, Tier F.
   - **Phase 6** is pre-registered (`hunt/PHASE6-PAIRED-MUTANTS.md`), and kept for later by the user.
+
+## 2026-12-03: Gemini's review of the close-out (F1-F5), answered
+
+Gemini approved both deviations: FR2's size minimum only where the length is aligned, and FR1's
+honest seeds as FR2's templates.
+- **F1 (fixed):** `campaign.sh` assigned `bit_args=(--with-bit)`, so `GREEDY=1 BIT=1` dropped
+  `--greedy`. It now appends.
+- **F2 (fixed):** a sealed packet with an empty payload framed, aligned and padded within the bounds,
+  yet tripped neither FR1 nor FR2.
+  - `Frame::faults` now lists "with an empty payload" (RFC 4253 §6: a payload holds its message
+    number). The cleartext framer already left such a packet unframed (FR1).
+  - `State::output` judged FR1 and FR2 only after reading a message number, so it skipped an empty
+    output. It now judges them first (type 0).
+- **Q2 (fixed):** FR2's state is kept per kind of packet, cleartext and sealed. An acknowledged
+  cleartext FR2 (libssh's class) no longer hides a sealed one later in the session.
+- **F3 (fixed):** a login finding answered by a partial success (type 51) was judged against the
+  completion claim, which names the final login: a proof of that identity before the step downgraded
+  the step to `[CONFORMANCE]`. It is now `[SECURITY] Authentication bypass` whatever the claim (the
+  monitor found the step's own request unproven).
+- **F4 (a), (b) (fixed):** the installed header decides the keyboard-interactive capability both
+  ways (`Library::without_capability`). A missing `puffin_features.h` (wolfSSH before 1.6.0) made
+  cargo rerun `build.rs` on every build; its directory is watched instead.
+- **F4 (c) (not adopted):** watching the vendor directory is puffin-build's opt-in `watch-vendor`
+  feature, off by default because it costs seconds per build.
+- **Tests:**
+  - `fr2_sees_empty_payloads_and_sealed_packets_after_a_cleartext_one`;
+  - `a_partial_success_is_not_cleared_by_the_final_logins_claim`;
+  - empty payloads in `fr2_aligns_each_cipher_as_the_rfcs_say`.
+  - Suites: lib 136, audit 52, wiretap 9.
+- **snap2:** 0 of 8,614 traces change. Under the list, the policy reports none.
+- **Gemini's notes, kept as they are:**
+  - Q5: under security-only objectives, an ORD without a cause (a tick of more than 256 orders whose
+    recorded order breaks nothing) is `[OBSERVABILITY]` and only logged.
+  - Q6: vendor time counts neither the reseed nor `CAgent::drop` on an error.

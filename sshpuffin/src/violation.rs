@@ -15,6 +15,9 @@ use crate::wiretap::Role;
 
 /// SSH_MSG_USERAUTH_SUCCESS (RFC 4252 §6): the type an acknowledgment row of UA2 names.
 const USERAUTH_SUCCESS: u8 = 52;
+/// SSH_MSG_USERAUTH_FAILURE (RFC 4252 §6): a login finding of this type answers with a partial
+/// success.
+const USERAUTH_FAILURE: u8 = 51;
 
 /// Single-PUT security oracle of sshpuffin: the entity-authentication invariants.
 ///
@@ -388,6 +391,19 @@ fn judge(
     }
     if !f.about_a_login(role) {
         return (f.default_tag(), f.category(), String::new());
+    }
+    // A partial success (RFC 4252 §5.1) is one step of a login. The completion claim names the
+    // session's final login, which need not be this step's identity: a proof of it before the step
+    // says nothing about the step, so the claim cannot clear it (Gemini review F3, 2026-12-03). The
+    // monitor already found the step's own request unproven: a bypass of that step.
+    if f.msg_type == USERAUTH_FAILURE {
+        return (
+            Tag::Security,
+            "Authentication bypass",
+            "; a partial success to a request that proved nothing (the completion claim, if any, \
+             names the final login, not this step)"
+                .into(),
+        );
     }
     let Some(c) = claim.filter(|c| !c.auth_method.is_empty()) else {
         return if f.rule == "SM8" && f.msg_type == crate::wire_auth::INFO_REQUEST {

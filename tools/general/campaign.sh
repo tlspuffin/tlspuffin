@@ -50,7 +50,7 @@ else
   desc="$desc, security violations only as objectives"
 fi
 if [ "${BIT:-0}" = 1 ]; then
-  bit_args=(--with-bit)
+  bit_args+=(--with-bit)
   desc="$desc, bit-level mutations"
 fi
 if [ -n "${STRICT_FRAMING:-}" ]; then

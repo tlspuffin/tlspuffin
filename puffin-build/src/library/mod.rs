@@ -65,6 +65,13 @@ impl Library {
         self
     }
 
+    /// This library without `capability`, in memory only: for a capability its `.metadata` records
+    /// but the installed library no longer shows (see [`Library::with_capability`]).
+    pub fn without_capability(mut self, capability: &str) -> Self {
+        self.metadata.capabilities.retain(|c| c != capability);
+        self
+    }
+
     /// The state of every catalogue entry in this build (`None`: a vendor without catalogue, or a
     /// library built before catalogue states were recorded).
     pub fn catalogue_state(&self) -> Option<crate::catalogue::LibraryState> {
