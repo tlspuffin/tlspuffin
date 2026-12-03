@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use once_cell::sync::Lazy;
-use puffin::claims::{Claim, SecurityViolationPolicy};
+use puffin::claims::{objectives, Claim, Objectives, SecurityViolationPolicy};
 
 use crate::acknowledged::acknowledged;
 use crate::claim::{SshClaim, SshClaimInner};
@@ -15,6 +15,9 @@ use crate::wiretap::Role;
 
 /// SSH_MSG_USERAUTH_SUCCESS (RFC 4252 §6): the type an acknowledgment row of UA2 names.
 const USERAUTH_SUCCESS: u8 = 52;
+/// SSH_MSG_USERAUTH_FAILURE (RFC 4252 §6): a login finding of this type answers with a partial
+/// success.
+const USERAUTH_FAILURE: u8 = 51;
 
 /// Single-PUT security oracle of sshpuffin: the entity-authentication invariants.
 ///
@@ -66,6 +69,14 @@ const USERAUTH_SUCCESS: u8 = 52;
 /// `[SECURITY]`). Approach 1's messages stay as they are: they are
 /// bypasses by definition, and the vulnerability catalogue matches them exactly.
 ///
+/// **Objectives** (2026-12-02, the user's `--greedy`). puffin stops a trace at its first violation,
+/// and an objective never enters the corpus, so a minor violation that fires often hides what lies
+/// behind it. A fuzzing campaign therefore keeps only security violations as objectives
+/// (`puffin::claims::Objectives::SecurityOnly`, the default of fuzzing): a `[CONFORMANCE]` or
+/// `[OBSERVABILITY]` message is logged ([`note_minor`]) and not reported, and the trace runs on.
+/// With `--greedy` every violation is an objective. Everything else (`execute`, the replays, the
+/// index tool, the tests) reports every violation.
+///
 /// **Signatures** (2026-12-01, the user's puffin-bench run; triage). The message puffin reports
 /// names the finding's class, not its trace: [`signature`] replaces the per-trace positions of the
 /// full message (event indices, ORD's event ranges and counts, SM7's packet index, UA1's count of
@@ -80,13 +91,47 @@ impl SecurityViolationPolicy for SshSecurityViolationPolicy {
 
     fn check_violation(claims: &[SshClaim]) -> Option<&'static str> {
         LAST.with(|l| *l.borrow_mut() = None);
-        approach1(claims).or_else(|| {
+        let m = approach1(claims).or_else(|| {
             if wire_oracle_on() {
                 approach2(claims)
             } else {
                 None
             }
-        })
+        })?;
+        if objectives() == Objectives::SecurityOnly && minor(m) {
+            note_minor(m);
+            return None;
+        }
+        if let Some(full) = last_detailed_message() {
+            log::error!("wire oracle: {full}");
+        }
+        Some(m)
+    }
+}
+
+/// Whether a message of the policy is a minor violation: `[CONFORMANCE]` or `[OBSERVABILITY]`.
+/// Everything else is a security violation: approach 1's bypasses and approach 2's `[SECURITY]`.
+pub fn minor(message: &str) -> bool {
+    message.starts_with(&Tag::Conformance.to_string())
+        || message.starts_with(&Tag::Observability.to_string())
+}
+
+/// A minor violation of a fuzzing campaign without `--greedy` (`puffin::claims::Objectives`):
+/// logged, not reported, so the trace runs on and may enter the corpus. Counted per signature in
+/// this process, and logged the first time and every 10,000th (the policy checks after every step,
+/// so these are checks, not traces), with the full message of the latest one.
+fn note_minor(message: &'static str) {
+    static CHECKS: Lazy<Mutex<std::collections::HashMap<&'static str, u64>>> =
+        Lazy::new(Default::default);
+    let n = {
+        let mut checks = CHECKS.lock().unwrap();
+        let n = checks.entry(message).or_insert(0);
+        *n += 1;
+        *n
+    };
+    if n == 1 || n % 10_000 == 0 {
+        let full = last_detailed_message().unwrap_or_else(|| message.to_string());
+        log::warn!("minor violation, not an objective (--greedy makes it one; {n} checks): {full}");
     }
 }
 
@@ -122,10 +167,7 @@ pub fn set_wire_oracle(on: bool) {
 pub fn approach2(claims: &[SshClaim]) -> Option<&'static str> {
     let full = approach2_detailed(claims);
     LAST.with(|l| *l.borrow_mut() = full.clone());
-    full.map(|m| {
-        log::error!("wire oracle: {m}");
-        intern(signature(&m))
-    })
+    full.map(|m| intern(signature(&m)))
 }
 
 thread_local! {
@@ -349,6 +391,19 @@ fn judge(
     }
     if !f.about_a_login(role) {
         return (f.default_tag(), f.category(), String::new());
+    }
+    // A partial success (RFC 4252 §5.1) is one step of a login. The completion claim names the
+    // session's final login, which need not be this step's identity: a proof of it before the step
+    // says nothing about the step, so the claim cannot clear it (Gemini review F3, 2026-12-03). The
+    // monitor already found the step's own request unproven: a bypass of that step.
+    if f.msg_type == USERAUTH_FAILURE {
+        return (
+            Tag::Security,
+            "Authentication bypass",
+            "; a partial success to a request that proved nothing (the completion claim, if any, \
+             names the final login, not this step)"
+                .into(),
+        );
     }
     let Some(c) = claim.filter(|c| !c.auth_method.is_empty()) else {
         return if f.rule == "SM8" && f.msg_type == crate::wire_auth::INFO_REQUEST {

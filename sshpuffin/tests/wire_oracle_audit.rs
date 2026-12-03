@@ -207,6 +207,9 @@ struct Opts<'a> {
     truncate_kex_reply: bool,
     /// Cleartext packets after the KEXINITs (true: delivered to the PUT).
     extra: &'a [(bool, Vec<u8>)],
+    /// Raw cleartext bytes after those (true: delivered to the PUT), framed by no helper: FR2's
+    /// undersized packets.
+    extra_raw: &'a [(bool, Vec<u8>)],
     /// The PUT's NEWKEYS before the peer's.
     put_newkeys_first: bool,
     /// The log marked settled (`WireLog::settled`).
@@ -333,6 +336,13 @@ impl SealedSession {
                 log.record_outbound(&plain_pkt(payload));
             }
         }
+        for (to_put, bytes) in o.extra_raw.iter() {
+            if *to_put {
+                log.record_inbound(bytes);
+            } else {
+                log.record_outbound(bytes);
+            }
+        }
         feed_c2s(&mut log, role, &plain_pkt(&kex_init));
         if !omit_kex_reply {
             feed_s2c(&mut log, role, &plain_pkt(&kex_reply));
@@ -383,13 +393,19 @@ impl SealedSession {
     }
 
     fn send_s2c(&mut self, payload: &[u8]) {
-        let wire = seal_aesgcm(
+        self.send_s2c_padded(payload, None);
+    }
+
+    /// [`Self::send_s2c`] with a padding_length of `pad` (FR2).
+    fn send_s2c_padded(&mut self, payload: &[u8], pad: Option<usize>) {
+        let wire = seal_aesgcm_padded(
             payload,
             &self.shared,
             &self.h,
             &self.sid,
             false,
             self.s2c_ctr,
+            pad,
         );
         self.s2c_ctr += 1;
         match self.log.role() {
@@ -3048,6 +3064,214 @@ fn ua1_judges_a_partial_success_as_a_success() {
     assert!(!list.iter().any(|s| s.matches(Role::Server, f)), "{f:?}");
 }
 
+/// Objectives (2026-12-02, `--greedy`): a fuzzing campaign keeps only security violations as
+/// objectives; the policy logs a minor one (`[CONFORMANCE]`, `[OBSERVABILITY]`) and reports
+/// nothing, so the trace runs on. With `--greedy`, and outside fuzzing (the default), it reports
+/// every one.
+#[test]
+fn a_campaign_without_greedy_reports_security_violations_only() {
+    use puffin::claims::{objectives, set_objectives, Objectives};
+    let _g = lock();
+    set_wire_oracle(true);
+    assert_eq!(
+        objectives(),
+        Objectives::Every,
+        "outside fuzzing, every violation is reported"
+    );
+    let agent = AgentName::first();
+    // a security finding: a server's USERAUTH_SUCCESS to a wrong password (UA1, no completion
+    // claim)
+    let mut security = SealedSession::new(Role::Server, false, false, false);
+    security.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"wrong"));
+    security.send_s2c(&[52]);
+    let check = |log: WireLog| {
+        SshSecurityViolationPolicy::check_violation(&[SshClaim::wire(
+            agent,
+            WireTap::from_log(log),
+        )])
+    };
+    // a conformance finding alone: a server going on after an undersized packet (FR2)
+    let fr2 = {
+        let mut log = WireLog::new(Role::Server);
+        log.record_outbound(b"SSH-2.0-put\r\n");
+        log.record_inbound(b"SSH-2.0-peer\r\n");
+        log.record_inbound(&[0, 0, 0, 4, 0, 191, 1, 2]);
+        log.record_outbound(&plain_pkt(&[3, 0, 0, 0, 0]));
+        log
+    };
+    let m = check(fr2).unwrap_or("");
+    assert!(
+        sshpuffin::violation::minor(m) && m.contains(": FR2 "),
+        "{m}"
+    );
+    let ua1 = check(security.log).unwrap_or("");
+    assert!(
+        ua1.starts_with("[SECURITY] Authentication bypass: UA1"),
+        "{ua1}"
+    );
+    set_objectives(Objectives::SecurityOnly);
+    let fr2 = {
+        let mut log = WireLog::new(Role::Server);
+        log.record_outbound(b"SSH-2.0-put\r\n");
+        log.record_inbound(b"SSH-2.0-peer\r\n");
+        log.record_inbound(&[0, 0, 0, 4, 0, 191, 1, 2]);
+        log.record_outbound(&plain_pkt(&[3, 0, 0, 0, 0]));
+        log
+    };
+    let minor_reported = check(fr2);
+    let mut security = SealedSession::new(Role::Server, false, false, false);
+    security.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"wrong"));
+    security.send_s2c(&[52]);
+    let security_reported = check(security.log);
+    set_objectives(Objectives::Every);
+    assert_eq!(
+        minor_reported, None,
+        "a minor violation is logged, not reported"
+    );
+    assert_eq!(
+        security_reported,
+        Some(ua1),
+        "a security violation is reported as before"
+    );
+}
+
+/// Gemini review F2 and Q2 (2026-12-03). A sealed packet with an empty payload (no message number,
+/// RFC 4253 §6) is FR2, delivered and accepted or sent, although it frames, aligns and pads within
+/// the bounds; and FR2 keeps a cleartext and a sealed state, so that an acknowledged cleartext FR2
+/// (libssh's class) does not hide a sealed one later in the session.
+#[test]
+fn fr2_sees_empty_payloads_and_sealed_packets_after_a_cleartext_one() {
+    let _g = lock();
+    set_wire_oracle(true);
+    let fr2 = |r: &Report| {
+        r.findings
+            .iter()
+            .filter(|f| f.rule == "FR2")
+            .map(|f| f.detail.clone())
+            .collect::<Vec<_>>()
+    };
+    // delivered: 16 bytes aligned on AES-GCM's 16, a padding of 15, nothing else wrong
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s_padded(&[], Some(15));
+    s.send_s2c(&[2, 0, 0, 0, 0]);
+    let r = monitor(&s.log);
+    let d = fr2(&r);
+    assert_eq!(d.len(), 1, "{r:?}");
+    assert!(
+        d[0].starts_with("type 2 sent after the input at event "),
+        "{d:?}"
+    );
+    assert!(d[0].ends_with(": a packet sealed with aes256-gcm@openssh.com with an empty payload (packet_length 16, padding_length 15; RFC 4253 §6)"), "{d:?}");
+    // sent by the PUT: no message number, which no rule judged before
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_s2c_padded(&[], Some(15));
+    let r = monitor(&s.log);
+    assert_eq!(
+        r.findings
+            .iter()
+            .map(|f| (f.rule, f.violation))
+            .collect::<Vec<_>>(),
+        vec![("FR2", sshpuffin::wire_oracle::FRAMING_SENT)],
+        "{r:?}"
+    );
+    assert!(
+        r.findings[0].detail.starts_with(
+            "type 0 sent in a packet sealed with aes256-gcm@openssh.com with an empty payload"
+        ),
+        "{r:?}"
+    );
+    // a cleartext FR2 (libssh's acknowledged class), then a sealed one: both reported, and the
+    // registered libssh 0.12.2 list hides the first only
+    let raw = [
+        (true, vec![0u8, 0, 0, 4, 0, 191, 1, 2]),
+        (false, plain_pkt(&[3, 0, 0, 0, 0])),
+    ];
+    let mut s = SealedSession::build(
+        Role::Server,
+        Opts {
+            extra_raw: &raw,
+            ..Default::default()
+        },
+    );
+    s.send_c2s_padded(
+        &userauth_pw(b"userHonest", b"ssh-connection", 0, b"passwordHonest"),
+        Some(2),
+    );
+    s.send_s2c(&[52]);
+    let r = monitor(&s.log);
+    let d = fr2(&r);
+    assert_eq!(d.len(), 2, "{r:?}");
+    assert!(
+        d[0].contains(": a cleartext packet under 16 bytes, with padding under 4 ("),
+        "{d:?}"
+    );
+    assert!(
+        d[1].contains(": a packet sealed with aes256-gcm@openssh.com "),
+        "{d:?}"
+    );
+    let list = sshpuffin::acknowledged::parse(
+        include_str!("../../tools/general/acknowledged.tsv"),
+        Some("libssh0122-asan"),
+    )
+    .unwrap();
+    let claims = vec![SshClaim::wire(AgentName::first(), WireTap::from_log(s.log))];
+    let m = sshpuffin::violation::approach2_acknowledging(&claims, &|role, f| {
+        list.iter().any(|row| row.matches(role, f))
+    })
+    .unwrap_or_default();
+    assert!(
+        m.starts_with("[CONFORMANCE] Undersized packet accepted: FR2")
+            && m.contains("a packet sealed with"),
+        "{m}"
+    );
+}
+
+/// Gemini review F3 (2026-12-03): a partial success is one step of a login, and the completion
+/// claim names the final login. A proof of the final identity before the step does not clear a step
+/// whose own request proved nothing: the step stays an authentication bypass.
+#[test]
+fn a_partial_success_is_not_cleared_by_the_final_logins_claim() {
+    use sshpuffin::violation::approach2_acknowledging;
+    let _g = lock();
+    set_wire_oracle(true);
+    let attacker = || {
+        userauth_pw(
+            b"userAttackerAuthorized",
+            b"ssh-connection",
+            0,
+            b"passwordAttackerAuthorized",
+        )
+    };
+    let mut s = SealedSession::new(Role::Server, false, false, false);
+    s.send_c2s(&attacker());
+    s.send_s2c(&[vec![51u8], ssh_str(b"password"), vec![0]].concat());
+    s.send_c2s(&userauth_pw(b"userHonest", b"ssh-connection", 0, b"wrong"));
+    s.send_s2c(&[vec![51u8], ssh_str(b"password"), vec![1]].concat());
+    s.send_c2s(&attacker());
+    s.send_s2c(&[52]);
+    let claims = vec![
+        SshClaim::wire(AgentName::first(), WireTap::from_log(s.log)),
+        SshClaim::new(
+            AgentName::first(),
+            SshClaimInner {
+                auth_method: "password".into(),
+                auth_user: "userAttackerAuthorized".into(),
+                session_id: vec![1; 32],
+                ..Default::default()
+            },
+        ),
+    ];
+    let m = approach2_acknowledging(&claims, &|_, _| false).unwrap_or_default();
+    assert!(
+        m.starts_with("[SECURITY] Authentication bypass: UA1"),
+        "{m}"
+    );
+    assert!(
+        m.contains("(type 51)") && m.contains("a partial success to a request that proved nothing"),
+        "{m}"
+    );
+}
+
 /// UA2's acknowledgment (triage, 2026-12-02): the list may hide UA2 in its `[CONFORMANCE]` form,
 /// the identity proven by an earlier input but by no request the USERAUTH_SUCCESS answered
 /// (wolfSSH's Finding B), and never in its `[SECURITY]` form, the identity no input proved, even
@@ -3638,8 +3862,8 @@ fn sm5_says_how_the_success_came_and_the_rows_name_the_known_class_alone() {
                 // CVE-2025-14942's shape
                 let expected = match shape {
                     "known" => listed,
-                    "answered already" => *put == "wolfssh160-asan" && t == 90,
-                    "during a rekey (shape X)" => *put == "wolfssh160-asan" && (t == 90 || t == 98),
+                    // shapes X and Y on every connection message SM5 judges (2026-12-02)
+                    "answered already" | "during a rekey (shape X)" => *put == "wolfssh160-asan",
                     _ => false,
                 };
                 if matched != expected {
