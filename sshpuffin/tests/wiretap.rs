@@ -302,10 +302,10 @@ fn dev_witnesses_rows() {
 
 /// Phase 4, the held-out measurement (plan §7.2, Tier R; the freeze and the predictions are
 /// registered in hunt/ENTITY-AUTH-GENERALISATION-LOG.md before any run). The two runnable held-out
-/// bugs, with their existing witnesses, unchanged, on every build: approach 1's verdict, approach 2's
-/// wire findings per agent, SM7 between the two ends of the Terrapin relay, and the whole policy's
-/// message. It prints rows and asserts nothing: it is the measurement, not a regression test. Run it
-/// with `--ignored`.
+/// bugs, with their existing witnesses, unchanged, on every build: approach 1's verdict, approach
+/// 2's wire findings per agent, SM7 between the two ends of the Terrapin relay, and the whole
+/// policy's message. It prints rows and asserts nothing: it is the measurement, not a regression
+/// test. Run it with `--ignored`.
 #[test]
 #[ignore]
 fn held_out_rows() {
@@ -313,7 +313,11 @@ fn held_out_rows() {
     let a = AgentName::first();
     let b = a.next();
     let cases: Vec<(&str, Trace<SshProtocolTypes>, Vec<AgentName>)> = vec![
-        ("CVE-2018-10933", seed_client_attacker_auth_bypass(a), vec![a]),
+        (
+            "CVE-2018-10933",
+            seed_client_attacker_auth_bypass(a),
+            vec![a],
+        ),
         ("CVE-2023-48795", seed_terrapin_s2c(a, b), vec![a, b]),
     ];
     let _exec = put_exec_lock();
@@ -325,15 +329,33 @@ fn held_out_rows() {
                 .map(|agent| match tap_of(&ctx, *agent) {
                     Some(tap) => {
                         let r = monitor(&tap.log());
-                        let rules: Vec<String> = r.findings.iter().map(|f| format!("{} {}", f.rule, f.violation)).collect();
-                        format!("{agent:?}: {:?}{}", rules, if r.inconclusive.is_empty() { String::new() } else { format!(" inconclusive: {}", r.inconclusive[0]) })
+                        let rules: Vec<String> = r
+                            .findings
+                            .iter()
+                            .map(|f| format!("{} {}", f.rule, f.violation))
+                            .collect();
+                        format!(
+                            "{agent:?}: {:?}{}",
+                            rules,
+                            if r.inconclusive.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" inconclusive: {}", r.inconclusive[0])
+                            }
+                        )
                     }
                     None => format!("{agent:?}: no tap"),
                 })
                 .collect();
-            let sm7 = match (agents.len(), agents.first().and_then(|x| tap_of(&ctx, *x)), agents.get(1).and_then(|x| tap_of(&ctx, *x))) {
+            let sm7 = match (
+                agents.len(),
+                agents.first().and_then(|x| tap_of(&ctx, *x)),
+                agents.get(1).and_then(|x| tap_of(&ctx, *x)),
+            ) {
                 (2, Some(x), Some(y)) => transport_integrity(&x.log(), &y.log())
-                    .map_or("-".to_string(), |f| format!("{} {} ({})", f.rule, f.violation, f.detail)),
+                    .map_or("-".to_string(), |f| {
+                        format!("{} {} ({})", f.rule, f.violation, f.detail)
+                    }),
                 (2, ..) => "no taps".to_string(),
                 _ => "n/a".to_string(),
             };
@@ -349,8 +371,15 @@ fn held_out_rows() {
                     claims.push(sshpuffin::claim::SshClaim::wire(*agent, tap));
                 }
                 let completion = ctx
-                    .find_claim(*agent, TypeShape::of::<Box<sshpuffin::claim::SshClaimInner>>())
-                    .and_then(|c| c.as_any().downcast_ref::<Box<sshpuffin::claim::SshClaimInner>>().cloned());
+                    .find_claim(
+                        *agent,
+                        TypeShape::of::<Box<sshpuffin::claim::SshClaimInner>>(),
+                    )
+                    .and_then(|c| {
+                        c.as_any()
+                            .downcast_ref::<Box<sshpuffin::claim::SshClaimInner>>()
+                            .cloned()
+                    });
                 if let Some(inner) = completion {
                     claims.push(sshpuffin::claim::SshClaim::new(*agent, *inner));
                 }

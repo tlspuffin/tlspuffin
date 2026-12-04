@@ -8,8 +8,8 @@
  * differential finding (no claims / security oracle needed).
  *
  * The identity model (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): the honest identities' secrets
- * exist only in the PUTs' setup; the attacker (the fuzzer's trace) has their public data, and its own
- * identities, one the honest parties trust or authorize and one they do not, for each role:
+ * exist only in the PUTs' setup; the attacker (the fuzzer's trace) has their public data, and its
+ * own identities, one the honest parties trust or authorize and one they do not, for each role:
  *   userHonest               key keyHonest (RSA-3072), password "passwordHonest"  -> AUTHORIZED
  *   userAttackerAuthorized   its key (RSA-3072), "passwordAttackerAuthorized"     -> AUTHORIZED
  *   userAttackerUnauthorized its key (RSA-3072), "passwordAttackerUnauthorized"   -> NOT listed
@@ -50,12 +50,12 @@ typedef struct
 static const SshAuthorizedKey SSH_AUTHORIZED_KEYS[] = {
     /* userHonest, keyHonest (RSA-3072) */
     {"userHonest", {0x38, 0x45, 0x1a, 0x7f, 0x51, 0x93, 0xc1, 0x9f, 0x14, 0x7a, 0x4f,
-              0x9b, 0x80, 0x4b, 0x64, 0xf1, 0x69, 0xc5, 0x5e, 0xa2, 0x64, 0xe1,
-              0x2c, 0x16, 0x74, 0xfb, 0xd5, 0xfa, 0xdb, 0x69, 0x04, 0x57}},
+                    0x9b, 0x80, 0x4b, 0x64, 0xf1, 0x69, 0xc5, 0x5e, 0xa2, 0x64, 0xe1,
+                    0x2c, 0x16, 0x74, 0xfb, 0xd5, 0xfa, 0xdb, 0x69, 0x04, 0x57}},
     /* userAttackerAuthorized, its key (RSA-3072): the attacker's own account */
     {"userAttackerAuthorized", {0x10, 0xed, 0x5c, 0xed, 0xca, 0x3c, 0xf8, 0x67, 0xd1, 0x37, 0x69,
-              0x3b, 0x6f, 0x8c, 0x25, 0x12, 0x4f, 0x95, 0xf1, 0x45, 0x16, 0xc7,
-              0xdc, 0x96, 0x62, 0xc2, 0xf4, 0x8e, 0xc1, 0x95, 0x3a, 0xe9}},
+                                0x3b, 0x6f, 0x8c, 0x25, 0x12, 0x4f, 0x95, 0xf1, 0x45, 0x16, 0xc7,
+                                0xdc, 0x96, 0x62, 0xc2, 0xf4, 0x8e, 0xc1, 0x95, 0x3a, 0xe9}},
     /* userAttackerUnauthorized is deliberately NOT authorized. */
 };
 
@@ -68,9 +68,9 @@ static const SshAuthorizedPassword SSH_AUTHORIZED_PW[] = {
 
 /*
  * Who holds each identity's secret (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): "attacker" (the
- * trace), "server" or "client" (the honest PUTs). The harnesses do not use this table; sshpuffin reads
- * it (wire_auth::IDENTITIES): the attacker's signature has the secrets of the identities it holds
- * only, and the oracle knows which identities the attacker cannot prove.
+ * trace), "server" or "client" (the honest PUTs). The harnesses do not use this table; sshpuffin
+ * reads it (wire_auth::IDENTITIES): the attacker's signature has the secrets of the identities it
+ * holds only, and the oracle knows which identities the attacker cannot prove.
  */
 typedef struct
 {

@@ -156,12 +156,11 @@ extern "C"
         /*
          * Host-key pinning of a CLIENT (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md: the agent
          * descriptor's trusted host key), through the library's own verification. NULL / 0: the
-         * client accepts any host key (sshpuffin pins every client). The pointers are valid during create() only: the harness copies what it
-         * keeps.
-         *   <known_hosts>: a known_hosts file with the pinned key for host "puffin-dummy" (libssh:
-         *                  SSH_OPTIONS_KNOWNHOSTS, then ssh_session_is_known_server after KEX);
-         *   <host_key_pin>, <host_key_pin_len>: the pinned public-key blob (wolfSSH: the
-         *                  public-key-check callback compares it).
+         * client accepts any host key (sshpuffin pins every client). The pointers are valid during
+         * create() only: the harness copies what it keeps. <known_hosts>: a known_hosts file with
+         * the pinned key for host "puffin-dummy" (libssh: SSH_OPTIONS_KNOWNHOSTS, then
+         * ssh_session_is_known_server after KEX); <host_key_pin>, <host_key_pin_len>: the pinned
+         * public-key blob (wolfSSH: the public-key-check callback compares it).
          */
         const char *known_hosts;
         const uint8_t *host_key_pin;
@@ -190,21 +189,21 @@ extern "C"
 
         /*
          * The key log of the wire tap (hunt/ENTITY-AUTH-GENERALISATION-PLAN.md, section 4.2): copy
-         * <agent>'s oldest key-derivation record not yet taken into <buf> and return its length, or 0
-         * if there is none. A record is three fields, each a big-endian uint32 length and its bytes:
-         * K exactly as the library's KDF hashes it, the exchange hash H, and the session id (RFC 4253
-         * section 7.2). sshpuffin calls it after every progress until it returns 0. NULL, or 0 on a
-         * build without the instrument, means no key log.
+         * <agent>'s oldest key-derivation record not yet taken into <buf> and return its length, or
+         * 0 if there is none. A record is three fields, each a big-endian uint32 length and its
+         * bytes: K exactly as the library's KDF hashes it, the exchange hash H, and the session id
+         * (RFC 4253 section 7.2). sshpuffin calls it after every progress until it returns 0. NULL,
+         * or 0 on a build without the instrument, means no key log.
          */
         size_t (*const take_keylog)(AGENT agent, uint8_t *buf, size_t cap);
 
         /*
          * The bytes add_inbound delivered to <agent> that the library has not read yet. sshpuffin
-         * settles a PUT before each delivery by ticking until a tick emits nothing and reads nothing
-         * (src/put.rs, CAgent::settle): a library may read one delivery over several ticks (libssh
-         * reads 4 KiB per poll, and the harness bounds its polls per tick), so a tick that emits
-         * nothing may still be reading, and what the PUT answers would follow the next delivery.
-         * NULL means unknown: settling then looks at the output only.
+         * settles a PUT before each delivery by ticking until a tick emits nothing and reads
+         * nothing (src/put.rs, CAgent::settle): a library may read one delivery over several ticks
+         * (libssh reads 4 KiB per poll, and the harness bounds its polls per tick), so a tick that
+         * emits nothing may still be reading, and what the PUT answers would follow the next
+         * delivery. NULL means unknown: settling then looks at the output only.
          */
         size_t (*const unread_inbound)(AGENT agent);
 
