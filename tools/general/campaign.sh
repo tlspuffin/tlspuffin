@@ -11,7 +11,7 @@
 # SSHPUFFIN_WIRE_ORACLE=0 runs approach 1 alone.
 #
 # ACK=<list> (e.g. tools/general/acknowledged.tsv) acknowledges the list's findings for this PUT: they
-# are counted in the log but do not stop traces (sshpuffin/src/acknowledged.rs, user decision D2). Give
+# are counted in the log but do not stop traces (sshpuffin/src/acknowledged.rs). Give
 # each campaign its own copy of the list: a client that restarts reads the file again.
 #
 # BIT=1 adds puffin's bit-level mutations (--with-bit; the experiment's name then carries _with-bit).
@@ -21,7 +21,7 @@
 # not an objective" in the campaign log, once per signature and every 10,000th check) and the trace runs
 # on, so a frequent conformance finding no longer stops traces and keeps them out of the corpus.
 #
-# Identities (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): one model, no mode. Each seed's client
+# Identities: one model, no mode. Each seed's client
 # trusts the host key its descriptor names (hostAttackerTrusted, or hostHonest in the two-PUT seeds).
 #
 # [corpus] is a corpus list (default with-divergent), or `seeds` to resume from the traces in ./seeds
@@ -54,7 +54,7 @@ if [ "${BIT:-0}" = 1 ]; then
   desc="$desc, bit-level mutations"
 fi
 if [ -n "${STRICT_FRAMING:-}" ]; then
-  echo "STRICT_FRAMING is gone (2026-12-02): FR2 reports undersized packets in every campaign" >&2
+  echo "STRICT_FRAMING is gone: FR2 reports undersized packets in every campaign" >&2
   exit 2
 fi
 if [ "$corpus" = seeds ]; then

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rule coverage of a campaign (triage, 2026-12-01): how many traces fired each oracle rule, and which
+# Rule coverage of a campaign: how many traces fired each oracle rule, and which
 # rules fired on none.
 #
 #   tools/general/rule_coverage.sh <index.tsv>...

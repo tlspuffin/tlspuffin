@@ -2,7 +2,7 @@
 # Make a VENDOR_DIR of symlinks to existing vendor builds, without rebuilding anything.
 #   tools/general/link_vendors.sh <dest> <source>:<build>[,<build>...] ...
 # Each <source> is a vendor directory (one built library per subdirectory). A later argument
-# overrides an earlier one for the same build name. See hunt/ENTITY-AUTH-GENERALISATION-LOG.md.
+# overrides an earlier one for the same build name.
 set -euo pipefail
 dest=$1; shift
 mkdir -p "$dest"
