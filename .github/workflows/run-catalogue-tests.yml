@@ -60,7 +60,13 @@ jobs:
       - name: catalogue test
         env:
           PUFFIN_CATALOGUE_REPORT: ${{ github.workspace }}/catalogue-report.json
-        run: just test tlspuffin x86_64-unknown-linux-gnu "cputs" "--test catalogue"
+        # the crate whose PUTs the vendor's builds are: sshpuffin's catalogue test checks the SSH
+        # vendors' entries, tlspuffin's the TLS vendors'
+        run: |
+          case "${{ inputs.vendor }}" in
+            libssh | wolfssh) just test sshpuffin x86_64-unknown-linux-gnu "" "--test catalogue" ;;
+            *) just test tlspuffin x86_64-unknown-linux-gnu "cputs" "--test catalogue" ;;
+          esac
 
       - name: annotations and summary
         id: summary
