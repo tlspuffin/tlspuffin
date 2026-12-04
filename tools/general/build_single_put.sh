@@ -5,7 +5,7 @@
 #   tools/general/build_single_put.sh <put> <vendor dir> <out binary> [cores]
 #
 # <put> is a build directory name in <vendor dir>, e.g. wolfssh160-asan or libssh0122-asan (the
-# builds with the key-log instrument, see hunt/ENTITY-AUTH-GENERALISATION-LOG.md). Run it inside
+# builds with the key-log instrument). Run it inside
 # nix-shell (shell.nix of the repository). The target dir is <worktree>/../.cache-single-put.
 set -euo pipefail
 put=$1; vendor=$(realpath "$2"); out=$3; cores=${4:-0-$(( $(nproc) - 1 ))}

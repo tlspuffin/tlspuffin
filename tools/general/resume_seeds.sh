@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fill <run dir>/seeds for a campaign that resumes (campaign.sh ... seeds): a corpus's seeds, then one
-# trace per hash from each earlier corpus (plan item F of hunt/PLAN-2026-11-28.md).
+# trace per hash from each earlier corpus.
 #
 #   tools/general/resume_seeds.sh <run dir> <binary> <put> <corpus|none> [<corpus dir>...]
 #
@@ -10,7 +10,7 @@
 #   copy of each testcase per client, named <time>-<hash>.trace with the hash taken over the trace
 #   (Trace::generate_name), and the copies' bytes differ: only one file per hash is kept, across all
 #   the directories. Resuming from every copy multiplies the corpus (58,566 files for 1,108 traces in
-#   the R9 libssh corpus; a resume from it reached 760,170 files in 25 minutes).
+#   a libssh corpus; a resume from it reached 760,170 files in 25 minutes).
 # - Run it inside nix-shell. <run dir> is created if needed; its seeds/ must not exist yet, so a
 #   resume set is never mixed with an older one.
 set -euo pipefail
