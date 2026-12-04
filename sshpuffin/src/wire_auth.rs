@@ -1,4 +1,4 @@
-//! What the wire oracle needs to judge a proof of identity on its own (plan §5.1–§5.2): the
+//! What the wire oracle needs to judge a proof of identity on its own: the
 //! credentials the servers authorize, and signature verification independent of the PUT's library.
 //!
 //! - The allow-list is read from `sshpuffin/include/puffin/ssh_authorized_creds.h`, the header both
@@ -12,12 +12,12 @@
 //!   Ed448, other curves, certificates, security keys, X.509) are `Unsupported`: the check that
 //!   needs them is inconclusive. A malformed blob, a signature of another algorithm than its key's,
 //!   or a name that is no SSH algorithm is `Invalid`.
-//! - **Scope: what the PUTs offer by default** (user decision D6 of 2026-11-26, which replaced "the
-//!   mapper's signatures"). An attacker can name any key type a PUT accepts and send any signature
-//!   without being able to sign: a bypass needs no valid signature. So the oracle verifies the
-//!   types of the PUTs' default offers (libssh 0.12.2: Ed25519, ECDSA, RSA; wolfSSH 1.6.0: ECDSA,
-//!   Ed25519, RSA), not only rsa-sha2-256, the mapper's. `ssh-rsa` (SHA-1) stays unverified: no
-//!   SHA-1 implementation is available offline, and libssh's default list leaves it out.
+//! - **Scope: what the PUTs offer by default.** An attacker can name any key type a PUT accepts and
+//!   send any signature without being able to sign: a bypass needs no valid signature. So the
+//!   oracle verifies the types of the PUTs' default offers (libssh 0.12.2: Ed25519, ECDSA, RSA;
+//!   wolfSSH 1.6.0: ECDSA, Ed25519, RSA), not only rsa-sha2-256, the mapper's. `ssh-rsa` (SHA-1)
+//!   stays unverified: no SHA-1 implementation is available offline, and libssh's default list
+//!   leaves it out.
 
 use once_cell::sync::Lazy;
 use rsa::signature::Verifier;
@@ -54,7 +54,7 @@ impl Authorized {
     }
 }
 
-/// Who holds an identity's secret (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md), from the header's
+/// Who holds an identity's secret, from the header's
 /// `SSH_IDENTITIES`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ownership {
@@ -470,8 +470,7 @@ pub struct UserauthRequest {
     pub method: Vec<u8>,
     pub credential: Credential,
     /// Bytes after the fields RFC 4252 defines for the method. They do not touch the credential
-    /// and no RFC rule refuses them: counted, not refused (R3 of
-    /// `hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md`).
+    /// and no RFC rule refuses them: counted, not refused.
     pub trailing: usize,
     /// A host-bound publickey request's server host key (its key blob, as K_S carries it), which
     /// the server must check is its own (OpenSSH `PROTOCOL` §2.5; UA7).
@@ -535,7 +534,7 @@ impl UserauthRequest {
                 let password = take_string(&mut r)?.to_vec();
                 // a change request's new password cut short leaves the old one, which is what
                 // proves the identity (libssh authenticates on it): the rest is
-                // counted in `trailing` (R3)
+                // counted in `trailing`
                 let new = if change {
                     take_string(&mut r).map(<[u8]>::to_vec)
                 } else {
@@ -605,7 +604,7 @@ impl UserauthRequest {
     /// signature over this session's RFC 4252 §7 data, by a key authorized for the user. The data
     /// signed includes the algorithm name the request gives, so a signature of another algorithm
     /// still proves the key holder sent it: that mismatch is [`Self::algorithm_mismatch`]'s, a
-    /// conformance question (R3).
+    /// conformance question.
     pub fn proves(&self, session_id: &[u8]) -> SigCheck {
         let Some(authorized) = &*AUTHORIZED else {
             return SigCheck::Unsupported;
@@ -699,7 +698,7 @@ impl UserauthRequest {
 /// GSSAPI token (RFC 4462). The oracle reads a 60 as an INFO_REQUEST only where it answers a
 /// keyboard-interactive request (and parses as one) or a response of the exchange; it reads every
 /// 61 as an INFO_RESPONSE, since no PUT has GSSAPI (libssh is built with WITH_GSSAPI=OFF, wolfSSH
-/// has none; Gemini audit F-12).
+/// has none).
 pub const INFO_REQUEST: u8 = 60;
 pub const INFO_RESPONSE: u8 = 61;
 
@@ -785,7 +784,7 @@ mod tests {
         assert_eq!(a.keys[1].1[..2], [0x10, 0xed]);
         assert!(a.password(b"userHonest", b"passwordHonest"));
         assert!(a.password(b"userAttackerAuthorized", b"passwordAttackerAuthorized"));
-        // the ownership table (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md)
+        // the ownership table
         let ids = IDENTITIES.as_ref().expect("SSH_IDENTITIES parses");
         let row = |id: &str| ids.iter().find(|o| o.id == id).unwrap().clone();
         assert_eq!(ids.len(), 6);
@@ -992,7 +991,7 @@ mod tests {
         );
         assert_eq!((r.proves(b"sid"), r.trailing), (SigCheck::Valid, 0));
         assert!(!r.password_change());
-        // bytes after the password (the 4669-byte objective of 2026-11-26): the same credential
+        // bytes after the password (a 4669-byte request, as fuzzing makes): the same credential
         let padded = UserauthRequest::parse(&[&pw[..], &[0u8; 4600][..]].concat()).unwrap();
         assert_eq!(
             (padded.proves(b"sid"), padded.trailing),
@@ -1015,8 +1014,7 @@ mod tests {
             SigCheck::Invalid
         );
         // a change request carries both passwords; one with its new password cut short still
-        // carries the old one, which proves the identity (the bit-level objectives of
-        // 2026-11-26)
+        // carries the old one, which proves the identity (as bit-level mutations make)
         let change = [
             vec![50],
             s(b"userHonest"),
@@ -1077,7 +1075,7 @@ mod tests {
         }
     }
 
-    /// The identities (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): the mapper's keyHonest and the
+    /// The identities: the mapper's keyHonest and the
     /// key of userAttackerAuthorized are the header's grants for those two users (no
     /// cross-identity grant), requests they sign prove those identities, hostAttackerTrusted is
     /// no user credential, and its exchange-hash signature verifies under it, not under

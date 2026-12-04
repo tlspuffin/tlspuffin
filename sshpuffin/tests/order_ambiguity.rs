@@ -32,8 +32,7 @@
 //!   `SSHPUFFIN_ACKNOWLEDGED=<file>`; `SSHPUFFIN_ACKNOWLEDGED_PUT` is `SSHPUFFIN_CORPUS_PUT` unless
 //!   set, as `campaign.sh` sets it. The two-party findings (SM7, HA3, UA3), which no list
 //!   acknowledges, come as role `Pair`. The file is created even when nothing is new; a summary
-//!   ends the run ("new signatures (unacknowledged)", by role, rule and violation). The request:
-//!   `campaign-runs/triage-tools/REQUEST-corpus-new-signatures-mode.md` (triage, 2026-11-30).
+//!   ends the run ("new signatures (unacknowledged)", by role, rule and violation).
 //! - `SSHPUFFIN_CORPUS_RESEED=1`: reseed every PUT factory before each execution, as the fuzzer
 //!   does.
 

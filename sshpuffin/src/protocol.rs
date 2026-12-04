@@ -199,13 +199,13 @@ pub struct SshDescriptorConfig {
     /// EXT_INFO no longer diverges on static per-implementation capability.
     #[serde(default)]
     pub server_sig_algs: Option<String>,
-    /// A client's trusted host key (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md):
+    /// A client's trusted host key:
     /// hostAttackerTrusted, the default, for a client facing the fuzzer; hostHonest where it
     /// talks to an honest server PUT. Ignored for a server.
     #[serde(default)]
     pub trusted_host: crate::put::HostId,
-    /// A server's: the one user-authentication method it lists in USERAUTH_FAILURE (rule coverage,
-    /// 2026-12-01). `None` lists publickey and password, the bytes of the differential corpus. The
+    /// A server's: the one user-authentication method it lists in USERAUTH_FAILURE.
+    /// `None` lists publickey and password, the bytes of the differential corpus. The
     /// honest client harnesses follow the list (password if listed, then keyboard-interactive,
     /// then publickey with keyHonest), so a two-PUT seed picks the method of its login with
     /// its server's. Ignored for a client.

@@ -1,5 +1,5 @@
 /*
- * keyHonest, userHonest's own key (RSA-3072; hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md), for the
+ * keyHonest, userHonest's own key (RSA-3072), for the
  * honest CLIENT harnesses: they log in with it where their server lists only publickey (the server
  * descriptor's <login_method>, a two-PUT seed's choice). Only the PUTs' setup holds it: no symbol
  * of sshpuffin's signature does (sshpuffin/src/ssh/identities.rs).

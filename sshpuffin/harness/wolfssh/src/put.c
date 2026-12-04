@@ -99,7 +99,7 @@ struct AGENT_TYPE
     bool kex_claim_emitted;         /* guard so the post-KEX (session-id) claim fires once */
     bool auth_while_keying_emitted; /* guard so the CVE-2025-14942 safety claim fires once */
     bool host_key_checked;          /* the client's host-key-check callback ran (CVE-2025-11625) */
-    uint8_t pin[1024];              /* client: the pinned host-key blob (Phase 5), if pin_len > 0 */
+    uint8_t pin[1024];              /* client: the pinned host-key blob, if pin_len > 0 */
     size_t pin_len;
     bool host_auth_skipped_emitted; /* guard so the CVE-2025-11625 safety claim fires once */
     bool auth_approved; /* SERVER: this harness approved a credential (entity-auth S1) */
@@ -191,13 +191,13 @@ static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
             authData->sf.password.passwordSz = (uint32_t)(sizeof(WOLFSSH_AUTH_PASSWORD) - 1);
         }
 #ifdef WOLFSSH_KEYBOARD_INTERACTIVE
-        /* Keyboard-interactive (RFC 4256; plan item A): every prompt of the INFO_REQUEST is
+        /* Keyboard-interactive (RFC 4256): every prompt of the INFO_REQUEST is
            answered with the password, as the libssh client harness answers. (wolfSSH's client
            takes this method whenever the server lists it.) */
         if (authType == WOLFSSH_USERAUTH_KEYBOARD && authData != NULL)
         {
             /* wolfSSH reads them after the callback returns; per thread, as the agents of the
-               in-process tests run in several (Gemini audit F-08) */
+               in-process tests run in several */
             static _Thread_local byte *answers[WOLFSSH_MAX_PROMPTS];
             static _Thread_local word32 answer_lengths[WOLFSSH_MAX_PROMPTS];
             word32 n = authData->sf.keyboard.promptCount;
@@ -213,7 +213,7 @@ static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
             authData->sf.keyboard.responseLengths = answer_lengths;
         }
 #endif
-        /* publickey (rule coverage, 2026-12-01): userHonest's key keyHonest, which wolfSSH's client
+        /* publickey: userHonest's key keyHonest, which wolfSSH's client
            asks for where the server lists publickey and not password (it signs directly). */
         if (authType == WOLFSSH_USERAUTH_PUBLICKEY && authData != NULL)
         {
@@ -255,7 +255,7 @@ static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
     user[authData->usernameSz] = '\0';
 
 #ifdef WOLFSSH_KEYBOARD_INTERACTIVE
-    /* Keyboard-interactive (RFC 4256; plan item A), as the libssh harness: the request gets one
+    /* Keyboard-interactive (RFC 4256), as the libssh harness: the request gets one
        prompt, the password (SETUP); the response is checked against the shared (user, password)
        allow-list. wolfSSH itself refuses a response whose number of answers is not the number of
        prompts. */
@@ -311,7 +311,7 @@ static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
     {
         /* A password-change request (RFC 4252 §8): the allow-list is fixed, so this server changes
            no password, and USERAUTH_FAILURE says so. Granting it while ignoring the new password
-           would claim a change the server did not make (UA6, plan item C), a choice of this
+           would claim a change the server did not make (UA6), a choice of this
            harness and not of wolfSSH, which shows the request to the application. (libssh's server
            API does not show it: its harness cannot refuse, and libssh grants the old password.) */
         if (authData->sf.password.hasNewPassword)
@@ -390,7 +390,7 @@ static int public_key_check_callback(const uint8_t *publicKey, uint32_t publicKe
     if (agent == NULL)
         return 0;
     agent->host_key_checked = true;
-    /* Host-key pinning (Phase 5): with a pin, only the pinned key is accepted. */
+    /* Host-key pinning: with a pin, only the pinned key is accepted. */
     if (agent->pin_len > 0 && (publicKeySz != agent->pin_len || publicKey == NULL ||
                                memcmp(publicKey, agent->pin, agent->pin_len) != 0))
         return -1; /* reject */

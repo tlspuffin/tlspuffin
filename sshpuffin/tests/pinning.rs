@@ -1,4 +1,4 @@
-//! Host-key pinning of client PUTs (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md).
+//! Host-key pinning of client PUTs.
 //!
 //! Every client agent trusts one host key, its descriptor's `trusted_host` (hostAttackerTrusted by
 //! default; hostHonest in the two-PUT seeds), through its library's own verification: a generated

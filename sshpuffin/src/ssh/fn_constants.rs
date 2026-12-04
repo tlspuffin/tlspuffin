@@ -196,7 +196,7 @@ pub fn fn_method_publickey_hostbound() -> Result<SshBytes, FnError> {
 pub fn fn_method_none() -> Result<SshBytes, FnError> {
     Ok(SshBytes::new(b"none".to_vec()))
 }
-/// RFC 4256 (plan item A of `hunt/PLAN-2026-11-28.md`).
+/// The keyboard-interactive method name (RFC 4256).
 pub fn fn_method_keyboard_interactive() -> Result<SshBytes, FnError> {
     Ok(SshBytes::new(b"keyboard-interactive".to_vec()))
 }
@@ -209,7 +209,7 @@ pub fn fn_auth_name_keyboard_interactive() -> Result<AlgoName, FnError> {
 
 // ── Common field values ──────────────────────────────────────────────────────
 
-/// userHonest: the honest client PUTs' account (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md). Its
+/// userHonest: the honest client PUTs' account. Its
 /// name is public; its password ([`PASSWORD_HONEST`]) and key are not the attacker's.
 pub fn fn_username_honest() -> Result<Username, FnError> {
     Ok(Username::new(b"userHonest".to_vec()))
@@ -443,7 +443,7 @@ pub fn fn_kbdint_auth_data() -> Result<Vec<u8>, FnError> {
 }
 
 /// The keyboard-interactive method data (RFC 4256 §3.1) with the given language tag and submethods
-/// (Gemini audit F-10: the DY mutations could build only empty ones).
+/// (without it, the DY mutations could build only empty ones).
 pub fn fn_kbdint_auth_data_with(
     language: &Vec<u8>,
     submethods: &Vec<u8>,
@@ -622,7 +622,7 @@ pub fn fn_password_long() -> Result<Vec<u8>, FnError> {
 
 // ── Identities B and C ───────────────────────────────────────────────────────
 //
-// The attacker's accounts (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): one the server allow-list
+// The attacker's accounts: one the server allow-list
 // authorizes, one it does not. The fuzzer swaps a username / pubkey blob / signature / password
 // across the identities, the honest one's public data included, to try to make a stack authenticate
 // the wrong pairing. Their keys are in fn_crypto.rs. (Method data is raw bytes, not an SSH string,

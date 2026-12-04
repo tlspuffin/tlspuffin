@@ -4,7 +4,7 @@
 //! to 64 KiB takes several ticks. A tick that emits nothing may still be reading, so settling stops
 //! only at a tick that emits nothing and reads nothing (`unread_inbound` in `ssh.h`). Otherwise the
 //! PUT's answer to a large delivery follows the next delivery, and the wire oracle takes it for an
-//! answer to that one. The 2026-11-27 libssh campaign produced such false positives: a 131 KB
+//! answer to that one, a false positive: a 131 KB
 //! CHANNEL_OPEN, answered after a delivery that does not authenticate, read as FR1.
 
 #![cfg(any(has_libssh, has_wolfssh))]

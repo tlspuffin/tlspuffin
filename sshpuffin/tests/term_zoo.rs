@@ -141,10 +141,9 @@ fn test_term_payloads_eval() {
 
 /// The seed of `test_term_payloads_mutate_eval`'s random terms. The stream depends on the
 /// signature: adding symbols shifts it, and seed 0 then drew a term (rooted at `fn_sender_channel`)
-/// whose 1,000 mutation tries took 1,129 s (2026-12-01, see
-/// hunt/ENTITY-AUTH-GENERALISATION-LOG.md). The seed is chosen for a run of about a minute, as
-/// before: on 2026-12-01 at 4bf477117, seeds 1-8 took 62, 59, 200, 55, 73, 70, 69 and 75 s, all
-/// passing. After a change of the signature, time a few seeds again (`SSHPUFFIN_ZOO_SEED` overrides
+/// whose 1,000 mutation tries took 1,129 s. The seed is chosen for a run of about a minute, as
+/// before: when it was chosen, seeds 1-8 took 62, 59, 200, 55, 73, 70, 69 and 75 s, all passing.
+/// After a change of the signature, time a few seeds again (`SSHPUFFIN_ZOO_SEED` overrides
 /// this one).
 const MUTATE_EVAL_SEED: u64 = 1;
 

@@ -244,7 +244,7 @@ pub fn fn_info_request_password() -> Result<SshMessage, FnError> {
 }
 
 /// A keyboard-interactive INFO_REQUEST of as many password prompts as the low byte of `n` says:
-/// none (an INFO_REQUEST may ask nothing, RFC 4256 §3.2), or several (Gemini audit F-10: the DY
+/// none (an INFO_REQUEST may ask nothing, RFC 4256 §3.2), or several (without it, the DY
 /// mutations could build only one-prompt requests).
 pub fn fn_info_request_prompts(n: &u32) -> Result<SshMessage, FnError> {
     Ok(info_request(*n & 0xff))
@@ -270,13 +270,12 @@ pub fn fn_info_response(answer: &Vec<u8>) -> Result<SshMessage, FnError> {
 }
 
 /// An INFO_RESPONSE with no response (the answer to an INFO_REQUEST of no prompt, or too few
-/// answers to another; Gemini audit F-10).
+/// answers to another).
 pub fn fn_info_response_none() -> Result<SshMessage, FnError> {
     Ok(info_response(&[]))
 }
 
-/// An INFO_RESPONSE with two responses (the answer to two prompts, or too many answers to one;
-/// Gemini audit F-10).
+/// An INFO_RESPONSE with two responses (the answer to two prompts, or too many answers to one).
 pub fn fn_info_response_two(first: &Vec<u8>, second: &Vec<u8>) -> Result<SshMessage, FnError> {
     Ok(info_response(&[first, second]))
 }

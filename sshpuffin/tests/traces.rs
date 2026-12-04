@@ -236,8 +236,8 @@ fn server_session_clients_reach_done() {
     }
 }
 
-/// Whether the build `put` serves keyboard-interactive: its registered capability (open item 6,
-/// Gemini audit F-11), which the build derives from the library, not from the PUT's name.
+/// Whether the build `put` serves keyboard-interactive: its registered capability, which the build
+/// derives from the library, not from the PUT's name.
 fn has_kbdint(put: &str) -> bool {
     sshpuffin::put_registry::put_supports(put, sshpuffin::put_registry::KEYBOARD_INTERACTIVE)
 }
@@ -268,7 +268,7 @@ fn corpus_seeds_run_on_every_put() {
     for put in all_puts() {
         for (i, (trace, name)) in seeds.iter().enumerate() {
             if aborts(name, &put) {
-                continue; // a known crash of the PUT (`seeds::ABORTS`), triage's
+                continue; // a known crash of the PUT (`seeds::ABORTS`)
             }
             if *name == "seed_handshake_two_party_kbdint" && !has_kbdint(&put) {
                 continue;
@@ -862,7 +862,7 @@ fn break_signature(term: &mut SshTerm) {
 
 /// `puts` without the wolfSSH builds before 1.5.0, the held-out 1.4.20 and 1.4.21 builds (added for
 /// the CVE work after the session tests were written). As servers they behave otherwise on three of
-/// them (plan item G of hunt/PLAN-2026-11-28.md, 2026-11-30; held-out builds are on hold):
+/// them:
 /// - under the differential's uniform configuration they cannot negotiate the host-key algorithm
 ///   (WS_MATCH_KEY_ALGO_E, as `presets.toml` notes);
 /// - wolfSSH 1.4.21 goes on after a SERVICE_REQUEST other than ssh-userauth, and after the peer's
@@ -875,9 +875,7 @@ fn without_old_wolfssh(puts: Vec<String>, test: &str) -> Vec<String> {
         .into_iter()
         .partition(|put| wolfssh.contains(put) && library_version(put) < vec![1, 5]);
     if !old.is_empty() {
-        eprintln!(
-            "{test}: skipped, wolfSSH before 1.5.0 behaves otherwise here (plan item G): {old:?}"
-        );
+        eprintln!("{test}: skipped, wolfSSH before 1.5.0 behaves otherwise here: {old:?}");
     }
     kept
 }

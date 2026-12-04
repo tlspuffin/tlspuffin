@@ -6,16 +6,15 @@
 //! compose.
 //!
 //! **The wire oracle reads what this mapper writes, and only that.** The wire oracle
-//! (`crate::wire_crypto`, `crate::wire_auth`; plan `hunt/ENTITY-AUTH-GENERALISATION-PLAN.md`)
+//! (`crate::wire_crypto`, `crate::wire_auth`)
 //! decrypts and verifies, on its own, the cryptography this mapper produces:
 //! - the key exchange: curve25519-sha256, with the RFC 4253 §7.2 KDF over SHA-256;
 //! - packet protection: chacha20-poly1305@openssh.com (`fn_encrypt_packet`), aes256-gcm@openssh.com
 //!   (`fn_encrypt_packet_aesgcm`), and aes256-ctr with hmac-sha2-256 (`fn_encrypt_packet_ctr`);
-//! - signatures: rsa-sha2-256, by the RSA keys of the identities
-//!   (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md).
+//! - signatures: rsa-sha2-256, by the RSA keys of the identities (`crate::ssh::identities`).
 //!
-//! A session using anything else is inconclusive for the oracle (it cannot see it), by design
-//! (decision of 2026-11-26). **Extending this mapper requires extending the oracle accordingly:** a
+//! A session using anything else is inconclusive for the oracle (it cannot see it), by design.
+//! **Extending this mapper requires extending the oracle accordingly:** a
 //! new cipher or MAC goes into `wire_crypto::Opener`, a new KEX method into `wire_crypto::Hash` and
 //! `kex_candidates`, a new signature or key type into `wire_auth::verify`. Then add a case to
 //! `wire_crypto::tests::the_oracle_opens_everything_the_mapper_seals`.
@@ -1422,7 +1421,7 @@ FVCIVIuCGO0unWSrPlL7FFPldcYMTy7S33HmlzIuywlUdqD8qCMbA1IP2a9+oD9SAhzk4f
 
 // ── Client identity keys ─────────────────────────────────────────────────────
 //
-// The users' keys (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md), each its own RSA-3072 keypair. The
+// The users' keys, each its own RSA-3072 keypair. The
 // harness allow-list (both PUTs) grants keyHonest to userHonest and the attacker's authorized key
 // to userAttackerAuthorized; the key of userAttackerUnauthorized is deliberately NOT authorized, so
 // presenting it is the "unauthorized key" attack. Mutations that swap a username, a pubkey blob,
@@ -1511,8 +1510,7 @@ Vv0/Zcp066j3XWnfLBHBZcl2ka0ni+Hskb0pW6eb+9tzOnjGxfjAa/ynBfmfYJfGh5+iFw
 0/4PiusyVsvlfzAAAADWhvc3QtZEBwdWZmaW4BAgMEBQ==
 -----END OPENSSH PRIVATE KEY-----";
 
-/// hostAttackerUntrusted (RSA-3072, generated 2026-12-01): a host key the attacker holds and no
-/// client trusts (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md).
+/// hostAttackerUntrusted (RSA-3072): a host key the attacker holds and no client trusts.
 const HOST_ATTACKER_UNTRUSTED_KEY_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABlwAAAAdzc2gtcn
 NhAAAAAwEAAQAAAYEAolxvE6NjVxnhqsqQfgpb+KqOvw9gyY1/R1fX9HwE8eKF89YKtcck
@@ -1685,7 +1683,7 @@ impl EmbeddedKey {
     }
 }
 
-// The identities' keys (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md). The honest ones' private
+// The identities' keys. The honest ones' private
 // halves are the PUTs' (the server harnesses embed hostHonest; the honest client logs in by
 // password): no symbol of the signature uses them, only tests building honest wire logs.
 static HOST_HONEST_KEY: EmbeddedKey = EmbeddedKey::new(HOST_HONEST_KEY_OPENSSH, "hostHonest");

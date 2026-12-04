@@ -97,7 +97,7 @@ pub fn build_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
             "seed_client_attacker_full_aesgcm",
         ),
         // (The password-CHANGE positive control, `seed_client_attacker_passwd_change`, moved to
-        // `divergent_seeds` with plan item C, 2026-11-30: libssh grants a change request, every
+        // `divergent_seeds`: libssh grants a change request, every
         // wolfSSH build refuses it.)
         // TCP/IP forwarding (RFC 4254 §7): an authorized tcpip-forward global
         // request + direct-tcpip channel open, both ACCEPTED by both stacks (shared
@@ -133,8 +133,7 @@ pub fn build_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
             seed_client_attacker_pubkey_aesgcm(server),
             "seed_client_attacker_pubkey_aesgcm",
         ),
-        // It is also the credential-confusion entry point (2026-12-01: the separate login as user
-        // B went with the identity model, hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md).
+        // It is also the credential-confusion entry point.
         // From here the DY mutator explores the credential space under differential
         // comparison — swapping the username / pubkey blob / signature across the
         // identities — so a mutation that makes one stack AUTHENTICATE a pairing the other
@@ -242,20 +241,19 @@ pub fn build_corpus() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
 /// an honest relay between two real stacks. Promote a seed to the differential corpus
 /// once its divergence class is bucketed.
 /// The (seed, PUT) pairs whose execution aborts the process: a crash of the PUT under ASan
-/// (`abort_on_error`), found by running the seeds, not judged here (it is the triage session's).
+/// (`abort_on_error`), found by running the seeds, not judged here.
 /// The tests that run every seed on every PUT skip them ([`aborts`]): an abort ends the whole test
 /// binary. A campaign on such a PUT sees the crash at once, as an objective.
 /// - `seed_client_attacker_kbdint` on wolfSSH 1.4.20: an ASan SEGV, a call through a null pointer,
-///   during the keyboard-interactive login (2026-11-30, plan item A; seen on
-///   `wolfssh1420-asan-fix-all`, the other 1.4.20 build is skipped with it). That build has no
-///   keyboard-interactive, and the harness sets no callback for it; 1.4.21 and 1.5.0, built the
-///   same way, refuse the request. (wolfSSH 1.6.0 is built with keyboard-interactive since
-///   2026-11-30.)
+///   during the keyboard-interactive login (seen on `wolfssh1420-asan-fix-all`, the other 1.4.20
+///   build is skipped with it). That build has no keyboard-interactive, and the harness sets no
+///   callback for it; 1.4.21 and 1.5.0, built the same way, refuse the request. (wolfSSH 1.6.0 is
+///   built with keyboard-interactive.)
 pub const ABORTS: &[(&str, &str)] = &[("seed_client_attacker_kbdint", "wolfssh1420")];
 
 /// Whether running the seed `seed` on a build of the PUT `put` (`<put>` or `<put>-<variant>`)
 /// aborts the process ([`ABORTS`]). Whole names only: a longer seed name sharing the prefix is
-/// another seed (Gemini audit F-11).
+/// another seed.
 pub fn aborts(seed: &str, put: &str) -> bool {
     ABORTS.iter().any(|(s, p)| {
         let build = put
@@ -265,7 +263,7 @@ pub fn aborts(seed: &str, put: &str) -> bool {
     })
 }
 
-/// The template seeds of each oracle rule (`crate::wire_oracle::RULES`; triage, 2026-12-01): honest
+/// The template seeds of each oracle rule (`crate::wire_oracle::RULES`): honest
 /// traces, in the corpora, that place the agents, messages and modes so that a mutation can reach a
 /// defect the rule detects. The wiretap test runs them clean on every PUT; a lib test checks that
 /// every rule has one.
@@ -495,8 +493,8 @@ pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
             seed_handshake_two_party_packet_complete(client, server),
             "seed_handshake_two_party_packet_complete",
         ),
-        // The same relay with the two other login methods (rule coverage, 2026-12-01: the
-        // two-party rules SM7, HA3 and UA3 on each method), the server listing only that
+        // The same relay with the two other login methods (the two-party rules SM7, HA3 and UA3
+        // on each method), the server listing only that
         // one.
         (
             seed_handshake_two_party_kbdint(client, server),
@@ -513,14 +511,13 @@ pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
         ),
         // The password-CHANGE request (RFC 4252 §8; issue #1047 item 6), the positive control of
         // its message format: libssh grants it (UA6, acknowledged for libssh), every
-        // wolfSSH build refuses it (plan item C, 2026-11-30). It was in the differential
-        // corpus before.
+        // wolfSSH build refuses it.
         (
             seed_client_attacker_passwd_change(server),
             "seed_client_attacker_passwd_change",
         ),
-        // Plan item A: honest keyboard-interactive logins, one per attacker role. Divergent: the
-        // wolfSSH builds made before 2026-11-30 have no keyboard-interactive.
+        // Honest keyboard-interactive logins, one per attacker role. Divergent: a wolfSSH build
+        // without keyboard-interactive refuses them.
         (
             seed_client_attacker_kbdint(server),
             "seed_client_attacker_kbdint",
@@ -529,7 +526,7 @@ pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
             seed_server_attacker_kbdint(client),
             "seed_server_attacker_kbdint",
         ),
-        // Rule coverage (triage, 2026-12-01; `TEMPLATES`): a client refusing an untrusted host key
+        // Rule coverage (`TEMPLATES`): a client refusing an untrusted host key
         // (HA2), and strict KEX announced by the attacker (SM6, which applies only then).
         (
             seed_server_attacker_session_aesgcm_untrusted(client),
@@ -1808,7 +1805,7 @@ pub fn seed_client_attacker_dh_bad_exponent(server: AgentName) -> Trace<SshProto
 /// without calling the auth callback, hence no authentication claim), and the
 /// seed differs between libssh and wolfSSH 1.6.0.
 ///
-/// Since plan item C (2026-11-30) the wire oracle judges the change semantics: libssh's
+/// The wire oracle judges the change semantics: libssh's
 /// USERAUTH_SUCCESS to the change request is UA6 ("Password change claimed", a conformance
 /// finding acknowledged for libssh in `tools/general/acknowledged.tsv`). The wolfSSH harness
 /// refuses a change request where an older wolfSSH shows it to the application, as an application
@@ -1873,12 +1870,12 @@ pub fn seed_client_attacker_passwd_change(server: AgentName) -> Trace<SshProtoco
     }
 }
 
-/// Plan item A (RFC 4256): an honest keyboard-interactive login. After the SERVICE_ACCEPT, a
+/// An honest keyboard-interactive login (RFC 4256). After the SERVICE_ACCEPT, a
 /// "keyboard-interactive" USERAUTH_REQUEST; the server's INFO_REQUEST (one prompt, the libssh
 /// harness's); the user's password as the one response; the server's USERAUTH_SUCCESS.
 ///
-/// Divergent (`divergent_seeds`): the wolfSSH builds made before 2026-11-30 have no
-/// keyboard-interactive and refuse the request (1.6.0 is rebuilt with it). It is the honest
+/// Divergent (`divergent_seeds`): a wolfSSH build without keyboard-interactive refuses the
+/// request. It is the honest
 /// baseline the fuzzer mutates from (the order, the number and the content of the responses); it
 /// triggers nothing by itself.
 pub fn seed_client_attacker_kbdint(server: AgentName) -> Trace<SshProtocolTypes> {
@@ -2185,7 +2182,7 @@ pub fn seed_client_attacker_pubkey_aesgcm(server: AgentName) -> Trace<SshProtoco
 }
 
 /// `seed_client_attacker_pubkey_aesgcm` with OpenSSH's host-bound publickey method (`PROTOCOL`
-/// §2.5; rule coverage, 2026-12-01): the attacker logs in to its own account with a request bound
+/// §2.5): the attacker logs in to its own account with a request bound
 /// to the host key the server presented. A server must reject a request bound to another host key
 /// (UA7). libssh 0.12 serves the method; wolfSSH and earlier libssh refuse it (USERAUTH_FAILURE),
 /// hence the `with-divergent` corpus.
@@ -3525,14 +3522,14 @@ pub fn seed_server_attacker_full_aesgcm(client: AgentName) -> Trace<SshProtocolT
     }
 }
 
-/// Plan item A (RFC 4256), the server attacker: an honest keyboard-interactive login of the client
+/// The server attacker (RFC 4256): an honest keyboard-interactive login of the client
 /// PUT. The attacker refuses the client's "none" with a USERAUTH_FAILURE that lists only
 /// keyboard-interactive, so the client asks for it (the libssh client harness takes the password
 /// when it is listed, keyboard-interactive otherwise); it asks one prompt (INFO_REQUEST), reads
 /// nothing of the response, and grants USERAUTH_SUCCESS. The client then opens its channel.
 ///
-/// Divergent (`divergent_seeds`): the wolfSSH builds made before 2026-11-30 have no
-/// keyboard-interactive (1.6.0 is rebuilt with it). It is the honest baseline the fuzzer mutates
+/// Divergent (`divergent_seeds`): a wolfSSH build without keyboard-interactive refuses it. It is
+/// the honest baseline the fuzzer mutates
 /// from; it triggers nothing by itself.
 pub fn seed_server_attacker_kbdint(client: AgentName) -> Trace<SshProtocolTypes> {
     let client_banner_id = term! { fn_banner_id(((client, 0)[None]/RawSshMessage)) };
@@ -3969,7 +3966,7 @@ pub fn seed_server_attacker_rekey_complete(client: AgentName) -> Trace<SshProtoc
 // both PUTs.
 
 /// Client + server descriptors shared by the two-party seeds: the client trusts hostHonest, the key
-/// of the honest server PUT it talks to (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md).
+/// of the honest server PUT it talks to.
 fn two_party_descriptors(
     client: AgentName,
     server: AgentName,
@@ -4248,8 +4245,8 @@ pub fn seed_handshake_two_party_packet_complete(
     }
 }
 
-/// `seed_handshake_two_party_packet_complete` with a keyboard-interactive login (rule coverage,
-/// 2026-12-01): the server lists only keyboard-interactive, and both client harnesses take it. One
+/// `seed_handshake_two_party_packet_complete` with a keyboard-interactive login: the
+/// server lists only keyboard-interactive, and both client harnesses take it. One
 /// round more each way: the server's INFO_REQUEST, the client's INFO_RESPONSE. A wolfSSH server
 /// built without keyboard-interactive cannot serve it.
 pub fn seed_handshake_two_party_kbdint(
@@ -4265,8 +4262,8 @@ pub fn seed_handshake_two_party_kbdint(
     )
 }
 
-/// `seed_handshake_two_party_packet_complete` with a publickey login (rule coverage, 2026-12-01):
-/// the server lists only publickey, and both client harnesses sign with keyHonest directly (no
+/// `seed_handshake_two_party_packet_complete` with a publickey login: the
+/// server lists only publickey, and both client harnesses sign with keyHonest directly (no
 /// query first), so the rounds are the password login's.
 pub fn seed_handshake_two_party_publickey(
     client: AgentName,
@@ -4420,7 +4417,7 @@ mod tests {
     use crate::put_registry::ssh_registry;
 
     /// Every seed `ABORTS` names is one of the corpora's, and `aborts` takes whole names: the seed,
-    /// and the builds of the PUT (Gemini audit F-11).
+    /// and the builds of the PUT.
     #[test]
     fn aborts_names_existing_seeds_and_whole_names() {
         let names: Vec<&str> = [build_corpus(), divergent_seeds()]
@@ -4673,7 +4670,7 @@ mod tests {
             );
         }
 
-        // the password-change positive control is a divergent seed since plan item C
+        // the password-change positive control is a divergent seed
         assert!(divergent_seeds()
             .iter()
             .any(|(_, n)| *n == "seed_client_attacker_passwd_change"));
@@ -5110,8 +5107,8 @@ mod tests {
         );
     }
 
-    /// Every oracle rule has template seeds, all of the corpora (triage, 2026-12-01: no rule is
-    /// dead for lack of a seed).
+    /// Every oracle rule has template seeds, all of the corpora: no rule is
+    /// dead for lack of a seed.
     #[test]
     fn every_rule_has_template_seeds() {
         let names: Vec<&str> = build_corpus()
@@ -5140,8 +5137,7 @@ mod tests {
         );
     }
 
-    /// No seed of the corpora uses an honest identity's secret
-    /// (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): every symbol it uses is one of the
+    /// No seed of the corpora uses an honest identity's secret: every symbol it uses is one of the
     /// signature's. The server-attacker seeds present the attacker's host keys, the
     /// client-attacker seeds log in as the attacker's accounts.
     #[test]

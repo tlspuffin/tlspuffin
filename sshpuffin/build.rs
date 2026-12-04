@@ -406,15 +406,14 @@ const KEYBOARD_INTERACTIVE: &str = "keyboard_interactive";
 /// predates them (puffin-build's `vendors/*/vendorinfo.sh` now records them): keyboard-interactive
 /// on every libssh, and on a wolfSSH whose generated `puffin_features.h` defines
 /// WOLFSSH_KEYBOARD_INTERACTIVE (`vendors/wolfssh/features_header.cmake`). Read once, here: the
-/// tests and the seeds ask the registry (`Factory::supports`), never the vendor directory (Gemini
-/// audit F-11; open item 6 of 2026-12-02).
+/// tests and the seeds ask the registry (`Factory::supports`), never the vendor directory.
 fn with_derived_capabilities(lib: library::Library) -> library::Library {
     let kbdint = match lib.metadata().vendor.as_str() {
         "libssh" => true,
         "wolfssh" => {
             let header = lib.path().join("include/wolfssh/puffin_features.h");
             // a path that does not exist makes cargo rerun this script on every build (the wolfSSH
-            // builds before 1.6.0 have no such header): watch its directory then (Gemini review F4)
+            // builds before 1.6.0 have no such header): watch its directory then
             if header.exists() {
                 println!("cargo:rerun-if-changed={}", header.display());
             } else {
@@ -431,7 +430,7 @@ fn with_derived_capabilities(lib: library::Library) -> library::Library {
         _ => false,
     };
     // the header decides, both ways: a `.metadata` recording the capability for a library rebuilt
-    // without it does not keep it (Gemini review F4)
+    // without it does not keep it
     if kbdint {
         lib.with_capability(KEYBOARD_INTERACTIVE)
     } else {

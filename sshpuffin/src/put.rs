@@ -367,7 +367,7 @@ pub fn set_exact_order(on: bool) {
     EXACT_ORDER.store(if on { 1 } else { 2 }, Ordering::SeqCst);
 }
 
-/// A host identity (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): hostHonest, the server PUTs' key,
+/// A host identity: hostHonest, the server PUTs' key,
 /// or one of the attacker's. Each client agent trusts one, its descriptor's `trusted_host`: by
 /// default hostAttackerTrusted, the key a client facing the fuzzer trusts; hostHonest in the seeds
 /// where it talks to an honest server PUT. No client trusts hostAttackerUntrusted.
@@ -413,8 +413,8 @@ fn known_hosts_file(id: HostId) -> &'static std::ffi::CStr {
 }
 
 /// `dir` if it exists, else `/tmp`. A campaign started from nix-shell (`tools/general/campaign.sh`)
-/// inherits a TMPDIR that nix-shell removes when it exits: on 2026-11-28 the first withheld-mode
-/// campaigns panicked on the known_hosts file of every pinned client, each panic an objective.
+/// inherits a TMPDIR that nix-shell removes when it exits, and a pinned client would otherwise
+/// panic on its known_hosts file there, each panic an objective.
 fn existing_or_tmp(dir: std::path::PathBuf) -> std::path::PathBuf {
     if dir.is_dir() {
         dir
@@ -458,7 +458,7 @@ fn claim_new_tap(
         let exact = exact_order_on();
         tap.record(|log| log.mark_settled(exact));
     }
-    // the client's pinned host key, for HA2 (Phase 5)
+    // the client's pinned host key, for HA2
     if let (Role::Client, Some(id)) = (role, pin) {
         tap.record(|log| log.set_pin(host_key_blob(id)));
     }
@@ -490,7 +490,7 @@ impl CAgent {
         let server_sig_algs_c = as_cstring(&cfg.server_sig_algs);
         let as_ptr =
             |c: &Option<std::ffi::CString>| c.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
-        // host-key pinning, clients only (Phase 5); the blob lives until create() returns
+        // host-key pinning, clients only; the blob lives until create() returns
         let pin = match cfg.typ {
             AgentType::Client => Some(cfg.trusted_host),
             AgentType::Server => None,

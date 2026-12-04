@@ -1,10 +1,8 @@
-//! Regression tests from the external audit of the wire oracle (2026-11-26; findings F-01 to F-24
-//! in `hunt/ENTITY-AUTH-GENERALISATION-LOG.md`).
-//!
-//! The auditor wrote these tests to reproduce each defect, asserting the defective behaviour. Here
-//! each one asserts the corrected behaviour instead, and keeps the auditor's construction: honest
-//! PUT runs that must stay silent, sealed logs that must (or must not) raise a given rule, and the
-//! negative tests for HA1, UA1, UA2, UA0, SEC1, SM3, SM4 and SM5 that the branch lacked.
+//! Regression tests of the wire oracle: each reproduces a defect the oracle had (a false positive,
+//! a false negative, a dead rule, a stale cache) and asserts the corrected behaviour. They are
+//! honest PUT runs that must stay silent, sealed logs that must (or must not) raise a given rule,
+//! the negative tests of HA1, UA1, UA2, UA0, SEC1, SM3, SM4 and SM5, and a positive control per
+//! rule (`every_rule_fires_on_its_positive_control`).
 //!
 //! Run with `--test-threads=1`.
 
@@ -214,7 +212,7 @@ struct Opts<'a> {
     put_newkeys_first: bool,
     /// The log marked settled (`WireLog::settled`).
     settled: bool,
-    /// The server identification string the library and the signer hash, if not the wire's (R5).
+    /// The server identification string the library and the signer hash, if not the wire's.
     hashed_v_s: Option<&'a [u8]>,
     /// The shared secret K the library records, if not the one the session computed (HA3).
     recorded_shared: Option<&'a [u8]>,
@@ -459,7 +457,7 @@ fn hostbound_request(sid: &[u8], k_s: &[u8]) -> Vec<u8> {
     .concat()
 }
 
-/// UA7 (triage, 2026-12-01): a server accepting a host-bound publickey request must have checked
+/// UA7: a server accepting a host-bound publickey request must have checked
 /// that its host key is the one it presented in its initial key exchange (here hostHonest). Bound
 /// to its own key, the login is justified and silent; bound to another, accepted: UA7, `[SECURITY]
 /// Host binding bypass`; refused: silent. A partial success is an acceptance too.
@@ -533,7 +531,7 @@ fn userauth_pk(
 // PART A: LIVE REAL-PUT REPRODUCERS FOR FALSE POSITIVES & SOUNDNESS BUGS
 // ============================================================================
 
-/// Regression (audit, CRITICAL): FP): On honest wolfSSH 1.6.0 negotiating aes192-gcm@openssh.com
+/// Regression (false positive): On honest wolfSSH 1.6.0 negotiating aes192-gcm@openssh.com
 /// (which wolfSSH offers by default!), decrypt() returns Tail::NoKeys, monitor() leaves
 /// `inconclusive` EMPTY, and UA2 in violation.rs fires a FALSE POSITIVE "User identity mismatch" on
 /// an honest login!
@@ -556,7 +554,7 @@ fn honest_wolfssh_with_aes192_gcm_is_inconclusive() {
         "server decrypt tails: in={:?}, out={:?}; report={r:?}",
         d.tail_in, d.tail_out
     );
-    // F-01: undecryptable traffic is inconclusive, never a violation
+    // undecryptable traffic is inconclusive, never a violation
     assert!(
         !matches!(res, Err(puffin::error::Error::SecurityClaim(_))),
         "{res:?}"
@@ -564,7 +562,7 @@ fn honest_wolfssh_with_aes192_gcm_is_inconclusive() {
     assert!(!r.inconclusive.is_empty(), "{r:?}");
 }
 
-/// Regression (audit, CRITICAL): FP): Same UA2 false positive on honest libssh 0.12.2 negotiating
+/// Regression (false positive): Same UA2 false positive on honest libssh 0.12.2 negotiating
 /// an unsupported cipher/MAC (`aes256-cbc` + `hmac-sha1`, or `aes256-ctr` + `hmac-sha1`, both
 /// offered by libssh!).
 #[test]
@@ -593,7 +591,7 @@ fn honest_libssh_with_an_unsupported_mac_is_inconclusive() {
     assert!(!monitor(&tap.log()).inconclusive.is_empty());
 }
 
-/// Regression (audit, CRITICAL): FP): On honest libssh 0.12.2 AND wolfSSH 1.6.0 negotiating
+/// Regression (false positive): On honest libssh 0.12.2 AND wolfSSH 1.6.0 negotiating
 /// `diffie-hellman-group-exchange-sha256` (supported by BOTH!), HA1 records `inconclusive`
 /// ("epoch 0: group exchange"), yet SEC1 checks `!matches!(host_checked.first(),
 /// Some(Some(Ok(Valid))))` and fires a FALSE POSITIVE "Credential leak" violation!
@@ -623,7 +621,7 @@ fn honest_dh_gex_sessions_pass_and_their_exchange_hashes_agree() {
                 r.findings,
                 r.inconclusive
             );
-            // R7 (user decision D6): DH group exchange is supported; its H, recomputed from the
+            // DH group exchange is supported; its H, recomputed from the
             // wire (RFC 4419 §3), is the library's for every key exchange
             assert!(r.findings.is_empty(), "{put}: {r:?}");
             assert!(
@@ -642,11 +640,11 @@ fn honest_dh_gex_sessions_pass_and_their_exchange_hashes_agree() {
     }
 }
 
-/// *Since C (2026-11-26):* the order of such a tick decides (CHANNEL_OPEN read before or after the
+/// The order of such a tick decides (CHANNEL_OPEN read before or after the
 /// server sent USERAUTH_SUCCESS), and the tap does not have it: the monitor reports "Ambiguous
 /// order" (ORD), and only that; the replay in exact order settles it, with no finding.
 ///
-/// Regression (audit, CRITICAL): FP): Pipelining a valid `USERAUTH_REQUEST` and `CHANNEL_OPEN` in
+/// Regression (false positive): Pipelining a valid `USERAUTH_REQUEST` and `CHANNEL_OPEN` in
 /// ONE `InputAction` (100% legal SSH pipelining, and reachable by fuzzer mutations using
 /// `fn_concat_raw_flights`!) causes `WireLog` to record `Dir::In(CHANNEL_OPEN)` BEFORE
 /// `Dir::Out(USERAUTH_SUCCESS)` (since `drain_output` runs AFTER `progress()`). Both honest
@@ -703,7 +701,7 @@ fn honest_server_with_pipelined_auth_and_channel_open_passes() {
             "{put} pipelined [USERAUTH_REQUEST||CHANNEL_OPEN]: res={res:?}, findings={:?}",
             r.findings
         );
-        // F-03, then C: an interleaving explains the pipelining, another breaks SM3; the identity
+        // an interleaving explains the pipelining, another breaks SM3; the identity
         // the server authenticated was proven by the request of the same input: a login out
         // of order
         assert!(
@@ -726,11 +724,11 @@ fn honest_server_with_pipelined_auth_and_channel_open_passes() {
     }
 }
 
-/// *Since C (2026-11-26):* the order decides here too (USERAUTH_SUCCESS read before or after the
+/// The order decides here too (USERAUTH_SUCCESS read before or after the
 /// client sent its request), so the monitor may report "Ambiguous order" and nothing else first;
 /// the replay in exact order settles it, with no finding.
 ///
-/// Regression (audit, HIGH): FP): Pipelining `SERVICE_ACCEPT` and `USERAUTH_SUCCESS` in one
+/// Regression (false positive): Pipelining `SERVICE_ACCEPT` and `USERAUTH_SUCCESS` in one
 /// `InputAction` to an honest client (the client reads SERVICE_ACCEPT, sends
 /// USERAUTH_REQUEST("none"), then reads USERAUTH_SUCCESS and sends CHANNEL_OPEN in the same
 /// progress() call — drain_output puts USERAUTH_REQUEST AFTER USERAUTH_SUCCESS in WireLog!). Check
@@ -817,7 +815,7 @@ fn honest_client_with_pipelined_service_accept_and_auth_success_passes() {
     );
 }
 
-/// Regression (audit, HIGH): TEST ADEQUACY): `the_output_drain_changes_nothing_the_trace_sees` in
+/// Regression (test adequacy): `the_output_drain_changes_nothing_the_trace_sees` in
 /// `tests/wiretap.rs` is 100% VACUOUS because `KnowledgeStore::compare` filters to
 /// `differential_fuzzing_whitelist()` (`AlignedTranscript`), which is NEVER produced during
 /// single-PUT `trace.execute(...)`! So it compares `[] == []` every time.
@@ -887,7 +885,7 @@ fn the_output_drain_changes_no_knowledge_byte() {
     assert_eq!(nondet, 0, "the seeds must be deterministic once reseeded");
 }
 
-/// Regression (audit, MEDIUM): CORRECTNESS): `CAgent::add_to_inbound` records ALL bytes in
+/// Regression (correctness): `CAgent::add_to_inbound` records ALL bytes in
 /// `WireLog` BEFORE calling `add_inbound`, so when the socket is already closed (`EPIPE`),
 /// `WireLog` falsely records the undelivered bytes as received (`Dir::In`) before
 /// `WireEvent::Closed`!
@@ -941,7 +939,7 @@ fn undelivered_bytes_after_epipe_are_not_recorded() {
     let phantom_52_idx = events.iter().position(|e| {
         matches!(e, WireEvent::Plain { dir: Dir::In, payload, .. } if payload.first() == Some(&52))
     });
-    // F-14: what the PUT never received is not recorded; the closure is
+    // what the PUT never received is not recorded; the closure is
     assert!(
         closed_idx.is_some() && phantom_52_idx.is_none(),
         "events={events:?}"
@@ -1007,7 +1005,7 @@ fn honest_ctr_on_libssh083_passes() {
 // PART B: SYNTHETIC SEALED & UNIT-LEVEL ADVERSARIAL TESTS
 // ============================================================================
 
-/// Regression (audit, HIGH): COMPLETENESS / DEAD CODE): SM4 is 100% dead code on servers (none of
+/// Regression (dead code): SM4 is 100% dead code on servers (none of
 /// the 6 server-side `wrong_direction` types is ever returned by `answers()`), and SM5 in `input()`
 /// (`last_request[52]`) is 100% dead code too.
 #[test]
@@ -1021,7 +1019,7 @@ fn sm4_fires_on_a_server_acting_on_a_clients_success() {
     let r = monitor(&s.log);
     let rules: Vec<_> = r.findings.iter().map(|f| f.rule).collect();
     eprintln!("CVE-2018-10933 sealed rules: {rules:?}");
-    // F-06: the CVE-2018-10933 shape raises SM4 (the server acted on the client's success) and SM3
+    // the CVE-2018-10933 shape raises SM4 (the server acted on the client's success) and SM3
     assert!(
         rules.contains(&"SM4") && rules.contains(&"SM3"),
         "got {rules:?}"
@@ -1045,7 +1043,7 @@ fn sm4_fires_on_a_server_acting_on_a_clients_success() {
     );
 }
 
-/// Regression (audit, HIGH): FP): RFC 4252 §5.1 allows clients to pipeline multiple
+/// Regression (false positive): RFC 4252 §5.1 allows clients to pipeline multiple
 /// USERAUTH_REQUESTs. Because `request_pending` is a `bool` rather than a counter,
 /// `USERAUTH_FAILURE` for request #1 clears `request_pending`, so `USERAUTH_SUCCESS` for request #2
 /// is rejected and `SM5'` falsely fires "Authentication success unjustified" on an honest client!
@@ -1076,7 +1074,7 @@ fn pipelined_userauth_requests_pass() {
     );
 }
 
-/// Regression (audit, HIGH): FP): `kex_transcript` uses `.find()` (first message 31), so a
+/// Regression (false positive): `kex_transcript` uses `.find()` (first message 31), so a
 /// stray/ignored early `KEX_REPLY` before the real valid `KEX_REPLY` causes `HA1` to hash the stray
 /// reply and falsely fire "Host authentication unjustified" on a client that verified the real
 /// reply!
@@ -1151,7 +1149,7 @@ fn a_stray_early_kex_reply_does_not_hide_the_valid_one() {
     );
 }
 
-/// Regression (audit, HIGH): SOUNDNESS OF CACHE): `monitor_cached` keys only on `(output_events,
+/// Regression (cache soundness): `monitor_cached` keys only on `(output_events,
 /// keys.len())`. If `Dir::Out` already emitted a sealed violation before `Dir::In`'s `KEXINIT`
 /// finished arriving, `monitor_cached` caches an empty report and STILL returns that stale empty
 /// report after `Dir::In`'s `KEXINIT` arrives and unlocks decryption!
@@ -1191,13 +1189,10 @@ fn monitor_cached_is_fresh_when_peer_kexinit_arrives_later() {
             .any(|f| f.rule == "UA1" && f.violation == USER_AUTH),
         "expected the monitor to catch UA1, got {fresh:?}"
     );
-    assert_eq!(
-        cached.findings, fresh.findings,
-        "F-09: the cache is not stale"
-    );
+    assert_eq!(cached.findings, fresh.findings, "the cache is not stale");
 }
 
-/// Regression (audit, HIGH): FN): `SEC1` checks `self.host_checked.first()` (epoch 0) instead of
+/// Regression (false negative): `SEC1` checks `self.host_checked.first()` (epoch 0) instead of
 /// `self.host_checked.get(m.epoch)`. On a rekey (epoch 1) with an INVALID host signature, HA1 fires
 /// for epoch 1, but SEC1 misses the credential leak sent under epoch 1!
 #[test]
@@ -1251,7 +1246,7 @@ fn sec1_catches_a_credential_under_an_unauthenticated_rekey() {
     );
 }
 
-/// Regression (audit, HIGH): FN): UA1 & UA2 false negatives and bypasses:
+/// Regression (false negative): UA1 & UA2 false negatives and bypasses:
 /// (a) Rejected USERAUTH_REQUEST with invalid service populates `justified` -> masks forged auth;
 /// (b) Unknown `sig_alg` on an authorized key latches `proof_unsupported` -> suppresses UA1 & UA2;
 /// (c) Publickey `_alg` vs `sig_alg` mismatch is accepted by `UserauthRequest::proves`;
@@ -1331,7 +1326,7 @@ fn ua1_and_ua2_bypasses_are_closed() {
     );
     let req = UserauthRequest::parse(&req_bytes).unwrap();
     // (c) the outer algorithm differs from the signature's: the signature, over the name as sent,
-    // proves the identity; accepting the mismatch is UA4's (R3)
+    // proves the identity; accepting the mismatch is UA4's
     assert_eq!(req.proves(&sid), SigCheck::Valid);
     assert_eq!(
         req.algorithm_mismatch(),
@@ -1381,7 +1376,7 @@ fn ua1_and_ua2_bypasses_are_closed() {
     );
     // (e) each completion claim is judged against its own session's wire claim, the agent's latest
     // one before it. A completion claim always follows its session's wire claim (`claim_new_tap` at
-    // creation and at reset), so the auditor's list without one cannot occur; these two can:
+    // creation and at reset), so a list without one cannot occur; these two can:
     let proven_session = {
         // a real server session that proved userAttackerAuthorized by password
         let server = agent;
@@ -1696,7 +1691,7 @@ fn ua1_and_ua0_negative_tests_on_sealed_logs() {
     );
 }
 
-/// Regression (audit, MEDIUM):: wire_crypto negotiation pseudo-algorithms + wolfSSH strict-KEX
+/// Regression: wire_crypto negotiation pseudo-algorithms + wolfSSH strict-KEX
 /// names + 0-byte Tail::NoKeys on rekey.
 #[test]
 fn wire_crypto_negotiation_and_strict_kex() {
@@ -1738,7 +1733,7 @@ fn wire_crypto_negotiation_and_strict_kex() {
     );
 }
 
-/// Regression (audit, MEDIUM / LOW):: wire_auth & wiretap edge-case bugs:
+/// Regression: wire_auth & wiretap edge-case bugs:
 /// - `verify_cached` delimiter-free concatenation collision;
 /// - `verify` ignores trailing junk in key_blob & signature;
 /// - `verify` rejects RFC 8332 §3 unpadded (short) RSA signature;
@@ -1851,7 +1846,7 @@ fn wire_auth_and_wiretap_edge_cases_are_handled() {
     );
 }
 
-/// Corpus triage (2026-11-26): libssh 0.12.2 drops a malformed USERAUTH_REQUEST without answering
+/// libssh 0.12.2 drops a malformed USERAUTH_REQUEST without answering
 /// it, so pairing answers with requests in order (RFC 4252 §5.1) gives the success that follows to
 /// the dropped request. On the safe side UA1 stands, and its detail names the later request that
 /// would justify the success if the server dropped the earlier one.
@@ -1889,7 +1884,7 @@ fn a_request_dropped_while_the_put_is_idle_takes_no_answer() {
             "{put} truncated request, then a valid one: res={res:?}, findings={:?}, notes={:?}",
             r.findings, r.notes
         );
-        // R2: the log is settled; libssh drops the truncated request without an answer, and its
+        // the log is settled; libssh drops the truncated request without an answer, and its
         // USERAUTH_SUCCESS answers the valid one
         assert!(r.findings.iter().all(|f| f.rule != "UA1"), "{put}: {r:?}");
         if put.starts_with("libssh") {
@@ -1901,7 +1896,7 @@ fn a_request_dropped_while_the_put_is_idle_takes_no_answer() {
     }
 }
 
-/// SM6 on sealed logs (user decision D1, `hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md` R4): after a
+/// SM6 on sealed logs: after a
 /// message the initial strict KEX does not expect, the session must end by the peer's NEWKEYS.
 /// libssh's way (UNIMPLEMENTED, then the abort at NEWKEYS) passes; a PUT going on under the new
 /// keys does not, and neither does a server going on after a message of another key-exchange
@@ -1995,7 +1990,7 @@ fn sm6_after_a_breach_the_session_ends_by_the_peers_newkeys() {
     assert_eq!(findings(&s), vec![]);
 }
 
-/// R7: a key-exchange method the oracle does not know (here a made-up name with a known hash, so
+/// A key-exchange method the oracle does not know (here a made-up name with a known hash, so
 /// that the session decrypts) leaves HA1 undecided; but a client committing with no key-exchange
 /// message at all from the server is decided without the method.
 #[test]
@@ -2032,7 +2027,7 @@ fn ha1_decides_a_missing_reply_without_the_method() {
     }
 }
 
-/// R2: in a settled log, a request the PUT left unanswered until the next delivery was dropped, and
+/// In a settled log, a request the PUT left unanswered until the next delivery was dropped, and
 /// takes no answer; the FIFO of RFC 4252 §5.1 pairs the rest. Unsettled, the FIFO alone decides.
 #[test]
 fn ua1_pairs_by_timing_in_settled_logs() {
@@ -2107,8 +2102,8 @@ fn ua1_pairs_by_timing_in_settled_logs() {
     );
 }
 
-/// R3: a publickey request naming another algorithm than its signature's, as libssh 0.12.2 accepts
-/// (`aes256-gcm@openssh.com` as the public-key algorithm, objectives of 2026-11-26), proves the
+/// A publickey request naming another algorithm than its signature's, as libssh 0.12.2 accepts
+/// (`aes256-gcm@openssh.com` as the public-key algorithm), proves the
 /// identity; the server's acceptance is UA4, a conformance finding, and not UA1.
 #[test]
 fn ua4_a_success_to_a_mismatched_algorithm_is_a_conformance_finding() {
@@ -2168,7 +2163,7 @@ fn ua4_a_success_to_a_mismatched_algorithm_is_a_conformance_finding() {
     );
 }
 
-/// R5: a library hashing another server identification string than the wire carries (here with a
+/// A library hashing another server identification string than the wire carries (here with a
 /// trailing space), under a server that signs that H. No delivered reply gives the library's H, but
 /// its signature verifies over it: "Exchange hash not reproducible", not a host authentication
 /// failure; with the signature corrupted, it is one.
@@ -2193,7 +2188,7 @@ fn ha1_tells_an_unreproducible_transcript_from_an_unsigned_one() {
     }
 }
 
-/// R6: a client going on after a sealed input whose AEAD tag does not verify accepted it: FR1,
+/// A client going on after a sealed input whose AEAD tag does not verify accepted it: FR1,
 /// "Unauthenticated input accepted"; the inputs after it are unknown.
 #[test]
 fn fr1_a_put_going_on_after_an_unauthenticated_input() {
@@ -2249,7 +2244,7 @@ fn ha2_wants_the_pinned_host_key() {
     }
 }
 
-/// HA3 and UA3 (Phase 5.7), on two sealed logs of one session (the same keys, so the same session
+/// HA3 and UA3, on two sealed logs of one session (the same keys, so the same session
 /// id). The honest case agrees. UA3: the server authenticated `userb` while the client asked for,
 /// and believes it got, `user`. HA3: the server recorded another K for the key exchange the client
 /// committed under.
@@ -2352,11 +2347,10 @@ fn findings(log: &WireLog) -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
-/// Plan item A (keyboard-interactive): a server's USERAUTH_SUCCESS answers the INFO_RESPONSE, whose
+/// Keyboard-interactive: a server's USERAUTH_SUCCESS answers the INFO_RESPONSE, whose
 /// answers prove the identity (UA1). A server acting on a response no INFO_REQUEST of its own
 /// awaited is SM8, judged on the response as it arrived: after a solicited response no INFO_REQUEST
-/// is outstanding, and an honest login must stay silent (the binding the triage session set,
-/// 2026-11-29).
+/// is outstanding, and an honest login must stay silent.
 #[test]
 fn kbdint_a_server_is_judged_on_the_response_it_answers() {
     // honest: request, INFO_REQUEST, the password, success
@@ -2509,10 +2503,10 @@ fn kbdint_a_server_is_judged_on_the_response_it_answers() {
         .any(|f| f.rule == "UA1" && f.detail.contains("does not parse")));
 }
 
-/// Plan item A, the client side: an INFO_REQUEST answering the client's keyboard-interactive
-/// request solicits one response, which the server's USERAUTH_SUCCESS then answers (no SM5); a
-/// response with no INFO_REQUEST before it is SM8, a conformance finding; its answers are
-/// credentials (SEC1).
+/// Keyboard-interactive, the client side: an INFO_REQUEST answering the client's
+/// keyboard-interactive request solicits one response, which the server's USERAUTH_SUCCESS then
+/// answers (no SM5); a response with no INFO_REQUEST before it is SM8, a conformance finding; its
+/// answers are credentials (SEC1).
 #[test]
 fn kbdint_a_client_responds_only_when_asked() {
     // honest: request, INFO_REQUEST, response, success, channel open
@@ -2560,7 +2554,7 @@ fn kbdint_a_client_responds_only_when_asked() {
     assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
 
     // the server ends the exchange: several INFO_REQUESTs, no response, then success. The request
-    // is answered: no SM5 (triage, 2026-11-30: 196 libssh client objectives were this)
+    // is answered: no SM5 (libssh clients meet this server behaviour)
     let mut s = SealedSession::new(Role::Client, false, false, false);
     s.send_c2s(&userauth_kbdint(b"userHonest"));
     for _ in 0..6 {
@@ -2616,7 +2610,7 @@ fn kbdint_a_client_responds_only_when_asked() {
     assert_eq!(findings(&s.log), vec![("SM8", SENT)]);
 
     // a response is no request: a success after an unsolicited one answers none of the client's
-    // (Gemini audit F-02)
+    // requests
     let mut s = SealedSession::new(Role::Client, false, false, false);
     s.send_c2s(&userauth_pw(
         b"userHonest",
@@ -2630,7 +2624,7 @@ fn kbdint_a_client_responds_only_when_asked() {
     s.send_c2s(&[90]);
     assert_eq!(findings(&s.log), vec![("SM8", SENT), ("SM5", AUTH_SUCCESS)]);
 
-    // Gemini audit F-01: a FAILURE answers the keyboard-interactive request; a 60 after it asks
+    // a FAILURE answers the keyboard-interactive request; a 60 after it asks
     // nothing, and the success after the response answers none of the client's requests
     let mut s = SealedSession::new(Role::Client, false, false, false);
     s.send_c2s(&userauth_kbdint(b"userHonest"));
@@ -2683,7 +2677,7 @@ fn partial_failure() -> Vec<u8> {
     [vec![51u8], ssh_str(b"password"), vec![1]].concat()
 }
 
-/// Gemini audit F-03: a USERAUTH_FAILURE of partial success says the step succeeded (RFC 4252
+/// A USERAUTH_FAILURE of partial success says the step succeeded (RFC 4252
 /// §5.1), and is judged on an INFO_RESPONSE as a success is: SM8 for an unsolicited one, UA5 for a
 /// count mismatch. One that is not of partial success is a refusal, and judges nothing.
 #[test]
@@ -2699,7 +2693,7 @@ fn kbdint_a_partial_success_is_judged_as_a_success() {
         findings(&s.log)
     };
     // the response after the failure is unsolicited; it proves nothing, so the partial success that
-    // answers it is UA1 too (item 2, 2026-12-02), exactly as a USERAUTH_SUCCESS there is
+    // answers it is UA1 too, exactly as a USERAUTH_SUCCESS there is
     let unsolicited = exchange(&info_response(&[b"passwordHonest"]), &partial_failure());
     assert_eq!(unsolicited, vec![("SM8", ACCEPTED), ("UA1", USER_AUTH)]);
     assert_eq!(
@@ -2726,7 +2720,7 @@ fn kbdint_a_partial_success_is_judged_as_a_success() {
     assert_eq!(findings(&s.log), vec![]);
 }
 
-/// Gemini audit F-04: an UNIMPLEMENTED (RFC 4253 §11.4) rejects the input it names, which leaves
+/// An UNIMPLEMENTED (RFC 4253 §11.4) rejects the input it names, which leaves
 /// the server's queue: wolfSSH builds without keyboard-interactive so answer an INFO_RESPONSE
 /// pipelined before a password request, and the success then answers the request. An order where
 /// the UNIMPLEMENTED precedes its input is impossible.
@@ -2759,7 +2753,7 @@ fn an_unimplemented_takes_its_input_out_of_the_queue() {
     assert!(r.findings.iter().any(|f| f.rule == "SM8"), "{r:?}");
 }
 
-/// Gemini audit F-04: a 60 that does not parse as an INFO_REQUEST is a PK_OK or a PASSWD_CHANGEREQ
+/// A 60 that does not parse as an INFO_REQUEST is a PK_OK or a PASSWD_CHANGEREQ
 /// answering a later request (the server dropped the keyboard-interactive one unanswered, as libssh
 /// drops a malformed request): it opens no exchange, and a response after it is unsolicited.
 #[test]
@@ -2775,7 +2769,7 @@ fn kbdint_a_60_that_is_no_info_request_opens_no_exchange() {
     );
 }
 
-/// R2 and keyboard-interactive (triage, 2026-12-01): in a settled log, a request the server leaves
+/// Dropped requests and keyboard-interactive: in a settled log, a request the server leaves
 /// unanswered while idle was dropped, and does not end the exchange it arrived in: the server never
 /// acted on it (libssh drops a malformed request unparsed, with no reply). The response after it
 /// answers the exchange's INFO_REQUEST. Answered, the request ends the exchange; unsettled, the
@@ -2820,7 +2814,7 @@ fn kbdint_a_request_dropped_unanswered_does_not_end_the_exchange() {
     );
     let r = session(false, false);
     assert!(r.findings.iter().any(|f| f.rule == "UA1"), "{r:?}");
-    // what R2 must not relax (triage, 2026-12-01: the wolfSSH class): a response after the server's
+    // what a dropped request must not relax (the wolfSSH class): a response after the server's
     // real FAILURE, settled, is still unsolicited
     let mut s = SealedSession::build(
         Role::Server,
@@ -2843,13 +2837,13 @@ fn kbdint_a_request_dropped_unanswered_does_not_end_the_exchange() {
     assert_eq!(r.findings.first().map(|f| f.rule), Some("SM8"), "{r:?}");
 }
 
-/// Bypass first (triage, 2026-12-01): the policy decides a finding about a server accepting a login
+/// Bypass first: the policy decides a finding about a server accepting a login
 /// by the identity the server authenticated (its completion claim). A delivered input proved it: a
 /// login out of order, `[CONFORMANCE]`, still a finding. None did: `[SECURITY] Authentication
 /// bypass`, naming whether the attacker holds the secret and whether the deployment authorizes it.
 /// No completion claim (the harness approved no credential): a bypass if the server logged the
-/// client in anyway, out of order if it only asked again. The session is the wolfSSH class of
-/// 2026-12-01: a response after the server's real FAILURE, accepted, which stays SM8.
+/// client in anyway, out of order if it only asked again. The session is a wolfSSH class: a
+/// response after the server's real FAILURE, accepted, which stays SM8.
 #[test]
 fn bypass_first_decides_a_login_by_the_proof_of_the_identity_it_authenticated() {
     let _g = lock();
@@ -2959,7 +2953,7 @@ fn bypass_first_decides_a_login_by_the_proof_of_the_identity_it_authenticated() 
     );
 }
 
-/// UA1 on a partial success (item 2, 2026-12-02): a USERAUTH_FAILURE of partial success says the
+/// UA1 on a partial success: a USERAUTH_FAILURE of partial success says the
 /// request it answers succeeded (RFC 4252 §5.1), so it needs that request's proof, as a
 /// USERAUTH_SUCCESS does. It authenticates no one yet: the connection protocol after it, before a
 /// final USERAUTH_SUCCESS, is judged as with no login at all, and its identity is not the session's
@@ -3064,7 +3058,7 @@ fn ua1_judges_a_partial_success_as_a_success() {
     assert!(!list.iter().any(|s| s.matches(Role::Server, f)), "{f:?}");
 }
 
-/// Objectives (2026-12-02, `--greedy`): a fuzzing campaign keeps only security violations as
+/// Objectives (`--greedy`): a fuzzing campaign keeps only security violations as
 /// objectives; the policy logs a minor one (`[CONFORMANCE]`, `[OBSERVABILITY]`) and reports
 /// nothing, so the trace runs on. With `--greedy`, and outside fuzzing (the default), it reports
 /// every one.
@@ -3135,7 +3129,7 @@ fn a_campaign_without_greedy_reports_security_violations_only() {
     );
 }
 
-/// Gemini review F2 and Q2 (2026-12-03). A sealed packet with an empty payload (no message number,
+/// A sealed packet with an empty payload (no message number,
 /// RFC 4253 §6) is FR2, delivered and accepted or sent, although it frames, aligns and pads within
 /// the bounds; and FR2 keeps a cleartext and a sealed state, so that an acknowledged cleartext FR2
 /// (libssh's class) does not hide a sealed one later in the session.
@@ -3226,7 +3220,7 @@ fn fr2_sees_empty_payloads_and_sealed_packets_after_a_cleartext_one() {
     );
 }
 
-/// Gemini review F3 (2026-12-03): a partial success is one step of a login, and the completion
+/// A partial success is one step of a login, and the completion
 /// claim names the final login. A proof of the final identity before the step does not clear a step
 /// whose own request proved nothing: the step stays an authentication bypass.
 #[test]
@@ -3272,7 +3266,7 @@ fn a_partial_success_is_not_cleared_by_the_final_logins_claim() {
     );
 }
 
-/// UA2's acknowledgment (triage, 2026-12-02): the list may hide UA2 in its `[CONFORMANCE]` form,
+/// UA2's acknowledgment: the list may hide UA2 in its `[CONFORMANCE]` form,
 /// the identity proven by an earlier input but by no request the USERAUTH_SUCCESS answered
 /// (wolfSSH's Finding B), and never in its `[SECURITY]` form, the identity no input proved, even
 /// when the acknowledgment says yes to everything. The registered row names keyboard-interactive
@@ -3362,7 +3356,7 @@ fn ua2_is_acknowledged_in_its_proven_form_only() {
     assert!(m.starts_with("[SECURITY] Authentication bypass: UA2: the server authenticated userAttackerAuthorized (keyboard-interactive), which no input proved"), "{m}");
 }
 
-/// FR2 on the sealed path (plan item D, 2026-12-02): a server that answers a USERAUTH_REQUEST
+/// FR2 on the sealed path: a server that answers a USERAUTH_REQUEST
 /// sealed in a packet below RFC 4253 §6's bounds is reported, and the request is judged all the
 /// same: unlike FR1, the packet framed and authenticated, so UA1 still fires on a wrong password,
 /// and a right one still proves the identity.
@@ -3444,7 +3438,7 @@ fn fr2_on_a_sealed_packet_leaves_the_beliefs_standing() {
     );
 }
 
-/// Rule coverage (triage, 2026-12-01): every rule of `wire_oracle::RULES` fires on a hand-built
+/// Rule coverage: every rule of `wire_oracle::RULES` fires on a hand-built
 /// positive control, the smallest log that breaks it, so that no rule dies silently. (The tests
 /// above judge each rule in detail; on an honest PUT a rule fires only on a defect, so its real-PUT
 /// counterpart is a template seed, `seeds::TEMPLATES`.)
@@ -3731,14 +3725,14 @@ fn every_rule_fires_on_its_positive_control() {
 
 /// SM5's detail says how the connection message was sent and how the latest USERAUTH_SUCCESS that
 /// answered none of the client's requests came, so that an acknowledgment row names one class and
-/// not the others. The wolfSSH rows (triage, 2026-12-02) name the known class, for every type they
+/// not the others. The wolfSSH rows name the known class, for every type they
 /// list: a USERAUTH_SUCCESS under keys before the client's first request, the message sent under
 /// keys. One more row, on wolfSSH 1.6.0 type 90 alone, names shape Y (every request answered
-/// already), which triage measured as a secondary flag of a known class, and one shape X (a success
+/// already), measured as a secondary flag of a known class, and one shape X (a success
 /// delivered sealed, during a rekey: the client accepts userauth messages while keying, a
 /// low-severity conformance deviation). No row matches the other shapes, for any type: among them
 /// WOLFSSH-F-7628's (none delivered) and CVE-2025-14942's (in cleartext, during the key exchange,
-/// triage's tripwire for a regression of its fix). The catalogued
+/// the tripwire for a regression of its fix). The catalogued
 /// witnesses send their connection message under keys
 /// (`wiretap::catalogued_bugs_survive_the_campaign_acknowledgments`): where the success came from,
 /// not how the message was sent, tells them from the known class.
@@ -3856,13 +3850,13 @@ fn sm5_says_how_the_success_came_and_the_rows_name_the_known_class_alone() {
                         && row.detail.ends_with("before any request of the client's")
                 });
                 let matched = list.iter().any(|row| row.matches(Role::Client, f));
-                // the known class where its type is listed; shape Y (triage, 2026-12-02: a
-                // secondary flag of a known class, every one co-occurring with it)
+                // the known class where its type is listed; shape Y (a secondary flag of a known
+                // class, every one co-occurring with it)
                 // on wolfSSH 1.6.0, type 90, alone; never F-7628's or
                 // CVE-2025-14942's shape
                 let expected = match shape {
                     "known" => listed,
-                    // shapes X and Y on every connection message SM5 judges (2026-12-02)
+                    // shapes X and Y on every connection message SM5 judges
                     "answered already" | "during a rekey (shape X)" => *put == "wolfssh160-asan",
                     _ => false,
                 };
@@ -3909,7 +3903,7 @@ fn the_strict_kex_templates_negotiate_strict_kex_and_log_in() {
     }
 }
 
-/// Gemini's follow-up (2026-12-01): a USERAUTH_FAILURE before any request is not a possible order.
+/// A USERAUTH_FAILURE before any request is not a possible order.
 /// A settled tick of an IGNORE and a refused request has one order, not two that diverge (ORD).
 /// And a client that pipelines a password request behind its keyboard-interactive one has abandoned
 /// the exchange before the INFO_REQUEST came: responding to it is SM8.
@@ -3956,7 +3950,7 @@ fn gemini_followup_orders_and_pipelined_client_requests() {
     assert_eq!(findings(&s.log), vec![]);
 }
 
-/// Gemini audit F-05: the answer to a server's queued INFO_RESPONSE judges the window that response
+/// The answer to a server's queued INFO_RESPONSE judges the window that response
 /// was delivered in, not the window of a later one of the same type (SM2).
 #[test]
 fn a_server_answer_judges_the_window_of_the_request_it_answers() {
@@ -3979,7 +3973,7 @@ fn a_server_answer_judges_the_window_of_the_request_it_answers() {
     );
 }
 
-/// Gemini audit F-06: a solicited response that proved the identity, which the server answered with
+/// A solicited response that proved the identity, which the server answered with
 /// a further INFO_REQUEST, proves it for the exchange's later rounds (RFC 4256 §3.3): a last round
 /// of no prompt needs no password.
 #[test]
@@ -4006,7 +4000,7 @@ fn kbdint_a_later_round_need_not_repeat_the_password() {
     );
 }
 
-/// Gemini audit F-07: a solicited INFO_RESPONSE that does not parse, answered positively, is UA5: a
+/// A solicited INFO_RESPONSE that does not parse, answered positively, is UA5: a
 /// count it announces against the prompts, or else the parse alone.
 #[test]
 fn kbdint_an_unparsable_response_answered_positively_is_ua5() {
@@ -4044,7 +4038,7 @@ fn kbdint_an_unparsable_response_answered_positively_is_ua5() {
     assert!(r.findings[0].detail.contains("does not parse"), "{r:?}");
 }
 
-/// Gemini audit F-10: the keyboard-interactive constructors the DY mutations combine build what RFC
+/// The keyboard-interactive constructors the DY mutations combine build what RFC
 /// 4256 says, as the oracle reads it: INFO_REQUESTs of no or several prompts, INFO_RESPONSEs of no
 /// or two answers, and method data with a language tag and submethods.
 #[test]
@@ -4081,18 +4075,17 @@ fn kbdint_constructors_build_what_the_oracle_reads() {
     );
 }
 
-/// Whether the build `put` serves keyboard-interactive: its registered capability (open item 6,
-/// Gemini audit F-11), which the build derives from the library, not from the PUT's name.
+/// Whether the build `put` serves keyboard-interactive: its registered capability, which the build
+/// derives from the library, not from the PUT's name.
 fn has_kbdint(put: &str) -> bool {
     sshpuffin::put_registry::put_supports(put, sshpuffin::put_registry::KEYBOARD_INTERACTIVE)
 }
 
-/// Plan item A: the honest keyboard-interactive seeds, on every PUT. On libssh (but 0.8.3, which
-/// has no AES-GCM) and on wolfSSH 1.6.0, built with `--enable-keyboard-interactive` since
-/// 2026-11-30, the server asks one prompt and grants the password, and the client answers the
+/// The honest keyboard-interactive seeds, on every PUT. On libssh (but 0.8.3, which
+/// has no AES-GCM) and on wolfSSH 1.6.0, built with `--enable-keyboard-interactive`, the
+/// server asks one prompt and grants the password, and the client answers the
 /// prompt and opens its channel, with no finding and no policy violation (UA2 included: the claims
-/// name keyboard-interactive). The older wolfSSH builds, made before, have no keyboard-interactive:
-/// the server refuses it.
+/// name keyboard-interactive). A wolfSSH build without keyboard-interactive refuses it.
 #[test]
 fn kbdint_honest_logins_pass() {
     let _g = lock();
@@ -4137,8 +4130,7 @@ fn kbdint_honest_logins_pass() {
                 (true, true) => &[60, 52],
                 (true, false) => &[61, 90],
                 (false, true) => &[51],
-                // a client without keyboard-interactive still asks (Gemini audit F-11: this arm
-                // checked nothing)
+                // a client without keyboard-interactive still asks
                 (false, false) => &[50],
             };
             if !expected.iter().all(|t| sent.contains(t)) {
@@ -4154,9 +4146,9 @@ fn kbdint_honest_logins_pass() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Plan item C: a server answering a password-change request (RFC 4252 §8) with USERAUTH_SUCCESS,
+/// A server answering a password-change request (RFC 4252 §8) with USERAUTH_SUCCESS,
 /// or with a USERAUTH_FAILURE of partial success, says the password was changed; the deployment
-/// changes none (UA6, a conformance finding). The old password still proves the identity (R3).
+/// changes none (UA6, a conformance finding). The old password still proves the identity.
 #[test]
 fn ua6_a_success_to_a_password_change_request() {
     let change = |old: &[u8], new: &[u8]| {

@@ -1,4 +1,4 @@
-//! The identity model (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md). The honest identities' secrets
+//! The identity model. The honest identities' secrets
 //! exist only in the PUTs' setup; the attacker's signature has their public data and its own
 //! identities, one the honest parties trust or authorize and one they do not, for each role. The
 //! header's table (`SSH_IDENTITIES`, `crate::wire_auth::IDENTITIES`) says who holds each secret.

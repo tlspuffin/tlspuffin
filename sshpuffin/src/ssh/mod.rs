@@ -103,7 +103,7 @@ define_signature!(
     fn_auth_name_keyboard_interactive
     fn_kbdint_auth_data
     fn_kbdint_auth_data_with [opaque] // a length prefix before each field, see the legend
-    // The identities (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): the honest one's public data, and
+    // The identities: the honest one's public data, and
     // the attacker's own, with their secrets. No symbol holds an honest secret.
     fn_username_honest
     fn_channel_session

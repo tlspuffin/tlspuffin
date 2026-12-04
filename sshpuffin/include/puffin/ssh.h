@@ -19,8 +19,8 @@ extern "C"
     } SSH_AGENT_ROLE;
 
     /*
-     * The user-authentication method a SERVER lists in USERAUTH_FAILURE (rule coverage,
-     * 2026-12-01): SSH_LOGIN_DEFAULT lists "publickey,password", the bytes of the differential
+     * The user-authentication method a SERVER lists in USERAUTH_FAILURE:
+     * SSH_LOGIN_DEFAULT lists "publickey,password", the bytes of the differential
      * corpus; the others list that one method. The honest client harnesses follow the list
      * (wolfSSH's client by itself, libssh's as wolfSSH's does), so a two-PUT seed picks the method
      * of its login with its server's descriptor.
@@ -154,8 +154,8 @@ extern "C"
          */
         const char *server_sig_algs;
         /*
-         * Host-key pinning of a CLIENT (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md: the agent
-         * descriptor's trusted host key), through the library's own verification. NULL / 0: the
+         * Host-key pinning of a CLIENT (the agent descriptor's trusted host
+         * key), through the library's own verification. NULL / 0: the
          * client accepts any host key (sshpuffin pins every client). The pointers are valid during
          * create() only: the harness copies what it keeps. <known_hosts>: a known_hosts file with
          * the pinned key for host "puffin-dummy" (libssh: SSH_OPTIONS_KNOWNHOSTS, then
@@ -188,7 +188,7 @@ extern "C"
         void (*const rng_reseed)(const uint8_t *buffer, size_t length);
 
         /*
-         * The key log of the wire tap (hunt/ENTITY-AUTH-GENERALISATION-PLAN.md, section 4.2): copy
+         * The key log of the wire tap: copy
          * <agent>'s oldest key-derivation record not yet taken into <buf> and return its length, or
          * 0 if there is none. A record is three fields, each a big-endian uint32 length and its
          * bytes: K exactly as the library's KDF hashes it, the exchange hash H, and the session id
