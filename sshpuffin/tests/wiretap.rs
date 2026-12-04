@@ -1,11 +1,11 @@
-//! The wire tap and the wire oracle on real PUTs (`hunt/ENTITY-AUTH-GENERALISATION-LOG.md`).
+//! The wire tap and the wire oracle on real PUTs.
 //!
-//! - Phase 3: every `with-divergent` seed on every PUT of the binary passes the wire oracle (no
-//!   finding, nothing inconclusive); the dev witnesses, as they are and continued, give their row
-//!   of approach 1 against approach 2 (fixed builds must stay silent); draining the PUT's output
-//!   into the tap changes nothing the trace sees; the cost of the oracle.
-//! - Phase 2: every seed's sealed traffic decrypts completely, in both directions, and the exchange
-//!   hash recomputed from the wire equals the library's record and the claimed session id.
+//! - Every `with-divergent` seed on every PUT of the binary passes the wire oracle (no finding,
+//!   nothing inconclusive); the dev witnesses, as they are and continued, give their row of
+//!   approach 1 against approach 2 (fixed builds must stay silent); draining the PUT's output into
+//!   the tap changes nothing the trace sees; the cost of the oracle.
+//! - Every seed's sealed traffic decrypts completely, in both directions, and the exchange hash
+//!   recomputed from the wire equals the library's record and the claimed session id.
 //!
 //! Run with `--nocapture --test-threads=1` to see the summaries and the rows.
 
@@ -121,7 +121,7 @@ fn seeds_pass_the_wire_oracle() {
         let mut notes = std::collections::BTreeMap::<String, usize>::new();
         for (trace, name) in &seeds {
             if aborts(name, &put) {
-                continue; // a known crash of the PUT (`seeds::ABORTS`), triage's
+                continue; // a known crash of the PUT (`seeds::ABORTS`)
             }
             let (_res, approach1, ctx) = execute_on(&put, &[client, server], trace);
             if let Some(v) = approach1 {
@@ -146,7 +146,7 @@ fn seeds_pass_the_wire_oracle() {
                 // The one expected finding: wolfSSH 1.4.20-1.5.0 answers a client that starts a
                 // rekey before authentication and goes on authenticating, from
                 // inside its own rekey window (RFC 4253 section 7.1); wolfSSH 1.6.0
-                // and libssh do not (audit F-12).
+                // and libssh do not.
                 let expected = put.starts_with("wolfssh")
                     && put != "wolfssh160-asan"
                     && *name == "seed_client_attacker_kexinit_injection";
@@ -163,7 +163,7 @@ fn seeds_pass_the_wire_oracle() {
                     }
                     continue;
                 }
-                // Plan item C: libssh grants the password-change seed's request, UA6 (acknowledged
+                // libssh grants the password-change seed's request, UA6 (acknowledged
                 // for libssh in the campaigns' list, which these tests do not
                 // load); wolfSSH refuses it (libssh 0.8.3 has no AES-GCM: the seed
                 // ends at the KEX)
@@ -300,12 +300,10 @@ fn dev_witnesses_rows() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Phase 4, the held-out measurement (plan §7.2, Tier R; the freeze and the predictions are
-/// registered in hunt/ENTITY-AUTH-GENERALISATION-LOG.md before any run). The two runnable held-out
-/// bugs, with their existing witnesses, unchanged, on every build: approach 1's verdict, approach
-/// 2's wire findings per agent, SM7 between the two ends of the Terrapin relay, and the whole
-/// policy's message. It prints rows and asserts nothing: it is the measurement, not a regression
-/// test. Run it with `--ignored`.
+/// The held-out measurement: the two runnable held-out bugs, with their existing witnesses,
+/// unchanged, on every build: approach 1's verdict, approach 2's wire findings per agent, SM7
+/// between the two ends of the Terrapin relay, and the whole policy's message. It prints rows and
+/// asserts nothing: it is the measurement, not a regression test. Run it with `--ignored`.
 #[test]
 #[ignore]
 fn held_out_rows() {
@@ -481,7 +479,7 @@ fn catalogued_bugs_survive_the_campaign_acknowledgments() {
 
 // The drain's identity check is `wire_oracle_audit::the_output_drain_changes_no_knowledge_byte`: it
 // compares every knowledge encoding with every factory reseeded (`KnowledgeStore::compare` keeps
-// only the differential's whitelisted types, so a comparison through it was vacuous: audit F-05).
+// only the differential's whitelisted types, so a comparison through it would be vacuous).
 
 /// The cost of approach 2: all seeds with the security check after every step, with nothing (no
 /// tap, no oracle), the tap alone, and the tap with the oracle. A warm-up run first; every factory
@@ -553,7 +551,7 @@ fn seeds_decrypt_completely_and_their_exchange_hashes_agree() {
         let mut ciphers = std::collections::BTreeSet::new();
         for (trace, name) in &seeds {
             if aborts(name, &put) {
-                continue; // a known crash of the PUT (`seeds::ABORTS`), triage's
+                continue; // a known crash of the PUT (`seeds::ABORTS`)
             }
             let (_res, _a1, ctx) = execute_on(&put, &[client, server], trace);
             for agent in [client, server] {
@@ -677,10 +675,9 @@ fn the_ctr_seed_decrypts_on_every_put() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Keyboard-interactive is a PUT capability (open item 6, 2026-12-02): every libssh build has it,
-/// and wolfSSH 1.6.0, built with it since 2026-11-30; the older wolfSSH builds, built without it,
-/// do not. The build derives it from the library (`build.rs`, `with_derived_capabilities`); the
-/// tests read it from the registry.
+/// Keyboard-interactive is a PUT capability: every libssh build has it, and wolfSSH 1.6.0, built
+/// with it; the older wolfSSH builds, built without it, do not. The build derives it from the
+/// library (`build.rs`, `with_derived_capabilities`); the tests read it from the registry.
 #[test]
 fn keyboard_interactive_is_a_put_capability() {
     let puts = puts();
@@ -692,15 +689,15 @@ fn keyboard_interactive_is_a_put_capability() {
     assert!(!has_kbdint("no-such-put"));
 }
 
-/// Whether the build `put` serves keyboard-interactive: its registered capability (open item 6,
-/// Gemini audit F-11), which the build derives from the library, not from the PUT's name.
+/// Whether the build `put` serves keyboard-interactive: its registered capability, which the build
+/// derives from the library, not from the PUT's name.
 fn has_kbdint(put: &str) -> bool {
     sshpuffin::put_registry::put_supports(put, sshpuffin::put_registry::KEYBOARD_INTERACTIVE)
 }
 
 /// SM7 on the honest two-party relays (the Terrapin substrate): the two logs are recognised as one
 /// session (same session id, packets opened both ways), the accepted packets are prefixes of the
-/// sent ones, and the whole policy stays silent. Rule coverage (2026-12-01): the packet relay with
+/// sent ones, and the whole policy stays silent. Rule coverage: the packet relay with
 /// each login method, its server listing only that one; the server authenticates userHonest by it
 /// (its completion claim). A wolfSSH build without keyboard-interactive cannot serve that one.
 #[test]

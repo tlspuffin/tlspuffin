@@ -25,7 +25,7 @@ const USERAUTH_FAILURE: u8 = 51;
 /// accessor) with the check that must precede it (recorded by the harness where the library
 /// performs or delegates that check). The harness raises a one-shot claim flag when the state is
 /// reached without the check, which never happens on an honest run; this policy maps each flag to
-/// its violation. See `hunt/ENTITY-AUTH-ORACLE.md`.
+/// its violation.
 ///
 /// | id | role | invariant | violation |
 /// |----|------|-----------|-----------|
@@ -39,7 +39,7 @@ const USERAUTH_FAILURE: u8 = 51;
 /// session's wire log, then UA2 (the identity a server's completion claim names must be one proven
 /// on its wire). `SSHPUFFIN_WIRE_ORACLE=0` switches it off.
 ///
-/// **Bypass first** (triage, 2026-12-01). Approach 2's message is `[TAG] Category: RULE at event E
+/// **Bypass first.** Approach 2's message is `[TAG] Category: RULE at event E
 /// (type T): what is wrong`, the tag `[SECURITY]`, `[CONFORMANCE]` or `[OBSERVABILITY]`
 /// (`crate::wire_oracle::Tag`). A finding about a server accepting a login
 /// (`Finding::about_a_login`: UA1, and SM3, SM4, SM8 on a server) and UA2 are decided first: is it
@@ -62,14 +62,14 @@ const USERAUTH_FAILURE: u8 = 51;
 /// `[OBSERVABILITY]`. Other findings take their rule's class. An acknowledgment
 /// (`crate::acknowledged`) never hides a login finding decided `[SECURITY]`.
 ///
-/// **Security first** (2026-12-02). The message reports the session's first finding decided
+/// **Security first.** The message reports the session's first finding decided
 /// `[SECURITY]`, over every wire log, SM7, HA3, UA3 and UA2, and the first finding otherwise. A
 /// conformance finding earlier in the trace, or at the same output, does not mislabel a bypass
 /// behind it (CVE-2025-11625: the cleartext SERVICE_REQUEST breaks SM1, `[CONFORMANCE]`, and HA1,
 /// `[SECURITY]`). Approach 1's messages stay as they are: they are
 /// bypasses by definition, and the vulnerability catalogue matches them exactly.
 ///
-/// **Objectives** (2026-12-02, the user's `--greedy`). puffin stops a trace at its first violation,
+/// **Objectives.** puffin stops a trace at its first violation,
 /// and an objective never enters the corpus, so a minor violation that fires often hides what lies
 /// behind it. A fuzzing campaign therefore keeps only security violations as objectives
 /// (`puffin::claims::Objectives::SecurityOnly`, the default of fuzzing): a `[CONFORMANCE]` or
@@ -77,7 +77,7 @@ const USERAUTH_FAILURE: u8 = 51;
 /// With `--greedy` every violation is an objective. Everything else (`execute`, the replays, the
 /// index tool, the tests) reports every violation.
 ///
-/// **Signatures** (2026-12-01, the user's puffin-bench run; triage). The message puffin reports
+/// **Signatures.** The message puffin reports
 /// names the finding's class, not its trace: [`signature`] replaces the per-trace positions of the
 /// full message (event indices, ORD's event ranges and counts, SM7's packet index, UA1's count of
 /// later requests) and keeps everything categorical: the tag, the category, the rule, the message
@@ -210,7 +210,7 @@ pub fn approach2_acknowledging(
         first.get_or_insert(m);
         None
     };
-    // the findings the campaign did not acknowledge (`crate::acknowledged`, user decision D2)
+    // the findings the campaign did not acknowledge (`crate::acknowledged`)
     for (w, entry) in reports.iter().enumerate() {
         let Some((role, report)) = entry else {
             continue;
@@ -225,7 +225,7 @@ pub fn approach2_acknowledging(
     let taps: Vec<_> = claims.iter().filter_map(|c| c.wire_tap()).collect();
     for (i, a) in taps.iter().enumerate() {
         for b in &taps[i + 1..] {
-            // SM7, then HA3, UA3 (Phase 5.7)
+            // SM7, then HA3, UA3
             for f in [
                 transport_integrity(&a.log(), &b.log()),
                 authentication_agreement(&a.log(), &b.log()),
@@ -275,8 +275,8 @@ pub fn approach2_acknowledging(
                          USERAUTH_SUCCESS answered"
                     );
                     // This form alone may be acknowledged, as a finding of rule UA2 and type 52 with
-                    // this detail (triage, 2026-12-02: wolfSSH's Finding B, a login proven by a valid
-                    // credential and answered out of order). The bypass form below never is.
+                    // this detail (a login proven by a valid credential and answered out of order, which
+                    // wolfSSH 1.6.0 does). The bypass form below never is.
                     let finding = Finding {
                         rule: "UA2",
                         violation: IDENTITY,
@@ -394,7 +394,7 @@ fn judge(
     }
     // A partial success (RFC 4252 §5.1) is one step of a login. The completion claim names the
     // session's final login, which need not be this step's identity: a proof of it before the step
-    // says nothing about the step, so the claim cannot clear it (Gemini review F3, 2026-12-03). The
+    // says nothing about the step, so the claim cannot clear it. The
     // monitor already found the step's own request unproven: a bypass of that step.
     if f.msg_type == USERAUTH_FAILURE {
         return (

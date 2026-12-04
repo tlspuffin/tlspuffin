@@ -7,7 +7,7 @@
  * allow-list, a cross-vendor accept/reject asymmetry becomes a detectable
  * differential finding (no claims / security oracle needed).
  *
- * The identity model (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): the honest identities' secrets
+ * The identity model: the honest identities' secrets
  * exist only in the PUTs' setup; the attacker (the fuzzer's trace) has their public data, and its
  * own identities, one the honest parties trust or authorize and one they do not, for each role:
  *   userHonest               key keyHonest (RSA-3072), password "passwordHonest"  -> AUTHORIZED
@@ -67,7 +67,7 @@ static const SshAuthorizedPassword SSH_AUTHORIZED_PW[] = {
 };
 
 /*
- * Who holds each identity's secret (hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md): "attacker" (the
+ * Who holds each identity's secret: "attacker" (the
  * trace), "server" or "client" (the honest PUTs). The harnesses do not use this table; sshpuffin
  * reads it (wire_auth::IDENTITIES): the attacker's signature has the secrets of the identities it
  * holds only, and the oracle knows which identities the attacker cannot prove.

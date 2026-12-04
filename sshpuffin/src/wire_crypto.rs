@@ -1,4 +1,4 @@
-//! Decryption of a wire log (Phase 2 of `hunt/ENTITY-AUTH-GENERALISATION-PLAN.md`, §4.2).
+//! Decryption of a wire log.
 //!
 //! The tap (`crate::wiretap`) keeps each direction's bytes after its first NEWKEYS raw, and records
 //! every key derivation of the PUT's library: K exactly as its KDF hashes it, H and the session id.
@@ -16,12 +16,12 @@
 //! else, a missing key record or a packet that does not authenticate ends that direction with a
 //! status saying why: never a guess.
 //!
-//! **Scope** (decisions of 2026-11-26). This module must read at least what sshpuffin's mapper can
+//! **Scope.** This module must read at least what sshpuffin's mapper can
 //! write (`crate::ssh::fn_impl::fn_crypto`, whose module docs list it): curve25519-sha256,
 //! ChaCha20-Poly1305, AES-256-GCM, AES-256-CTR with HMAC-SHA2-256. **Extending the mapper requires
 //! extending this module (and `wire_auth` for signatures) accordingly**; the guard is
 //! `tests::the_oracle_opens_everything_the_mapper_seals`. Beyond that, it covers what an attacker
-//! can make a PUT negotiate by naming it, i.e. the PUTs' default offers (user decision D6): the
+//! can make a PUT negotiate by naming it, i.e. the PUTs' default offers: the
 //! one-round methods (ECDH, curve25519, the hybrid post-quantum ones, fixed-group DH) and DH group
 //! exchange (RFC 4419, offered by default by libssh 0.12.2 and wolfSSH 1.6.0). A method it does not
 //! know is inconclusive for the checks that need its transcript.

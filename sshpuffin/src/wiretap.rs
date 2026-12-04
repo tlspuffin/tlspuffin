@@ -1,6 +1,6 @@
 //! The wire tap: what each PUT agent was delivered and what it emitted, in its own order.
 //!
-//! See `hunt/ENTITY-AUTH-GENERALISATION-PLAN.md` (§4.1–§4.2). `CAgent` records every byte delivered
+//! `CAgent` records every byte delivered
 //! to its PUT (`add_to_inbound`, only what the harness accepted) and every byte the PUT emits (read
 //! from the harness at the end of each `progress`, after a `WireEvent::Tick`, or when the trace
 //! takes it) into one `WireLog` per agent session. The log is the PUT's own view
@@ -41,16 +41,13 @@ const MAX_LINE: usize = 1024;
 /// larger ones; anything above this is treated as a malformed stream.
 const MAX_PACKET: usize = 256 * 1024;
 
-/// What the cleartext framer frames (`hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md` §12). RFC 4253 §6
+/// What the cleartext framer frames. RFC 4253 §6
 /// asks for a packet of at least 16 bytes (a packet_length of 12), a multiple of 8 bytes, with at
 /// least four bytes of padding. libssh accepts less. A tap that refuses such a packet loses the
-/// rest of the direction, so the tap frames it, down to a packet_length of 4 (R10) and any padding
-/// that leaves a message number (R6), and
+/// rest of the direction, so the tap frames it, down to a packet_length of 4 and any padding
+/// that leaves a message number, and
 /// records how it was framed ([`Frame`]). FR2 (`crate::wire_oracle`) reports a PUT that accepts or
 /// sends a packet below RFC 4253 §6's bounds, and the oracle goes on judging what follows it.
-/// (Until 2026-12-02 the oracle did not report the acceptance, except under a switch,
-/// `SSHPUFFIN_STRICT_FRAMING`, that refused such packets again and blinded the oracle after them:
-/// FR2 replaces it.)
 const MIN_PACKET_LENGTH: usize = 4;
 
 /// How a binary packet was framed (RFC 4253 §6), cleartext or sealed: what FR2 judges.
@@ -86,14 +83,13 @@ impl Frame {
     /// How the packet breaks RFC 4253 §6's lower bounds, in a fixed order (which acknowledgment
     /// rows name): its size, its alignment, its padding, an empty payload. `None` within them. A
     /// payload holds at least its message number (RFC 4253 §6): the cleartext framer leaves an
-    /// empty one unframed (FR1), a sealed one is framed and reported here (Gemini review F2,
-    /// 2026-12-03).
+    /// empty one unframed (FR1), a sealed one is framed and reported here.
     ///
     /// The minimum size (16 bytes, or the block size) applies where the length is aligned with the
     /// rest. Where it is outside the alignment (AEAD, encrypt-then-MAC) the aligned packet_length
     /// and the padding of four bound it: OpenSSH sends a 1-byte payload under ChaCha20-Poly1305
     /// with a packet_length of 8, 12 bytes with the length, and reads a packet_length from 5
-    /// (`packet.c`); libssh 0.12.2 does the same (an honest USERAUTH_SUCCESS, 2026-12-02).
+    /// (`packet.c`); libssh 0.12.2 does the same (an honest USERAUTH_SUCCESS).
     pub fn faults(&self) -> Option<String> {
         let block = usize::from(self.block.max(8));
         let total = 4 + self.length as usize;
@@ -322,7 +318,7 @@ impl DirState {
                     // as long as the packet fills the 8-byte first block a PUT
                     // reads in the clear (§6), the frame then being the same
                     // however the PUT reads it: libssh accepts a packet_length
-                    // of 4, and refusing it lost the whole direction (R10; FR2 reports
+                    // of 4, and refusing it lost the whole direction (FR2 reports
                     // it: MIN_PACKET_LENGTH). Below 4 the first block reaches into the next packet:
                     // the tap cannot know which frame the PUT cuts
                     if !(MIN_PACKET_LENGTH..=MAX_PACKET).contains(&packet_length) {
@@ -336,7 +332,7 @@ impl DirState {
                     // minimum of four leaves the frame unambiguous: it is
                     // framed, as the sealed path does (`wire_crypto`), since
                     // libssh accepts it and refusing it lost the whole direction
-                    // (R6 of `hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md`; FR2 reports it)
+                    // (FR2 reports it)
                     if padding + 2 > packet_length {
                         return self.unframe(dir, events);
                     }

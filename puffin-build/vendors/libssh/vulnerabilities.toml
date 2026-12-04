@@ -80,7 +80,7 @@ references = [
 ]
 
 [CVE-2026-59847.find]
-by_puffin = true # the wire oracle's FR1 on libssh 0.10.4, Phase 4 held-out runs, 2026-12-02
+by_puffin = true # the wire oracle's FR1, in campaigns on libssh 0.10.4 (2026-12-02)
 asan = false # a missing check: no memory error, the claim oracle sees it
 
 [[CVE-2026-59847.patches]]

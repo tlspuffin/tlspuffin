@@ -1,11 +1,17 @@
 //! The wire oracle: approach 2 of the entity-authentication oracle, checked on an agent's wire log
-//! (`crate::wiretap`) rather than on its library's state. See
-//! `hunt/ENTITY-AUTH-GENERALISATION-PLAN.md` (§4.3–§5) and its work log.
+//! (`crate::wiretap`) rather than on its library's state.
 //!
 //! [`monitor`] walks one ordered timeline per agent: the cleartext packets and the packets
 //! `crate::wire_crypto` decrypted, both directions. It tracks only protocol state defined by the
 //! RFCs: the KEX windows, which directions are keyed, outstanding requests, and authentication.
-//! Beliefs are read from what the PUT *sends* (plan §4.3, O1–O5), not from its library.
+//! Beliefs are read from what the PUT *sends*, not from its library:
+//! - O1, a server's USERAUTH_SUCCESS (52): the client is authenticated (RFC 4252 §5.1);
+//! - O2, a server's message from 80: the client is authenticated (RFC 4252 §6);
+//! - O3, a client's message from 80: its user authentication succeeded (RFC 4252 §6);
+//! - O4, a client's SERVICE_REQUEST (5) or USERAUTH_REQUEST (50) under new keys: the server's host
+//!   authentication succeeded (RFC 4253 §8, §10);
+//! - O5, a client's USERAUTH_REQUEST carrying a signature or a password: it released a credential
+//!   to this session (RFC 4252 §7, §8).
 //!
 //! | rule | statement | violation |
 //! |------|-----------|-----------|
@@ -13,23 +19,23 @@
 //! | UA0 | a server sends USERAUTH_SUCCESS at most once (RFC 4252 §5.1) | "Out-of-order message sent" |
 //! | SM2, SM3, SM4 (clients) | a PUT answers positively a message delivered where the RFCs forbid it: in the peer's KEX window (SM2), connection protocol before authentication (SM3, RFC 4252 §6), the other direction's message (SM4). A USERAUTH_FAILURE of partial success answers positively (RFC 4252 §5.1). A server answers its USERAUTH_REQUESTs and INFO_RESPONSEs in order: the one an answer judges is the oldest unanswered, which keeps its own window | "Out-of-order message accepted" |
 //! | SM4 (servers) | a server that was delivered a USERAUTH_SUCCESS (a client never sends one) serves the connection protocol without having sent one itself: it acted on it (the CVE-2018-10933 shape) | "Out-of-order message accepted" |
-//! | UA1 | each USERAUTH_SUCCESS a server sends (O1), and each USERAUTH_FAILURE of partial success (RFC 4252 §5.1: "the authentication request to which this is a response was successful"; it authenticates no one yet, only a USERAUTH_SUCCESS does), answers, in order (RFC 4252 §5.1), a request that proved, under keys, an authorized identity for the connection service (for keyboard-interactive, an INFO_RESPONSE answering with the user's authorized password, in the exchange of a request for that service; the request alone proves nothing. A solicited response that proved it, and that the server answered with a further INFO_REQUEST, proves it for the exchange's later rounds, RFC 4256 §3.3); a server sending a positive connection-protocol message (O2) sent USERAUTH_SUCCESS first. In a settled log, a request the PUT left unanswered until the next delivery was dropped (it was idle with it) and takes no answer (R2), nor ends the keyboard-interactive exchange it arrived in | "User authentication unjustified" |
-//! | UA4 | a server answering USERAUTH_SUCCESS (or a USERAUTH_FAILURE of partial success) to a publickey request whose algorithm name is not its signature's accepted an algorithm it does not support (RFC 4252 §7: it must reject the request). The signature, over the name as sent, still proves the identity (R3) | "Credential algorithm mismatch accepted" |
+//! | UA1 | each USERAUTH_SUCCESS a server sends (O1), and each USERAUTH_FAILURE of partial success (RFC 4252 §5.1: "the authentication request to which this is a response was successful"; it authenticates no one yet, only a USERAUTH_SUCCESS does), answers, in order (RFC 4252 §5.1), a request that proved, under keys, an authorized identity for the connection service (for keyboard-interactive, an INFO_RESPONSE answering with the user's authorized password, in the exchange of a request for that service; the request alone proves nothing. A solicited response that proved it, and that the server answered with a further INFO_REQUEST, proves it for the exchange's later rounds, RFC 4256 §3.3); a server sending a positive connection-protocol message (O2) sent USERAUTH_SUCCESS first. In a settled log, a request the PUT left unanswered until the next delivery was dropped (it was idle with it) and takes no answer, nor ends the keyboard-interactive exchange it arrived in | "User authentication unjustified" |
+//! | UA4 | a server answering USERAUTH_SUCCESS (or a USERAUTH_FAILURE of partial success) to a publickey request whose algorithm name is not its signature's accepted an algorithm it does not support (RFC 4252 §7: it must reject the request). The signature, over the name as sent, still proves the identity | "Credential algorithm mismatch accepted" |
 //! | UA7 | a server answering positively (USERAUTH_SUCCESS, or a USERAUTH_FAILURE of partial success) a host-bound publickey request (`publickey-hostbound-v00@openssh.com`, OpenSSH `PROTOCOL` §2.5) checked that the server host key it carries is the one the server presented in its initial key exchange, as sshd does: else a signature bound to another host is accepted (a relay defeats the binding). Undecided when that key is not known here (no initial key exchange the wire reproduces) | "Host binding bypass" |
 //! | SM5 | a client sending a positive connection-protocol message (O3) got a USERAUTH_SUCCESS answering one of its own outstanding requests, under keys. A keyboard-interactive request stays outstanding through the INFO_REQUESTs of its exchange, which the server may end with a USERAUTH_SUCCESS after any of them (RFC 4256 §3.4); an INFO_RESPONSE is no request. The detail says how the message was sent (under keys, in cleartext) and how the latest USERAUTH_SUCCESS that answered none came (none was delivered; in cleartext, during the key exchange; during a key exchange; under keys, before any request; under keys, every request answered already), which acknowledgment rows name | "Authentication success unjustified" |
-//! | SM8 (servers) | a server acts on an INFO_RESPONSE that no INFO_REQUEST of its own solicited: it answers it with USERAUTH_SUCCESS, a further INFO_REQUEST, or a USERAUTH_FAILURE of partial success (RFC 4252 §5.1: the step succeeded). A response is solicited when an INFO_REQUEST of the server's keyboard-interactive exchange awaits one as it arrives; a USERAUTH_SUCCESS or FAILURE, or a new USERAUTH_REQUEST, ends the exchange (RFC 4256 §3.2–§3.4, RFC 4252 §5), unless the PUT drops that request unanswered (R2: libssh drops a malformed one). Judged on the response, not on the answer: after a solicited response, no INFO_REQUEST is outstanding at an honest USERAUTH_SUCCESS | "Out-of-order message accepted" |
+//! | SM8 (servers) | a server acts on an INFO_RESPONSE that no INFO_REQUEST of its own solicited: it answers it with USERAUTH_SUCCESS, a further INFO_REQUEST, or a USERAUTH_FAILURE of partial success (RFC 4252 §5.1: the step succeeded). A response is solicited when an INFO_REQUEST of the server's keyboard-interactive exchange awaits one as it arrives; a USERAUTH_SUCCESS or FAILURE, or a new USERAUTH_REQUEST, ends the exchange (RFC 4256 §3.2–§3.4, RFC 4252 §5), unless the PUT drops that request unanswered (libssh drops a malformed one). Judged on the response, not on the answer: after a solicited response, no INFO_REQUEST is outstanding at an honest USERAUTH_SUCCESS | "Out-of-order message accepted" |
 //! | SM8 (clients) | a client sends an INFO_RESPONSE only to an INFO_REQUEST of a keyboard-interactive exchange it started (RFC 4256 §3.4) | "Out-of-order message sent" |
-//! | UA6 | a server answering a password-change request (RFC 4252 §8, the boolean TRUE) with USERAUTH_SUCCESS, or with a USERAUTH_FAILURE of partial success, says the password was changed (§8). The deployment changes none: the allow-list is fixed, and the harnesses refuse a change where the library shows it to them (wolfSSH; libssh's server API does not). The old password still proves the identity (R3, UA1) | "Password change claimed" |
+//! | UA6 | a server answering a password-change request (RFC 4252 §8, the boolean TRUE) with USERAUTH_SUCCESS, or with a USERAUTH_FAILURE of partial success, says the password was changed (§8). The deployment changes none: the allow-list is fixed, and the harnesses refuse a change where the library shows it to them (wolfSSH; libssh's server API does not). The old password still proves the identity (UA1) | "Password change claimed" |
 //! | UA5 | a server answering an INFO_RESPONSE whose number of responses is not its INFO_REQUEST's number of prompts (the number it announces, if it does not parse), or a solicited one that does not parse, with anything but a USERAUTH_FAILURE that is not of partial success (RFC 4256 §3.4: it must send a failure) | "Interactive response mismatch accepted" |
 //! | HA1 | a client committing to a key exchange (its first service, user-auth or connection message under its keys, O4) was delivered, *before* that, a KEX reply of that exchange whose H (recomputed from the wire) is the library's and whose signature verifies under its host key. A client's first commitment in cleartext is judged so on the initial key exchange: committing past it with no host-key signature verified is committing to an unauthenticated server (CVE-2025-11625) | "Host authentication unjustified" |
-//! | HA2 | a client pinned to a host key (its descriptor's `trusted_host`, hunt/PLAN-2026-12-01-ONE-IDENTITY-MODEL.md) commits only to a key exchange whose reply, the one HA1 accepted, carries that key | "Untrusted host key accepted" |
-//! | HA1 (transcript) | where no delivered reply gives the library's H but one's signature verifies over the library's H itself, the library and the signer agree on an H the wire does not give: the library hashed something the wire did not carry, or reads the transcript otherwise than the oracle (R5) | "Exchange hash not reproducible" |
-//! | FR1 | a PUT going on (any output but DISCONNECT) after an input the tap could not read for what it is: a frame it cannot cut, a sealed packet whose MAC or AEAD tag does not verify, or one that decrypts to a malformed frame. The inputs after it are unknown: the beliefs that depend on them are inconclusive (R6) | "Unauthenticated input accepted" / "Malformed input accepted" |
-//! | FR2 | a PUT sends only packets within RFC 4253 §6's bounds, and does not go on (any output but DISCONNECT) after it was delivered one outside them: at least 4 bytes of padding, and a multiple of the cipher's block size or 8 of at least 16 bytes (or the block size); under an AEAD cipher or encrypt-then-MAC, whose length is not encrypted, the packet_length alone is aligned, with no other minimum (RFC 5647 §7.2; OpenSSH). The packet framed, so the oracle goes on judging what follows (plan item D, replacing `SSHPUFFIN_STRICT_FRAMING`; `crate::wiretap::Frame`) | "Undersized packet accepted" / "Undersized packet sent" |
+//! | HA2 | a client pinned to a host key (its descriptor's `trusted_host`) commits only to a key exchange whose reply, the one HA1 accepted, carries that key | "Untrusted host key accepted" |
+//! | HA1 (transcript) | where no delivered reply gives the library's H but one's signature verifies over the library's H itself, the library and the signer agree on an H the wire does not give: the library hashed something the wire did not carry, or reads the transcript otherwise than the oracle | "Exchange hash not reproducible" |
+//! | FR1 | a PUT going on (any output but DISCONNECT) after an input the tap could not read for what it is: a frame it cannot cut, a sealed packet whose MAC or AEAD tag does not verify, or one that decrypts to a malformed frame. The inputs after it are unknown: the beliefs that depend on them are inconclusive | "Unauthenticated input accepted" / "Malformed input accepted" |
+//! | FR2 | a PUT sends only packets within RFC 4253 §6's bounds, and does not go on (any output but DISCONNECT) after it was delivered one outside them: at least 4 bytes of padding, and a multiple of the cipher's block size or 8 of at least 16 bytes (or the block size); under an AEAD cipher or encrypt-then-MAC, whose length is not encrypted, the packet_length alone is aligned, with no other minimum (RFC 5647 §7.2; OpenSSH). The packet framed, so the oracle goes on judging what follows (`crate::wiretap::Frame`) | "Undersized packet accepted" / "Undersized packet sent" |
 //! | SEC1 | a client sends a credential (O5) only under keys, and only where HA1 held for the key exchange it is sealed under | "Credential leak" |
-//! | SM6 | under strict KEX (both first KEXINITs announce it; OpenSSH `PROTOCOL`), the initial KEX carries only each side's KEXINIT (first), the negotiated method's messages of that side (and the guessed packet a KEXINIT announces, RFC 4253 §7.1), and NEWKEYS. A PUT sending another message (one SM1 allows) breaks it, except an UNIMPLEMENTED answering a breach. After a breach is delivered, the PUT must end the session by the peer's NEWKEYS, and must not go beyond the key exchange before that (user decision D1, 2026-11-26: libssh ends it at NEWKEYS, which is as safe). (The sequence-number reset is the tap's: a PUT that does not reset fails to decrypt.) | "Out-of-order message sent" / "Out-of-order message accepted" |
+//! | SM6 | under strict KEX (both first KEXINITs announce it; OpenSSH `PROTOCOL`), the initial KEX carries only each side's KEXINIT (first), the negotiated method's messages of that side (and the guessed packet a KEXINIT announces, RFC 4253 §7.1), and NEWKEYS. A PUT sending another message (one SM1 allows) breaks it, except an UNIMPLEMENTED answering a breach. After a breach is delivered, the PUT must end the session by the peer's NEWKEYS, and must not go beyond the key exchange before that (libssh ends it at NEWKEYS, which is as safe). (The sequence-number reset is the tap's: a PUT that does not reset fails to decrypt.) | "Out-of-order message sent" / "Out-of-order message accepted" |
 //! | SM7 | two-party: for two PUTs of one session (the same session id), the packets each accepted under a key exchange's keys are, in order, a prefix of those its peer sent under them (RFC 4253 §6.4; the Terrapin prefix truncation breaks it) | "Transport integrity violation" |
-//! | HA3, UA3 | two-party: for two PUTs of one session (as SM7 pairs them), every key exchange the client commits under is one the server computed (the same H and K, HA3); every identity the server authenticated is one the client requested there, and the request the client saw answered by USERAUTH_SUCCESS is one the server authenticated (UA3, the rogue-session class). Within one paired session the attacker never knows K, so a disagreement is an integrity failure in either mode (plan §5.1, §5.2; Phase 5.7) | "Authentication disagreement" |
+//! | HA3, UA3 | two-party: for two PUTs of one session (as SM7 pairs them), every key exchange the client commits under is one the server computed (the same H and K, HA3); every identity the server authenticated is one the client requested there, and the request the client saw answered by USERAUTH_SUCCESS is one the server authenticated (UA3, the rogue-session class). Within one paired session the attacker never knows K, so a disagreement is an integrity failure in either mode | "Authentication disagreement" |
 //! | ORD | the order of a tick is not known and decides: one possible order breaks a rule and another explains the tick, or two that explain it leave different states (see "Order within a tick") | "Ambiguous order" |
 //!
 //! **Classes.** [`Finding::class`] tells a security property (entity authentication, secrecy,
@@ -37,7 +43,7 @@
 //! grants nothing by itself: the window rules, UA0, the PUT's own strict-KEX messages). Both are
 //! violations; the class is for triage and measurement.
 //!
-//! **Tags** (triage, 2026-12-01: bypass first). The policy (`crate::violation`) reports a finding
+//! **Tags.** The policy (`crate::violation`) reports a finding
 //! as `[SECURITY]`, `[CONFORMANCE]` or `[OBSERVABILITY]` ([`Tag`]) with a fixed category
 //! ([`Finding::category`]). A finding about a server accepting a login ([`Finding::about_a_login`])
 //! is decided by the identity the server authenticated, which its completion claim names (the
@@ -56,9 +62,9 @@
 //! cryptography of sshpuffin's mapper (`crate::ssh::fn_impl::fn_crypto`), by design: **extending
 //! the mapper requires extending the oracle accordingly** (see `crate::wire_crypto`). Beyond that,
 //! it covers what an attacker can make a PUT negotiate or verify by naming it, the PUTs' default
-//! offers (user decision D6, 2026-11-26): DH group exchange, Ed25519 and ECDSA among them, and
+//! offers: DH group exchange, Ed25519 and ECDSA among them, and
 //! OpenSSH's host-bound publickey method, libssh 0.12's client default
-//! (`crate::wire_auth::HOSTBOUND`, 2026-12-01).
+//! (`crate::wire_auth::HOSTBOUND`).
 //!
 //! **Rejections.** An UNIMPLEMENTED (RFC 4253 §11.4) rejects the input whose sequence number it
 //! names: a server's queued USERAUTH_REQUEST or INFO_RESPONSE leaves the queue with it (wolfSSH
@@ -90,7 +96,7 @@
 //! ORD is settled by replaying the trace in exact order (`SSHPUFFIN_EXACT_ORDER=1`,
 //! `crate::put::set_exact_order`): one byte per delivery, the PUT settled before each, so that
 //! every tick is in exact order and the replay gives the ordinary findings, or none. Neither the
-//! corpus seeds nor the fuzzing corpora measured (2026-11-26, see the work log) have an input
+//! corpus seeds nor the fuzzing corpora measured have an input
 //! completing two messages: ORD costs nothing there. A log whose PUT did not settle (still emitting
 //! after `crate::put::MAX_SETTLE` ticks) loses the mark, and every tick of it with inputs and
 //! outputs is searched, starting with an output or not.
@@ -100,12 +106,12 @@
 //! that fails its integrity check, or a frame the tap cannot cut, is reported when the PUT goes on
 //! after it (FR1), and the beliefs after it are inconclusive too: what followed is unknown. The
 //! input takes its place in its tick, as any input: an output of that tick that may precede it
-//! makes FR1 ORD's cause (unless the PUT was settled and it was the tick's first input). (Until R6
-//! the monitor judged on what the tap saw after such an input; the failure then surfaced later, as
-//! a misleading UA1 or UA2.) A packet below RFC 4253 §6's bounds whose frame is unambiguous (a
-//! padding under four, a packet_length from 4, a size off the block) is framed (`crate::wiretap`),
-//! on the cleartext and the sealed paths alike: the PUT that goes on after it is FR2, a conformance
-//! finding, and the beliefs after it stand.
+//! makes FR1 ORD's cause (unless the PUT was settled and it was the tick's first input). Judging on
+//! what the tap saw after such an input would surface the failure later, as a misleading UA1 or
+//! UA2. A packet below RFC 4253 §6's bounds whose frame is unambiguous (a padding under four, a
+//! packet_length from 4, a size off the block) is framed (`crate::wiretap`), on the cleartext and
+//! the sealed paths alike: the PUT that goes on after it is FR2, a conformance finding, and the
+//! beliefs after it stand.
 //!
 //! UA2 (the server's claimed identity against the proven one) needs the claims and is checked by
 //! `SshSecurityViolationPolicy`, from [`Report::justified`].
@@ -140,24 +146,24 @@ pub const HOST_BINDING: &str = "Host binding bypass";
 pub const AMBIGUOUS: &str = "Ambiguous order";
 /// Two PUTs of one session: one accepted a packet its peer did not send there (SM7).
 pub const TRANSPORT: &str = "Transport integrity violation";
-/// HA3, UA3 (Phase 5.7): the two ends of one session disagree on its key exchange or identity.
+/// HA3, UA3: the two ends of one session disagree on its key exchange or identity.
 pub const DISAGREEMENT: &str = "Authentication disagreement";
-/// HA2 (Phase 5): a client pinned to a host key committed to a key exchange under another one.
+/// HA2: a client pinned to a host key committed to a key exchange under another one.
 pub const UNTRUSTED_HOST: &str = "Untrusted host key accepted";
-/// HA1, R5: the library and the signer agree on an H the wire does not give.
+/// HA1: the library and the signer agree on an H the wire does not give.
 pub const TRANSCRIPT: &str = "Exchange hash not reproducible";
-/// FR1, R6: the PUT went on after a sealed input whose MAC or AEAD tag does not verify.
+/// FR1: the PUT went on after a sealed input whose MAC or AEAD tag does not verify.
 pub const UNAUTHENTIC: &str = "Unauthenticated input accepted";
-/// FR1, R6: the PUT went on after an input the tap cannot frame.
+/// FR1: the PUT went on after an input the tap cannot frame.
 pub const MALFORMED: &str = "Malformed input accepted";
-/// FR2 (plan item D, 2026-12-02): the PUT went on after a packet below RFC 4253 §6's bounds.
+/// FR2: the PUT went on after a packet below RFC 4253 §6's bounds.
 pub const FRAMING_ACCEPTED: &str = "Undersized packet accepted";
 /// FR2: the PUT sent a packet below RFC 4253 §6's bounds.
 pub const FRAMING_SENT: &str = "Undersized packet sent";
 /// UA5: a server accepted an INFO_RESPONSE whose number of responses is not its INFO_REQUEST's
 /// number of prompts (RFC 4256 §3.4).
 pub const RESPONSE_MISMATCH: &str = "Interactive response mismatch accepted";
-/// UA6 (plan item C): a server answered a password-change request as if it had changed the
+/// UA6: a server answered a password-change request as if it had changed the
 /// password.
 pub const PASSWORD_CHANGE: &str = "Password change claimed";
 /// The environment variable that replays in exact order (`crate::put::set_exact_order`).
@@ -252,7 +258,7 @@ impl Finding {
 }
 
 /// Every rule the wire oracle and the policy report: the rule table above, and UA2, the policy's
-/// (`crate::violation`). Rule coverage (triage, 2026-12-01): each has a positive control, a
+/// (`crate::violation`). Rule coverage: each has a positive control, a
 /// hand-built log that fires it (`tests/wire_oracle_audit.rs`), and template seeds in the corpus,
 /// from which a mutation can reach the defect it detects (`crate::ssh::seeds::TEMPLATES`).
 pub const RULES: &[&str] = &[
@@ -260,7 +266,7 @@ pub const RULES: &[&str] = &[
     "HA1", "HA2", "FR1", "FR2", "SEC1", "SM6", "SM7", "HA3", "UA3", "ORD",
 ];
 
-/// What a finding is, decided by the policy (`crate::violation`; triage, 2026-12-01: bypass first).
+/// What a finding is, decided by the policy (`crate::violation`), which reports a bypass first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tag {
     /// A breach of entity authentication, secrecy or integrity, or a login no input proved.
@@ -336,7 +342,7 @@ pub struct Report {
     /// In timeline order.
     pub findings: Vec<Finding>,
     pub inconclusive: Vec<String>,
-    /// Observations that are not objectives: the requests a settled PUT dropped unanswered (R2).
+    /// Observations that are not objectives: the requests a settled PUT dropped unanswered.
     pub notes: Vec<String>,
     /// Server side: the identities of the requests its USERAUTH_SUCCESS answered, proven.
     pub justified: Vec<Identity>,
@@ -635,7 +641,7 @@ impl Window {
 enum HostCheck {
     Valid,
     Failed(String),
-    /// R5: a reply's signature verifies over the library's H, which the wire does not give.
+    /// A reply's signature verifies over the library's H, which the wire does not give.
     NotReproducible(String),
     Undecided(String),
 }
@@ -655,7 +661,7 @@ struct Pending {
     /// server answers it positively.
     breach: Option<(&'static str, &'static str)>,
     /// A request: the keyboard-interactive exchange it ended as it arrived, which goes on if the
-    /// PUT drops the request unanswered (R2).
+    /// PUT drops the request unanswered.
     abandoned: Option<Exchange>,
     /// A publickey request naming another algorithm than its signature's: (named, signature's).
     mismatch: Option<(Vec<u8>, Vec<u8>)>,
@@ -741,7 +747,7 @@ struct Ctx<'a> {
     in_failure: Option<InputFailure>,
 }
 
-/// An input the tap could not read for what it is (R6): its event, why, and whether a MAC or AEAD
+/// An input the tap could not read for what it is: its event, why, and whether a MAC or AEAD
 /// tag failed.
 struct InputFailure {
     event: usize,
@@ -749,7 +755,7 @@ struct InputFailure {
     integrity: bool,
     /// The sequence numbers of the inputs delivered with it, before it: an UNIMPLEMENTED naming
     /// one answers that input, not the unreadable one (libssh answers an unknown type so, then
-    /// fails on the bytes after it: the 419 FR1 of the first measurement, 2026-11-26).
+    /// fails on the bytes after it).
     earlier: Vec<u32>,
 }
 
@@ -824,9 +830,8 @@ impl InputFailure {
 
     /// The unreadable input as an input of the timeline, after the messages of its event: it takes
     /// its place in its tick's delivery, whose order with the tick's outputs is unknown: an output
-    /// of that tick may precede it. Until 2026-12-01 FR1 took the recorded order, all inputs
-    /// first: the libssh 0.12.2 client's own USERAUTH_REQUEST before its fatal decryption error
-    /// was FR1 (the 11 FR1 "Unauthenticated input accepted" of the cassis bench, triage).
+    /// of that tick may precede it. The recorded order, all inputs first, would make FR1 of the
+    /// libssh 0.12.2 client's own USERAUTH_REQUEST, sent before its fatal decryption error.
     fn stand_in(&self) -> Msg {
         Msg {
             event: self.event,
@@ -923,8 +928,7 @@ struct State {
     undersized_read: [Option<(usize, String)>; 2],
     /// FR2 fired on an accepted input, on a sent packet.
     /// Per kind of packet, cleartext ([0]) and sealed ([1]): an acknowledged cleartext FR2
-    /// (libssh's) does not hide a sealed one later in the session (Gemini review Q2,
-    /// 2026-12-03).
+    /// (libssh's) does not hide a sealed one later in the session.
     fr2_accepted: [bool; 2],
     fr2_sent: [bool; 2],
     // strict KEX (SM6)
@@ -1090,7 +1094,7 @@ impl State {
             (Role::Server, USERAUTH_SUCCESS) => self.success_delivered = true,
             (Role::Server, USERAUTH_REQUEST) => {
                 // a new request abandons the attempt before it (RFC 4252 §5), unless the PUT drops
-                // it unanswered (R2)
+                // it unanswered
                 let abandoned = self.exchange.take();
                 // every request is queued, to keep the answers aligned; only one delivered under
                 // keys can prove anything (one delivered out of window is SM2's concern, not a
@@ -1219,8 +1223,7 @@ impl State {
             (Role::Client, USERAUTH_60) if valid && m.sealed => match self.client_pending.front() {
                 // an INFO_REQUEST answering a request the client abandoned already, by a later
                 // request it sent before the INFO_REQUEST came (RFC 4252 §5): it
-                // asks nothing, and the server answers the later one (Gemini,
-                // 2026-12-01)
+                // asks nothing, and the server answers the later one
                 Some(true) if self.client_pending.len() > 1 => {
                     self.client_pending.pop_front();
                 }
@@ -1251,7 +1254,7 @@ impl State {
 
     fn output(&mut self, ctx: &Ctx, m: &Msg) {
         // FR1 and FR2 judge every output, an empty payload (no message number) included: it is the
-        // PUT going on too (Gemini review F2, 2026-12-03)
+        // PUT going on too
         let t = m.msg_type().unwrap_or(0);
         // FR1: the PUT goes on after an input the tap could not read for what it is
         if let Some(f) = &ctx.in_failure {
@@ -1516,7 +1519,7 @@ impl State {
 
     /// UA1 and UA4 on a server's positive answer `what` to its oldest pending request `front`: a
     /// USERAUTH_SUCCESS (`last`), or a USERAUTH_FAILURE of partial success (RFC 4252 §5.1: the
-    /// request it answers succeeded; item 2 of 2026-12-02). Either needs the request's proof. A
+    /// request it answers succeeded). Either needs the request's proof. A
     /// partial success authenticates no one yet: its identity is not the session's
     /// (`Report::justified`, for UA2), and a proof not verified here leaves UA2 judged.
     fn judge_login(&mut self, ctx: &Ctx, m: &Msg, front: Option<Pending>, what: &str, last: bool) {
@@ -1656,9 +1659,8 @@ impl State {
                     self.outstanding[q] = self.outstanding[q].saturating_sub(1);
                 } else {
                     self.exchange = None;
-                    // a refusal before any request: not a possible order (Gemini, 2026-12-01: else
-                    // a settled tick of an IGNORE and a refused request
-                    // diverged, ORD)
+                    // a refusal before any request: not a possible order (else a settled tick of an
+                    // IGNORE and a refused request diverged, ORD)
                     self.impossible = true;
                 }
             }
@@ -1782,7 +1784,7 @@ impl State {
         }
         // No delivered pair gives the library's H. If a delivered reply's signature verifies over
         // the library's H itself, the library and the signer agree on an H the wire does
-        // not give (R5).
+        // not give.
         if let Some(p) = c.pairs.iter().find(|p| {
             ctx.log
                 .verify_cached(&p.host_key, &p.signature, &c.library_h)
@@ -2119,12 +2121,11 @@ fn monitor_and_cacheable(log: &WireLog) -> (Report, bool) {
     let mut state = State::new();
     for seg in segments(log, &msgs) {
         let (n, m) = (seg.ins.len(), seg.outs.len());
-        // R2: a settled PUT emitted everything it had to say before this delivery: a request still
+        // a settled PUT emitted everything it had to say before this delivery: a request still
         // unanswered was dropped, and a later answer is not its
         if log.settled() && n > 0 && !state.pending.is_empty() {
             // a dropped request did not end the keyboard-interactive exchange it arrived in: the
-            // PUT never acted on it (libssh drops a malformed one unparsed; triage,
-            // 2026-12-01)
+            // PUT never acted on it (libssh drops a malformed one unparsed)
             let mut resumed = None;
             for mut p in std::mem::take(&mut state.pending) {
                 let q = p.kind() as usize;
@@ -2654,7 +2655,7 @@ mod tests {
         assert!(rules(&log).contains(&"SM5"));
     }
 
-    /// R6: a PUT going on after an input the tap cannot frame is FR1, and what follows is unknown:
+    /// A PUT going on after an input the tap cannot frame is FR1, and what follows is unknown:
     /// the beliefs after it are inconclusive (the success here is UA1's no more).
     #[test]
     fn an_input_the_tap_cannot_frame_is_reported_and_hides_what_follows() {
@@ -2688,7 +2689,7 @@ mod tests {
         assert_eq!(monitor(&log).findings, vec![]);
     }
 
-    /// R6: an UNIMPLEMENTED naming an input delivered with the unreadable one, before it, answers
+    /// An UNIMPLEMENTED naming an input delivered with the unreadable one, before it, answers
     /// that input: no FR1 on it (libssh's way with an unknown type followed by an oversized
     /// length).
     #[test]
@@ -2827,8 +2828,8 @@ mod tests {
         );
     }
 
-    /// R6: a padding below four (RFC 4253 §6) leaves the frame unambiguous: it is framed, and the
-    /// rest of the direction with it (the UA2 objectives of 2026-11-26 lost everything after one).
+    /// A padding below four (RFC 4253 §6) leaves the frame unambiguous: it is framed, and the
+    /// rest of the direction with it.
     #[test]
     fn a_short_padding_is_framed() {
         let mut log = log_of(Role::Server, &[]);
@@ -2854,13 +2855,11 @@ mod tests {
             .any(|e| matches!(e, WireEvent::Unframed { .. })));
     }
 
-    /// R10: a packet_length below RFC 4253 §6's minimum is framed too, down to the 8-byte first
+    /// A packet_length below RFC 4253 §6's minimum is framed too, down to the 8-byte first
     /// block a PUT reads in the clear, as long as it holds a message number. libssh accepts a
     /// packet_length of 4 (padding 0, a 3-byte payload) and answers its unknown type with an
     /// UNIMPLEMENTED: the oracle reads that as the answer it is, and the inputs after it stay
-    /// known (the 80 FR1 of the 2026-11-27 R9 libssh campaigns, "a binary packet the tap cannot
-    /// frame: packet_length 4, padding_length 0", each of which blinded the rest of its
-    /// session).
+    /// known.
     #[test]
     fn a_short_packet_is_framed() {
         let mut log = log_of(Role::Server, &[]);
@@ -2932,12 +2931,10 @@ mod tests {
         }
     }
 
-    /// FR2 (plan item D, 2026-12-02): a PUT that goes on after a packet below RFC 4253 §6's bounds,
+    /// FR2: a PUT that goes on after a packet below RFC 4253 §6's bounds,
     /// or sends one, is reported, a conformance finding; the packet framed, so the beliefs
-    /// after it stand. It replaces strict framing (`SSHPUFFIN_STRICT_FRAMING`), which refused
-    /// such packets again and blinded the oracle after them. The first two packets are the
-    /// classes R10 and R6 frame: libssh's `packet_length` 4 (the 80 R9 objectives) and a
-    /// padding of 1.
+    /// after it stand. The first two packets are the undersized classes the tap frames: libssh's
+    /// `packet_length` 4 and a padding of 1.
     #[test]
     fn fr2_reports_undersized_packets_and_judges_on() {
         let run = |inbound: &[u8], out: &[u8]| {
@@ -3077,7 +3074,7 @@ mod tests {
             frame(32, 3, 16, true).as_deref(),
             Some("with padding under 4")
         );
-        // an empty payload (no message number), however well framed (Gemini review F2)
+        // an empty payload (no message number), however well framed
         assert_eq!(
             frame(16, 15, 16, true).as_deref(),
             Some("with an empty payload")

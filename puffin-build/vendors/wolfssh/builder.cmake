@@ -82,7 +82,7 @@ autotools_builder(
     # forwarding-authorization callback (issue #1047 items 2-4). The portfwd example
     # it would otherwise pull in is suppressed by suppress_portfwd.cmake above.
     --enable-fwd
-    # Keyboard-interactive authentication (RFC 4256; sshpuffin plan item A, 2026-11-30): off by
+    # Keyboard-interactive authentication (RFC 4256, for sshpuffin): off by
     # default in wolfSSH. Versions whose configure lacks the option ignore it (with a warning);
     # features_header.cmake records whether the library has it, for the harness.
     --enable-keyboard-interactive

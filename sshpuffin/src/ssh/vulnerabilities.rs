@@ -178,7 +178,7 @@ pub fn witness_cve_2021_3634(server: AgentName) -> Trace<SshProtocolTypes> {
 /// libssh 0.9.0 to 0.11.4 and 0.12.0, fixed in 0.11.5 and 0.12.1): `evp_cipher_aead_decrypt` tests
 /// `EVP_DecryptFinal`'s result with `rc < 0`, but it returns 0 on a tag mismatch, so a packet whose
 /// tag does not verify is decrypted and processed. Found by puffin: the wire oracle's FR1 on libssh
-/// 0.10.4, in the DY-only held-out runs of 2026-12-02 (hunt/ENTITY-AUTH-GENERALISATION-LOG.md).
+/// 0.10.4, in DY-only campaigns (2026-12-02).
 ///
 /// The witness reproduces the fuzzer's objective trace with **only pre-existing mapper symbols** —
 /// no witness-only helper. It is the honest AES-GCM handshake of `seed_client_attacker_full_aesgcm`

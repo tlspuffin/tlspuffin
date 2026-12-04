@@ -162,7 +162,7 @@ struct AGENT_TYPE
     bool auth_none_done;     /* the "none" probe was refused; now use <login> */
     SSH_LOGIN_METHOD login;  /* the method after it, from the server's list (see the AUTH state) */
     ssh_key user_key;        /* keyHonest, imported on the first publickey attempt */
-    bool pinned;             /* client: a known_hosts pin is set (Phase 5), checked after KEX */
+    bool pinned;             /* client: a known_hosts pin is set, checked after KEX */
     bool client_chan_opened; /* CHANNEL_OPEN confirmed; now send the shell request */
 
     const CLAIMER_CB *claimer; /* registered claim callback, or NULL */
@@ -462,7 +462,7 @@ static AGENT libssh_create(const SSH_AGENT_DESCRIPTOR *descriptor)
         /* A directory that does not exist: the user's own ~/.ssh (keys, known_hosts) must not
          * influence a trace. */
         ssh_options_set(session, SSH_OPTIONS_SSH_DIR, "/nonexistent");
-        /* Host-key pinning (Phase 5): the pinned key is the only known one; libssh copies the path.
+        /* Host-key pinning: the pinned key is the only known one; libssh copies the path.
          */
         if (descriptor->known_hosts)
         {
@@ -759,23 +759,22 @@ static void cb_global_request(ssh_session session, ssh_message message, void *us
     }
 }
 
-/* Keyboard-interactive (RFC 4256; plan item A of hunt/PLAN-2026-11-28.md), on the message API:
+/* Keyboard-interactive (RFC 4256), on the message API:
  * libssh has a server callback for it only from 0.12 (auth_kbdint_function), the message API serves
  * every version. The request is answered with one INFO_REQUEST prompt, the password; the response
  * is checked against the shared (user, password) allow-list, as cb_auth_password checks a password.
  * libssh leaves a response whose number of answers is not the number of prompts to the
  * application (it logs a warning and passes it on): the harness refuses it itself, below, by
- * accepting exactly one answer (Gemini audit F-12; until 2026-12-01 this comment said libssh did).
+ * accepting exactly one answer.
  * keyboard-interactive is not added to the methods the server lists by default
  * (ssh_set_auth_methods), so its USERAUTH_FAILURE bytes stay those of the differential corpus;
  * libssh dispatches the request anyway. A descriptor listing only keyboard-interactive
  * (SSH_LOGIN_KEYBOARD_INTERACTIVE) lists it. On this API the application sends the INFO_REQUEST,
  * and keeps the exchange (the user above), so it also keeps whether its INFO_REQUEST awaits a
  * response (kbdint_asked): a response it did not ask for gets USERAUTH_FAILURE, whatever it holds
- * (RFC 4256 §3.4), as a careful application does. Before 2026-11-30 the harness had no such check,
- * and the campaigns of 2026-11-30 found it accepting a response after its exchange had ended (SM8,
- * UA1; triage, EARLY-LOOK-2026-11-30-kbdint.md). wolfSSH sends its INFO_REQUEST itself, and keeps
- * the exchange: its harness has nothing to keep. Return 0 = handled (we replied); 1 =
+ * (RFC 4256 §3.4), as a careful application does: without that check, the harness itself would
+ * accept a response after its exchange had ended (SM8, UA1). wolfSSH sends its INFO_REQUEST itself,
+ * and keeps the exchange: its harness has nothing to keep. Return 0 = handled (we replied); 1 =
  * USERAUTH_FAILURE (ssh_message_reply_default). */
 static int cb_auth_kbdint(ssh_session session, ssh_message message, AGENT agent)
 {
@@ -1373,7 +1372,7 @@ static int client_kbdint(AGENT agent)
     return SSH_AUTH_AGAIN;
 }
 
-/* One step of the client's publickey login (rule coverage, 2026-12-01): userHonest signs with
+/* One step of the client's publickey login: userHonest signs with
  * keyHonest directly, without a query first, as wolfSSH's client does. */
 static int client_publickey(AGENT agent)
 {
@@ -1546,7 +1545,7 @@ static RESULT libssh_step(AGENT agent)
                     agent->state = PUT_STATE_ERROR;
                     return error_result(ssh_get_error(agent->session));
                 }
-                /* Host-key pinning (Phase 5): the library's own known_hosts check, before any user
+                /* Host-key pinning: the library's own known_hosts check, before any user
                  * authentication. A key that is not the pinned one ends the client's part: it sends
                  * nothing more. */
                 if (agent->pinned &&
@@ -1597,8 +1596,8 @@ static RESULT libssh_step(AGENT agent)
                 {
                     agent->auth_none_done = true; /* "none" refused: fall back */
                     /* password if the server lists it: against every server that lists password,
-                     * the flow is unchanged. Otherwise keyboard-interactive (plan item A), then
-                     * publickey with keyHonest (rule coverage), whichever it lists. */
+                     * the flow is unchanged. Otherwise keyboard-interactive, then
+                     * publickey with keyHonest, whichever it lists. */
                     int methods = ssh_userauth_list(agent->session, NULL);
                     agent->login = (methods & SSH_AUTH_METHOD_PASSWORD) ? SSH_LOGIN_PASSWORD
                                    : (methods & SSH_AUTH_METHOD_INTERACTIVE)

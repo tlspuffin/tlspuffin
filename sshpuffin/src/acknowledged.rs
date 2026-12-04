@@ -1,7 +1,6 @@
-//! Acknowledged findings: user decision D2 of 2026-11-27 (`hunt/WIRE-ORACLE-REFINEMENT-RESPONSE.md`
-//! §5 and §8).
+//! Acknowledged findings.
 //!
-//! A violation stops the trace and keeps the input out of the corpus (the response's §2). So a
+//! A violation stops the trace and keeps the input out of the corpus. So a
 //! finding already triaged as real, that fires on a common state, hides everything behind it. Per
 //! campaign, the exact signatures of such findings can be acknowledged:
 //! - the policy no longer reports them, and a later finding of the trace that is not acknowledged
@@ -15,14 +14,14 @@
 //! - `put` is a prefix of the campaign's PUT name. With `SSHPUFFIN_ACKNOWLEDGED_PUT` set (the
 //!   campaign's PUT), the lines of other PUTs are left out.
 //! - `role` is `Client` or `Server`.
-//! - `type` is the finding's message type, or `*` for any (FR2, 2026-12-02: a PUT goes on after an
-//!   undersized packet with whatever comes next; the detail then names the packet's shape).
+//! - `type` is the finding's message type, or `*` for any (FR2: a PUT goes on after an undersized
+//!   packet with whatever comes next; the detail then names the packet's shape).
 //! - `detail` is a fixed piece of its detail.
 //!
 //! UA2, the policy's (`crate::violation`), is matched as a finding of rule `UA2` and type 52 whose
 //! detail is its message after "UA2: ", and only in its `[CONFORMANCE]` form ("..., proven at event
 //! N, but by no request its USERAUTH_SUCCESS answered"): the `[SECURITY]` form ("which no input
-//! proved") is never checked against the list (triage, 2026-12-02).
+//! proved") is never checked against the list.
 //!
 //! All must match. A different bug behind the same signature is the price, so the signatures are
 //! narrow. A list that does not parse stops the campaign at its first check (a panic), not
@@ -217,7 +216,7 @@ mod tests {
     }
 
     /// The registered SM2 signatures are a rekey's: an answer to a message delivered during the
-    /// initial key exchange is not acknowledged (D2 acknowledges only rekey windows).
+    /// initial key exchange is not acknowledged (the list acknowledges only rekey windows).
     #[test]
     fn registered_sm2_signatures_are_rekey_windows_only() {
         let list = parse(
@@ -254,12 +253,12 @@ mod tests {
 
     /// The registered list (`tools/general/acknowledged.tsv`) parses, and holds only rules it may:
     /// the conformance rules (SM1, SM2, UA4, UA6: `Finding::class`) and SM5, as registered for
-    /// D2 and for libssh's UA6; and SM8 (triage, 2026-12-01: wolfSSH's
-    /// keyboard-interactive Finding B) and UA1 (triage, 2026-12-02: Finding B again). A
+    /// the rekey windows and for libssh's UA6; and SM8 and UA1, for wolfSSH's
+    /// keyboard-interactive Finding B. A
     /// client's SM8 is conformance; a server's SM8 and UA1 are about a login, which an
     /// acknowledgment never hides when the policy decides it `[SECURITY]` (bypass first,
-    /// `crate::violation`). FR2 (2026-12-02, plan item D): libssh 0.12.2's acceptance of
-    /// undersized cleartext packets, the class R6 and R10 framed; only FR2's rows may
+    /// `crate::violation`). FR2: libssh 0.12.2's acceptance of undersized cleartext packets;
+    /// only FR2's rows may
     /// take any type, and only for an accepted cleartext packet.
     #[test]
     fn the_registered_list_parses() {

@@ -61,7 +61,7 @@ upstream = "https://github.com/wolfSSL/wolfssh/pull/840"
 # client accepting an unencrypted CHANNEL_OPEN pre-KEX"). The CVE-2025-14942 fix (#855, 1.4.22)
 # brought it: before, the client rejected every message ID >= 80 until user authentication had
 # completed; #855 rewrote IsMessageAllowedClient and applied that rule only from CONNECT_KEYED on.
-# Found again by the entity-authentication invariant C2 (hunt/WOLFSSH-F-7628.md).
+# Found again by the entity-authentication invariant C2.
 [WOLFSSH-F-7628]
 alias = "CONNKEX"
 summary = "wolfSSH client accepts connection-protocol messages (ID >= 80) before key exchange: its rejection of them before user authentication applies only once keyed, so a malicious server can send them in plaintext while the client is still keying; a CHANNEL_SUCCESS sets the client's record of the server to SERVER_DONE, past user authentication, on a connection never keyed (wolfSSL: an unencrypted CHANNEL_OPEN creates a channel the client confirms)"

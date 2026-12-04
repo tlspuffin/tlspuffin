@@ -1,5 +1,5 @@
 # PUFFIN fuzzing instrumentation for wolfSSH (applied to src/internal.c): the key log of the wire tap
-# (hunt/ENTITY-AUTH-GENERALISATION-PLAN.md, section 4.2).
+# (sshpuffin's `wiretap` and `wire_crypto`).
 #
 # At every key derivation, GenerateKeys hands GenerateKey the shared secret K (ssh->k, ssh->kSz), the
 # exchange hash H (ssh->h) and the session id (RFC 4253 section 7.2). This records them per session,

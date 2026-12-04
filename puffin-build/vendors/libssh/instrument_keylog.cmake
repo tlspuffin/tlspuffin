@@ -1,5 +1,5 @@
 # PUFFIN fuzzing instrumentation for libssh (applied to src/kex.c and src/dh.c): the key log of the
-# wire tap (hunt/ENTITY-AUTH-GENERALISATION-PLAN.md, section 4.2).
+# wire tap (sshpuffin's `wiretap` and `wire_crypto`).
 #
 # At every key derivation, ssh_generate_session_keys hands the KDF the shared secret K exactly as it
 # hashes it (an SSH string or mpint, with its length), the exchange hash H and the session id (RFC 4253
