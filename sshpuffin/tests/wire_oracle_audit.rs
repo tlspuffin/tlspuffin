@@ -48,6 +48,32 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether `put` is a build of `release` (`<vendor><version>`, e.g. `wolfssh160`): the plain build
+/// or a variant of it (`-asan`, `-asan-fix-all`), but no catalogue build that keeps a bug
+/// (`-only-<ID>`).
+fn is_build_of(put: &str, release: &str) -> bool {
+    (put == release || put.starts_with(&format!("{release}-"))) && !put.contains("-only-")
+}
+
+/// The binary's builds of the given releases ([`is_build_of`]), one per release, the first in the
+/// registry's order. A release the binary has no build of is left out, with a note: the test runs
+/// on the others (the CI jobs build different releases).
+fn builds_of(releases: &[&str]) -> Vec<String> {
+    releases
+        .iter()
+        .filter_map(|release| {
+            let vendor = release.trim_end_matches(|c: char| c.is_ascii_digit());
+            let build = put_names(vendor)
+                .into_iter()
+                .find(|p| is_build_of(p, release));
+            if build.is_none() {
+                eprintln!("skipped on {release}: the binary has no build of it");
+            }
+            build
+        })
+        .collect()
+}
+
 fn run(
     put: &str,
     agents: &[AgentName],
@@ -545,7 +571,10 @@ fn honest_wolfssh_with_aes192_gcm_is_inconclusive() {
     for d in &mut trace.descriptors {
         d.protocol_config.ciphers = Some("aes192-gcm@openssh.com".into());
     }
-    let (res, ctx) = run("wolfssh160-asan", &[client, server], &trace, true);
+    let Some(put) = builds_of(&["wolfssh160"]).pop() else {
+        return;
+    };
+    let (res, ctx) = run(&put, &[client, server], &trace, true);
     eprintln!("wolfssh160 aes192-gcm result: {res:?}");
     let tap = tap_of(&ctx, server).expect("server wire tap");
     let d = decrypt(&tap.log());
@@ -576,7 +605,10 @@ fn honest_libssh_with_an_unsupported_mac_is_inconclusive() {
         d.protocol_config.ciphers = Some("aes256-ctr".into());
         d.protocol_config.macs = Some("hmac-sha1".into());
     }
-    let (res, ctx) = run("libssh0122-asan", &[client, server], &trace, true);
+    let Some(put) = builds_of(&["libssh0122"]).pop() else {
+        return;
+    };
+    let (res, ctx) = run(&put, &[client, server], &trace, true);
     eprintln!("libssh0122 aes256-ctr/hmac-sha1 result: {res:?}");
     let tap = tap_of(&ctx, server).expect("server wire tap");
     let d = decrypt(&tap.log());
@@ -601,7 +633,8 @@ fn honest_dh_gex_sessions_pass_and_their_exchange_hashes_agree() {
     set_wire_oracle(true);
     let client = AgentName::first();
     let server = client.next();
-    for put in ["libssh0122-asan", "wolfssh160-asan"] {
+    let builds = builds_of(&["libssh0122", "wolfssh160"]);
+    for put in &builds {
         let mut trace = seed_handshake_two_party(client, server);
         for d in &mut trace.descriptors {
             d.protocol_config.kex = Some("diffie-hellman-group-exchange-sha256".into());
@@ -693,7 +726,8 @@ fn honest_server_with_pipelined_auth_and_channel_open_passes() {
     });
     trace.steps.push(OutputAction::new_step(server));
 
-    for put in ["libssh0122-asan", "wolfssh160-asan"] {
+    let builds = builds_of(&["libssh0122", "wolfssh160"]);
+    for put in &builds {
         let (res, ctx) = run(put, &[server], &trace, true);
         let tap = tap_of(&ctx, server).expect("server tap");
         let r = monitor(&tap.log());
@@ -778,7 +812,8 @@ fn honest_client_with_pipelined_service_accept_and_auth_success_passes() {
     trace.steps.push(OutputAction::new_step(client));
 
     let mut sm5_fired = Vec::new();
-    for put in ["libssh0122-asan", "wolfssh160-asan"] {
+    let builds = builds_of(&["libssh0122", "wolfssh160"]);
+    for put in &builds {
         let (res, ctx) = run(put, &[client], &trace, true);
         let tap = tap_of(&ctx, client).expect("client tap");
         let r = monitor(&tap.log());
@@ -838,7 +873,8 @@ fn the_output_drain_changes_no_knowledge_byte() {
     // (2) Perform a REAL byte-level comparison of ALL knowledge items (with rng_reseed!).
     let mut diffs = Vec::new();
     let mut nondet = 0usize;
-    for put in ["libssh0122-asan", "wolfssh160-asan"] {
+    let builds = builds_of(&["libssh0122", "wolfssh160"]);
+    for put in &builds {
         for (trace, name) in &seeds {
             let run_seeded = |drain: bool| {
                 for (_, fac) in registry.puts() {
@@ -922,7 +958,10 @@ fn undelivered_bytes_after_epipe_are_not_recorded() {
         ],
         ..Default::default()
     };
-    let (_res, mut ctx) = run("libssh0122-asan", &[server], &trace, false);
+    let Some(put) = builds_of(&["libssh0122"]).pop() else {
+        return;
+    };
+    let (_res, mut ctx) = run(&put, &[server], &trace, false);
     // Now deliver another packet directly to the closed agent -> triggers EPIPE!
     let phantom = plain_pkt(&[52]);
     ctx.find_agent_mut(server).unwrap().add_to_inbound(&phantom);
@@ -963,7 +1002,10 @@ fn ctr_etm_decrypts_on_real_libssh() {
             d.protocol_config.ciphers = Some("aes256-ctr".into());
             d.protocol_config.macs = Some(mac.into());
         }
-        let (res, ctx) = run("libssh0122-asan", &[client, server], &trace, true);
+        let Some(put) = builds_of(&["libssh0122"]).pop() else {
+            return;
+        };
+        let (res, ctx) = run(&put, &[client, server], &trace, true);
         assert!(res.is_ok(), "libssh0122 {mac}: {res:?}");
         for agent in [client, server] {
             let tap = tap_of(&ctx, agent).unwrap();
@@ -993,7 +1035,10 @@ fn honest_ctr_on_libssh083_passes() {
     // Find the USERAUTH_REQUEST step and confirm libssh083 behavior with our synthetic sealed test
     // plus run ctr on libssh083 to confirm baseline passes cleanly.
     set_wire_oracle(true);
-    let (res, ctx) = run("libssh083-asan", &[server], &ctr, true);
+    let Some(put) = builds_of(&["libssh083"]).pop() else {
+        return;
+    };
+    let (res, ctx) = run(&put, &[server], &ctr, true);
     eprintln!("libssh083 honest CTR: res={res:?}");
     assert!(res.is_ok(), "honest CTR on libssh083 failed: {res:?}");
     let tap = tap_of(&ctx, server).unwrap();
@@ -1377,11 +1422,14 @@ fn ua1_and_ua2_bypasses_are_closed() {
     // (e) each completion claim is judged against its own session's wire claim, the agent's latest
     // one before it. A completion claim always follows its session's wire claim (`claim_new_tap` at
     // creation and at reset), so a list without one cannot occur; these two can:
+    let Some(put) = builds_of(&["libssh0122"]).pop() else {
+        return;
+    };
     let proven_session = {
         // a real server session that proved userAttackerAuthorized by password
         let server = agent;
         let (_res, ctx) = run(
-            "libssh0122-asan",
+            &put,
             &[server],
             &seed_client_attacker_full_aesgcm(server),
             false,
@@ -1788,8 +1836,11 @@ fn wire_auth_and_wiretap_edge_cases_are_handled() {
     let _g = lock();
     set_wire_oracle(true);
     let server = AgentName::first();
+    let Some(put) = builds_of(&["libssh0122"]).pop() else {
+        return;
+    };
     let (_res, ctx) = run(
-        "libssh0122-asan",
+        &put,
         &[server],
         &sshpuffin::ssh::seeds::seed_client_attacker_pubkey_aesgcm(server),
         false,
@@ -1877,7 +1928,8 @@ fn a_request_dropped_while_the_put_is_idle_takes_no_answer() {
         }),
     };
     trace.steps.insert(9, step);
-    for put in ["libssh0122-asan", "wolfssh160-asan"] {
+    let builds = builds_of(&["libssh0122", "wolfssh160"]);
+    for put in &builds {
         let (res, ctx) = run(put, &[server], &trace, false);
         let r = monitor(&tap_of(&ctx, server).expect("server tap").log());
         eprintln!(
@@ -3879,7 +3931,8 @@ fn the_strict_kex_templates_negotiate_strict_kex_and_log_in() {
     let _g = lock();
     set_wire_oracle(true);
     let a = AgentName::first();
-    for put in ["libssh0122-asan", "wolfssh160-asan"] {
+    let builds = builds_of(&["libssh0122", "wolfssh160"]);
+    for put in &builds {
         for (name, trace, success) in [
             ("client attacker", seed_client_attacker_strict_kex(a), 52u8),
             ("server attacker", seed_server_attacker_strict_kex(a), 90u8),
