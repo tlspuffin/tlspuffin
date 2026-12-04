@@ -8,7 +8,7 @@
 # Pure observation: the derivation is unchanged.
 #
 # Anchors, in the file that defines ssh_generate_session_keys:
-#   - libssh 0.10 and later (kex.c): the line `key_len = ssh_string_len(k_string) + 4;`, exactly once;
+#   - libssh 0.9 and later (kex.c): the line `key_len = ssh_string_len(k_string) + 4;`, exactly once;
 #   - libssh 0.8 (dh.c): the line `k_string = ssh_make_bignum_string(crypto->k);`, exactly once.
 # Elsewhere nothing is changed and puffin_ssh_keylog_take is not defined: the harness then gets no key
 # and the tap reports the sealed traffic as undecryptable rather than guessing.
@@ -36,7 +36,7 @@ list(LENGTH new_hits n_new)
 list(LENGTH old_hits n_old)
 if(n_new EQUAL 1)
   set(anchor "${anchor_new}")
-  set(call "${anchor_new}\n    puffin_ssh_keylog_record(session, k_string, crypto->secret_hash, crypto->digest_len,\n                             crypto->session_id, crypto->session_id_len);")
+  set(call "${anchor_new}\n    puffin_ssh_keylog_record(session, k_string, crypto->secret_hash, crypto->digest_len,\n                             crypto->session_id, PUFFIN_KEYLOG_SID_LEN(crypto));")
 elseif(n_old EQUAL 1)
   set(anchor "${anchor_old}")
   set(call "${anchor_old}\n  puffin_ssh_keylog_record(session, k_string, crypto->secret_hash, crypto->digest_len,\n                           crypto->session_id, crypto->digest_len);")
@@ -57,6 +57,44 @@ static __thread struct {
     unsigned char rec[PUFFIN_KEYLOG_MAX];
 } puffin_keylog[PUFFIN_KEYLOG_SLOTS];
 static __thread unsigned long puffin_keylog_order;
+
+/* The length of the session id the KDF hashes. libssh keeps it in session_id_len from 0.9.6, which
+ * the CVE-2021-3634 fix brought; before, 0 has puffin_keylog_sid_len derive it. */
+#if LIBSSH_VERSION_INT >= SSH_VERSION_INT(0, 9, 6)
+#define PUFFIN_KEYLOG_SID_LEN(crypto) ((crypto)->session_id_len)
+#else
+#define PUFFIN_KEYLOG_SID_LEN(crypto) 0
+#endif
+
+/* The session id is the first key exchange's H, so its length is that exchange's digest length,
+ * remembered here per session (where libssh keeps no session_id_len). Reading the session id with
+ * a later exchange's digest_len instead would read past it after a rekey that changes the digest
+ * size: CVE-2021-3634's own over-read, which the instrument must not commit itself. 0 if unknown:
+ * the record then carries no session id. */
+static __thread struct {
+    ssh_session session;
+    size_t len;
+} puffin_keylog_sid[PUFFIN_KEYLOG_SLOTS];
+static __thread unsigned int puffin_keylog_sid_next;
+
+static size_t puffin_keylog_sid_len(ssh_session session, size_t h_len)
+{
+    unsigned int i;
+    for (i = 0; i < PUFFIN_KEYLOG_SLOTS; i++) {
+        if (puffin_keylog_sid[i].session == session) {
+            break;
+        }
+    }
+    if (session->current_crypto == NULL) { /* the first key exchange: the session id is its H */
+        if (i == PUFFIN_KEYLOG_SLOTS) {
+            i = puffin_keylog_sid_next++ % PUFFIN_KEYLOG_SLOTS;
+        }
+        puffin_keylog_sid[i].session = session;
+        puffin_keylog_sid[i].len = h_len;
+        return h_len;
+    }
+    return i == PUFFIN_KEYLOG_SLOTS ? 0 : puffin_keylog_sid[i].len;
+}
 
 size_t puffin_ssh_keylog_take(ssh_session session, unsigned char *buf, size_t cap);
 
@@ -80,6 +118,9 @@ static void puffin_ssh_keylog_record(ssh_session session, ssh_string k_string,
     unsigned int slot;
     if (k_string == NULL || h == NULL || sid == NULL) {
         return;
+    }
+    if (sid_len == 0) {
+        sid_len = puffin_keylog_sid_len(session, h_len);
     }
     k_len = ssh_string_len(k_string) + 4;
     total = 12 + k_len + h_len + sid_len;
