@@ -22,10 +22,10 @@
 #include <unistd.h>
 
 /* The library's build options that change wolfSSH's declarations (WOLFSSH_KEYBOARD_INTERACTIVE adds
- * WS_UserAuthData's `keyboard` member, and settings.h its limits): puffin-build writes them, from the
- * configured library, into this header (vendors/wolfssh/features_header.cmake), since wolfSSH keeps
- * them in its CFLAGS. First, before any wolfSSH header. A build made before it has none: the harness
- * then has no keyboard-interactive, nor does such a library. */
+ * WS_UserAuthData's `keyboard` member, and settings.h its limits): puffin-build writes them, from
+ * the configured library, into this header (vendors/wolfssh/features_header.cmake), since wolfSSH
+ * keeps them in its CFLAGS. First, before any wolfSSH header. A build made before it has none: the
+ * harness then has no keyboard-interactive, nor does such a library. */
 #if __has_include(<wolfssh/puffin_features.h>)
 #include <wolfssh/puffin_features.h>
 #endif
@@ -94,9 +94,9 @@ struct AGENT_TYPE
     PutState state;
     char state_desc[256];
 
-    const CLAIMER_CB *claimer; /* registered claim callback, or NULL */
-    bool claim_emitted;        /* guard so the completion claim fires once */
-    bool kex_claim_emitted;    /* guard so the post-KEX (session-id) claim fires once */
+    const CLAIMER_CB *claimer;      /* registered claim callback, or NULL */
+    bool claim_emitted;             /* guard so the completion claim fires once */
+    bool kex_claim_emitted;         /* guard so the post-KEX (session-id) claim fires once */
     bool auth_while_keying_emitted; /* guard so the CVE-2025-14942 safety claim fires once */
     bool host_key_checked;          /* the client's host-key-check callback ran (CVE-2025-11625) */
     uint8_t pin[1024];              /* client: the pinned host-key blob (Phase 5), if pin_len > 0 */
@@ -340,8 +340,8 @@ static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
 }
 
 /* The methods the server lists in USERAUTH_FAILURE (see its registration): its descriptor's
- * (SSH_LOGIN_METHOD). A build without keyboard-interactive lists the default for it: it cannot serve
- * it. */
+ * (SSH_LOGIN_METHOD). A build without keyboard-interactive lists the default for it: it cannot
+ * serve it. */
 static int auth_types_callback(WOLFSSH *ssh, void *ctx)
 {
     (void)ssh;
@@ -391,8 +391,8 @@ static int public_key_check_callback(const uint8_t *publicKey, uint32_t publicKe
         return 0;
     agent->host_key_checked = true;
     /* Host-key pinning (Phase 5): with a pin, only the pinned key is accepted. */
-    if (agent->pin_len > 0 &&
-        (publicKeySz != agent->pin_len || publicKey == NULL || memcmp(publicKey, agent->pin, agent->pin_len) != 0))
+    if (agent->pin_len > 0 && (publicKeySz != agent->pin_len || publicKey == NULL ||
+                               memcmp(publicKey, agent->pin, agent->pin_len) != 0))
         return -1; /* reject */
     return 0;      /* 0 = accept */
 }
@@ -530,9 +530,10 @@ static AGENT wolfssh_create(const SSH_AGENT_DESCRIPTOR *descriptor)
         wolfSSH_SetUserAuth(ctx, auth_callback);
         wolfSSH_SetUserAuthResult(ctx, auth_result_callback);
         /* The methods USERAUTH_FAILURE lists stay "publickey,password" by default, as without
-           keyboard-interactive and as the libssh harness lists them: the differential corpus's bytes
-           and the clients' choices do not change. wolfSSH serves a keyboard-interactive request
-           anyway (the list is only advertised). A descriptor's login method lists that one alone. */
+           keyboard-interactive and as the libssh harness lists them: the differential corpus's
+           bytes and the clients' choices do not change. wolfSSH serves a keyboard-interactive
+           request anyway (the list is only advertised). A descriptor's login method lists that one
+           alone. */
         wolfSSH_SetUserAuthTypes(ctx, auth_types_callback);
         /* Gate forwarding on the shared (host,port) allow-list so a forward
          * accept/reject asymmetry vs libssh is a real differential. Unconditional
@@ -876,9 +877,9 @@ static void emit_kex_claim(AGENT agent)
     if (agent->claimer == NULL || agent->kex_claim_emitted)
         return;
 #ifdef HAS_CLAIMS
-    /* wolfSSH holds H from the moment it computes it, before the peer's NEWKEYS;
-       libssh only exposes it after. The inbound cipher is named once that NEWKEYS
-       is processed, so waiting for it puts the claim at the same protocol point. */
+        /* wolfSSH holds H from the moment it computes it, before the peer's NEWKEYS;
+           libssh only exposes it after. The inbound cipher is named once that NEWKEYS
+           is processed, so waiting for it puts the claim at the same protocol point. */
 #ifndef PUFFIN_NO_GETTEXT
     char cipher_in[SSH_CLAIM_STR_LEN];
     claim_get_text(agent, WOLFSSH_TEXT_CRYPTO_IN_CIPHER, cipher_in);

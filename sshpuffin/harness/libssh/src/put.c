@@ -181,8 +181,9 @@ struct AGENT_TYPE
     /* SERVER role: the user of the last keyboard-interactive request (libssh gives a response
      * message no user name; the application keeps it, as libssh's samplesshd-kbdint does). */
     char kbdint_user[SSH_CLAIM_STR_LEN];
-    /* SERVER role: the harness's INFO_REQUEST awaits a response. Set when it sends one; cleared when
-     * it answers a response and by any new authentication request (RFC 4252 §5, RFC 4256 §3.4). */
+    /* SERVER role: the harness's INFO_REQUEST awaits a response. Set when it sends one; cleared
+     * when it answers a response and by any new authentication request (RFC 4252 §5, RFC 4256
+     * §3.4). */
     bool kbdint_asked;
 
     /* High-level server-callbacks harness state. libssh keeps pointers to these
@@ -461,7 +462,8 @@ static AGENT libssh_create(const SSH_AGENT_DESCRIPTOR *descriptor)
         /* A directory that does not exist: the user's own ~/.ssh (keys, known_hosts) must not
          * influence a trace. */
         ssh_options_set(session, SSH_OPTIONS_SSH_DIR, "/nonexistent");
-        /* Host-key pinning (Phase 5): the pinned key is the only known one; libssh copies the path. */
+        /* Host-key pinning (Phase 5): the pinned key is the only known one; libssh copies the path.
+         */
         if (descriptor->known_hosts)
         {
             ssh_options_set(session, SSH_OPTIONS_KNOWNHOSTS, descriptor->known_hosts);
@@ -643,8 +645,8 @@ static int cb_auth_pubkey(ssh_session session,
     /* Compute the key fingerprint and enforce the shared (user, key) allow-list:
      * a valid signature is necessary but not sufficient — the key must be
      * authorized FOR THIS USER. This rejects the key of userAttackerUnauthorized and any cross-
-     * identity pairing (e.g. userHonest presenting the key of userAttackerAuthorized), which is the credential-
-     * confusion boundary a differential run can compare against wolfSSH. */
+     * identity pairing (e.g. userHonest presenting the key of userAttackerAuthorized), which is the
+     * credential- confusion boundary a differential run can compare against wolfSSH. */
     unsigned char *hash = NULL;
     size_t hlen = 0;
     uint8_t fp[32];
@@ -757,23 +759,24 @@ static void cb_global_request(ssh_session session, ssh_message message, void *us
     }
 }
 
-/* Keyboard-interactive (RFC 4256; plan item A of hunt/PLAN-2026-11-28.md), on the message API: libssh
- * has a server callback for it only from 0.12 (auth_kbdint_function), the message API serves every
- * version. The request is answered with one INFO_REQUEST prompt, the password; the response is
- * checked against the shared (user, password) allow-list, as cb_auth_password checks a password.
+/* Keyboard-interactive (RFC 4256; plan item A of hunt/PLAN-2026-11-28.md), on the message API:
+ * libssh has a server callback for it only from 0.12 (auth_kbdint_function), the message API serves
+ * every version. The request is answered with one INFO_REQUEST prompt, the password; the response
+ * is checked against the shared (user, password) allow-list, as cb_auth_password checks a password.
  * libssh leaves a response whose number of answers is not the number of prompts to the
  * application (it logs a warning and passes it on): the harness refuses it itself, below, by
  * accepting exactly one answer (Gemini audit F-12; until 2026-12-01 this comment said libssh did).
- * keyboard-interactive is not added to the methods the server lists by default (ssh_set_auth_methods),
- * so its USERAUTH_FAILURE bytes stay those of the differential corpus; libssh dispatches the request
- * anyway. A descriptor listing only keyboard-interactive (SSH_LOGIN_KEYBOARD_INTERACTIVE) lists it.
- * On this API the application sends the INFO_REQUEST, and keeps the exchange (the user above), so it
- * also keeps whether its INFO_REQUEST awaits a response (kbdint_asked): a response it did not ask for
- * gets USERAUTH_FAILURE, whatever it holds (RFC 4256 §3.4), as a careful application does. Before
- * 2026-11-30 the harness had no such check, and the campaigns of 2026-11-30 found it accepting a
- * response after its exchange had ended (SM8, UA1; triage, EARLY-LOOK-2026-11-30-kbdint.md). wolfSSH
- * sends its INFO_REQUEST itself, and keeps the exchange: its harness has nothing to keep.
- * Return 0 = handled (we replied); 1 = USERAUTH_FAILURE (ssh_message_reply_default). */
+ * keyboard-interactive is not added to the methods the server lists by default
+ * (ssh_set_auth_methods), so its USERAUTH_FAILURE bytes stay those of the differential corpus;
+ * libssh dispatches the request anyway. A descriptor listing only keyboard-interactive
+ * (SSH_LOGIN_KEYBOARD_INTERACTIVE) lists it. On this API the application sends the INFO_REQUEST,
+ * and keeps the exchange (the user above), so it also keeps whether its INFO_REQUEST awaits a
+ * response (kbdint_asked): a response it did not ask for gets USERAUTH_FAILURE, whatever it holds
+ * (RFC 4256 §3.4), as a careful application does. Before 2026-11-30 the harness had no such check,
+ * and the campaigns of 2026-11-30 found it accepting a response after its exchange had ended (SM8,
+ * UA1; triage, EARLY-LOOK-2026-11-30-kbdint.md). wolfSSH sends its INFO_REQUEST itself, and keeps
+ * the exchange: its harness has nothing to keep. Return 0 = handled (we replied); 1 =
+ * USERAUTH_FAILURE (ssh_message_reply_default). */
 static int cb_auth_kbdint(ssh_session session, ssh_message message, AGENT agent)
 {
     if (!ssh_message_auth_kbdint_is_response(message))
@@ -1205,7 +1208,8 @@ static void notify_safety_claim(AGENT agent, Claim *claim)
  * client authenticated (puffin_ssh_server_authenticated) although this harness's auth callbacks
  * never approved a credential. libssh authenticates a client only when the harness answers
  * success: cb_auth_pubkey / cb_auth_password (server callbacks) and cb_auth_kbdint (message API)
- * set <authenticated> before they do, so this never happens on an honest run. Checked after every progress tick; fires once.
+ * set <authenticated> before they do, so this never happens on an honest run. Checked after every
+ * progress tick; fires once.
  */
 static void check_server_safety(AGENT agent)
 {
@@ -1356,8 +1360,8 @@ static bool dispatch_client_events(AGENT agent)
 
 static RESULT libssh_step(AGENT agent);
 
-/* One step of the client's keyboard-interactive login (RFC 4256): every prompt of an INFO_REQUEST is
- * answered with the password the password method sends; the next call sends the response. */
+/* One step of the client's keyboard-interactive login (RFC 4256): every prompt of an INFO_REQUEST
+ * is answered with the password the password method sends; the next call sends the response. */
 static int client_kbdint(AGENT agent)
 {
     int rc = ssh_userauth_kbdint(agent->session, NULL, NULL);
@@ -1373,9 +1377,11 @@ static int client_kbdint(AGENT agent)
  * keyHonest directly, without a query first, as wolfSSH's client does. */
 static int client_publickey(AGENT agent)
 {
-    if (agent->user_key == NULL &&
-        ssh_pki_import_privkey_base64(SSH_HONEST_CLIENT_KEY_OPENSSH, NULL, NULL, NULL, &agent->user_key) !=
-            SSH_OK)
+    if (agent->user_key == NULL && ssh_pki_import_privkey_base64(SSH_HONEST_CLIENT_KEY_OPENSSH,
+                                                                 NULL,
+                                                                 NULL,
+                                                                 NULL,
+                                                                 &agent->user_key) != SSH_OK)
         return SSH_AUTH_ERROR;
     return ssh_userauth_publickey(agent->session, NULL, agent->user_key);
 }
@@ -1543,7 +1549,8 @@ static RESULT libssh_step(AGENT agent)
                 /* Host-key pinning (Phase 5): the library's own known_hosts check, before any user
                  * authentication. A key that is not the pinned one ends the client's part: it sends
                  * nothing more. */
-                if (agent->pinned && ssh_session_is_known_server(agent->session) != SSH_KNOWN_HOSTS_OK)
+                if (agent->pinned &&
+                    ssh_session_is_known_server(agent->session) != SSH_KNOWN_HOSTS_OK)
                 {
                     snprintf(agent->state_desc, sizeof(agent->state_desc), "HOSTKEY_UNTRUSTED");
                     agent->state = PUT_STATE_ERROR;
@@ -1572,8 +1579,9 @@ static RESULT libssh_step(AGENT agent)
             {
                 int rc = !agent->auth_none_done ? ssh_userauth_none(agent->session, NULL)
                          : agent->login == SSH_LOGIN_KEYBOARD_INTERACTIVE ? client_kbdint(agent)
-                         : agent->login == SSH_LOGIN_PUBLICKEY ? client_publickey(agent)
-                                                               : ssh_userauth_password(agent->session, NULL, "passwordHonest");
+                         : agent->login == SSH_LOGIN_PUBLICKEY
+                             ? client_publickey(agent)
+                             : ssh_userauth_password(agent->session, NULL, "passwordHonest");
                 if (rc == SSH_AUTH_AGAIN)
                 {
                     continue;
@@ -1592,10 +1600,11 @@ static RESULT libssh_step(AGENT agent)
                      * the flow is unchanged. Otherwise keyboard-interactive (plan item A), then
                      * publickey with keyHonest (rule coverage), whichever it lists. */
                     int methods = ssh_userauth_list(agent->session, NULL);
-                    agent->login = (methods & SSH_AUTH_METHOD_PASSWORD)      ? SSH_LOGIN_PASSWORD
-                                   : (methods & SSH_AUTH_METHOD_INTERACTIVE) ? SSH_LOGIN_KEYBOARD_INTERACTIVE
-                                   : (methods & SSH_AUTH_METHOD_PUBLICKEY)   ? SSH_LOGIN_PUBLICKEY
-                                                                             : SSH_LOGIN_PASSWORD;
+                    agent->login = (methods & SSH_AUTH_METHOD_PASSWORD) ? SSH_LOGIN_PASSWORD
+                                   : (methods & SSH_AUTH_METHOD_INTERACTIVE)
+                                       ? SSH_LOGIN_KEYBOARD_INTERACTIVE
+                                   : (methods & SSH_AUTH_METHOD_PUBLICKEY) ? SSH_LOGIN_PUBLICKEY
+                                                                           : SSH_LOGIN_PASSWORD;
                     continue;
                 }
                 if (rc == SSH_AUTH_DENIED || rc == SSH_AUTH_PARTIAL)
