@@ -114,7 +114,7 @@ impl Frame {
         (!faults.is_empty()).then(|| faults.join(", "))
     }
 
-    /// "a cleartext packet" or "a packet sealed with <cipher>".
+    /// "a cleartext packet" or "a packet sealed with `<cipher>`".
     pub fn kind(&self) -> String {
         match self.cipher {
             None => "a cleartext packet".to_string(),

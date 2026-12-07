@@ -259,7 +259,7 @@ pub struct CAgent {
 /// of the tap itself: the wire oracle then sees empty logs.
 static WIRE_TAP: AtomicBool = AtomicBool::new(true);
 
-/// For the evaluation: switch the wire tap (see [`WIRE_TAP`]).
+/// For the evaluation: switch the wire tap (see `WIRE_TAP`).
 pub fn set_wire_tap(on: bool) {
     WIRE_TAP.store(on, Ordering::SeqCst);
 }
@@ -273,7 +273,7 @@ fn tap_on() -> bool {
 /// the trace reads it. Off only to check that draining changes nothing the trace sees.
 static OUTPUT_DRAIN: AtomicBool = AtomicBool::new(true);
 
-/// For tests: switch the output drain (see [`OUTPUT_DRAIN`]).
+/// For tests: switch the output drain (see `OUTPUT_DRAIN`).
 pub fn set_output_drain(on: bool) {
     OUTPUT_DRAIN.store(on, Ordering::SeqCst);
 }
@@ -348,7 +348,7 @@ impl Settling {
 /// and two log events.
 pub const MAX_EXACT_BYTES: usize = 256 * 1024;
 
-/// Whether new sessions are delivered in exact order (see [`EXACT_ORDER`]): off unless
+/// Whether new sessions are delivered in exact order (see `EXACT_ORDER`): off unless
 /// `SSHPUFFIN_EXACT_ORDER=1`, or switched by `set_exact_order`.
 pub fn exact_order_on() -> bool {
     match EXACT_ORDER.load(Ordering::SeqCst) {
@@ -362,7 +362,7 @@ pub fn exact_order_on() -> bool {
     }
 }
 
-/// For tests and triage: deliver new sessions in exact order or not (see [`EXACT_ORDER`]).
+/// For tests and triage: deliver new sessions in exact order or not (see `EXACT_ORDER`).
 pub fn set_exact_order(on: bool) {
     EXACT_ORDER.store(if on { 1 } else { 2 }, Ordering::SeqCst);
 }
@@ -774,7 +774,7 @@ impl CAgent {
         true
     }
 
-    /// Exact order (see [`EXACT_ORDER`]): one byte at a time, the PUT settled before each. A failed
+    /// Exact order (see `EXACT_ORDER`): one byte at a time, the PUT settled before each. A failed
     /// tick or write ends it, the rest going at once as it would have. Past [`MAX_EXACT_BYTES`] in
     /// the session, the rest goes as usual and the log is no longer exact.
     fn deliver_exactly(&mut self, message: &[u8]) {
