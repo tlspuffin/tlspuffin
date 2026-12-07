@@ -25,7 +25,7 @@ use crate::protocol::{SwissPUTConfig, SwissProtocolBehavior};
 use crate::swisspost::{JacocoCoverageClient, JmsConfig, JmsProducer};
 
 const CONTROL_COMPONENT_JAR: &str =
-    "/home/binj/Documents/stageM2/e-voting/control-component/target/control-component-1.5.3.2-runnable.jar";
+    "/home/binj/Documents/stageM2/e-voting/control-component/target/control-component-1.6.2.0-runnable.jar";
 const CONTROL_COMPONENT_STDOUT: &str = "/tmp/sppuffin-control-component.stdout.log";
 const CONTROL_COMPONENT_STDERR: &str = "/tmp/sppuffin-control-component.stderr.log";
 const POSTGRES_LOG: &str = "/tmp/pg.log";
