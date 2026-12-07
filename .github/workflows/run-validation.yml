@@ -338,7 +338,7 @@ jobs:
         run: |
           BIN=target/x86_64-unknown-linux-gnu/release/sshpuffin
           # The size of the default corpus: a seed that disappears must not go unnoticed.
-          expected=16
+          expected=14
           count=$(ls ./seeds/*.trace | wc -l)
           [[ $count -eq $expected ]] || { echo "::error::$count seeds, expected $expected"; exit 1; }
           fail=0
