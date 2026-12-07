@@ -3177,6 +3177,7 @@ dependencies = [
  "javac",
  "jni",
  "jni-macros",
+ "libafl_targets",
  "log",
  "once_cell",
  "postgres",

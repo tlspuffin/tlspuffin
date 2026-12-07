@@ -16,6 +16,7 @@ description.workspace = true
 jni = { version = "0.22.4", features = ["invocation"] }
 jni-macros = "0.22.4"
 javac = "0.1.2"
+libafl_targets = "0.15.4"
 comparable = { workspace = true, features = ["derive"] }
 puffin = { path = "../puffin" }
 puffin-build = { path = "../puffin-build" }

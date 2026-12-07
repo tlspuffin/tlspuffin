@@ -22,7 +22,7 @@ use puffin::put_registry::PutRegistry;
 use puffin::stream::MemoryStream;
 
 use crate::protocol::{SwissPUTConfig, SwissProtocolBehavior};
-use crate::swisspost::{JacocoCoverageClient, JmsConfig, JmsProducer};
+use crate::swisspost::{visit_covered_probes, JacocoCoverageClient, JmsConfig, JmsProducer};
 
 const CONTROL_COMPONENT_JAR: &str =
     "/home/binj/Documents/stageM2/e-voting/control-component/target/control-component-1.6.2.0-runnable.jar";
@@ -68,56 +68,37 @@ impl Drop for JmsWorker {
 type SharedJmsWorker = Arc<JmsWorker>;
 
 struct JacocoWorker {
-    client: Mutex<Option<JacocoCoverageClient>>,
+    client: Mutex<JacocoCoverageClient>,
 }
 
 impl JacocoWorker {
-    fn connect() -> Option<Self> {
-        match JacocoCoverageClient::from_env() {
-            Ok(client) => Some(Self {
-                client: Mutex::new(Some(client)),
-            }),
-            Err(error) => {
-                log::warn!("Could not connect to JaCoCo JMX: {error}");
-                None
-            }
-        }
+    fn connect() -> Result<Self, PuffinError> {
+        let client = JacocoCoverageClient::from_env().map_err(|error| {
+            PuffinError::Put(format!("failed to connect to JaCoCo JMX: {error}"))
+        })?;
+
+        Ok(Self {
+            client: Mutex::new(client),
+        })
     }
 
-    fn get_execution_data(&self, reset: bool) -> Result<Option<Vec<u8>>, PuffinError> {
-        let mut client = self
-            .client
+    fn get_execution_data(&self, reset: bool) -> Result<Vec<u8>, PuffinError> {
+        self.client
             .lock()
-            .map_err(|_| PuffinError::Put("JaCoCo client lock is poisoned".to_string()))?;
-        let result = match client.as_ref() {
-            Some(client) => client.get_execution_data(reset),
-            None => return Ok(None),
-        };
-
-        match result {
-            Ok(data) => Ok(Some(data)),
-            Err(error) => {
-                if let Some(client) = client.take() {
-                    client.close();
-                }
-                Err(PuffinError::Put(format!(
-                    "failed to retrieve JaCoCo execution data: {error}"
-                )))
-            }
-        }
+            .map_err(|_| PuffinError::Put("JaCoCo client lock is poisoned".to_string()))?
+            .get_execution_data(reset)
+            .map_err(|error| {
+                PuffinError::Put(format!("failed to retrieve JaCoCo execution data: {error}"))
+            })
     }
 }
 
 impl Drop for JacocoWorker {
     fn drop(&mut self) {
-        if let Some(client) = self
-            .client
+        self.client
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
-            client.close();
-        }
+            .close();
     }
 }
 
@@ -413,7 +394,7 @@ fn restart_managed_postgres(services: &SharedServices) -> Result<(), PuffinError
 struct SppRustFactory {
     services: SharedServices,
     jms: Mutex<Option<SharedJmsWorker>>,
-    jacoco: Mutex<Option<Option<SharedJacocoWorker>>>,
+    jacoco: Mutex<Option<SharedJacocoWorker>>,
 }
 
 impl SppRustFactory {
@@ -441,17 +422,20 @@ impl SppRustFactory {
             .ok_or_else(|| PuffinError::Put("JMS producer was not initialized".to_string()))
     }
 
-    fn jacoco_worker(&self) -> Result<Option<SharedJacocoWorker>, PuffinError> {
+    fn jacoco_worker(&self) -> Result<SharedJacocoWorker, PuffinError> {
         let mut cached = self
             .jacoco
             .lock()
             .map_err(|_| PuffinError::Put("JaCoCo cache lock is poisoned".to_string()))?;
 
         if cached.is_none() {
-            *cached = Some(JacocoWorker::connect().map(Arc::new));
+            *cached = Some(Arc::new(JacocoWorker::connect()?));
         }
 
-        Ok(cached.as_ref().cloned().flatten())
+        cached
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| PuffinError::Put("JaCoCo client was not initialized".to_string()))
     }
 }
 
@@ -501,7 +485,7 @@ struct SppPut {
     descriptor: AgentDescriptor<SwissPUTConfig>,
     stream: MemoryStream,
     jms: SharedJmsWorker,
-    jacoco: Option<SharedJacocoWorker>,
+    jacoco: SharedJacocoWorker,
     coverage_data: Option<Vec<u8>>,
     services: SharedServices,
 }
@@ -511,7 +495,7 @@ impl SppPut {
         descriptor: AgentDescriptor<SwissPUTConfig>,
         services: SharedServices,
         jms: SharedJmsWorker,
-        jacoco: Option<SharedJacocoWorker>,
+        jacoco: SharedJacocoWorker,
     ) -> Self {
         Self {
             descriptor,
@@ -567,16 +551,13 @@ impl Stream<SwissProtocolBehavior> for SppPut {
 
 impl Put<SwissProtocolBehavior> for SppPut {
     fn progress(&mut self) -> Result<(), PuffinError> {
-        if let Some(jacoco) = &self.jacoco {
-            match jacoco.get_execution_data(false) {
-                Ok(Some(data)) => {
-                    log::debug!("Retrieved JaCoCo execution data ({} bytes)", data.len());
-                    self.coverage_data = Some(data);
-                }
-                Ok(None) => {}
-                Err(error) => log::warn!("Could not retrieve JaCoCo execution data: {error}"),
-            }
-        }
+        let data = self.jacoco.get_execution_data(false)?;
+        record_jacoco_coverage(&data).map_err(|error| {
+            log::error!("Failed to map JaCoCo coverage into the LibAFL map: {error}");
+            PuffinError::Put(error)
+        })?;
+        log::debug!("Retrieved JaCoCo execution data ({} bytes)", data.len());
+        self.coverage_data = Some(data);
         Ok(())
     }
 
@@ -615,8 +596,40 @@ impl Put<SwissProtocolBehavior> for SppPut {
     }
 }
 
+fn record_jacoco_coverage(data: &[u8]) -> Result<(), String> {
+    let map_len = unsafe { libafl_targets::MAX_EDGES_FOUND };
+    if map_len == 0 {
+        return Err("LibAFL coverage map has no active entries".to_string());
+    }
+
+    visit_covered_probes(data, |class_id, probe_index| {
+        let slot = jacoco_probe_slot(class_id, probe_index, map_len);
+        unsafe {
+            libafl_targets::EDGES_MAP[slot] = 1;
+        }
+    })
+}
+
+fn jacoco_probe_slot(class_id: u64, probe_index: usize, map_len: usize) -> usize {
+    let mut hash = class_id.wrapping_add((probe_index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^= hash >> 31;
+    (hash as usize) % map_len
+}
+
+fn initialize_jacoco_coverage_map() {
+    // Puffin sizes its edge observer from MAX_EDGES_FOUND before fuzzing starts.
+    unsafe {
+        if libafl_targets::MAX_EDGES_FOUND == 0 {
+            libafl_targets::MAX_EDGES_FOUND = libafl_targets::EDGES_MAP_DEFAULT_SIZE;
+        }
+    }
+}
+
 /// Return a PutRegistry wired into puffin for SwissPost (sppuffin)
 pub fn spp_registry() -> PutRegistry<SwissProtocolBehavior> {
+    initialize_jacoco_coverage_map();
     let puts: Vec<(String, Box<dyn Factory<SwissProtocolBehavior>>)> =
         vec![("spp-rust-put".to_string(), Box::new(SppRustFactory::new()))];
 
