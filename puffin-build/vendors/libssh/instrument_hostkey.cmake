@@ -4,7 +4,9 @@
 # client verifies the server's host-key signature over H inside the library, in ssh_packet_newkeys,
 # with no callback the harness could observe. This routes that one call through a wrapper that returns
 # exactly what ssh_pki_signature_verify returns and records, per session, that it returned SSH_OK; the
-# harness reads the record with puffin_ssh_client_hostkey_verified(). Pure observation.
+# harness reads the record with puffin_ssh_client_hostkey_verified(). Pure observation. A session is
+# known by its address, which a later session may get once it is freed: the harness therefore calls
+# puffin_ssh_client_hostkey_forget() on every new session, which would otherwise read as verified.
 #
 # Anchored on the call `ssh_pki_signature_verify(session,`, which packet_cb.c has exactly once in
 # libssh 0.9.5, 0.10.4 and 0.12.2. Where there is not exactly one (libssh 0.8.x has another
@@ -44,8 +46,9 @@ string(REPLACE "ssh_pki_signature_verify(session," "puffin_ssh_hostkey_verify(se
 set(record "
 /* ===== PUFFIN fuzzing instrumentation: the host-key record of invariant C1 ===== */
 #define PUFFIN_HOSTKEY_SESSIONS 16
-static ssh_session puffin_hostkey_verified[PUFFIN_HOSTKEY_SESSIONS];
-static unsigned int puffin_hostkey_verified_next;
+/* Per thread, as the key log: PUTs of different threads never share a record. */
+static __thread ssh_session puffin_hostkey_verified[PUFFIN_HOSTKEY_SESSIONS];
+static __thread unsigned int puffin_hostkey_verified_next;
 
 /* The host-key signature verification of ssh_packet_newkeys, unchanged, plus the record that it
  * succeeded for <session>. */
@@ -72,6 +75,19 @@ int puffin_ssh_client_hostkey_verified(ssh_session session)
         }
     }
     return 0;
+}
+
+/* Forgets the record of <session>, a new session that may have the address of a freed one: without
+ * this, a client keyed without checking the host key would read as verified, and C1 would miss it. */
+__attribute__((visibility(\"default\")))
+void puffin_ssh_client_hostkey_forget(ssh_session session)
+{
+    unsigned int i;
+    for (i = 0; i < PUFFIN_HOSTKEY_SESSIONS; i++) {
+        if (puffin_hostkey_verified[i] == session) {
+            puffin_hostkey_verified[i] = NULL;
+        }
+    }
 }
 ")
 

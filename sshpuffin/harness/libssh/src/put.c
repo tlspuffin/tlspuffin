@@ -73,6 +73,7 @@ extern int puffin_ssh_server_authenticated(ssh_session session) __attribute__((w
 extern int puffin_ssh_client_keyed(ssh_session session) __attribute__((weak));
 extern int puffin_ssh_client_authed_unkeyed(ssh_session session) __attribute__((weak));
 extern int puffin_ssh_client_hostkey_verified(ssh_session session) __attribute__((weak));
+extern void puffin_ssh_client_hostkey_forget(ssh_session session) __attribute__((weak));
 extern int puffin_ssh_get_kex_secret(ssh_session session,
                                      const unsigned char **h,
                                      size_t *h_len,
@@ -355,6 +356,13 @@ static AGENT libssh_create(const SSH_AGENT_DESCRIPTOR *descriptor)
         close(put_fd);
         return NULL;
     }
+#ifdef HAS_CLAIMS
+    /* The new session may have the address of a freed one: forget that one's host-key record. */
+    if (puffin_ssh_client_hostkey_forget != NULL)
+    {
+        puffin_ssh_client_hostkey_forget(session);
+    }
+#endif
 
     /* Disable config-file loading (the option was added in libssh 0.9; older
        versions like 0.8.x don't load a system config here anyway). */
