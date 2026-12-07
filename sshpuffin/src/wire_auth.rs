@@ -7,7 +7,7 @@
 //!   a violation.
 //! - Signatures over the exchange hash H (RFC 4253 §8) or the user-authentication data (RFC 4252
 //!   §7): RSA with rsa-sha2-256 / rsa-sha2-512 (RFC 8332), Ed25519 (RFC 8709, verified as RFC 8032
-//!   §5.1.7 and OpenSSH's ref10 do: S canonical, [S]B = R + [k]A), and ECDSA on P-256, P-384 and
+//!   §5.1.7 and OpenSSH's ref10 do: S canonical, `[S]B = R + [k]A`), and ECDSA on P-256, P-384 and
 //!   P-521 (RFC 5656 §3.1). Other real SSH key or signature types (`ssh-rsa` with SHA-1, DSA,
 //!   Ed448, other curves, certificates, security keys, X.509) are `Unsupported`: the check that
 //!   needs them is inconclusive. A malformed blob, a signature of another algorithm than its key's,
@@ -342,7 +342,7 @@ fn valid_if(ok: bool) -> SigCheck {
 }
 
 /// Ed25519 (RFC 8032 §5.1.7), as OpenSSH's ref10 checks it: the 32-byte key decodes, S is canonical
-/// (below L), and the encoding of [S]B − [k]A, with k = SHA-512(R || A || M) mod L, is R.
+/// (below L), and the encoding of `[S]B − [k]A`, with k = SHA-512(R || A || M) mod L, is R.
 fn verify_ed25519(public: &[u8], sig: &[u8], data: &[u8]) -> bool {
     use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
     use curve25519_dalek::scalar::Scalar;

@@ -927,7 +927,7 @@ struct State {
     /// what it was), until an output goes on after it.
     undersized_read: [Option<(usize, String)>; 2],
     /// FR2 fired on an accepted input, on a sent packet.
-    /// Per kind of packet, cleartext ([0]) and sealed ([1]): an acknowledged cleartext FR2
+    /// Per kind of packet, cleartext (`[0]`) and sealed (`[1]`): an acknowledged cleartext FR2
     /// (libssh's) does not hide a sealed one later in the session.
     fr2_accepted: [bool; 2],
     fr2_sent: [bool; 2],

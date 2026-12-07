@@ -73,17 +73,17 @@ const USERAUTH_FAILURE: u8 = 51;
 /// and an objective never enters the corpus, so a minor violation that fires often hides what lies
 /// behind it. A fuzzing campaign therefore keeps only security violations as objectives
 /// (`puffin::claims::Objectives::SecurityOnly`, the default of fuzzing): a `[CONFORMANCE]` or
-/// `[OBSERVABILITY]` message is logged ([`note_minor`]) and not reported, and the trace runs on.
+/// `[OBSERVABILITY]` message is logged (`note_minor`) and not reported, and the trace runs on.
 /// With `--greedy` every violation is an objective. Everything else (`execute`, the replays, the
 /// index tool, the tests) reports every violation.
 ///
 /// **Signatures.** The message puffin reports
-/// names the finding's class, not its trace: [`signature`] replaces the per-trace positions of the
-/// full message (event indices, ORD's event ranges and counts, SM7's packet index, UA1's count of
-/// later requests) and keeps everything categorical: the tag, the category, the rule, the message
-/// type, the wording, proven or not, and who holds the secret. One defect then gives one signature,
-/// as an acknowledgment row names it. The full message, with the positions, is logged (error level)
-/// and kept for the index tool ([`last_detailed_message`]).
+/// names the finding's class, not its trace: [`signature()`] replaces the per-trace positions of
+/// the full message (event indices, ORD's event ranges and counts, SM7's packet index, UA1's count
+/// of later requests) and keeps everything categorical: the tag, the category, the rule, the
+/// message type, the wording, proven or not, and who holds the secret. One defect then gives one
+/// signature, as an acknowledgment row names it. The full message, with the positions, is logged
+/// (error level) and kept for the index tool ([`last_detailed_message`]).
 pub struct SshSecurityViolationPolicy;
 
 impl SecurityViolationPolicy for SshSecurityViolationPolicy {
@@ -176,12 +176,12 @@ thread_local! {
 }
 
 /// The full message, positions included, of the latest approach-2 verdict on this thread (`None`
-/// when it found nothing): what [`signature`] reduced, for the index tool and replays.
+/// when it found nothing): what [`signature()`] reduced, for the index tool and replays.
 pub fn last_detailed_message() -> Option<String> {
     LAST.with(|l| l.borrow().clone())
 }
 
-/// Approach 2's verdict with its positions: the message of [`approach2`] before [`signature`].
+/// Approach 2's verdict with its positions: the message of [`approach2`] before [`signature()`].
 pub fn approach2_detailed(claims: &[SshClaim]) -> Option<String> {
     approach2_acknowledging(claims, &acknowledged)
 }
