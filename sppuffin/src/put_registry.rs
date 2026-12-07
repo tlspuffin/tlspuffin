@@ -32,6 +32,97 @@ const POSTGRES_LOG: &str = "/tmp/pg.log";
 
 type SharedServices = Arc<Mutex<ManagedServices>>;
 
+struct JmsWorker {
+    producer: Mutex<JmsProducer>,
+}
+
+impl JmsWorker {
+    fn connect() -> Result<Self, PuffinError> {
+        let producer = JmsProducer::connect(JmsConfig::from_env()).map_err(|error| {
+            PuffinError::Put(format!("failed to connect to JMS broker: {error}"))
+        })?;
+
+        Ok(Self {
+            producer: Mutex::new(producer),
+        })
+    }
+
+    fn send_bytes(&self, message: &[u8]) -> Result<(), PuffinError> {
+        self.producer
+            .lock()
+            .map_err(|_| PuffinError::Put("JMS producer lock is poisoned".to_string()))?
+            .send_bytes(message)
+            .map_err(|error| PuffinError::Put(format!("failed to send JMS message: {error}")))
+    }
+}
+
+impl Drop for JmsWorker {
+    fn drop(&mut self) {
+        self.producer
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .close();
+    }
+}
+
+type SharedJmsWorker = Arc<JmsWorker>;
+
+struct JacocoWorker {
+    client: Mutex<Option<JacocoCoverageClient>>,
+}
+
+impl JacocoWorker {
+    fn connect() -> Option<Self> {
+        match JacocoCoverageClient::from_env() {
+            Ok(client) => Some(Self {
+                client: Mutex::new(Some(client)),
+            }),
+            Err(error) => {
+                log::warn!("Could not connect to JaCoCo JMX: {error}");
+                None
+            }
+        }
+    }
+
+    fn get_execution_data(&self, reset: bool) -> Result<Option<Vec<u8>>, PuffinError> {
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|_| PuffinError::Put("JaCoCo client lock is poisoned".to_string()))?;
+        let result = match client.as_ref() {
+            Some(client) => client.get_execution_data(reset),
+            None => return Ok(None),
+        };
+
+        match result {
+            Ok(data) => Ok(Some(data)),
+            Err(error) => {
+                if let Some(client) = client.take() {
+                    client.close();
+                }
+                Err(PuffinError::Put(format!(
+                    "failed to retrieve JaCoCo execution data: {error}"
+                )))
+            }
+        }
+    }
+}
+
+impl Drop for JacocoWorker {
+    fn drop(&mut self) {
+        if let Some(client) = self
+            .client
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            client.close();
+        }
+    }
+}
+
+type SharedJacocoWorker = Arc<JacocoWorker>;
+
 struct ManagedServices {
     owner_pid: u32,
     control_component: Option<Child>,
@@ -321,13 +412,46 @@ fn restart_managed_postgres(services: &SharedServices) -> Result<(), PuffinError
 // Minimal Rust factory and Put implementation to integrate with puffin's fuzzer.
 struct SppRustFactory {
     services: SharedServices,
+    jms: Mutex<Option<SharedJmsWorker>>,
+    jacoco: Mutex<Option<Option<SharedJacocoWorker>>>,
 }
 
 impl SppRustFactory {
     fn new() -> Self {
         Self {
             services: Arc::new(Mutex::new(ManagedServices::new())),
+            jms: Mutex::new(None),
+            jacoco: Mutex::new(None),
         }
+    }
+
+    fn jms_worker(&self) -> Result<SharedJmsWorker, PuffinError> {
+        let mut cached = self
+            .jms
+            .lock()
+            .map_err(|_| PuffinError::Put("JMS cache lock is poisoned".to_string()))?;
+
+        if cached.is_none() {
+            *cached = Some(Arc::new(JmsWorker::connect()?));
+        }
+
+        cached
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| PuffinError::Put("JMS producer was not initialized".to_string()))
+    }
+
+    fn jacoco_worker(&self) -> Result<Option<SharedJacocoWorker>, PuffinError> {
+        let mut cached = self
+            .jacoco
+            .lock()
+            .map_err(|_| PuffinError::Put("JaCoCo cache lock is poisoned".to_string()))?;
+
+        if cached.is_none() {
+            *cached = Some(JacocoWorker::connect().map(Arc::new));
+        }
+
+        Ok(cached.as_ref().cloned().flatten())
     }
 }
 
@@ -347,6 +471,8 @@ impl Factory<SwissProtocolBehavior> for SppRustFactory {
         Ok(Box::new(SppPut::new(
             agent_descriptor.clone(),
             Arc::clone(&self.services),
+            self.jms_worker()?,
+            self.jacoco_worker()?,
         )))
     }
 
@@ -365,6 +491,8 @@ impl Factory<SwissProtocolBehavior> for SppRustFactory {
     fn clone_factory(&self) -> Box<dyn Factory<SwissProtocolBehavior>> {
         Box::new(SppRustFactory {
             services: Arc::clone(&self.services),
+            jms: Mutex::new(None),
+            jacoco: Mutex::new(None),
         })
     }
 }
@@ -372,47 +500,28 @@ impl Factory<SwissProtocolBehavior> for SppRustFactory {
 struct SppPut {
     descriptor: AgentDescriptor<SwissPUTConfig>,
     stream: MemoryStream,
-    jms: Option<JmsProducer>,
-    jacoco: Option<JacocoCoverageClient>,
+    jms: SharedJmsWorker,
+    jacoco: Option<SharedJacocoWorker>,
     coverage_data: Option<Vec<u8>>,
     services: SharedServices,
 }
 
 impl SppPut {
-    fn new(descriptor: AgentDescriptor<SwissPUTConfig>, services: SharedServices) -> Self {
+    fn new(
+        descriptor: AgentDescriptor<SwissPUTConfig>,
+        services: SharedServices,
+        jms: SharedJmsWorker,
+        jacoco: Option<SharedJacocoWorker>,
+    ) -> Self {
         Self {
             descriptor,
             stream: MemoryStream::new(),
-            jms: connect_jms(),
-            jacoco: connect_jacoco(),
+            jms,
+            jacoco,
             coverage_data: None,
             services,
         }
     }
-}
-
-fn connect_jacoco() -> Option<JacocoCoverageClient> {
-    JacocoCoverageClient::from_env()
-        .map_err(|error| {
-            log::warn!("Could not connect to JaCoCo JMX: {error}");
-            error
-        })
-        .ok()
-}
-
-fn connect_jms() -> Option<JmsProducer> {
-    let config = JmsConfig::from_env();
-    JmsProducer::connect(config.clone())
-        .map_err(|e| {
-            log::warn!(
-                "Could not connect to JMS broker at {} destination {}: {}",
-                config.broker_url,
-                config.destination,
-                e
-            );
-            e
-        })
-        .ok()
 }
 
 use puffin::algebra::ConcreteMessage;
@@ -420,22 +529,20 @@ use puffin::stream::Stream;
 
 impl Stream<SwissProtocolBehavior> for SppPut {
     fn add_to_inbound(&mut self, message: &ConcreteMessage) {
-        let json_fields = serde_json::from_slice::<Value>(message).ok().and_then(|value| {
-            value
-                .as_object()
-                .map(|object| object.keys().cloned().collect::<Vec<_>>())
-        });
+        let json_fields = serde_json::from_slice::<Value>(message)
+            .ok()
+            .and_then(|value| {
+                value
+                    .as_object()
+                    .map(|object| object.keys().cloned().collect::<Vec<_>>())
+            });
         log::debug!(
             "Outgoing JMS payload: {} bytes, JSON fields: {:?}",
             message.len(),
             json_fields
         );
-        // disambiguate the generic Stream impl
-        if let Some(jms) = self.jms.as_mut() {
-            if let Err(e) = jms.send_bytes(message) {
-                log::error!("Error sending JMS message: {}", e);
-                self.jms = None;
-            }
+        if let Err(error) = self.jms.send_bytes(message) {
+            log::error!("Error sending JMS message: {error}");
         }
 
         <MemoryStream as puffin::stream::Stream<SwissProtocolBehavior>>::add_to_inbound(
@@ -460,22 +567,15 @@ impl Stream<SwissProtocolBehavior> for SppPut {
 
 impl Put<SwissProtocolBehavior> for SppPut {
     fn progress(&mut self) -> Result<(), PuffinError> {
-        let result = self
-            .jacoco
-            .as_ref()
-            .map(|jacoco| jacoco.get_execution_data(false));
-        match result {
-            Some(Ok(data)) => {
-                log::debug!("Retrieved JaCoCo execution data ({} bytes)", data.len());
-                self.coverage_data = Some(data);
-            }
-            Some(Err(error)) => {
-                log::warn!("Could not retrieve JaCoCo execution data: {error}");
-                if let Some(jacoco) = self.jacoco.take() {
-                    jacoco.close();
+        if let Some(jacoco) = &self.jacoco {
+            match jacoco.get_execution_data(false) {
+                Ok(Some(data)) => {
+                    log::debug!("Retrieved JaCoCo execution data ({} bytes)", data.len());
+                    self.coverage_data = Some(data);
                 }
+                Ok(None) => {}
+                Err(error) => log::warn!("Could not retrieve JaCoCo execution data: {error}"),
             }
-            None => {}
         }
         Ok(())
     }
@@ -497,18 +597,12 @@ impl Put<SwissProtocolBehavior> for SppPut {
     }
 
     fn shutdown(&mut self) -> String {
-        if let Some(jacoco) = self.jacoco.take() {
-            jacoco.close();
-        }
         if let Some(data) = self.coverage_data.take() {
             let destination =
                 env::var("SPP_JACOCO_DESTFILE").unwrap_or_else(|_| "./cov.exec".to_string());
             if let Err(error) = std::fs::write(&destination, data) {
                 log::error!("Failed to write JaCoCo execution data to {destination}: {error}");
             }
-        }
-        if let Some(jms) = self.jms.take() {
-            jms.close();
         }
         "sppuffin: shutdown".to_string()
     }
