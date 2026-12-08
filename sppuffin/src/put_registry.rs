@@ -551,7 +551,7 @@ impl Stream<SwissProtocolBehavior> for SppPut {
 
 impl Put<SwissProtocolBehavior> for SppPut {
     fn progress(&mut self) -> Result<(), PuffinError> {
-        let data = self.jacoco.get_execution_data(false)?;
+        let data = self.jacoco.get_execution_data(true)?;
         record_jacoco_coverage(&data).map_err(|error| {
             log::error!("Failed to map JaCoCo coverage into the LibAFL map: {error}");
             PuffinError::Put(error)
