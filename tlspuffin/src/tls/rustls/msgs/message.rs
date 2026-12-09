@@ -30,6 +30,11 @@ use crate::tls::rustls::msgs::handshake::{
     SupportedSignatureSchemes, VecU16OfPayloadU16, VecU16OfPayloadU8,
 };
 use crate::tls::rustls::msgs::heartbeat::HeartbeatPayload;
+use crate::tls::x509::{
+    X509AlgId, X509Extension, X509Extensions, X509GeneralName, X509GeneralNames, X509KeyUsage,
+    X509Name, X509Oid, X509Rdn, X509Signature, X509Spki, X509String, X509Tbs, X509Time,
+    X509Validity, X509Value,
+};
 
 #[derive(Debug, Clone, Extractable, Comparable)]
 #[extractable(TLSProtocolTypes)]
@@ -583,6 +588,22 @@ pub fn try_read_bytes(
         KeyShareEntry,
         Vec<Vec<u8>>,
         bool,
+        X509Oid,
+        X509Rdn,
+        X509Value,
+        X509Signature,
+        X509String,
+        X509Time,
+        X509Validity,
+        X509Spki,
+        X509AlgId,
+        X509Extension,
+        X509Extensions,
+        X509GeneralName,
+        X509GeneralNames,
+        X509KeyUsage,
+        X509Name,
+        X509Tbs,
         NamedGroup /* Option<Vec<Vec<u8>>>,
                     * Result<Option<Vec<u8>>, FnError>,
                     * Result<Vec<u8>, FnError>,

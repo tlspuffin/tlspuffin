@@ -21,6 +21,7 @@ pub mod rustls;
 pub mod seeds;
 pub mod violation;
 pub mod vulnerabilities;
+pub mod x509;
 
 /// This module contains all the concrete implementations of function symbols.
 #[path = "."]
@@ -32,6 +33,7 @@ pub mod fn_impl {
     pub mod fn_messages;
     pub mod fn_transcript;
     pub mod fn_utils;
+    pub mod fn_x509;
 
     pub use fn_cert::*;
     pub use fn_constants::*;
@@ -40,6 +42,7 @@ pub mod fn_impl {
     pub use fn_messages::*;
     pub use fn_transcript::*;
     pub use fn_utils::*;
+    pub use fn_x509::*;
 }
 
 impl From<rustls::error::Error> for Error {
@@ -315,4 +318,69 @@ define_signature!(
     fn_rsa_pkcs1_signature_algorithm
     fn_invalid_signature_algorithm
     fn_ecdsa_signature_algorithm
+    // X.509 certificates
+    fn_x509_oid_common_name
+    fn_x509_oid_country
+    fn_x509_oid_organization
+    fn_x509_oid_organizational_unit
+    fn_x509_oid_email_address
+    fn_x509_oid_key_usage
+    fn_x509_oid_subject_alt_name
+    fn_x509_oid_basic_constraints
+    fn_x509_oid_name_constraints
+    fn_x509_oid_ext_key_usage
+    fn_x509_oid_server_auth
+    fn_x509_oid_client_auth
+    fn_x509_oid_any_ext_key_usage
+    fn_x509_oid_smtp_utf8_mailbox
+    fn_x509_utf8_string
+    fn_x509_printable_string
+    fn_x509_ia5_string
+    fn_x509_bmp_string [opaque] // UCS-2: its output does not contain its argument
+    fn_x509_dns_name
+    fn_x509_other_dns_name
+    fn_x509_wildcard_dns_name
+    fn_x509_ipv4_address
+    fn_x509_other_ipv4_address
+    fn_x509_email_address
+    fn_x509_other_email_address
+    fn_x509_name_new [list]
+    fn_x509_rdn
+    fn_x509_name_append [list]
+    fn_x509_get_subject [get]
+    fn_x509_time_past
+    fn_x509_time_far_past
+    fn_x509_time_future
+    fn_x509_time_far_future
+    fn_x509_validity
+    fn_x509_get_spki [get]
+    fn_x509_sig_alg [opaque] // its output does not contain the signature scheme
+    fn_x509_key_usage_digital_signature
+    fn_x509_key_usage_key_encipherment
+    fn_x509_key_usage_key_cert_sign
+    fn_x509_key_usage_or [opaque] // the bits are or-ed: the output contains neither argument
+    fn_x509_extensions_new [list]
+    fn_x509_extensions_append [list]
+    fn_x509_extension [get] // `critical` is not in the output
+    fn_x509_ext_subject_alt_name [get] // `critical` is not in the output
+    fn_x509_ext_basic_constraints [opaque] // neither bool is in the output
+    fn_x509_ext_basic_constraints_path_len [opaque] // none of its arguments is in the output
+    fn_x509_ext_key_usage [opaque] // no argument is in the output (BIT STRING of the bits)
+    fn_x509_ext_ext_key_usage [get] // `critical` is not in the output
+    fn_x509_ext_name_constraints [opaque] // each name is wrapped: no argument is in the output
+    fn_x509_general_names_new [list]
+    fn_x509_general_names_append [list]
+    fn_x509_gn_other_name
+    fn_x509_gn_email
+    fn_x509_gn_dns
+    fn_x509_gn_x400_address
+    fn_x509_gn_directory_name
+    fn_x509_gn_edi_party_name
+    fn_x509_gn_uri
+    fn_x509_gn_ip
+    fn_x509_gn_registered_id [get] // the header of the identifier is dropped
+    fn_x509_tbs [get] // the serial number is not in the output as a u64
+    fn_x509_sign_rsa [opaque]
+    fn_x509_sign_ecdsa [opaque] [no_det] // ECDSA signatures are not deterministic
+    fn_x509_certificate
 );
