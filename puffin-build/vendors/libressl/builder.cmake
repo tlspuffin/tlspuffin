@@ -86,3 +86,7 @@ set(transcript_extraction yes)
 set(client_authentication_transcript_extraction yes)
 set(allow_setting_tls12_ciphers yes)
 set(allow_setting_tls13_ciphers yes)
+# X509_VERIFY_PARAM_set1_host, set1_ip_asc and set1_email
+set(peer_identity_dns yes)
+set(peer_identity_ip yes)
+set(peer_identity_email yes)

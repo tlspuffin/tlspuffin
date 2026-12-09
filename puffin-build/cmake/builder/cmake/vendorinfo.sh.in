@@ -39,6 +39,9 @@ declare -a CAPABILITIES=(
     $<$<BOOL:@client_authentication_transcript_extraction@>:client_authentication_transcript_extraction>
     $<$<BOOL:@disable_postauth@>:disable_postauth>
     $<$<BOOL:@psk_ke_support@>:psk_ke_support>
+    $<$<BOOL:@peer_identity_dns@>:peer_identity_dns>
+    $<$<BOOL:@peer_identity_ip@>:peer_identity_ip>
+    $<$<BOOL:@peer_identity_email@>:peer_identity_email>
 )
 
 declare -a INSTRUMENTATION=(

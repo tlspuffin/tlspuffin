@@ -97,6 +97,15 @@ endif()
 set(allow_setting_tls12_ciphers yes)
 set(allow_setting_tls13_ciphers yes)
 
+# wolfSSL checks the name of the peer during the handshake (wolfSSL_check_domain_name: seen to refuse
+# another name on 4.3.0, 5.8.2 and 5.8.4) and, from 5.8, its IP address
+# (wolfSSL_X509_VERIFY_PARAM_set1_ip_asc: before, the iPAddress of a subject alternative name is not
+# even decoded). It never checks an e-mail address during the handshake.
+set(peer_identity_dns yes)
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "5.8")
+  set(peer_identity_ip yes)
+endif()
+
 if(NOT postauth)
   set(disable_postauth yes)
 endif()

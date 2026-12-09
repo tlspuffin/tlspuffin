@@ -642,6 +642,45 @@ AGENT boringssl_create(const TLS_AGENT_DESCRIPTOR *descriptor)
     return NULL;
 }
 
+// Sets the identity that the certificate of the peer has to carry (RFC 6125, RFC 9525): the chain
+// verification of the agent then also checks it, and fails with X509_V_ERR_HOSTNAME_MISMATCH,
+// X509_V_ERR_IP_ADDRESS_MISMATCH or X509_V_ERR_EMAIL_MISMATCH when the certificate does not carry
+// it. The identity is set on the parameters of the context: an SSL object inherits it when it is
+// created (SSL_new) and keeps it when it is cleared (SSL_clear), so it does not have to outlive the
+// descriptor.
+static bool boringssl_set_peer_identity(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    if (descriptor->peer_identity_type == PEER_IDENTITY_NONE)
+    {
+        return true;
+    }
+
+    X509_VERIFY_PARAM *param = SSL_CTX_get0_param(ssl_ctx);
+    const char *identity = descriptor->peer_identity;
+    int ok = 0;
+
+    switch (descriptor->peer_identity_type)
+    {
+    case PEER_IDENTITY_DNS:
+        ok = X509_VERIFY_PARAM_set1_host(param, identity, strlen(identity));
+        break;
+    case PEER_IDENTITY_IP:
+        ok = X509_VERIFY_PARAM_set1_ip_asc(param, identity);
+        break;
+    case PEER_IDENTITY_EMAIL:
+        ok = X509_VERIFY_PARAM_set1_email(param, identity, strlen(identity));
+        break;
+    default:
+        break;
+    }
+
+    if (ok != 1)
+    {
+        _log(PUFFIN.error, "could not set the peer identity '%s'", identity);
+    }
+    return ok == 1;
+}
+
 static AGENT boringssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     SSL_CTX *ssl_ctx = configure_common(descriptor);
@@ -670,6 +709,11 @@ static AGENT boringssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
         {
             return NULL;
         }
+    }
+
+    if (!boringssl_set_peer_identity(ssl_ctx, descriptor))
+    {
+        return NULL;
     }
 
     AGENT agent = make_agent(ssl_ctx, descriptor);
@@ -708,6 +752,11 @@ static AGENT boringssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
         {
             return NULL;
         }
+    }
+
+    if (!boringssl_set_peer_identity(ssl_ctx, descriptor))
+    {
+        return NULL;
     }
 
     AGENT agent = make_agent(ssl_ctx, descriptor);

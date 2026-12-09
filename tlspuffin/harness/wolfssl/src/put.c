@@ -50,6 +50,7 @@ static TYPETIME clock_value = 0;
 #endif
 
 static AGENT make_agent(AGENT agent, TLS_AGENT_DESCRIPTOR const *descriptor);
+static bool wolfssl_set_peer_identity(AGENT agent);
 
 struct AGENT_TYPE
 {
@@ -72,6 +73,11 @@ struct AGENT_TYPE
     uint8_t handshake_secret[SECRET_LEN];
     uint16_t peer_sig_wire_value;  /* peer CertificateVerify sig algo, TLS wire format */
     uint16_t local_sig_wire_value; /* own CertificateVerify sig algo, TLS wire format */
+
+    /* The identity the certificate of the peer has to carry: a copy, since the descriptor does not
+     * outlive the creation of the agent and the SSL object is created again when it is reset. */
+    TLS_PEER_IDENTITY_TYPE peer_identity_type;
+    char *peer_identity;
 };
 
 void CheckServerClaimFinished(AGENT agent, bool outbound);
@@ -890,6 +896,11 @@ static RESULT wolfssl_reset(AGENT agent, uint8_t new_name, uint8_t use_clear)
             free(reason);
             return result;
         }
+        if (!wolfssl_set_peer_identity(agent))
+        {
+            return PUFFIN.make_result(RESULT_ERROR_OTHER,
+                                      "fatal error in wolfssl_reset, peer identity not set");
+        }
     }
     else
     {
@@ -1021,8 +1032,45 @@ static void wolfssl_destroy(AGENT agent)
         wolfSSL_CTX_free(agent->ctx);
         agent->ctx = NULL;
     }
+    free(agent->peer_identity);
     free(agent);
     agent = NULL;
+}
+
+// Sets the identity that the certificate of the peer has to carry (RFC 6125, RFC 9525) on the SSL
+// object of the agent. A mismatch fails the handshake with DOMAIN_NAME_MISMATCH or IPADDR_MISMATCH.
+//
+// wolfSSL checks no e-mail address during the handshake (wolfSSL_X509_check_email only reads the
+// subject's emailAddress, never the rfc822Name of the subjectAltName): it is refused.
+static bool wolfssl_set_peer_identity(AGENT agent)
+{
+    if (agent->peer_identity_type == PEER_IDENTITY_NONE)
+    {
+        return true;
+    }
+
+    int ret = WOLFSSL_FAILURE;
+    switch (agent->peer_identity_type)
+    {
+    case PEER_IDENTITY_DNS:
+        ret = wolfSSL_check_domain_name(agent->ssl, agent->peer_identity);
+        break;
+#if LIBWOLFSSL_VERSION_HEX >= 0x05000000
+    case PEER_IDENTITY_IP:
+        ret = wolfSSL_X509_VERIFY_PARAM_set1_ip_asc(wolfSSL_get0_param(agent->ssl),
+                                                    agent->peer_identity);
+        break;
+#endif
+    default:
+        _log(PUFFIN.error, "this kind of peer identity is not supported");
+        return false;
+    }
+
+    if (ret != WOLFSSL_SUCCESS)
+    {
+        _log(PUFFIN.error, "could not set the peer identity '%s'", agent->peer_identity);
+    }
+    return ret == WOLFSSL_SUCCESS;
 }
 
 static AGENT make_agent(AGENT agent, TLS_AGENT_DESCRIPTOR const *descriptor)
@@ -1040,6 +1088,12 @@ static AGENT make_agent(AGENT agent, TLS_AGENT_DESCRIPTOR const *descriptor)
     }
 
     agent->name = descriptor->name;
+
+    if (!wolfssl_set_peer_identity(agent))
+    {
+        strncpy(error_msg, "wolfssl_set_peer_identity failed", 128);
+        goto ERROR__make_agent;
+    }
 
     if (!is_server)
     {
@@ -1134,6 +1188,7 @@ static AGENT make_agent(AGENT agent, TLS_AGENT_DESCRIPTOR const *descriptor)
     }
 
     memcpy(&(agent->descriptor), descriptor, sizeof(TLS_AGENT_DESCRIPTOR));
+    agent->descriptor.peer_identity = agent->peer_identity; // the descriptor's one is not ours
 
     return agent;
 
@@ -1268,6 +1323,17 @@ static AGENT wolfssl_create_agent(TLS_AGENT_DESCRIPTOR const *descriptor,
     {
         strncpy(error_msg, "calloc returned NULL", 128);
         goto ERROR__wolfssl_create_agent;
+    }
+
+    agent->peer_identity_type = descriptor->peer_identity_type;
+    if (descriptor->peer_identity_type != PEER_IDENTITY_NONE)
+    {
+        agent->peer_identity = strdup(descriptor->peer_identity);
+        if (agent->peer_identity == NULL)
+        {
+            strncpy(error_msg, "strdup returned NULL", 128);
+            goto ERROR__wolfssl_create_agent;
+        }
     }
 
     if (tls_method == NULL)
