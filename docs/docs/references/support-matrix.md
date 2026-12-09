@@ -70,5 +70,25 @@ ASAN is a modifier of the name (e.g. `openssl:3.4.0,asan`, also written `openssl
 
 </Tabs>
 
+## Identity of the peer
+
+An agent can check that the certificate of its peer carries a given identity ([RFC 6125](https://www.rfc-editor.org/rfc/rfc6125),
+[RFC 9525](https://www.rfc-editor.org/rfc/rfc9525)): `peer_identity` in the configuration of the agent, see
+[X.509 certificates](../developer/x509-certificates). A build announces what it checks with the capabilities below.
+"Tested" is the version on which the seeds of the corpus `extra` that use them were run, both for the identity that
+matches and for the one that does not.
+
+| Library   | DNS name                          | IP address                        | e-mail address                  | Tested                |
+| :-------- | :-------------------------------- | :-------------------------------- | :------------------------------ | :-------------------- |
+| OpenSSL   | yes, from 1.0.2                   | yes, from 1.0.2                   | yes, from 1.0.2                 | 3.4.0                 |
+| LibreSSL  | yes                               | yes                               | yes                             | 4.2.1                 |
+| BoringSSL | yes                               | yes                               | yes                             | 0.20260508.0          |
+| wolfSSL   | yes                               | yes, from 5.8                     | no (not checked in a handshake) | 4.3.0, 5.8.4          |
+
+The capabilities are `peer_identity_dns`, `peer_identity_ip` and `peer_identity_email`. wolfSSL 4.3.0 refuses another
+DNS name too, but it does not have the capability for an address (it does not decode the `iPAddress` of a certificate).
+The versions of wolfSSL between these (4.4.0 to 5.7.2) were not run. A build made before these capabilities existed has
+to be made again (`mk_vendor make <preset> --force`).
+
 [^1]: ASAN is available on platforms where *Clang* has [support for ASAN](https://clang.llvm.org/docs/AddressSanitizer.html#supported-platforms)
 [^2]: [*mk_vendor*](./mk_vendor) let you build a preset library independently of *tlspuffin*'s cargo-based build system, by running `./tools/mk_vendor make <preset>`

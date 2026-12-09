@@ -37,6 +37,7 @@ const sidebars: SidebarsConfig = {
                 'developer/howto',
                 'developer/benchmarks',
                 'developer/differential-fuzzing',
+                'developer/x509-certificates',
             ],
         }
     ],

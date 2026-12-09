@@ -9,14 +9,15 @@ use puffin::trace::{Action, InputAction, OutputAction, Precomputation, Step, Tra
 use puffin::{input_action, term};
 
 use crate::protocol::{
-    AgentType, MessageFlight, TLSDescriptorConfig, TLSProtocolBehavior, TLSProtocolTypes,
-    TLSVersion,
+    AgentType, MessageFlight, PeerIdentity, TLSDescriptorConfig, TLSProtocolBehavior,
+    TLSProtocolTypes, TLSVersion, TrustAnchor,
 };
 use crate::query::TlsQueryMatcher;
 use crate::tls::fn_impl::*;
 use crate::tls::rustls::msgs::enums::{CipherSuite, Compression, HandshakeType, ProtocolVersion};
 use crate::tls::rustls::msgs::handshake::{Random, ServerExtensions, SessionID};
 use crate::tls::rustls::msgs::message::{Message, OpaqueMessage};
+use crate::tls::x509::identity;
 
 pub fn seed_successful_client_auth(
     client: AgentName,
@@ -593,6 +594,24 @@ pub fn seed_successful_with_tickets(
 
 // TODO: `[BAD_DECRYPT] [DECRYPTION_FAILED_OR_BAD_RECORD_MAC]` error with BoringSSL
 pub fn seed_server_attacker_full(client: AgentName) -> Trace<TLSProtocolTypes> {
+    _seed_server_attacker_full(
+        client,
+        term! { fn_alice_cert },
+        TLSDescriptorConfig {
+            tls_version: TLSVersion::V1_3,
+            typ: AgentType::Client,
+            ..TLSDescriptorConfig::default()
+        },
+    )
+}
+
+/// The seed `seed_server_attacker_full` with another certificate, signed with the key of Alice, and
+/// another configuration of the client
+fn _seed_server_attacker_full(
+    client: AgentName,
+    certificate_der: Term<TLSProtocolTypes>,
+    config: TLSDescriptorConfig,
+) -> Trace<TLSProtocolTypes> {
     let curve = term! {
         fn_get_any_client_curve(
             ((client, 0)[Some(TlsQueryMatcher::Handshake(Some(HandshakeType::ClientHello)))])
@@ -642,7 +661,7 @@ pub fn seed_server_attacker_full(client: AgentName) -> Trace<TLSProtocolTypes> {
                 (fn_chain_append_certificate_entry(
                   fn_empty_certificate_chain,
                   (fn_certificate_entry_extensions(
-                    fn_alice_cert,
+                    (@certificate_der),
                     (fn_cert_extensions_make(
                         fn_cert_extensions_new
                     ))
@@ -702,14 +721,7 @@ pub fn seed_server_attacker_full(client: AgentName) -> Trace<TLSProtocolTypes> {
 
     Trace {
         prior_traces: vec![],
-        descriptors: vec![AgentDescriptor::from_config(
-            client,
-            TLSDescriptorConfig {
-                tls_version: TLSVersion::V1_3,
-                typ: AgentType::Client,
-                ..TLSDescriptorConfig::default()
-            },
-        )],
+        descriptors: vec![AgentDescriptor::from_config(client, config)],
         steps: vec![
             OutputAction::new_step(client),
             Step {
@@ -1184,6 +1196,25 @@ pub fn seed_server_attacker_with_hello_retry_request(client: AgentName) -> Trace
 
 // TODO: `BAD_SIGNATURE` error with BoringSSL
 pub fn seed_client_attacker_auth(server: AgentName) -> Trace<TLSProtocolTypes> {
+    _seed_client_attacker_auth(
+        server,
+        term! { fn_bob_cert },
+        TLSDescriptorConfig {
+            tls_version: TLSVersion::V1_3,
+            typ: AgentType::Server,
+            client_authentication: true,
+            ..TLSDescriptorConfig::default()
+        },
+    )
+}
+
+/// The seed `seed_client_attacker_auth` with another certificate, signed with the key of Bob, and
+/// another configuration of the server
+fn _seed_client_attacker_auth(
+    server: AgentName,
+    certificate_der: Term<TLSProtocolTypes>,
+    config: TLSDescriptorConfig,
+) -> Trace<TLSProtocolTypes> {
     let client_hello = term! {
           fn_client_hello(
             fn_protocol_version12,
@@ -1256,7 +1287,7 @@ pub fn seed_client_attacker_auth(server: AgentName) -> Trace<TLSProtocolTypes> {
             (fn_chain_append_certificate_entry(
                 fn_empty_certificate_chain,
                 (fn_certificate_entry_extensions(
-                    fn_bob_cert,
+                    (@certificate_der),
                     (fn_cert_extensions_make(
                         fn_cert_extensions_new
                     ))
@@ -1294,15 +1325,7 @@ pub fn seed_client_attacker_auth(server: AgentName) -> Trace<TLSProtocolTypes> {
 
     Trace {
         prior_traces: vec![],
-        descriptors: vec![AgentDescriptor::from_config(
-            server,
-            TLSDescriptorConfig {
-                tls_version: TLSVersion::V1_3,
-                typ: AgentType::Server,
-                client_authentication: true,
-                ..TLSDescriptorConfig::default()
-            },
-        )],
+        descriptors: vec![AgentDescriptor::from_config(server, config)],
         steps: vec![
             Step {
                 agent: server,
@@ -1631,6 +1654,20 @@ pub fn seed_server_attacker12(client: AgentName) -> Trace<TLSProtocolTypes> {
 pub fn _seed_server_attacker12(
     client: AgentName,
 ) -> (Trace<TLSProtocolTypes>, Term<TLSProtocolTypes>) {
+    _seed_server_attacker12_with(
+        client,
+        term! { fn_alice_cert },
+        TLSDescriptorConfig::new_client(client, TLSVersion::Both).protocol_config,
+    )
+}
+
+/// The seed `seed_server_attacker12` with another certificate, signed with the key of Alice, and
+/// another configuration of the client
+fn _seed_server_attacker12_with(
+    client: AgentName,
+    certificate_der: Term<TLSProtocolTypes>,
+    config: TLSDescriptorConfig,
+) -> (Trace<TLSProtocolTypes>, Term<TLSProtocolTypes>) {
     let server_hello = term! {
           fn_server_hello(
             fn_protocol_version12,
@@ -1660,7 +1697,7 @@ pub fn _seed_server_attacker12(
         fn_certificate(
             (fn_append_certificate(
                 fn_new_certificates,
-                (fn_certificate_from_vec_u8(fn_alice_cert))
+                (fn_certificate_from_vec_u8((@certificate_der)))
             ))
         )
     };
@@ -1739,7 +1776,7 @@ pub fn _seed_server_attacker12(
 
     let trace = Trace {
         prior_traces: vec![],
-        descriptors: vec![TLSDescriptorConfig::new_client(client, TLSVersion::Both)],
+        descriptors: vec![AgentDescriptor::from_config(client, config)],
         steps: vec![
             // Client Hello, Client -> Server
             OutputAction::new_step(client),
@@ -2754,6 +2791,230 @@ pub fn seed_session_resumption_dhe_full(
     }
 }
 
+// ----
+// Certificates built by the terms (RFC 5280) and verification of the identity of the peer
+// (RFC 6125, RFC 9525)
+// ----
+
+/// The kind of identity that the certificate of a seed carries (in a subject alternative name) and
+/// that the agent which verifies it expects.
+#[derive(Clone, Copy, Debug)]
+pub enum X509Identity {
+    Dns,
+    Ip,
+    Email,
+}
+
+impl X509Identity {
+    /// What the agent expects the certificate of its peer to carry
+    fn expected(self) -> PeerIdentity {
+        match self {
+            X509Identity::Dns => PeerIdentity::Dns(identity::DNS_NAME.to_owned()),
+            X509Identity::Ip => PeerIdentity::Ip(identity::IPV4.to_owned()),
+            X509Identity::Email => PeerIdentity::Email(identity::EMAIL.to_owned()),
+        }
+    }
+
+    /// The general name of the certificate: the identity that is expected, or another one of the
+    /// same kind
+    fn general_name(self, matching: bool) -> Term<TLSProtocolTypes> {
+        match (self, matching) {
+            (X509Identity::Dns, true) => term! { fn_x509_gn_dns(fn_x509_dns_name) },
+            (X509Identity::Dns, false) => term! { fn_x509_gn_dns(fn_x509_other_dns_name) },
+            (X509Identity::Ip, true) => term! { fn_x509_gn_ip(fn_x509_ipv4_address) },
+            (X509Identity::Ip, false) => term! { fn_x509_gn_ip(fn_x509_other_ipv4_address) },
+            (X509Identity::Email, true) => term! { fn_x509_gn_email(fn_x509_email_address) },
+            (X509Identity::Email, false) => {
+                term! { fn_x509_gn_email(fn_x509_other_email_address) }
+            }
+        }
+    }
+}
+
+/// A certificate of version 3 issued by the owner of `ca_cert` (whose key is `ca_key`, an RSA key
+/// of the attacker) for the public key of `ca_cert`, so that the attacker can then prove that it
+/// owns the key. Its only extension is a subject alternative name, `general_name`. The subject
+/// name is not an identity: no agent can accept the certificate for its subject only.
+///
+/// The signature is deterministic (RSA PKCS#1 v1.5), as the term of the certificate is evaluated
+/// several times in a trace (for the transcript, for the message).
+pub fn x509_certificate(
+    ca_cert: &Term<TLSProtocolTypes>,
+    ca_key: &Term<TLSProtocolTypes>,
+    general_name: &Term<TLSProtocolTypes>,
+) -> Term<TLSProtocolTypes> {
+    let tbs = term! {
+        fn_x509_tbs(
+            fn_seq_1,
+            (fn_x509_sig_alg(fn_rsa_pkcs1_signature_algorithm)),
+            (fn_x509_get_subject((@ca_cert))),
+            (fn_x509_validity(fn_x509_time_past, fn_x509_time_far_future)),
+            (fn_x509_name_append(
+                fn_x509_name_new,
+                (fn_x509_rdn(
+                    fn_x509_oid_common_name,
+                    (fn_x509_utf8_string(fn_x509_other_dns_name))
+                ))
+            )),
+            (fn_x509_get_spki((@ca_cert))),
+            (fn_x509_extensions_append(
+                fn_x509_extensions_new,
+                (fn_x509_ext_subject_alt_name(
+                    fn_false,
+                    (fn_x509_general_names_append(fn_x509_general_names_new, (@general_name)))
+                ))
+            ))
+        )
+    };
+
+    term! {
+        fn_x509_certificate(
+            (@tbs),
+            (fn_x509_sig_alg(fn_rsa_pkcs1_signature_algorithm)),
+            (fn_x509_sign_rsa((@tbs), (@ca_key), fn_rsa_pkcs1_signature_algorithm))
+        )
+    }
+}
+
+fn x509_server_certificate(identity: X509Identity, matching: bool) -> Term<TLSProtocolTypes> {
+    x509_certificate(
+        &term! { fn_alice_cert },
+        &term! { fn_alice_key },
+        &identity.general_name(matching),
+    )
+}
+
+fn x509_client_certificate(identity: X509Identity, matching: bool) -> Term<TLSProtocolTypes> {
+    x509_certificate(
+        &term! { fn_bob_cert },
+        &term! { fn_bob_key },
+        &identity.general_name(matching),
+    )
+}
+
+/// The attacker is the server (TLS 1.3): it presents a certificate that the terms build, and the
+/// client which verifies it expects `identity`. The certificate is issued by Alice, who is the
+/// only authority that the client trusts here: the certificates of Alice and of Eve have the same
+/// name, so that the issuer of a certificate is not found by its name only.
+fn seed_server_attacker_x509(
+    client: AgentName,
+    identity: X509Identity,
+    matching: bool,
+) -> Trace<TLSProtocolTypes> {
+    _seed_server_attacker_full(
+        client,
+        x509_server_certificate(identity, matching),
+        TLSDescriptorConfig {
+            tls_version: TLSVersion::V1_3,
+            typ: AgentType::Client,
+            peer_identity: Some(identity.expected()),
+            trust_store: Some(vec![TrustAnchor::Alice]),
+            ..TLSDescriptorConfig::default()
+        },
+    )
+}
+
+/// The attacker is the server (TLS 1.2), see [`seed_server_attacker_x509`].
+fn seed_server_attacker12_x509(
+    client: AgentName,
+    identity: X509Identity,
+    matching: bool,
+) -> Trace<TLSProtocolTypes> {
+    _seed_server_attacker12_with(
+        client,
+        x509_server_certificate(identity, matching),
+        TLSDescriptorConfig {
+            tls_version: TLSVersion::Both,
+            typ: AgentType::Client,
+            peer_identity: Some(identity.expected()),
+            trust_store: Some(vec![TrustAnchor::Alice]),
+            ..TLSDescriptorConfig::default()
+        },
+    )
+    .0
+}
+
+/// The attacker is the client (TLS 1.3, with client authentication): it presents a certificate
+/// that the terms build, issued by Bob, and the server which verifies it expects `identity`.
+fn seed_client_attacker_auth_x509(
+    server: AgentName,
+    identity: X509Identity,
+    matching: bool,
+) -> Trace<TLSProtocolTypes> {
+    _seed_client_attacker_auth(
+        server,
+        x509_client_certificate(identity, matching),
+        TLSDescriptorConfig {
+            tls_version: TLSVersion::V1_3,
+            typ: AgentType::Server,
+            client_authentication: true,
+            peer_identity: Some(identity.expected()),
+            trust_store: Some(vec![TrustAnchor::Bob]),
+            ..TLSDescriptorConfig::default()
+        },
+    )
+}
+
+/// An attacker server, a certificate for the DNS name that the client expects
+pub fn seed_server_attacker_x509_dns(agent: AgentName) -> Trace<TLSProtocolTypes> {
+    seed_server_attacker_x509(agent, X509Identity::Dns, true)
+}
+
+/// The same, for another DNS name: the client refuses the certificate
+pub fn seed_server_attacker_x509_dns_mismatch(agent: AgentName) -> Trace<TLSProtocolTypes> {
+    seed_server_attacker_x509(agent, X509Identity::Dns, false)
+}
+
+/// An attacker server, a certificate for the IP address that the client expects
+pub fn seed_server_attacker_x509_ip(agent: AgentName) -> Trace<TLSProtocolTypes> {
+    seed_server_attacker_x509(agent, X509Identity::Ip, true)
+}
+
+/// The same, for another IP address: the client refuses the certificate
+pub fn seed_server_attacker_x509_ip_mismatch(agent: AgentName) -> Trace<TLSProtocolTypes> {
+    seed_server_attacker_x509(agent, X509Identity::Ip, false)
+}
+
+/// An attacker server, a certificate for the e-mail address that the client expects
+pub fn seed_server_attacker_x509_email(agent: AgentName) -> Trace<TLSProtocolTypes> {
+    seed_server_attacker_x509(agent, X509Identity::Email, true)
+}
+
+/// The same, for another e-mail address: the client refuses the certificate
+pub fn seed_server_attacker_x509_email_mismatch(agent: AgentName) -> Trace<TLSProtocolTypes> {
+    seed_server_attacker_x509(agent, X509Identity::Email, false)
+}
+
+/// An attacker server (TLS 1.2), a certificate for the DNS name that the client expects
+pub fn seed_server_attacker12_x509_dns(agent: AgentName) -> Trace<TLSProtocolTypes> {
+    seed_server_attacker12_x509(agent, X509Identity::Dns, true)
+}
+
+/// The same, for another DNS name: the client refuses the certificate
+pub fn seed_server_attacker12_x509_dns_mismatch(agent: AgentName) -> Trace<TLSProtocolTypes> {
+    seed_server_attacker12_x509(agent, X509Identity::Dns, false)
+}
+
+/// An attacker client, a certificate for the DNS name that the server expects
+pub fn seed_client_attacker_auth_x509_dns(agent: AgentName) -> Trace<TLSProtocolTypes> {
+    seed_client_attacker_auth_x509(agent, X509Identity::Dns, true)
+}
+
+/// The same, for another DNS name: the server refuses the certificate
+pub fn seed_client_attacker_auth_x509_dns_mismatch(agent: AgentName) -> Trace<TLSProtocolTypes> {
+    seed_client_attacker_auth_x509(agent, X509Identity::Dns, false)
+}
+
+/// An attacker client, a certificate for the e-mail address that the server expects
+pub fn seed_client_attacker_auth_x509_email(agent: AgentName) -> Trace<TLSProtocolTypes> {
+    seed_client_attacker_auth_x509(agent, X509Identity::Email, true)
+}
+
+/// The same, for another e-mail address: the server refuses the certificate
+pub fn seed_client_attacker_auth_x509_email_mismatch(agent: AgentName) -> Trace<TLSProtocolTypes> {
+    seed_client_attacker_auth_x509(agent, X509Identity::Email, false)
+}
+
 fn decrypt_handshake_from_claims() -> Term<TLSProtocolTypes> {
     let server = AgentName::first();
     term! {
@@ -2809,6 +3070,21 @@ pub fn create_extra_corpus(
         seed_client_attacker_full_precomputation: put.supports("tls13"),
         // Two handshakes, the second resuming the first (witness of CVE-2022-38152); large.
         seed_session_resumption_dhe_full: put.supports("tls13") && put.supports("tls13_session_resumption"),
+        // A certificate that the terms build, and a check of the identity that it carries: the
+        // handshake succeeds when the certificate carries the identity that the agent expects,
+        // and fails when it carries another one.
+        seed_server_attacker_x509_dns: put.supports("tls13") && put.supports("peer_identity_dns"),
+        seed_server_attacker_x509_dns_mismatch: put.supports("tls13") && put.supports("peer_identity_dns"),
+        seed_server_attacker_x509_ip: put.supports("tls13") && put.supports("peer_identity_ip"),
+        seed_server_attacker_x509_ip_mismatch: put.supports("tls13") && put.supports("peer_identity_ip"),
+        seed_server_attacker_x509_email: put.supports("tls13") && put.supports("peer_identity_email"),
+        seed_server_attacker_x509_email_mismatch: put.supports("tls13") && put.supports("peer_identity_email"),
+        seed_server_attacker12_x509_dns: put.supports("tls12") && put.supports("peer_identity_dns"),
+        seed_server_attacker12_x509_dns_mismatch: put.supports("tls12") && put.supports("peer_identity_dns"),
+        seed_client_attacker_auth_x509_dns: put.supports("tls13") && put.supports("client_authentication_transcript_extraction") && put.supports("peer_identity_dns"),
+        seed_client_attacker_auth_x509_dns_mismatch: put.supports("tls13") && put.supports("client_authentication_transcript_extraction") && put.supports("peer_identity_dns"),
+        seed_client_attacker_auth_x509_email: put.supports("tls13") && put.supports("client_authentication_transcript_extraction") && put.supports("peer_identity_email"),
+        seed_client_attacker_auth_x509_email_mismatch: put.supports("tls13") && put.supports("client_authentication_transcript_extraction") && put.supports("peer_identity_email"),
     )
 }
 
@@ -2893,6 +3169,84 @@ pub mod tests {
         let ctx = runner.execute(trace, &mut 0).unwrap();
 
         assert!(ctx.agents_successful());
+    }
+
+    /// The handshake succeeds: the certificate that the terms build carries the identity that the
+    /// agent expects
+    fn assert_x509_accepted(put: &str, seed: fn(AgentName) -> Trace<TLSProtocolTypes>) {
+        let runner = default_runner_for(put);
+        let ctx = runner.execute(seed.build_trace(), &mut 0).unwrap();
+
+        assert!(ctx.agents_successful());
+    }
+
+    /// The handshake fails, with no crash: the certificate carries another identity than the one
+    /// that the agent expects (an error of the trace or an agent that is not in a successful state)
+    fn assert_x509_refused(put: &str, seed: fn(AgentName) -> Trace<TLSProtocolTypes>) {
+        let runner = default_runner_for(put);
+        if let Ok(ctx) = runner.execute(seed.build_trace(), &mut 0) {
+            assert!(!ctx.agents_successful());
+        }
+    }
+
+    #[apply(test_puts, filter = all(tls13, peer_identity_dns))]
+    fn test_seed_server_attacker_x509_dns(put: &str) {
+        assert_x509_accepted(put, seed_server_attacker_x509_dns);
+    }
+
+    #[apply(test_puts, filter = all(tls13, peer_identity_dns))]
+    fn test_seed_server_attacker_x509_dns_mismatch(put: &str) {
+        assert_x509_refused(put, seed_server_attacker_x509_dns_mismatch);
+    }
+
+    #[apply(test_puts, filter = all(tls13, peer_identity_ip))]
+    fn test_seed_server_attacker_x509_ip(put: &str) {
+        assert_x509_accepted(put, seed_server_attacker_x509_ip);
+    }
+
+    #[apply(test_puts, filter = all(tls13, peer_identity_ip))]
+    fn test_seed_server_attacker_x509_ip_mismatch(put: &str) {
+        assert_x509_refused(put, seed_server_attacker_x509_ip_mismatch);
+    }
+
+    #[apply(test_puts, filter = all(tls13, peer_identity_email))]
+    fn test_seed_server_attacker_x509_email(put: &str) {
+        assert_x509_accepted(put, seed_server_attacker_x509_email);
+    }
+
+    #[apply(test_puts, filter = all(tls13, peer_identity_email))]
+    fn test_seed_server_attacker_x509_email_mismatch(put: &str) {
+        assert_x509_refused(put, seed_server_attacker_x509_email_mismatch);
+    }
+
+    #[apply(test_puts, filter = all(tls12, peer_identity_dns))]
+    fn test_seed_server_attacker12_x509_dns(put: &str) {
+        assert_x509_accepted(put, seed_server_attacker12_x509_dns);
+    }
+
+    #[apply(test_puts, filter = all(tls12, peer_identity_dns))]
+    fn test_seed_server_attacker12_x509_dns_mismatch(put: &str) {
+        assert_x509_refused(put, seed_server_attacker12_x509_dns_mismatch);
+    }
+
+    #[apply(test_puts, filter = all(tls13, client_authentication_transcript_extraction, peer_identity_dns))]
+    fn test_seed_client_attacker_auth_x509_dns(put: &str) {
+        assert_x509_accepted(put, seed_client_attacker_auth_x509_dns);
+    }
+
+    #[apply(test_puts, filter = all(tls13, client_authentication_transcript_extraction, peer_identity_dns))]
+    fn test_seed_client_attacker_auth_x509_dns_mismatch(put: &str) {
+        assert_x509_refused(put, seed_client_attacker_auth_x509_dns_mismatch);
+    }
+
+    #[apply(test_puts, filter = all(tls13, client_authentication_transcript_extraction, peer_identity_email))]
+    fn test_seed_client_attacker_auth_x509_email(put: &str) {
+        assert_x509_accepted(put, seed_client_attacker_auth_x509_email);
+    }
+
+    #[apply(test_puts, filter = all(tls13, client_authentication_transcript_extraction, peer_identity_email))]
+    fn test_seed_client_attacker_auth_x509_email_mismatch(put: &str) {
+        assert_x509_refused(put, seed_client_attacker_auth_x509_email_mismatch);
     }
 
     #[apply(test_puts, filter = all(tls13))]
@@ -3199,6 +3553,12 @@ pub mod tests {
             seed_session_resumption_ke.build_named_trace(),
             seed_client_attacker_full.build_named_trace(),
             seed_server_attacker12.build_named_trace(),
+            seed_server_attacker_x509_dns.build_named_trace(),
+            seed_server_attacker_x509_ip.build_named_trace(),
+            seed_server_attacker_x509_email.build_named_trace(),
+            seed_server_attacker12_x509_dns.build_named_trace(),
+            seed_client_attacker_auth_x509_dns.build_named_trace(),
+            seed_client_attacker_auth_x509_email.build_named_trace(),
             // _full can be large: seed_session_resumption_dhe_full.build_named_trace(),
         ] {
             for step in &trace.steps {
@@ -3309,6 +3669,24 @@ pub mod tests {
         fn test_serialisation_seed_server_attacker_full_postcard() {
             let trace = seed_server_attacker_full.build_trace();
             test_postcard_serialization(trace);
+        }
+
+        #[test_log::test]
+        fn test_serialisation_seed_server_attacker_x509_dns_json() {
+            let trace = seed_server_attacker_x509_dns.build_trace();
+            test_json_serialization(trace);
+        }
+
+        #[test_log::test]
+        fn test_serialisation_seed_server_attacker_x509_dns_postcard() {
+            let trace = seed_server_attacker_x509_dns.build_trace();
+            test_postcard_serialization(trace);
+        }
+
+        #[test_log::test]
+        fn test_serialisation_seed_client_attacker_auth_x509_email_json() {
+            let trace = seed_client_attacker_auth_x509_email.build_trace();
+            test_json_serialization(trace);
         }
     }
 
