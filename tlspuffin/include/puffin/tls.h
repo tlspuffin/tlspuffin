@@ -24,6 +24,17 @@ extern "C"
         SERVER
     } TLS_AGENT_ROLE;
 
+    /*
+     * The kind of identity that the certificate of the peer has to carry (RFC 6125, RFC 9525).
+     */
+    typedef enum
+    {
+        PEER_IDENTITY_NONE,
+        PEER_IDENTITY_DNS,
+        PEER_IDENTITY_IP,
+        PEER_IDENTITY_EMAIL
+    } TLS_PEER_IDENTITY_TYPE;
+
     typedef struct
     {
         const uint8_t *const bytes;
@@ -46,8 +57,20 @@ extern "C"
         const PEM *cert;
         const PEM *pkey;
 
+        /*
+         * The certificates that the agent trusts to verify the certificate of the peer.
+         */
         const PEM *const *const store;
         const size_t store_length;
+
+        /*
+         * The identity that the certificate of the peer has to carry: when
+         * <peer_identity_type> is not PEER_IDENTITY_NONE, <peer_identity> is a NUL-terminated
+         * DNS name, IP address (textual form) or e-mail address, and the agent has to refuse a
+         * peer certificate that does not carry it. The harness has to copy it.
+         */
+        TLS_PEER_IDENTITY_TYPE peer_identity_type;
+        const char *peer_identity;
     } TLS_AGENT_DESCRIPTOR;
 
     typedef struct TLS_PUT_INTERFACE

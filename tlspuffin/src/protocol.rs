@@ -313,6 +313,26 @@ pub enum TLSVersion {
     Both,
 }
 
+/// The identity that the certificate of the peer has to carry for the agent to accept it, as
+/// RFC 6125 / RFC 9525 define it for a service (the syntax is the one of the library: a DNS name,
+/// an IP address in its textual form, an e-mail address).
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Hash)]
+pub enum PeerIdentity {
+    Dns(String),
+    Ip(String),
+    Email(String),
+}
+
+/// A certificate of `static_certs` that an agent can trust (it is self-signed: it is a trust
+/// anchor, and a chain which ends with it is accepted).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq, Hash)]
+pub enum TrustAnchor {
+    Alice,
+    Bob,
+    Eve,
+    RandomEc,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Hash)]
 pub struct TLSDescriptorConfig {
     /// Whether the agent which holds this descriptor is a server.
@@ -346,6 +366,21 @@ pub struct TLSDescriptorConfig {
     /// e.g. "RSA-PSS+SHA256:RSA-PSS+SHA384").
     /// If `None`, use the default PUT signature algorithms.
     pub sigalgs: Option<String>,
+    /// The identity that the certificate of the peer must carry, checked when the agent verifies
+    /// the certificate of the peer (a server for a client, the client for a server which requires
+    /// client authentication).
+    /// If `None`, the name of the peer is not checked.
+    ///
+    /// Default: `None`
+    #[serde(default)]
+    pub peer_identity: Option<PeerIdentity>,
+    /// The certificates that the agent trusts to verify the certificate of its peer.
+    /// If `None`, the store is the one of the role: a client trusts the certificates of Alice and
+    /// of Eve, a server those of Bob and of Eve.
+    ///
+    /// Default: `None`
+    #[serde(default)]
+    pub trust_store: Option<Vec<TrustAnchor>>,
 }
 
 impl TLSDescriptorConfig {
@@ -428,6 +463,8 @@ impl ProtocolDescriptorConfig for TLSDescriptorConfig {
             && self._cipher_string_tls12 == other._cipher_string_tls12
             && self.groups == other.groups
             && self.sigalgs == other.sigalgs
+            && self.peer_identity == other.peer_identity
+            && self.trust_store == other.trust_store
     }
 }
 
@@ -632,6 +669,8 @@ impl Default for TLSDescriptorConfig {
             _cipher_string_tls12: TLS_DEFAULT_CIPHER.into(),
             groups: None,
             sigalgs: None,
+            peer_identity: None,
+            trust_store: None,
         }
     }
 }

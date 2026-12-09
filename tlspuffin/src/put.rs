@@ -17,13 +17,16 @@ use security_claims::Claim;
 
 use crate::claims::TlsClaim;
 use crate::protocol::{
-    AgentType, OpaqueMessageFlight, TLSDescriptorConfig, TLSProtocolBehavior, TLSProtocolTypes,
-    TLSVersion,
+    AgentType, OpaqueMessageFlight, PeerIdentity, TLSDescriptorConfig, TLSProtocolBehavior,
+    TLSProtocolTypes, TLSVersion, TrustAnchor,
 };
 use crate::put_registry::bindings::{
-    AGENT, CLAIMER_CB, PEM, TLS_AGENT_DESCRIPTOR, TLS_AGENT_ROLE, TLS_PUT_INTERFACE, TLS_VERSION,
+    AGENT, CLAIMER_CB, PEM, TLS_AGENT_DESCRIPTOR, TLS_AGENT_ROLE, TLS_PEER_IDENTITY_TYPE,
+    TLS_PUT_INTERFACE, TLS_VERSION,
 };
-use crate::static_certs::{ALICE_CERT, ALICE_PRIVATE_KEY, BOB_CERT, BOB_PRIVATE_KEY, EVE_CERT};
+use crate::static_certs::{
+    ALICE_CERT, ALICE_PRIVATE_KEY, BOB_CERT, BOB_PRIVATE_KEY, EVE_CERT, RANDOM_EC_CERT,
+};
 use crate::tls::rustls::msgs::deframer::MessageDeframer;
 
 /// Static configuration for creating a new agent state for the PUT
@@ -191,8 +194,43 @@ impl CAgent {
         let client_pkey = pem!(BOB_PRIVATE_KEY);
         let other_cert = pem!(EVE_CERT);
 
-        let server_store = [&client_cert as *const _, &other_cert];
-        let client_store = [&server_cert as *const _, &other_cert];
+        let random_ec_cert = pem!(RANDOM_EC_CERT);
+
+        // The default stores: each role trusts the certificate of the other one, and Eve's.
+        let (server_store, client_store) = match &config.descriptor.protocol_config.trust_store {
+            None => (
+                vec![&client_cert as *const PEM, &other_cert],
+                vec![&server_cert as *const PEM, &other_cert],
+            ),
+            Some(anchors) => {
+                let store: Vec<*const PEM> = anchors
+                    .iter()
+                    .map(|anchor| match anchor {
+                        TrustAnchor::Alice => &server_cert as *const PEM,
+                        TrustAnchor::Bob => &client_cert,
+                        TrustAnchor::Eve => &other_cert,
+                        TrustAnchor::RandomEc => &random_ec_cert,
+                    })
+                    .collect();
+                (store.clone(), store)
+            }
+        };
+        let (peer_identity_type, peer_identity) =
+            match &config.descriptor.protocol_config.peer_identity {
+                None => (TLS_PEER_IDENTITY_TYPE::PEER_IDENTITY_NONE, None),
+                Some(PeerIdentity::Dns(name)) => (
+                    TLS_PEER_IDENTITY_TYPE::PEER_IDENTITY_DNS,
+                    Some(CString::new(name.as_str()).unwrap()),
+                ),
+                Some(PeerIdentity::Ip(address)) => (
+                    TLS_PEER_IDENTITY_TYPE::PEER_IDENTITY_IP,
+                    Some(CString::new(address.as_str()).unwrap()),
+                ),
+                Some(PeerIdentity::Email(address)) => (
+                    TLS_PEER_IDENTITY_TYPE::PEER_IDENTITY_EMAIL,
+                    Some(CString::new(address.as_str()).unwrap()),
+                ),
+            };
         let ciphers_tls13 =
             CString::new(config.descriptor.protocol_config.get_cipher_string_13()).unwrap();
         let ciphers_tls12 =
@@ -223,6 +261,8 @@ impl CAgent {
                 &ciphers_tlsboth,
                 &groups,
                 &sigalgs,
+                peer_identity_type,
+                &peer_identity,
             ),
             AgentType::Client => make_descriptor(
                 &config,
@@ -234,6 +274,8 @@ impl CAgent {
                 &ciphers_tlsboth,
                 &groups,
                 &sigalgs,
+                peer_identity_type,
+                &peer_identity,
             ),
         };
 
@@ -406,6 +448,8 @@ fn make_descriptor(
     ciphers_tlsboth: &CString,
     groups: &Option<CString>,
     sigalgs: &Option<CString>,
+    peer_identity_type: TLS_PEER_IDENTITY_TYPE,
+    peer_identity: &Option<CString>,
 ) -> TLS_AGENT_DESCRIPTOR {
     // eprintln!("{:?}", cert);
     // eprintln!("{:?}", pkey);
@@ -445,6 +489,11 @@ fn make_descriptor(
 
         store: store.as_ptr(),
         store_length: store.len() as libc::size_t,
+
+        peer_identity_type,
+        peer_identity: peer_identity
+            .as_ref()
+            .map_or(std::ptr::null(), |identity| identity.as_ptr()),
     }
 }
 
