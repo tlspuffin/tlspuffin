@@ -235,15 +235,15 @@ pub fn versions(context: &VendorContext) -> Vec<String> {
     versions
 }
 
-/// The version of the presets a token names: as written, a development head by its other name
-/// (`main` = `master`), the same release written otherwise (`5.4` = `5.4.0`), or without its dots
-/// (`540` = `5.4.0`).
+/// The version of the presets a token names: as written, a development head by its other names
+/// (`upstream` = `main` = `master`), the same release written otherwise (`5.4` = `5.4.0`), or
+/// without its dots (`540` = `5.4.0`).
 fn version_of(context: &VendorContext, token: &str) -> Result<Option<String>, String> {
     let versions = versions(context);
     if versions.iter().any(|v| v == token) {
         return Ok(Some(token.into()));
     }
-    let heads = ["master", "main"];
+    let heads = ["master", "main", crate::library::presets::UPSTREAM];
     if heads.contains(&token) {
         let found: Vec<&String> = versions
             .iter()
@@ -287,6 +287,9 @@ fn version_forms(context: &VendorContext) -> Vec<(String, String)> {
     let mut forms: Vec<(String, String)> = vec![];
     for version in &versions {
         forms.push((version.clone(), version.clone()));
+        if version.parse::<Version>().is_ok_and(|v| v.is_head()) {
+            forms.push((crate::library::presets::UPSTREAM.into(), version.clone()));
+        }
         let compact = version.replace('.', "");
         if compact != *version
             && versions
@@ -1104,6 +1107,17 @@ mod tests {
         // the development head, other vendors
         assert_eq!(resolved("wolfssl", "master").slug, "wolfsslmaster");
         assert_eq!(resolved("wolfssl", "main,asan").slug, "wolfsslmaster-asan");
+        assert_eq!(resolved("wolfssl", "upstream").slug, "wolfsslmaster");
+        assert_eq!(resolved("boringssl", "upstream").slug, "boringsslmain");
+        assert_eq!(
+            resolved("libssh", "upstream,asan").slug,
+            "libsshmaster-asan"
+        );
+        assert_eq!(
+            resolved("wolfssh", "upstream-asan").slug,
+            "wolfsshmaster-asan"
+        );
+        assert_eq!(resolved("libressl", "upstream").slug, "libresslmaster");
         assert_eq!(resolved("openssl", "1.1.1j,asan").slug, "openssl111j-asan");
         assert_eq!(resolved("openssl", "111j-asan").slug, "openssl111j-asan");
         assert_eq!(
