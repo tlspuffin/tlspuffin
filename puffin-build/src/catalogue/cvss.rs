@@ -39,7 +39,7 @@ impl Cvss {
         }
 
         let computed = base_score_v31(&self.vector)?;
-        if (computed - self.score).abs() > 1e-9 {
+        if !self.score.is_finite() || (computed - self.score).abs() > 1e-9 {
             return Err(format!(
                 "CVSS score {} does not match its vector {} (base score {computed})",
                 self.score, self.vector
@@ -205,6 +205,8 @@ mod tests {
         assert_eq!(cvss.check(), Ok(()));
 
         cvss.score = 7.4;
+        assert!(cvss.check().unwrap_err().contains("does not match"));
+        cvss.score = f64::NAN;
         assert!(cvss.check().unwrap_err().contains("does not match"));
 
         cvss.score = 7.5;
