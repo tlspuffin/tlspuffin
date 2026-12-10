@@ -1,5 +1,6 @@
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote, ToTokens};
+use syn::visit_mut::VisitMut;
 use syn::Token;
 
 /// Mandatory attribute naming the signature the generated functions are registered into:
@@ -159,24 +160,28 @@ pub fn constructor_macro(input: proc_macro::TokenStream) -> proc_macro::TokenStr
 
     // A constructor is registered under the `TypeId` of the type it builds, which only a concrete
     // type has: `define_signature!` has nothing to infer a generic `fn_foo`'s parameters from.
-    if !input.generics.params.is_empty() {
+    if input.generics.type_params().count() + input.generics.const_params().count() > 0 {
         return syn::Error::new_spanned(
             &input.generics,
-            "Constructor cannot be derived for a generic type: a function symbol is registered \
-             under the TypeId of the type it builds, which only a concrete type has. Register the \
-             instantiations that take part in the term algebra by hand, with `define_signature!` \
-             and `define_readable_types!`.",
+            "Constructor cannot be derived for a type-generic type: a function symbol is \
+             registered under the TypeId of the type it builds, which only a concrete type has. \
+             Register the instantiations that take part in the term algebra by hand, with \
+             `define_signature!` and `define_readable_types!`.",
         )
         .to_compile_error()
         .into();
     }
+    // Lifetime parameters are instantiated with `'static`, the only one a `TypeId` exists for.
+    let mut input = input;
+    let lifetimes = input.generics.lifetimes().map(|l| l.lifetime.ident.clone());
+    StaticLifetimes(lifetimes.collect()).visit_derive_input_mut(&mut input);
 
     let constructors = map_type_definition(&input.ident, &input.generics, &input, &options);
     // The readable-type registration is about the type, not about which constructors were
     // generated, so it is emitted here rather than in any of the branches of
     // `map_type_definition`: a type whose variants are all skipped is still a type a bitstring
     // can be read back into.
-    let readable_types = add_to_readable_types(&input.ident, &options);
+    let readable_types = add_to_readable_types(&input.ident, &input.generics, &options);
     // Same reasoning for the list types, which follow from the constructors' arguments.
     let list_types = add_to_list_types(&input, &options);
 
@@ -366,12 +371,18 @@ fn add_to_signature(fn_name: &syn::Ident, options: &ConstructorOptions) -> Token
 /// Registers the type — and, under [`LIST_ATTR`], `Vec<Self>` — as one of the signature's
 /// readable types, so that `try_read_bytes` can read a bitstring back into it.
 ///
-/// Emits nothing when the type carries [`NO_TRY_READ_ATTR`]. Generic types never reach here, the
-/// derive rejects them outright.
-fn add_to_readable_types(name: &syn::Ident, options: &ConstructorOptions) -> TokenStream {
+/// Emits nothing when the type carries [`NO_TRY_READ_ATTR`]. Type-generic types never reach here,
+/// the derive rejects them outright; lifetimes are already `'static`.
+fn add_to_readable_types(
+    name: &syn::Ident,
+    generics: &syn::Generics,
+    options: &ConstructorOptions,
+) -> TokenStream {
     if options.no_try_read {
         return quote! {};
     }
+    let (_, ty_generics, _) = generics.split_for_impl();
+    let name = quote! { #name #ty_generics };
 
     let signature_name = &options.sig_metadata.signature;
     let protocol_types = &options.sig_metadata.protocol_types;
@@ -589,7 +600,7 @@ fn extract_variants<'a>(
             name.to_string().to_lowercase(),
             variant_name.to_string().to_lowercase()
         );
-        let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+        let (_, ty_generics, where_clause) = generics.split_for_impl();
         let add_fn_to_sig = add_to_signature(&fn_name, options);
 
         match &variant.fields {
@@ -607,7 +618,7 @@ fn extract_variants<'a>(
                 result.push(quote! {
                     #fn_attrs
 
-                    pub fn #fn_name #impl_generics (#(#field_extractions),*) -> Result<#name #ty_generics, puffin::algebra::error::FnError>  #where_clause {
+                    pub fn #fn_name (#(#field_extractions),*) -> Result<#name #ty_generics, puffin::algebra::error::FnError>  #where_clause {
                         Ok(#name::#variant_name {
                             #(#assignments),*
                         })
@@ -626,7 +637,7 @@ fn extract_variants<'a>(
                 result.push(quote! {
                     #fn_attrs
 
-                    pub fn #fn_name #impl_generics (#(#field_extractions),*) ->  Result<#name #ty_generics, puffin::algebra::error::FnError> #where_clause {
+                    pub fn #fn_name (#(#field_extractions),*) ->  Result<#name #ty_generics, puffin::algebra::error::FnError> #where_clause {
                         Ok(#name::#variant_name (
                             #(#assignments),*
                         ))
@@ -636,7 +647,7 @@ fn extract_variants<'a>(
             syn::Fields::Unit => result.push(quote! {
                 #fn_attrs
 
-                pub fn #fn_name #impl_generics () ->  Result<#name #ty_generics , puffin::algebra::error::FnError> #where_clause {
+                pub fn #fn_name () ->  Result<#name #ty_generics , puffin::algebra::error::FnError> #where_clause {
                     Ok(#name::#variant_name)
                 }
             }),
@@ -672,7 +683,7 @@ fn map_type_definition(
 
     match &input.data {
         syn::Data::Struct(st) => {
-            let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+            let (_, ty_generics, where_clause) = generics.split_for_impl();
             let fn_attrs = generated_fn_attrs();
             let fn_name = format_ident!("fn_{}", name.to_string().to_lowercase());
             let add_fn_to_sig = add_to_signature(&fn_name, options);
@@ -700,7 +711,7 @@ fn map_type_definition(
                     quote! {
                         #fn_attrs
 
-                        pub fn #fn_name #impl_generics (#(#field_extractions),*) ->  Result<#name #ty_generics, puffin::algebra::error::FnError> #where_clause {
+                        pub fn #fn_name (#(#field_extractions),*) ->  Result<#name #ty_generics, puffin::algebra::error::FnError> #where_clause {
                             Ok(#name {
                                 #(#assignments),*
                             })
@@ -727,7 +738,7 @@ fn map_type_definition(
                     quote! {
                         #fn_attrs
 
-                        pub fn #fn_name #impl_generics (#(#field_extractions),*) ->  Result<#name #ty_generics, puffin::algebra::error::FnError>  #where_clause {
+                        pub fn #fn_name (#(#field_extractions),*) ->  Result<#name #ty_generics, puffin::algebra::error::FnError>  #where_clause {
                             Ok(#name (
                                 #(#assignments),*
                             ))
@@ -741,7 +752,7 @@ fn map_type_definition(
                     quote! {
                         #fn_attrs
 
-                        pub fn #fn_name #impl_generics () ->  Result<#name #ty_generics, puffin::algebra::error::FnError>  #where_clause{
+                        pub fn #fn_name () ->  Result<#name #ty_generics, puffin::algebra::error::FnError>  #where_clause{
                             Ok(#name {})
                         }
 
@@ -756,6 +767,17 @@ fn map_type_definition(
         }
         syn::Data::Union(_un) => {
             quote! {}
+        }
+    }
+}
+
+/// Replaces the named lifetimes with `'static`, in the generics as well as in the field types.
+struct StaticLifetimes(Vec<syn::Ident>);
+
+impl VisitMut for StaticLifetimes {
+    fn visit_lifetime_mut(&mut self, lifetime: &mut syn::Lifetime) {
+        if self.0.contains(&lifetime.ident) {
+            *lifetime = syn::Lifetime::new("'static", lifetime.span());
         }
     }
 }
