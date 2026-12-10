@@ -1,7 +1,7 @@
 use std::fmt::{Debug, Display};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::sys::signal::{kill, Signal};
@@ -81,6 +81,64 @@ impl<PB: ProtocolBehavior> TraceRunner for &Runner<PB> {
             })?;
         *executed_until = ctx.executed_until;
         Ok(ctx)
+    }
+}
+
+/// A [`Runner`] that prints, after each execution, the time spent in the PUTs and in the whole
+/// execution (`crate::vendor_time`), on stdout: `vendor=<x>ms total=<y>ms <label>` (`execute
+/// --time`). It prints where the execution runs, in the child of a [`ForkedRunner`] too, where the
+/// per-thread count is.
+#[derive(Debug)]
+pub struct TimedRunner<'a, PB: ProtocolBehavior> {
+    runner: &'a Runner<PB>,
+    label: String,
+}
+
+impl<'a, PB: ProtocolBehavior> TimedRunner<'a, PB> {
+    pub fn new(runner: &'a Runner<PB>, label: impl Into<String>) -> Self {
+        Self {
+            runner,
+            label: label.into(),
+        }
+    }
+}
+
+impl<PB: ProtocolBehavior> Clone for TimedRunner<'_, PB> {
+    fn clone(&self) -> Self {
+        Self::new(self.runner, self.label.clone())
+    }
+}
+
+impl<PB: ProtocolBehavior> TraceRunner for TimedRunner<'_, PB> {
+    type E = Error;
+    type PB = PB;
+    type R = TraceContext<PB>;
+
+    fn execute_config<T>(
+        self,
+        trace: T,
+        config_trace: ConfigTrace,
+        executed_until: &mut usize,
+    ) -> Result<Self::R, Self::E>
+    where
+        T: AsRef<Trace<<Self::PB as ProtocolBehavior>::ProtocolTypes>>,
+    {
+        crate::vendor_time::reset();
+        let start = Instant::now();
+        let result = self
+            .runner
+            .execute_config(trace, config_trace, executed_until);
+        let total = start.elapsed();
+        let vendor = crate::vendor_time::read();
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        println!(
+            "vendor={:.3}ms total={:.3}ms {}",
+            ms(vendor),
+            ms(total),
+            self.label
+        );
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        result
     }
 }
 
@@ -198,6 +256,11 @@ impl<PB: ProtocolBehavior> TraceRunner for &DifferentialRunner<PB> {
         );
 
         log::debug!("Executing second PUT");
+        if config_trace.with_reseed {
+            // The two PUTs can be one build, with one RNG: the second execution must not continue
+            // the stream the first one used.
+            self.registry.determinism_reseed_all_factories();
+        }
         let mut second_ctx = TraceContext::new(self.second_spawner.clone());
         let second_trace_status = trace.as_ref().execute(
             &mut second_ctx,
@@ -284,17 +347,40 @@ impl<PB: ProtocolBehavior> TraceRunner for &DifferentialRunner<PB> {
             _ => vec![],
         });
 
-        // If we have status diff or security violation we return the diffs without checking for
-        // others diffs
-        if diff.is_empty() {
-            // Compare the trace context
-            diff.extend(first_ctx.compare(&second_ctx, &trace.as_ref().descriptors));
-
-            // Apply filter to remove false positives
-            diff = diff
-            .into_iter()
-            .filter(<<PB as ProtocolBehavior>::ProtocolTypes as ProtocolTypes>::differential_fuzzing_filter_diff)
-            .collect();
+        // `diff` currently holds the status / security-claim differences. Run
+        // them through the protocol's context-aware filter and see whether any
+        // SURVIVES. This is the fail-closed short-circuit decision:
+        //
+        //   * a status/claim difference that survives filtering is itself the objective — keep the
+        //     original short-circuit and do NOT also diff the (often incomparable,
+        //     one-side-stopped-early) contexts;
+        //   * if none survives — either there were none, OR every one was a documented-benign class
+        //     the protocol shadows (e.g. sshpuffin's pre-auth banner strictness) — fall through and
+        //     DO compare the knowledge/decryption contexts, so shadowing a status class can never
+        //     suppress a genuine content divergence on the accepting side.
+        //
+        // TLS-safe: its filter never drops a Status/SecurityClaim, so a status
+        // diff always survives -> else-branch -> knowledge not computed, exactly as
+        // upstream. Only a protocol that opts a status class into its filter (i.e.
+        // shadows it) reaches the knowledge comparison here.
+        //
+        // (Distinct from the compile-time `ddyf-disable-status` feature above,
+        // which drops ALL status diffs wholesale for the "decrypt-only" build; this
+        // runtime path drops only a specific, documented-benign CLASS.)
+        let status_claim_diffs = diff;
+        let kept_status_claim = <<PB as ProtocolBehavior>::ProtocolTypes as ProtocolTypes>::differential_fuzzing_filter_diffs(status_claim_diffs.clone());
+        if kept_status_claim.is_empty() {
+            // Compute the knowledge/decryption diffs and filter the FULL set with
+            // the shadowed status/claim diffs still present as CONTEXT, so the
+            // protocol can drop a benign status class TOGETHER with the
+            // knowledge presence-difference it induces (e.g. banner reject on one
+            // side => that side has no decrypted transcript => a `AlignedTranscript
+            // vs ()` presence diff that is the SAME divergence, not a new one).
+            let mut all = status_claim_diffs;
+            all.extend(first_ctx.compare(&second_ctx, &trace.as_ref().descriptors));
+            diff = <<PB as ProtocolBehavior>::ProtocolTypes as ProtocolTypes>::differential_fuzzing_filter_diffs(all);
+        } else {
+            diff = kept_status_claim;
         }
 
         if !diff.is_empty() {
