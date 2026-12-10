@@ -1,0 +1,3 @@
+[submodule "crates/rustls"]
+	path = crates/rustls
+	url = git@github.com:tlspuffin/rustls.git
