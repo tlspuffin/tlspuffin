@@ -193,8 +193,7 @@ where
     }
     log::info!("Default PUT: {}", put_registry.default_put_name());
 
-    // A fuzzing client that an ASan report ends with exit() instead of abort() is neither recorded
-    // as a crash nor restarted: do not fuzz in that configuration.
+    // Do not fuzz if ASan's reports would end a client with exit(): the fuzzer would miss them.
     let fuzzes = matches!(
         matches.subcommand_name(),
         None | Some("experiment" | "quick-experiment" | "differential" | "differential-experiment")

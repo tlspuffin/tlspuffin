@@ -17,40 +17,27 @@ unsafe extern "C" fn iter_libs(
     }
 }
 
-/// The options ASan starts with in a binary that links its runtime, before ASAN_OPTIONS: those
-/// fuzzing needs. ASan aborts on an error, so that the fuzzer records the crash and restarts the
-/// client; it checks no leak at exit; and it stores no stack trace of an allocation or a free,
-/// which a long campaign otherwise spends most of its time on (ASan's stack depot only grows).
-/// Its reports, its handling of SEGV and its other defaults stay. ASAN_OPTIONS still overrides
-/// each option, e.g. `malloc_context_size=30` to replay an objective with its allocation and free
-/// stacks. libafl_targets' `src/common.c` has libafl's own set, for fuzzers that need only the
-/// crash: compare it with this one at each libafl upgrade.
+/// ASan's default options in a binary that links it, which ASAN_OPTIONS overrides: abort on an
+/// error (so the fuzzer records the crash), no leak check, and no allocation stacks (a long
+/// campaign otherwise spends most of its time storing them).
 pub const DEFAULT_OPTIONS: &CStr = c"abort_on_error=1:detect_leaks=0:malloc_context_size=0";
 
-/// ASan's hook for its default options, [`DEFAULT_OPTIONS`]. The shared ASan runtime calls the
-/// binary's only if the binary exports it, which puffin-build has the linker do when it links a
-/// PUT with ASan; otherwise it finds its own, empty, and the guard of the fuzzing commands asks for
-/// ASAN_OPTIONS. libafl_targets defines one too with its `sanitizers_flags` feature, which puffin
-/// leaves off: its `handle_segv=0` and `symbolize=0` would change ASan's reports.
+/// ASan's hook for [`DEFAULT_OPTIONS`], called only if the binary exports it (puffin-build links
+/// PUTs with ASan so). libafl_targets' `sanitizers_flags` feature, left off, would define another.
 #[no_mangle]
 pub extern "C" fn __asan_default_options() -> *const libc::c_char {
     DEFAULT_OPTIONS.as_ptr()
 }
 
-/// Whether the ASan runtime is linked into this process. `__asan_init` is the runtime's own: libafl
-/// only stubs `__asan_region_is_poisoned` (and compiles in an `__asan_default_options`) in builds
-/// without ASan.
+/// Whether the ASan runtime is linked into this process (libafl does not stub `__asan_init`).
 pub fn asan_runtime_linked() -> bool {
     // SAFETY: dlsym with RTLD_DEFAULT and a NUL-terminated name only looks the symbol up.
     unsafe { !libc::dlsym(libc::RTLD_DEFAULT, c"__asan_init".as_ptr()).is_null() }
 }
 
-/// The default options the ASan runtime took at startup: the string of the
-/// `__asan_default_options` the dynamic linker resolves, [`DEFAULT_OPTIONS`] when the binary
-/// exports ours, the runtime's own (empty) otherwise.
+/// The default options the ASan runtime took: those of the `__asan_default_options` it resolved.
 fn runtime_default_options() -> String {
-    // SAFETY: as in `asan_runtime_linked`; when found, the symbol is the C function
-    // `const char *__asan_default_options(void)`, which returns a static NUL-terminated string.
+    // SAFETY: the symbol is `const char *__asan_default_options(void)`, a static C string.
     unsafe {
         let symbol = libc::dlsym(libc::RTLD_DEFAULT, c"__asan_default_options".as_ptr());
         if symbol.is_null() {
@@ -123,8 +110,7 @@ fn env_options(name: &str) -> String {
 }
 
 /// Why this process must not fuzz, if ASan is linked and does not abort on an error: an ASan
-/// report would then end a fuzzing client with `exit()` instead of `abort()`, and the fuzzer would
-/// neither record the crash nor restart the client.
+/// report would end a client with `exit()`, which the fuzzer neither records nor restarts.
 pub fn asan_abort_on_error_problem() -> Option<String> {
     // the order of asan_flags.cpp: the LSan and UBSan parsers also set abort_on_error
     let [asan, lsan, ubsan] = ["ASAN_OPTIONS", "LSAN_OPTIONS", "UBSAN_OPTIONS"].map(env_options);
@@ -133,14 +119,10 @@ pub fn asan_abort_on_error_problem() -> Option<String> {
         return None;
     }
     Some(format!(
-        "this binary links the ASan runtime, but ASan's abort_on_error is off or unknown: an ASan \
-         report would end a fuzzing client with exit() instead of abort(), so the fuzzer would \
-         neither record the crash nor restart the client. Set abort_on_error=1 in ASAN_OPTIONS \
-         (now \"{asan}\"), after any include, and not to 0 in LSAN_OPTIONS (\"{lsan}\") or \
-         UBSAN_OPTIONS (\"{ubsan}\"), which ASan reads after it; e.g. \
-         ASAN_OPTIONS=verify_asan_link_order=1:detect_leaks=0:abort_on_error=1 as \
-         .cargo/config.toml has it: cargo's [env] reaches only the processes cargo starts, not a \
-         binary started directly, and does not replace an ASAN_OPTIONS already set."
+        "ASan's abort_on_error is off or unknown, so the fuzzer would miss ASan's reports. Set \
+         abort_on_error=1 in ASAN_OPTIONS (now \"{asan}\"), after any include, and not to 0 in \
+         LSAN_OPTIONS (\"{lsan}\") or UBSAN_OPTIONS (\"{ubsan}\"), e.g. \
+         ASAN_OPTIONS=verify_asan_link_order=1:detect_leaks=0:abort_on_error=1."
     ))
 }
 
