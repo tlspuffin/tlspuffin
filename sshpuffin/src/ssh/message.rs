@@ -1580,11 +1580,12 @@ impl Codec for SshMessage {
                 reader,
             )?)),
             // 60 is context-dependent (RFC 4252 §7 USERAUTH_PK_OK, §8
-            // PASSWD_CHANGEREQ, RFC 4256 INFO_REQUEST): keep it as the raw body so it
-            // still appears in decrypted transcripts (and can be read back, e.g. by
+            // PASSWD_CHANGEREQ, RFC 4256 INFO_REQUEST), and so is 61 (RFC 4256
+            // INFO_RESPONSE, RFC 4462 GSSAPI token): keep them as the raw body so they
+            // still appear in decrypted transcripts (and can be read back, e.g. by
             // `fn_pk_ok_blob`) instead of aborting the decode.
-            60u8 => Some(SshMessage::Raw(RawMessage {
-                number: 60,
+            n @ (60u8 | 61u8) => Some(SshMessage::Raw(RawMessage {
+                number: n,
                 body: SshBytes(reader.rest().to_vec()),
             })),
             // 0 is not a real SSH message number. `fn_fold_s2c_transcript` uses it to record a

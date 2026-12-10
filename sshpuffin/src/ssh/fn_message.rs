@@ -126,7 +126,7 @@ pub fn fn_ssh_bytes_empty() -> Result<SshBytes, FnError> {
 /// A public key of a single-string layout (`string algorithm || string key_data`,
 /// e.g. ssh-ed25519), so the encoding contains both arguments. `ssh-rsa` is refused:
 /// its blob is two mpints, which `SshPublicKey` stores unprefixed, so the result
-/// would not contain `key_data`'s encoding. The RSA host key is `fn_server_rsa_pubkey`.
+/// would not contain `key_data`'s encoding. The RSA host key is `fn_host_honest_pubkey`.
 pub fn fn_ssh_public_key(
     algorithm: &AlgoName,
     key_data: &SshBytes,
@@ -213,6 +213,71 @@ pub fn fn_msg_unknown_highnumber() -> Result<SshMessage, FnError> {
         number: 250,
         body: SshBytes::new(Vec::new()),
     }))
+}
+
+/// A keyboard-interactive INFO_REQUEST (RFC 4256 §3.2) of `prompts` prompts: no name, no
+/// instruction, an empty language tag, and each prompt "Password: ", not echoed. Message 60, as a
+/// raw message: its meaning depends on the method (`SshMessage::read`).
+fn info_request(prompts: u32) -> SshMessage {
+    let mut body = Vec::new();
+    for field in [&b""[..], b"", b""] {
+        body.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        body.extend_from_slice(field);
+    }
+    body.extend_from_slice(&prompts.to_be_bytes());
+    let prompt = b"Password: ";
+    for _ in 0..prompts {
+        body.extend_from_slice(&(prompt.len() as u32).to_be_bytes());
+        body.extend_from_slice(prompt);
+        body.push(0); // echo FALSE
+    }
+    SshMessage::Raw(RawMessage {
+        number: 60,
+        body: SshBytes::new(body),
+    })
+}
+
+/// A keyboard-interactive INFO_REQUEST with one prompt, the password: what the libssh server
+/// harness asks, and what a server attacker asks a client PUT.
+pub fn fn_info_request_password() -> Result<SshMessage, FnError> {
+    Ok(info_request(1))
+}
+
+/// A keyboard-interactive INFO_REQUEST of as many password prompts as the low byte of `n` says:
+/// none (an INFO_REQUEST may ask nothing, RFC 4256 §3.2), or several (without it, the DY
+/// mutations could build only one-prompt requests).
+pub fn fn_info_request_prompts(n: &u32) -> Result<SshMessage, FnError> {
+    Ok(info_request(*n & 0xff))
+}
+
+/// A keyboard-interactive INFO_RESPONSE (RFC 4256 §3.4) of `answers`. Message 61, as a raw message
+/// (61 is also a GSSAPI token).
+fn info_response(answers: &[&[u8]]) -> SshMessage {
+    let mut body = (answers.len() as u32).to_be_bytes().to_vec();
+    for answer in answers {
+        body.extend_from_slice(&(answer.len() as u32).to_be_bytes());
+        body.extend_from_slice(answer);
+    }
+    SshMessage::Raw(RawMessage {
+        number: 61,
+        body: SshBytes::new(body),
+    })
+}
+
+/// An INFO_RESPONSE with one response, `answer`: the client's answer to a one-prompt INFO_REQUEST.
+pub fn fn_info_response(answer: &Vec<u8>) -> Result<SshMessage, FnError> {
+    Ok(info_response(&[answer]))
+}
+
+/// An INFO_RESPONSE with no response (the answer to an INFO_REQUEST of no prompt, or too few
+/// answers to another).
+pub fn fn_info_response_none() -> Result<SshMessage, FnError> {
+    Ok(info_response(&[]))
+}
+
+/// An INFO_RESPONSE with two responses (the answer to two prompts, or too many answers to one).
+pub fn fn_info_response_two(first: &Vec<u8>, second: &Vec<u8>) -> Result<SshMessage, FnError> {
+    Ok(info_response(&[first, second]))
 }
 
 pub fn fn_debug(

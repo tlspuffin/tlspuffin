@@ -42,6 +42,11 @@ ctr           = "0.9"
 hmac          = "0.12"
 signature     = "2"
 rsa           = { version = "0.9", features = ["sha2"] }
+# ECDSA (RFC 5656) and Ed25519 (RFC 8709) verification in the wire oracle (`wire_auth`)
+p256             = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+p384             = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+p521             = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+curve25519-dalek = "4.1"
 ssh-key       = { version = "0.6", features = ["rsa", "std"] }
 
 [dev-dependencies]
@@ -53,3 +58,8 @@ test-log   = { workspace = true }
 puffin-build = { path = "../puffin-build" }
 bindgen      = { workspace = true }
 
+
+# the catalogue test generates its tests at run time (one per witness and PUT)
+[[test]]
+name = "catalogue"
+harness = false

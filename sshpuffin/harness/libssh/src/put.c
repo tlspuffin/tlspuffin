@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -41,6 +42,7 @@
 #include "bindings.h"
 #include "rng.h"
 #include <puffin/ssh_authorized_creds.h>
+#include <puffin/ssh_honest_client_key.h>
 
 /*
  * Claim instrumentation (HAS_CLAIMS).
@@ -56,13 +58,33 @@
  * affects the protocol path (state transitions live outside these functions), only whether a claim
  * is emitted.
  *
- * The hook below exposes the session id (exchange hash H); it is not in any public
- * libssh header.
+ * The hooks below expose the session id (exchange hash H) and the secrets of the key exchange
+ * behind the outbound keys; they are not in any public libssh header. Both are weak: a vendor
+ * patched by an older instrumentation has the first only, and the claims then carry no
+ * key-exchange secrets (the differential decrypts the first epoch only).
  */
 #ifdef HAS_CLAIMS
 extern int puffin_ssh_get_session_id(ssh_session session, const unsigned char **out, size_t *len)
     __attribute__((weak));
+/* Server-side safety accessor of the entity-auth invariant S1 (same instrument). */
+extern int puffin_ssh_server_authenticated(ssh_session session) __attribute__((weak));
+/* Client-side safety accessors of the invariants C1 and C2 (same instrument), and C1's host-key
+ * record (instrument_hostkey.cmake; not defined on libssh 0.8.x). */
+extern int puffin_ssh_client_keyed(ssh_session session) __attribute__((weak));
+extern int puffin_ssh_client_authed_unkeyed(ssh_session session) __attribute__((weak));
+extern int puffin_ssh_client_hostkey_verified(ssh_session session) __attribute__((weak));
+extern void puffin_ssh_client_hostkey_forget(ssh_session session) __attribute__((weak));
+extern int puffin_ssh_get_kex_secret(ssh_session session,
+                                     const unsigned char **h,
+                                     size_t *h_len,
+                                     unsigned char *k,
+                                     size_t k_cap,
+                                     size_t *k_len) __attribute__((weak));
 #endif /* HAS_CLAIMS */
+/* The key log of the wire tap (instrument_keylog.cmake), independent of the claim instrument;
+ * absent (NULL) on a build without it. */
+extern size_t puffin_ssh_keylog_take(ssh_session session, unsigned char *buf, size_t cap)
+    __attribute__((weak));
 
 /* ── Embedded RSA host key (server only) ─────────────────────────────────── */
 
@@ -138,18 +160,32 @@ struct AGENT_TYPE
     char state_desc[256]; /* human-readable state for describe_state */
 
     /* Client-role progress flags (see the SSH_CLIENT branch of libssh_progress). */
-    bool auth_none_done;     /* the "none" probe was refused; now use password */
+    bool auth_none_done;     /* the "none" probe was refused; now use <login> */
+    SSH_LOGIN_METHOD login;  /* the method after it, from the server's list (see the AUTH state) */
+    ssh_key user_key;        /* keyHonest, imported on the first publickey attempt */
+    bool pinned;             /* client: a known_hosts pin is set, checked after KEX */
     bool client_chan_opened; /* CHANNEL_OPEN confirmed; now send the shell request */
 
     const CLAIMER_CB *claimer; /* registered claim callback, or NULL */
     bool claim_emitted;        /* guard so the handshake claim fires once */
     int last_emitted_phase;    /* highest intermediate phase claim emitted (-1=none) */
+    /* The secrets of each key exchange so far, recorded once the outbound keys switched to it
+       (track_kex_secrets); every claim carries them. */
+    SSH_KEX_SECRET kex_secrets[SSH_CLAIM_MAX_KEX];
+    uint8_t kex_count;
 
     /* Authentication belief recorded by the server auth handler. */
     char auth_method[SSH_CLAIM_STR_LEN];
     char auth_user[SSH_CLAIM_STR_LEN];
     uint8_t auth_key_fp[32];
     uint8_t auth_key_fp_len;
+    /* SERVER role: the user of the last keyboard-interactive request (libssh gives a response
+     * message no user name; the application keeps it, as libssh's samplesshd-kbdint does). */
+    char kbdint_user[SSH_CLAIM_STR_LEN];
+    /* SERVER role: the harness's INFO_REQUEST awaits a response. Set when it sends one; cleared
+     * when it answers a response and by any new authentication request (RFC 4252 §5, RFC 4256
+     * §3.4). */
+    bool kbdint_asked;
 
     /* High-level server-callbacks harness state. libssh keeps pointers to these
        callback structs for the whole session lifetime, so they must live in the
@@ -168,7 +204,10 @@ struct AGENT_TYPE
     /* SERVER role: every session channel the peer opened, in slot order (NULL =
      * free slot). Owned by the session; freed in libssh_destroy. */
     ssh_channel server_channels[LIBSSH_MAX_SERVER_CHANNELS];
-    bool authenticated;     /* set by the auth callback */
+    bool authenticated;                /* set by the auth callback */
+    bool user_auth_unapproved_emitted; /* guard so the entity-auth S1 safety claim fires once */
+    bool auth_while_keying_emitted;    /* guard so the C2 safety claim fires once */
+    bool host_auth_skipped_emitted;    /* guard so the C1 safety claim fires once */
     bool session_requested; /* SERVER role: a shell/exec/subsystem request or channel data
                                arrived, when wolfSSH_accept() completes */
     bool service_refused;   /* a SERVICE_REQUEST other than ssh-userauth arrived */
@@ -191,9 +230,24 @@ static void set_channel_callbacks(AGENT agent, ssh_channel channel);
 
 /* ── PUT interface table ─────────────────────────────────────────────────── */
 
+static size_t libssh_take_keylog(AGENT agent, uint8_t *buf, size_t cap);
+
+/* What add_inbound delivered that libssh has not read yet: the receive queue of its end of the
+ * socketpair (see unread_inbound in ssh.h). */
+static size_t libssh_unread_inbound(AGENT agent)
+{
+    int n = 0;
+    if (agent == NULL || agent->state == PUT_STATE_ERROR || agent->put_fd < 0 ||
+        ioctl(agent->put_fd, FIONREAD, &n) < 0 || n < 0)
+        return 0;
+    return (size_t)n;
+}
+
 static const SSH_PUT_INTERFACE LIBSSH_PUT = {
     .create = libssh_create,
     .rng_reseed = rng_reseed,
+    .take_keylog = libssh_take_keylog,
+    .unread_inbound = libssh_unread_inbound,
     .agent_interface =
         {
             .destroy = libssh_destroy,
@@ -206,6 +260,14 @@ static const SSH_PUT_INTERFACE LIBSSH_PUT = {
             .take_outbound = libssh_take_outbound,
         },
 };
+
+/* The key log of the wire tap: pure observation, see instrument_keylog.cmake. */
+static size_t libssh_take_keylog(AGENT agent, uint8_t *buf, size_t cap)
+{
+    if (agent == NULL || agent->session == NULL || buf == NULL || puffin_ssh_keylog_take == NULL)
+        return 0;
+    return puffin_ssh_keylog_take(agent->session, buf, cap);
+}
 
 /* ── REGISTER entry point (called by puffin-build bundle machinery) ─────── */
 
@@ -294,6 +356,13 @@ static AGENT libssh_create(const SSH_AGENT_DESCRIPTOR *descriptor)
         close(put_fd);
         return NULL;
     }
+#ifdef HAS_CLAIMS
+    /* The new session may have the address of a freed one: forget that one's host-key record. */
+    if (puffin_ssh_client_hostkey_forget != NULL)
+    {
+        puffin_ssh_client_hostkey_forget(session);
+    }
+#endif
 
     /* Disable config-file loading (the option was added in libssh 0.9; older
        versions like 0.8.x don't load a system config here anyway). */
@@ -391,16 +460,25 @@ static AGENT libssh_create(const SSH_AGENT_DESCRIPTOR *descriptor)
         ssh_options_set(session, SSH_OPTIONS_HOST, "puffin-dummy");
         ssh_options_set(session, SSH_OPTIONS_FD, &put_fd);
         /* Pre-set user and ssh_dir to avoid ssh_options_apply failures in
-         * restricted environments. The user is a FIXED "user" — identity A of the
-         * shared allow-list, the seeds' fn_username, and exactly what the wolfSSH
-         * client harness sends (wolfSSH_SetUsername(ssh, "user")). It used to be
+         * restricted environments. The user is a FIXED "userHonest" — the honest
+         * client's account in the shared allow-list, and exactly what the wolfSSH
+         * client harness sends (wolfSSH_SetUsername(ssh, "userHonest")). It used to be
          * getenv("USER"), which made the client's USERAUTH_REQUEST depend on who
          * ran the fuzzer (non-reproducible traces) and showed up as a spurious
          * user-name diff against wolfSSH once the c2s transcript was compared. */
-        ssh_options_set(session, SSH_OPTIONS_USER, "user");
+        ssh_options_set(session, SSH_OPTIONS_USER, "userHonest");
         /* A directory that does not exist: the user's own ~/.ssh (keys, known_hosts) must not
          * influence a trace. */
         ssh_options_set(session, SSH_OPTIONS_SSH_DIR, "/nonexistent");
+        /* Host-key pinning: the pinned key is the only known one; libssh copies the path.
+         */
+        if (descriptor->known_hosts)
+        {
+            ssh_options_set(session, SSH_OPTIONS_KNOWNHOSTS, descriptor->known_hosts);
+#if LIBSSH_VERSION_INT >= SSH_VERSION_INT(0, 9, 0)
+            ssh_options_set(session, SSH_OPTIONS_GLOBAL_KNOWNHOSTS, descriptor->known_hosts);
+#endif
+        }
         /* Apply the SAME negotiable-algorithm pins the SSH_SERVER branch applies
          * via ssh_bind_options_set, so a CLIENT PUT honours
          * differential_fuzzing_uniformise_put_config too. The wolfSSH harness sets
@@ -440,7 +518,8 @@ static AGENT libssh_create(const SSH_AGENT_DESCRIPTOR *descriptor)
     }
 
     agent->name = descriptor->name;
-    agent->descriptor = *descriptor;
+    agent->descriptor = *descriptor; /* its pin pointers are dangling after create: not used */
+    agent->pinned = descriptor->role == SSH_CLIENT && descriptor->known_hosts != NULL;
     agent->fuzz_fd = fuzz_fd;
     agent->put_fd = put_fd;
     agent->put_stat = put_stat;
@@ -491,6 +570,8 @@ static void libssh_destroy(AGENT agent)
 
     ssh_disconnect(agent->session);
     ssh_free(agent->session);
+    if (agent->user_key)
+        ssh_key_free(agent->user_key);
 
     /* ssh_free() closes put_fd in most cases, but not when the session
        errored before its socket layer was fully initialised (e.g. early
@@ -512,6 +593,40 @@ static void claim_set(char *dst, const char *src)
         src = "";
     snprintf(dst, SSH_CLAIM_STR_LEN, "%s", src);
 }
+
+/* Record the secrets of the key exchange behind the outbound keys if they are new: the first key
+ * exchange's, or a rekey's once this agent has sent its NEWKEYS. True when it recorded one. */
+static bool record_kex_secret(AGENT agent)
+{
+    if (puffin_ssh_get_kex_secret == NULL || agent->kex_count >= SSH_CLAIM_MAX_KEX)
+        return false;
+    const unsigned char *h = NULL;
+    size_t h_len = 0;
+    size_t k_len = 0;
+    unsigned char k[SSH_KEX_SECRET_MAX_K];
+    if (puffin_ssh_get_kex_secret(agent->session, &h, &h_len, k, sizeof(k), &k_len) != 0 ||
+        h == NULL || h_len == 0 || h_len > sizeof(agent->kex_secrets[0].h) || k_len == 0)
+        return false;
+    if (agent->kex_count > 0)
+    {
+        const SSH_KEX_SECRET *last = &agent->kex_secrets[agent->kex_count - 1];
+        if (last->h_len == h_len && memcmp(last->h, h, h_len) == 0)
+            return false; /* the key exchange already recorded */
+    }
+    SSH_KEX_SECRET *secret = &agent->kex_secrets[agent->kex_count++];
+    memcpy(secret->h, h, h_len);
+    secret->h_len = (uint8_t)h_len;
+    memcpy(secret->k, k, k_len);
+    secret->k_len = (uint16_t)k_len;
+    return true;
+}
+
+/* Every claim carries the secrets of the key exchanges recorded so far. */
+static void claim_set_kex_secrets(AGENT agent, Claim *claim)
+{
+    memcpy(claim->kex_secrets, agent->kex_secrets, sizeof(SSH_KEX_SECRET) * agent->kex_count);
+    claim->kex_count = agent->kex_count;
+}
 #endif /* HAS_CLAIMS */
 
 /* ── High-level server callbacks ─────────────────────────────────────────────
@@ -530,15 +645,16 @@ static int cb_auth_pubkey(ssh_session session,
 {
     (void)session;
     AGENT agent = (AGENT)userdata;
+    agent->kbdint_asked = false; /* a new request ends a keyboard-interactive exchange */
 
     if (sig_state != SSH_PUBLICKEY_STATE_NONE && sig_state != SSH_PUBLICKEY_STATE_VALID)
         return SSH_AUTH_DENIED;
 
     /* Compute the key fingerprint and enforce the shared (user, key) allow-list:
      * a valid signature is necessary but not sufficient — the key must be
-     * authorized FOR THIS USER. This rejects unauthorized key C and any cross-
-     * identity pairing (e.g. user "user" presenting key B), which is the credential-
-     * confusion boundary a differential run can compare against wolfSSH. */
+     * authorized FOR THIS USER. This rejects the key of userAttackerUnauthorized and any cross-
+     * identity pairing (e.g. userHonest presenting the key of userAttackerAuthorized), which is the
+     * credential- confusion boundary a differential run can compare against wolfSSH. */
     unsigned char *hash = NULL;
     size_t hlen = 0;
     uint8_t fp[32];
@@ -574,6 +690,7 @@ cb_auth_password(ssh_session session, const char *user, const char *password, vo
 {
     (void)session;
     AGENT agent = (AGENT)userdata;
+    agent->kbdint_asked = false; /* a new request ends a keyboard-interactive exchange */
     /* Enforce the shared (user, password) allow-list, mirroring wolfSSH. */
     size_t pw_len = password ? strlen(password) : 0;
     if (!ssh_creds_password_authorized(user, (const uint8_t *)password, pw_len))
@@ -650,6 +767,58 @@ static void cb_global_request(ssh_session session, ssh_message message, void *us
     }
 }
 
+/* Keyboard-interactive (RFC 4256), on the message API:
+ * libssh has a server callback for it only from 0.12 (auth_kbdint_function), the message API serves
+ * every version. The request is answered with one INFO_REQUEST prompt, the password; the response
+ * is checked against the shared (user, password) allow-list, as cb_auth_password checks a password.
+ * libssh leaves a response whose number of answers is not the number of prompts to the
+ * application (it logs a warning and passes it on): the harness refuses it itself, below, by
+ * accepting exactly one answer.
+ * keyboard-interactive is not added to the methods the server lists by default
+ * (ssh_set_auth_methods), so its USERAUTH_FAILURE bytes stay those of the differential corpus;
+ * libssh dispatches the request anyway. A descriptor listing only keyboard-interactive
+ * (SSH_LOGIN_KEYBOARD_INTERACTIVE) lists it. On this API the application sends the INFO_REQUEST,
+ * and keeps the exchange (the user above), so it also keeps whether its INFO_REQUEST awaits a
+ * response (kbdint_asked): a response it did not ask for gets USERAUTH_FAILURE, whatever it holds
+ * (RFC 4256 §3.4), as a careful application does: without that check, the harness itself would
+ * accept a response after its exchange had ended (SM8, UA1). wolfSSH sends its INFO_REQUEST itself,
+ * and keeps the exchange: its harness has nothing to keep. Return 0 = handled (we replied); 1 =
+ * USERAUTH_FAILURE (ssh_message_reply_default). */
+static int cb_auth_kbdint(ssh_session session, ssh_message message, AGENT agent)
+{
+    if (!ssh_message_auth_kbdint_is_response(message))
+    {
+        const char *user = ssh_message_auth_user(message);
+        snprintf(agent->kbdint_user, sizeof(agent->kbdint_user), "%s", user ? user : "");
+        const char *prompts[] = {"Password: "};
+        char echo[] = {0};
+        /* awaiting a response only if the INFO_REQUEST was sent (libssh fails only on its arguments
+           or memory); a request the harness could not ask on gets USERAUTH_FAILURE */
+        agent->kbdint_asked =
+            ssh_message_auth_interactive_request(message, "", "", 1, prompts, echo) == SSH_OK;
+        return agent->kbdint_asked ? 0 : 1;
+    }
+    if (!agent->kbdint_asked)
+        return 1;
+    agent->kbdint_asked = false;
+    if (ssh_userauth_kbdint_getnanswers(session) == 1)
+    {
+        const char *answer = ssh_userauth_kbdint_getanswer(session, 0);
+        size_t len = answer ? strlen(answer) : 0;
+        if (answer != NULL &&
+            ssh_creds_password_authorized(agent->kbdint_user, (const uint8_t *)answer, len))
+        {
+            snprintf(agent->auth_method, sizeof(agent->auth_method), "keyboard-interactive");
+            snprintf(agent->auth_user, sizeof(agent->auth_user), "%s", agent->kbdint_user);
+            agent->auth_key_fp_len = 0;
+            agent->authenticated = true;
+            ssh_message_auth_reply_success(message, 0);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* Message callback — catches messages the server callbacks do NOT handle. libssh
  * dispatches server callbacks FIRST (ssh_message_queue): session channel-open,
  * auth, service etc. are handled there and never reach here, so this does not
@@ -661,8 +830,13 @@ static void cb_global_request(ssh_session session, ssh_message message, void *us
  * failure. Accepted channels are owned by the session and freed by ssh_free(). */
 static int cb_message(ssh_session session, ssh_message message, void *userdata)
 {
-    (void)session;
     AGENT agent = (AGENT)userdata;
+    if (ssh_message_type(message) == SSH_REQUEST_AUTH &&
+        ssh_message_subtype(message) == SSH_AUTH_METHOD_INTERACTIVE)
+        return cb_auth_kbdint(session, message, agent);
+    /* another method's request (none, ...) ends a keyboard-interactive exchange */
+    if (ssh_message_type(message) == SSH_REQUEST_AUTH)
+        agent->kbdint_asked = false;
     if (ssh_message_type(message) == SSH_REQUEST_CHANNEL_OPEN &&
         ssh_message_subtype(message) == SSH_CHANNEL_DIRECT_TCPIP)
     {
@@ -875,10 +1049,75 @@ static void emit_handshake_claim(AGENT agent)
         memcpy(claim.session_id, sid, sid_len);
         claim.session_id_len = (uint8_t)sid_len;
     }
+    /* This claim may come inside the step that switched the outbound keys (a client that sends
+       the end of its key exchange and its authentication in one write): record their secrets
+       first, track_kex_secrets has not run yet. */
+    record_kex_secret(agent);
+    claim_set_kex_secrets(agent, &claim);
     claim.phase = 3; /* PHASE_DONE: completed handshake */
 
     agent->claimer->notify(agent->claimer->context, &claim);
     agent->claim_emitted = true;
+}
+
+/*
+ * The claim announcing a rekey, once this agent's outbound keys switched to it (its NEWKEYS sent):
+ * the state of the last claim (the auth belief once authenticated) and the secrets of every key
+ * exchange so far, so that the differential decrypts the agent's output after the rekey too.
+ */
+static void emit_rekey_claim(AGENT agent)
+{
+    Claim claim;
+    memset(&claim, 0, sizeof(claim));
+    claim_set(claim.kex, ssh_get_kex_algo(agent->session));
+    claim_set(claim.cipher_in, ssh_get_cipher_in(agent->session));
+    claim_set(claim.cipher_out, ssh_get_cipher_out(agent->session));
+    claim_set(claim.hmac_in, ssh_get_hmac_in(agent->session));
+    claim_set(claim.hmac_out, ssh_get_hmac_out(agent->session));
+    if (agent->claim_emitted)
+    {
+        claim_set(claim.auth_method, agent->auth_method);
+        claim_set(claim.auth_user, agent->auth_user);
+        if (agent->auth_key_fp_len > 0)
+        {
+            memcpy(claim.auth_key_fp, agent->auth_key_fp, agent->auth_key_fp_len);
+            claim.auth_key_fp_len = agent->auth_key_fp_len;
+        }
+    }
+    const unsigned char *sid = NULL;
+    size_t sid_len = 0;
+    if (puffin_ssh_get_session_id != NULL &&
+        puffin_ssh_get_session_id(agent->session, &sid, &sid_len) == 0 && sid != NULL)
+    {
+        if (sid_len > sizeof(claim.session_id))
+            sid_len = sizeof(claim.session_id);
+        memcpy(claim.session_id, sid, sid_len);
+        claim.session_id_len = (uint8_t)sid_len;
+    }
+    claim_set_kex_secrets(agent, &claim);
+    claim.phase = agent->claim_emitted ? 3 : 2;
+
+    agent->claimer->notify(agent->claimer->context, &claim);
+}
+
+/*
+ * Around each step, before its phase claims, and after each poll of the event loop: record the
+ * secrets of the key exchange behind the outbound keys when they are new, so that every claim
+ * carries those recorded so far (the claims also record them themselves). After each poll, so
+ * that a step whose two rekeys come in different polls keeps the secrets of both. A poll handles
+ * every complete packet of one read (up to 4 KiB): of two rekeys in one read, only the second's
+ * are recorded. The first key exchange's travel in the post-KEX claim; a rekey's are announced by
+ * a claim of their own, once the post-KEX claim exists, so that the decryption recipe, which reads
+ * the agent's last claim, has them as soon as the outbound keys switch, also in a rekey that never
+ * completes. That claim repeats the auth belief of the last one: the claim comparison, which
+ * merges adjacent equal claims, does not see it.
+ */
+static void track_kex_secrets(AGENT agent)
+{
+    if (agent->claimer == NULL || !record_kex_secret(agent))
+        return;
+    if (agent->kex_count > 1 && agent->last_emitted_phase >= 2)
+        emit_rekey_claim(agent);
 }
 
 /*
@@ -944,10 +1183,84 @@ static void emit_phase_claim(AGENT agent)
         memcpy(claim.session_id, sid, sid_len);
         claim.session_id_len = (uint8_t)sid_len;
     }
+    /* Inside a step too (from emit_handshake_claim): record the secrets first. */
+    record_kex_secret(agent);
+    claim_set_kex_secrets(agent, &claim);
     claim.phase = (uint8_t)phase;
 
     agent->claimer->notify(agent->claimer->context, &claim);
     agent->last_emitted_phase = phase;
+}
+
+/* Send a safety claim (one of the oracle's flags set), with the session id when there is one. */
+static void notify_safety_claim(AGENT agent, Claim *claim)
+{
+    const unsigned char *sid = NULL;
+    size_t sid_len = 0;
+    if (puffin_ssh_get_session_id != NULL &&
+        puffin_ssh_get_session_id(agent->session, &sid, &sid_len) == 0 && sid != NULL)
+    {
+        if (sid_len > sizeof(claim->session_id))
+            sid_len = sizeof(claim->session_id);
+        memcpy(claim->session_id, sid, sid_len);
+        claim->session_id_len = (uint8_t)sid_len;
+    }
+    /* The key-exchange secrets too: the recipe decrypts with those of the last claim. */
+    claim_set_kex_secrets(agent, claim);
+    agent->claimer->notify(agent->claimer->context, claim);
+}
+
+/*
+ * Server-side safety claim of the entity-authentication oracle (invariant S1): libssh considers the
+ * client authenticated (puffin_ssh_server_authenticated) although this harness's auth callbacks
+ * never approved a credential. libssh authenticates a client only when the harness answers
+ * success: cb_auth_pubkey / cb_auth_password (server callbacks) and cb_auth_kbdint (message API)
+ * set <authenticated> before they do, so this never happens on an honest run. Checked after every
+ * progress tick; fires once.
+ */
+static void check_server_safety(AGENT agent)
+{
+    if (agent->claimer == NULL || agent->descriptor.role != SSH_SERVER || agent->authenticated ||
+        agent->user_auth_unapproved_emitted || agent->session == NULL ||
+        puffin_ssh_server_authenticated == NULL || !puffin_ssh_server_authenticated(agent->session))
+        return;
+    Claim claim;
+    memset(&claim, 0, sizeof(claim));
+    claim.user_auth_unapproved = 1;
+    agent->user_auth_unapproved_emitted = true;
+    notify_safety_claim(agent, &claim);
+}
+
+/*
+ * Client-side safety claims of the entity-authentication oracle, as in the wolfSSH harness:
+ * C2, the client accepted user-authentication success before finishing any key exchange
+ * (puffin_ssh_client_authed_unkeyed); C1, the client is keyed although the server's host-key
+ * signature never verified (puffin_ssh_client_keyed and the record of instrument_hostkey.cmake).
+ * C1 is checked only where both are instrumented (not on libssh 0.8.x). Neither happens on an
+ * honest run. Checked after every progress tick; each fires once.
+ */
+static void check_client_safety(AGENT agent)
+{
+    if (agent->claimer == NULL || agent->descriptor.role == SSH_SERVER || agent->session == NULL)
+        return;
+    Claim claim;
+    memset(&claim, 0, sizeof(claim));
+    if (!agent->auth_while_keying_emitted && puffin_ssh_client_authed_unkeyed != NULL &&
+        puffin_ssh_client_authed_unkeyed(agent->session))
+    {
+        claim.auth_while_keying = 1;
+        agent->auth_while_keying_emitted = true;
+    }
+    if (!agent->host_auth_skipped_emitted && puffin_ssh_client_keyed != NULL &&
+        puffin_ssh_client_hostkey_verified != NULL && puffin_ssh_client_keyed(agent->session) &&
+        !puffin_ssh_client_hostkey_verified(agent->session))
+    {
+        claim.host_auth_skipped = 1;
+        agent->host_auth_skipped_emitted = true;
+    }
+    if (!claim.auth_while_keying && !claim.host_auth_skipped)
+        return;
+    notify_safety_claim(agent, &claim);
 }
 #else  /* !HAS_CLAIMS */
 /* No claim instrumentation in this libssh build: claim emission compiles out to
@@ -962,6 +1275,18 @@ static void emit_phase_claim(AGENT agent)
 {
     (void)agent;
 }
+static void check_server_safety(AGENT agent)
+{
+    (void)agent;
+}
+static void check_client_safety(AGENT agent)
+{
+    (void)agent;
+}
+static void track_kex_secrets(AGENT agent)
+{
+    (void)agent;
+}
 #endif /* HAS_CLAIMS */
 
 /* Dispatch what the fuzzer delivered, non-blocking (timeout 0): each dopoll processes the
@@ -972,6 +1297,7 @@ static bool dispatch_server_events(AGENT agent)
     for (int i = 0; i < 16 && !agent->service_refused; ++i)
     {
         int rc = ssh_event_dopoll(agent->event, 0);
+        track_kex_secrets(agent);
         /* Checked whatever dopoll returned: it reports success for a poll whose packet put the
          * session in its error state (e.g. a packet length over the limit). */
         if (ssh_get_status(agent->session) & (SSH_CLOSED | SSH_CLOSED_ERROR))
@@ -1016,6 +1342,7 @@ static bool dispatch_client_events(AGENT agent)
     for (int i = 0; i < 16; ++i)
     {
         int rc = ssh_event_dopoll(agent->event, 0);
+        track_kex_secrets(agent);
         for (int is_stderr = 0; is_stderr < 2; ++is_stderr)
         {
             while (agent->channel != NULL && ssh_channel_is_open(agent->channel) &&
@@ -1040,13 +1367,60 @@ static bool dispatch_client_events(AGENT agent)
 
 static RESULT libssh_step(AGENT agent);
 
+/* One step of the client's keyboard-interactive login (RFC 4256): every prompt of an INFO_REQUEST
+ * is answered with the password the password method sends; the next call sends the response. */
+static int client_kbdint(AGENT agent)
+{
+    int rc = ssh_userauth_kbdint(agent->session, NULL, NULL);
+    if (rc != SSH_AUTH_INFO)
+        return rc;
+    int n = ssh_userauth_kbdint_getnprompts(agent->session);
+    for (int k = 0; k < n; ++k)
+        ssh_userauth_kbdint_setanswer(agent->session, (unsigned int)k, "passwordHonest");
+    return SSH_AUTH_AGAIN;
+}
+
+/* One step of the client's publickey login: userHonest signs with
+ * keyHonest directly, without a query first, as wolfSSH's client does. */
+static int client_publickey(AGENT agent)
+{
+    if (agent->user_key == NULL && ssh_pki_import_privkey_base64(SSH_HONEST_CLIENT_KEY_OPENSSH,
+                                                                 NULL,
+                                                                 NULL,
+                                                                 NULL,
+                                                                 &agent->user_key) != SSH_OK)
+        return SSH_AUTH_ERROR;
+    return ssh_userauth_publickey(agent->session, NULL, agent->user_key);
+}
+
+/* The methods a server lists in USERAUTH_FAILURE: its descriptor's (see SSH_LOGIN_METHOD). */
+static int listed_methods(SSH_LOGIN_METHOD login)
+{
+    switch (login)
+    {
+    case SSH_LOGIN_PASSWORD:
+        return SSH_AUTH_METHOD_PASSWORD;
+    case SSH_LOGIN_KEYBOARD_INTERACTIVE:
+        return SSH_AUTH_METHOD_INTERACTIVE;
+    case SSH_LOGIN_PUBLICKEY:
+        return SSH_AUTH_METHOD_PUBLICKEY;
+    default:
+        return SSH_AUTH_METHOD_PUBLICKEY | SSH_AUTH_METHOD_PASSWORD;
+    }
+}
+
 static RESULT libssh_progress(AGENT agent)
 {
     /* Record liveness depth for claim-coverage (incl. runs that later abort), after the step
-     * too: KEX may complete on the last progress of a trace. */
+     * too: KEX may complete on the last progress of a trace. The key-exchange secrets first, so
+     * that the phase claims carry them. */
+    track_kex_secrets(agent);
     emit_phase_claim(agent);
     RESULT result = libssh_step(agent);
+    track_kex_secrets(agent);
     emit_phase_claim(agent);
+    check_client_safety(agent); /* entity-auth C1 and C2, whatever path the step took */
+    check_server_safety(agent); /* entity-auth S1 */
     return result;
 }
 
@@ -1100,8 +1474,7 @@ static RESULT libssh_step(AGENT agent)
              * channel open). Server callbacks run first, so existing seeds are
              * unaffected; this only catches the fall-through. */
             ssh_set_message_callback(agent->session, cb_message, agent);
-            ssh_set_auth_methods(agent->session,
-                                 SSH_AUTH_METHOD_PUBLICKEY | SSH_AUTH_METHOD_PASSWORD);
+            ssh_set_auth_methods(agent->session, listed_methods(agent->descriptor.login_method));
             agent->callbacks_ready = true;
         }
 
@@ -1180,6 +1553,16 @@ static RESULT libssh_step(AGENT agent)
                     agent->state = PUT_STATE_ERROR;
                     return error_result(ssh_get_error(agent->session));
                 }
+                /* Host-key pinning: the library's own known_hosts check, before any user
+                 * authentication. A key that is not the pinned one ends the client's part: it sends
+                 * nothing more. */
+                if (agent->pinned &&
+                    ssh_session_is_known_server(agent->session) != SSH_KNOWN_HOSTS_OK)
+                {
+                    snprintf(agent->state_desc, sizeof(agent->state_desc), "HOSTKEY_UNTRUSTED");
+                    agent->state = PUT_STATE_ERROR;
+                    return error_result("host key is not the pinned one");
+                }
                 agent->state = PUT_STATE_AUTH;
                 snprintf(agent->state_desc, sizeof(agent->state_desc), "AUTH");
                 break;
@@ -1201,8 +1584,11 @@ static RESULT libssh_step(AGENT agent)
         {
             for (int i = 0; i < 4; ++i)
             {
-                int rc = agent->auth_none_done ? ssh_userauth_password(agent->session, NULL, "test")
-                                               : ssh_userauth_none(agent->session, NULL);
+                int rc = !agent->auth_none_done ? ssh_userauth_none(agent->session, NULL)
+                         : agent->login == SSH_LOGIN_KEYBOARD_INTERACTIVE ? client_kbdint(agent)
+                         : agent->login == SSH_LOGIN_PUBLICKEY
+                             ? client_publickey(agent)
+                             : ssh_userauth_password(agent->session, NULL, "passwordHonest");
                 if (rc == SSH_AUTH_AGAIN)
                 {
                     continue;
@@ -1217,6 +1603,15 @@ static RESULT libssh_step(AGENT agent)
                 if ((rc == SSH_AUTH_DENIED || rc == SSH_AUTH_PARTIAL) && !agent->auth_none_done)
                 {
                     agent->auth_none_done = true; /* "none" refused: fall back */
+                    /* password if the server lists it: against every server that lists password,
+                     * the flow is unchanged. Otherwise keyboard-interactive, then
+                     * publickey with keyHonest, whichever it lists. */
+                    int methods = ssh_userauth_list(agent->session, NULL);
+                    agent->login = (methods & SSH_AUTH_METHOD_PASSWORD) ? SSH_LOGIN_PASSWORD
+                                   : (methods & SSH_AUTH_METHOD_INTERACTIVE)
+                                       ? SSH_LOGIN_KEYBOARD_INTERACTIVE
+                                   : (methods & SSH_AUTH_METHOD_PUBLICKEY) ? SSH_LOGIN_PUBLICKEY
+                                                                           : SSH_LOGIN_PASSWORD;
                     continue;
                 }
                 if (rc == SSH_AUTH_DENIED || rc == SSH_AUTH_PARTIAL)

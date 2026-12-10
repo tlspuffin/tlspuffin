@@ -1,11 +1,21 @@
 use_languages(C)
 
-# Expose the session id (exchange hash H of the first KEX, RFC 4253 §7.2) to the
-# claim layer so the decryption recipe can source H from the PUT instead of
-# reconstructing it from a (mutation-stale) hard-coded client KEXINIT. Pure
-# observation; no behaviour change. instrument_claims.cmake handles the session-id
-# field of every version in presets.toml.
+# Expose the session id (exchange hash H of the first KEX, RFC 4253 §7.2) and the
+# secrets (H, K) of each key exchange to the claim layer, so that the decryption
+# recipe derives the keys of every epoch of the PUT's output from the PUT itself
+# instead of reconstructing them from the wire and a (mutation-stale) hard-coded
+# client KEXINIT. Pure observation; no behaviour change. instrument_claims.cmake
+# handles the fields of every version in presets.toml.
 list(APPEND PATCH_COMMANDS COMMAND ${CMAKE_COMMAND} -DFILE=<SOURCE_DIR>/src/packet.c -P "${CMAKE_CURRENT_LIST_DIR}/instrument_claims.cmake")
+# The host-key record of the entity-authentication invariant C1: wraps the client's one host-key
+# signature verification (packet_cb.c) to record that it succeeded. Pure observation; not applied
+# where packet_cb.c has no single such call (libssh 0.8.x), see instrument_hostkey.cmake.
+list(APPEND PATCH_COMMANDS COMMAND ${CMAKE_COMMAND} -DFILE=<SOURCE_DIR>/src/packet_cb.c -P "${CMAKE_CURRENT_LIST_DIR}/instrument_hostkey.cmake")
+# The key log of the wire tap: records K, H and the session id at every key derivation, which is in
+# kex.c from libssh 0.10 on and in dh.c in 0.8.x; the instrument changes only the file that defines
+# ssh_generate_session_keys. Pure observation, see instrument_keylog.cmake.
+list(APPEND PATCH_COMMANDS COMMAND ${CMAKE_COMMAND} -DFILE=<SOURCE_DIR>/src/kex.c -P "${CMAKE_CURRENT_LIST_DIR}/instrument_keylog.cmake")
+list(APPEND PATCH_COMMANDS COMMAND ${CMAKE_COMMAND} -DFILE=<SOURCE_DIR>/src/dh.c -P "${CMAKE_CURRENT_LIST_DIR}/instrument_keylog.cmake")
 
 cmake_builder(
   TARGETS
