@@ -783,8 +783,10 @@ pub mod tests {
 
     // the standard for ssl_clear only specifies that it should work with exactly the same agent
     // Most implementations outside openssl seems to implement the strict minimum and therefore
-    // won't work with those tests
-    #[apply(test_puts, filter = all(tls12, tls13, not(boringssl), not(wolfssl), not(libressl)))]
+    // won't work with those tests. OpenSSL 4.1.0 and later keep the version a connection
+    // negotiated across SSL_clear: 1.2 then 1.3 runs on the builds before
+    // (clear_reuse_other_version).
+    #[apply(test_puts, filter = all(tls12, tls13, clear_reuse_other_version, not(boringssl), not(wolfssl), not(libressl)))]
     fn test_seed_successful_12_then_13(put: &str) {
         let runner = default_runner_for_desc(PutDescriptor::new(put, vec![("use_clear", "true")]));
         let trace = seed_successful_12_then_13.build_trace();

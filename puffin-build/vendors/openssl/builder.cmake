@@ -136,5 +136,12 @@ if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "3.0.0")
 endif()
 set(transcript_extraction yes)
 set(client_authentication_transcript_extraction yes)
+# an agent reset with SSL_clear (use_clear) may negotiate another version than its previous
+# connection before 4.1.0 only: from then on, the version a connection negotiated is final
+# (negotiated_version, openssl/openssl#26465; checked by ssl_set_record_protocol_version since
+# openssl/openssl#26226), and SSL_clear does not reset it, as its documentation allows
+if(VENDOR_VERSION_ORDER VERSION_LESS "4.1.0")
+  set(clear_reuse_other_version yes)
+endif()
 
 list(APPEND INSTALL_COMMANDS COMMAND make -C "<SOURCE_DIR>" install_sw "prefix=${CMAKE_INSTALL_PREFIX}")
