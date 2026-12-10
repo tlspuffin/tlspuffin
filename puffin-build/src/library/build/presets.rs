@@ -31,22 +31,22 @@
 //! wolfssl540-buf = "5.4.0,fix-CVE-2022-42905"     # modifiers, fix-<ID>+<ID>
 //!
 //! [[patches]]                                     # applied to every build of these versions, after the
-//! versions = ">= 5.5.2, < upstream"               # builder's own patches and before the catalogue's fixes
+//! versions = ">= 5.5.2, < master"                 # builder's own patches and before the catalogue's fixes
 //! files = ["patches/claims-AllowClaim-552.patch"]
 //! why = "…"
 //! ```
 //!
 //! Templates: `{version}`, `{version_}` (its dots replaced by `_`), `{compact}` (without its dots).
-//!
-//! `[library] upstream` is the vendor's development branch, a version named after it (`master`,
-//! `main`) that `upstream` also names for every vendor (`libssh:upstream`,
-//! `wolfssh:upstream,asan`). It is built as the branch is when built (`mk_vendor make --force`
-//! fetches it again; the commit is in the build's `src/git.<branch>.commit`): a development head,
-//! newer than every release, so no catalogue entry affects it, and never built by the CI. Its
-//! harness may not build: it is the newest code there is.
 //! Every other build has a name of the vendor's names (`wolfssl540-asan`, `5.4.0,asan,only-BUF`:
 //! see [`crate::catalogue::spec`]): presets.toml lists only versions and the builds named for
 //! benchmarks.
+//!
+//! `[library] upstream` is the vendor's development branch, a version named after it (`master`,
+//! `main`) that `upstream` also names in every vendor (`libssh:upstream`, `wolfssh:upstream,asan`).
+//! It is built as the branch is when built (`mk_vendor make --force` fetches it again; the commit
+//! is in the build's `src/git.<branch>.commit`): a development head, newer than every release, so
+//! no catalogue entry affects it. The CI of pull requests never builds it; the weekly workflow
+//! `upstream` does, and blocks no merge. Its harness may not build: it is the newest code there is.
 //!
 //! (Format 1, one table per build, each a whole configuration, is no longer read: the tests keep
 //! the last files of that format to check that each of their names still gives the same build.)

@@ -1,0 +1,67 @@
+name: upstream
+
+# Each vendor's development branch (`<vendor>:upstream`, puffin-build/README.md) and puffin's harness on it: the
+# library builds, the protocol crate builds with it as its only PUT, and every seed of the crate runs to its end on it
+# (`execute` itself exits 0 when a trace fails: the job counts the failures and lists their errors in its summary).
+#
+# Never a check of a pull request, so it blocks no merge: a failure says that a harness will need adapting to the
+# vendor's next release (the newest code there is), not that a change broke something. Weekly, and by hand
+# (Actions > upstream > Run workflow). The summary of each job gives the commit it built.
+
+on:
+  schedule:
+    - cron: "17 3 * * 1" # Mondays, 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upstream:
+    name: upstream ${{ matrix.vendor }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        vendor: [libssh, wolfssh, openssl, wolfssl, libressl, boringssl]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: setup
+        uses: ./.github/actions/setup
+
+      - name: build ${{ matrix.vendor }}:upstream
+        run: just mk_vendor "${{ matrix.vendor }}" upstream
+
+      - name: the commit built
+        if: always()
+        run: |
+          for commit in vendor/*/src/git.*.commit; do
+            [[ -r ${commit} ]] && printf '%s:upstream built at `%s`\n' "${{ matrix.vendor }}" "$(cat "${commit}")" >> "${GITHUB_STEP_SUMMARY}"
+          done
+          true
+
+      - name: the protocol crate
+        id: crate
+        run: |
+          case "${{ matrix.vendor }}" in
+            libssh | wolfssh) printf 'cargo=--bin sshpuffin\n' >> "${GITHUB_OUTPUT}" ;;
+            *) printf 'cargo=--bin tlspuffin --features=cputs\n' >> "${GITHUB_OUTPUT}" ;;
+          esac
+
+      - name: build the protocol crate
+        run: just run cargo build ${{ steps.crate.outputs.cargo }} --target x86_64-unknown-linux-gnu --profile=release
+
+      - name: execute the seeds
+        run: |
+          puffin() { just run cargo run ${{ steps.crate.outputs.cargo }} --target x86_64-unknown-linux-gnu --profile=release -- "$@"; }
+          puffin seed && [[ -n "$(ls -A ./seeds)" ]]
+          puffin execute ./seeds 2>&1 | tee execute.log
+          failures=$(grep -c 'execution finished with status Failure' execute.log || true)
+          {
+            printf '%s of %s seeds fail on %s:upstream\n' "${failures}" "$(ls ./seeds | wc -l)" "${{ matrix.vendor }}"
+            grep -E 'error executing|panicked' execute.log | cut -f2- | sort | uniq -c | sed 's/^/    /' || true
+          } >> "${GITHUB_STEP_SUMMARY}"
+          [[ ${failures} -eq 0 ]]

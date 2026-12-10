@@ -183,8 +183,10 @@ LibreSSL, whose releases are archives: `{ repo = "<libressl/portable>", ref = "m
 the branch, which `upstream` also names in every vendor: `mk_vendor make libssh:upstream,asan` builds
 `libsshmaster-asan`. It is built from the branch as it is then: `mk_vendor make --force` fetches it again, and the
 build's `src/git.<branch>.commit` records the commit. A development head is newer than every release, so no catalogue
-entry affects it and the presets.toml patches without an upper bound apply to it; the CI never builds it
-(`check-patches` skips it). Its harness may not build: it is the newest code there is.
+entry affects it and the presets.toml patches without an upper bound apply to it; the CI of pull requests never builds
+it (`check-patches` skips it). Its harness may not build: it is the newest code there is. The weekly workflow
+`upstream` (`.github/workflows/on-schedule-upstream.yml`, also run by hand) builds every vendor's upstream, puffin on it
+and executes the seeds, and blocks no merge: when it fails, a harness needs adapting to the vendor's next release.
 
 Templates: `{version}`, `{version_}` (its dots as `_`), `{compact}` (without dots). Two kinds of patches, two files:
 presets.toml's are applied to every build of their versions (instrumentation for tlspuffin, build fixes); the
