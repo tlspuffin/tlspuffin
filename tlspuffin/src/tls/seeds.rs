@@ -2779,6 +2779,7 @@ pub fn create_corpus(
         seed_successful_with_tickets: put.supports("tls13") && put.supports("tls13_session_resumption"),
         seed_successful12: put.supports("tls12") && !put.supports("tls12_session_resumption"),
         seed_successful12_with_tickets: put.supports("tls12") && put.supports("tls12_session_resumption"),
+        seed_successful_client_auth: put.supports("tls13"),
         // Client Attackers
         seed_client_attacker: put.supports("tls13"),
         seed_client_attacker_full: put.supports("tls13"),
@@ -2795,15 +2796,15 @@ pub fn create_corpus(
     )
 }
 
-/// The seeds of this file that the `default` corpus leaves out, apart so that the default corpus
-/// (the one benchmarks start from) stays as it is: `-c all` or `-c extra` brings them.
+/// The seeds of this file that the `default` corpus leaves out (test fixtures and examples), apart
+/// so that the default corpus (the one benchmarks start from) does not change with them: `-c all`
+/// or `-c extra` brings them.
 pub fn create_extra_corpus(
     put: &dyn puffin::put_registry::Factory<TLSProtocolBehavior>,
 ) -> Vec<(Trace<TLSProtocolTypes>, &'static str)> {
     puffin::corpus!(
         // A TLS 1.2 handshake whose agents' flights are forwarded as they are (tickets or not).
         seed_successful12_forward: put.supports("tls12"),
-        seed_successful_client_auth: put.supports("tls13"),
         // A MITM changing the cipher suite: the handshake fails.
         seed_successful_mitm: put.supports("tls13"),
         seed_client_attacker_full_precomputation: put.supports("tls13"),
