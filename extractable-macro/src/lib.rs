@@ -1,6 +1,7 @@
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::punctuated::Punctuated;
+use syn::visit_mut::VisitMut;
 use syn::{Token, Type};
 
 /// Implements Extractable trait for structs, enums and unions
@@ -151,7 +152,10 @@ use syn::{Token, Type};
     )
 )]
 pub fn extractable_macro(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    let input = syn::parse_macro_input!(input as syn::DeriveInput);
+    let mut input = syn::parse_macro_input!(input as syn::DeriveInput);
+    // `Extractable` requires `Self: 'static`: lifetime parameters are instantiated with `'static`.
+    let lifetimes = input.generics.lifetimes().map(|l| l.lifetime.ident.clone());
+    StaticLifetimes(lifetimes.collect()).visit_derive_input_mut(&mut input);
 
     let attribute = input
         .attrs
@@ -204,7 +208,13 @@ fn generate_impl(
     matcher_binding: &TokenStream,
     fields: &TokenStream,
 ) -> TokenStream {
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    // The lifetimes are now `'static`, so they are dropped from the impl's own parameters.
+    let mut impl_params = generics.clone();
+    impl_params.params = (impl_params.params.into_iter())
+        .filter(|p| !matches!(p, syn::GenericParam::Lifetime(_)))
+        .collect();
+    let (impl_generics, _, _) = impl_params.split_for_impl();
+    let (_, ty_generics, where_clause) = generics.split_for_impl();
     quote! {
         impl #impl_generics puffin::protocol::Extractable<#protocol_type> for #name #ty_generics #where_clause {
             fn extract_knowledge<'a>(
@@ -437,5 +447,16 @@ fn map_type_definition(input: &syn::DeriveInput, protocol_types: &syn::Type) -> 
     };
     quote! {
         #body
+    }
+}
+
+/// Replaces the named lifetimes with `'static`, in the generics as well as in the field types.
+struct StaticLifetimes(Vec<syn::Ident>);
+
+impl VisitMut for StaticLifetimes {
+    fn visit_lifetime_mut(&mut self, lifetime: &mut syn::Lifetime) {
+        if self.0.contains(&lifetime.ident) {
+            *lifetime = syn::Lifetime::new("'static", lifetime.span());
+        }
     }
 }
