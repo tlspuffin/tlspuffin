@@ -1,8 +1,11 @@
 use_languages(C CXX)
 
 patch(FILE ${CMAKE_CURRENT_LIST_DIR}/patches/no_asan.patch)
-patch(FILE ${CMAKE_CURRENT_LIST_DIR}/patches/extract_transcript.patch)
-patch(FILE ${CMAKE_CURRENT_LIST_DIR}/patches/reset_drbg.patch)
+# two generations of the sources: BoringSSL 0.20261208.0 made `SSL` opaque (its state in SSLImpl)
+patch(FIRST_OF ${CMAKE_CURRENT_LIST_DIR}/patches/extract_transcript.patch
+               ${CMAKE_CURRENT_LIST_DIR}/patches/extract_transcript-since-20261208.patch)
+patch(FIRST_OF ${CMAKE_CURRENT_LIST_DIR}/patches/reset_drbg.patch
+               ${CMAKE_CURRENT_LIST_DIR}/patches/reset_drbg-since-20261208.patch)
 patch(FILE ${CMAKE_CURRENT_LIST_DIR}/patches/per_message_records.patch)
 
 # Swap TLS 1.3 cipher preference: AES-256-GCM first (matching OpenSSL default).
