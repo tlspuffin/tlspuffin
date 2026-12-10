@@ -173,6 +173,9 @@ impl Put {
                 println!("cargo:rustc-link-lib=dylib=clang_rt.asan_osx_dynamic");
             } else {
                 println!("cargo:rustc-link-arg=-shared-libasan");
+
+                // export puffin's `__asan_default_options`: the shared runtime calls it only then
+                println!("cargo:rustc-link-arg=-Wl,--export-dynamic-symbol=__asan_default_options");
             }
         }
 
