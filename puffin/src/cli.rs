@@ -33,7 +33,7 @@ where
         .version(puffin::version())
         .author(crate_authors!())
         .about(title.as_ref().to_owned())
-        .arg(arg!(-T --put <T> "The PUT to use"))
+        .arg(arg!(-T --put <T> "The PUT to use").global(true))
         .arg(arg!(-c --cores [spec] "Sets the cores to use during fuzzing"))
         .arg(arg!(-s --seed [n] "(experimental) provide a seed for all clients")
             .value_parser(value_parser!(u64)))
@@ -1350,4 +1350,22 @@ fn mapper_cmd<PT: ProtocolTypes>(sub_matches: &clap::ArgMatches) -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_put_may_follow_the_subcommand() {
+        super::create_app("puffin").debug_assert();
+        for args in [
+            ["puffin", "witness", "CVE-X", "--put", "p"],
+            ["puffin", "--put", "p", "witness", "CVE-X"],
+        ] {
+            let matches = super::create_app("puffin").get_matches_from(args);
+            assert_eq!(
+                matches.get_one::<String>("put").map(String::as_str),
+                Some("p")
+            );
+        }
+    }
 }
