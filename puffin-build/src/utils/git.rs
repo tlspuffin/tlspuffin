@@ -152,6 +152,19 @@ impl GitArchive {
 
         clone(self.tree.clone()).shallow().to_dir(&download_dir)?;
 
+        // the commit of the archive, next to it: a branch moves
+        let commit = Command::new("git")
+            .arg("-C")
+            .arg(download_dir.path())
+            .args(["rev-parse", "HEAD"])
+            .output()?;
+        if commit.status.success() {
+            std::fs::write(
+                path.as_ref().join(format!("git.{}.commit", self.tree.head)),
+                &commit.stdout,
+            )?;
+        }
+
         let mut cmd = Command::new("git");
         cmd.arg("-C").arg(download_dir.path()).arg("archive");
         cmd.arg(format!("--format={}", self.format));

@@ -7,10 +7,10 @@ repo = "https://github.com/google/boringssl.git"
 builder = "boringssl"
 ref = "{version}"
 latest = "0.20260508.0" # the newest release (a vendor's versions need not sort by their names)
+upstream = "main" # the development branch, the version "main": boringssl:upstream
 
-# main, a release, and two commits of 2023 and 2024 (named, with the versions they always had)
+# main (upstream), a release, and two commits of 2023 and 2024 (named, with the versions they always had)
 [versions]
-"main" = {}
 "0.20260508.0" = { name = "boringssl20260508" }
 "1.1.1g+git.368d0d87d0bd" = { name = "boringssl202403", commit = "368d0d87d0bd00f8227f74ce18e8e4384eaf6afa" }
 "1.1.1g+git.698aa894c964" = { name = "boringssl202311", commit = "698aa894c96412d4df20e2bb031d9eb9c9d5919a" }

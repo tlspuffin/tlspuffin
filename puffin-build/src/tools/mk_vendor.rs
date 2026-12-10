@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use puffin_build::catalogue::{self, Catalogue, LibraryState, Status, VendorContext};
+use puffin_build::catalogue::{self, Catalogue, LibraryState, Status, VendorContext, Version};
 use puffin_build::{library, vendor_dir};
 use serde::Serialize;
 
@@ -614,6 +614,10 @@ fn check_patches(only: Option<&str>) -> Result<(), String> {
         let presets = library::presets::load(&vendor)?;
         let mut checked: Vec<library::Sources> = vec![];
         for (preset, info) in &context.presets {
+            // the development branch moves: building it checks its patches
+            if info.version.parse::<Version>().is_ok_and(|v| v.is_head()) {
+                continue;
+            }
             let patches: Vec<(&String, &catalogue::Patch)> = catalogue
                 .entries
                 .iter()

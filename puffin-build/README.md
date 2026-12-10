@@ -126,6 +126,7 @@ build keeps its name.
 | `wolfssl:5.4.0,fix-BUF+HEAP`, `wolfssl:5.4.0,fix-all` | these bugs patched; every active bug with a patch patched |
 | `wolfssl:only-BUF`, `wolfssl:CVE-2022-39173` | from the bug's reference build (`reference`), only that bug left (the second: always ASan) |
 | `wolfssl:wolfssl540-asan-only-CVE-2022-39173` | a preset followed by `-<modifier>`s and `-only-<IDs>`, `-fix-<IDs>`, `-fix-all`: exactly that, nothing implied |
+| `libssh:upstream`, `wolfssh:upstream,asan` | the vendor's development branch as it is now (`libsshmaster`, `wolfsshmaster-asan`: see presets.toml below) |
 
 Modifiers: `asan`, `sancov` (on by default: the coverage the fuzzer's feedback reads), `gcov` (implies `no-sancov`),
 `llvm_cov`, the builder's options (wolfSSL: `postauth`), each also `no-<modifier>`; bugs by ID or alias, any case,
@@ -156,10 +157,12 @@ latest = "5.8.4"                                   # the newest release, one of 
                                                    # for "the latest version" (names need not sort: BoringSSL's
                                                    # 1.1.1g+git.… are older than 0.20260508.0); update it with
                                                    # [versions] (`mk_vendor modifiers <vendor>` shows it)
+upstream = "master"                                # the development branch: the version "master", which
+                                                   # `upstream` names in every vendor (below)
 
 [versions]                                         # a build per version, named <vendor>{compact}: wolfssl540
 "5.4.0" = {}
-"master" = { ref = "master" }                      # its own ref, commit, repo, url, hash or name
+"5.8.4" = { ref = "v5.8.4-stable" }                # its own ref, commit, repo, url, hash or name
 
 [modifiers]                                        # every modifier of the vendor's names, its value in a
 asan = { default = false, doc = "AddressSanitizer: …" }   # version's build (sancov on, the rest as the builder's
@@ -174,6 +177,14 @@ versions = ">= 5.5.2, < master"                    # builder's own patches, befo
 files = ["patches/claims-AllowClaim-552.patch"]
 why = "claims instrumentation: …"
 ```
+
+**upstream.** Every vendor names its development branch in `[library] upstream` (`"master"`; BoringSSL: `"main"`;
+LibreSSL, whose releases are archives: `{ repo = "<libressl/portable>", ref = "master" }`). It is a version named after
+the branch, which `upstream` also names in every vendor: `mk_vendor make libssh:upstream,asan` builds
+`libsshmaster-asan`. It is built from the branch as it is then: `mk_vendor make --force` fetches it again, and the
+build's `src/git.<branch>.commit` records the commit. A development head is newer than every release, so no catalogue
+entry affects it and the presets.toml patches without an upper bound apply to it; the CI never builds it
+(`check-patches` skips it). Its harness may not build: it is the newest code there is.
 
 Templates: `{version}`, `{version_}` (its dots as `_`), `{compact}` (without dots). Two kinds of patches, two files:
 presets.toml's are applied to every build of their versions (instrumentation for tlspuffin, build fixes); the

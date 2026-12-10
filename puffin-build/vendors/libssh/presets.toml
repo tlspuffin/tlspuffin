@@ -11,6 +11,7 @@ repo = "https://gitlab.com/libssh/libssh-mirror.git"
 builder = "libssh"
 ref = "libssh-{version}"
 latest = "0.12.2" # the newest release (a vendor's versions need not sort by their names)
+upstream = "master" # the development branch: libssh:upstream
 
 [versions]
 "0.8.3" = {}
