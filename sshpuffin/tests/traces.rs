@@ -84,27 +84,11 @@ fn has_strict_kex(put: &str) -> bool {
     version >= vec![1, 6]
 }
 
-/// The version of the library of `put`, e.g. `[1, 6, 0]` for wolfSSH 1.6.0.
+/// The version of the library of `put`, e.g. `[1, 6, 0]` for wolfSSH 1.6.0; a development branch's
+/// build (`libsshmaster`) is newer than every release (`put_registry::library_version`).
 fn library_version(put: &str) -> Vec<u32> {
-    let version = ssh_registry()
-        .puts()
-        .find(|(name, _)| *name == put)
-        .and_then(|(_, factory)| {
-            factory
-                .versions()
-                .into_iter()
-                .find(|(component, _)| component == "library")
-        })
-        .map(|(_, version)| version)
-        .unwrap_or_else(|| panic!("PUT {put} has no library version"));
-    // "wolfssh 1.6.0"
-    version
-        .split(' ')
-        .nth(1)
-        .unwrap_or_default()
-        .split('.')
-        .map(|n| n.parse().unwrap_or(0))
-        .collect()
+    sshpuffin::put_registry::library_version(put)
+        .unwrap_or_else(|| panic!("PUT {put} has no library version"))
 }
 
 /// Every two-party / Terrapin relay seed must reach ITS verdict on each built
