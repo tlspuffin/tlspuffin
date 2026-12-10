@@ -1,5 +1,9 @@
 use_languages(C)
 
+# A git checkout of LibreSSL portable (libressl:upstream) has OpenBSD's sources only after its
+# update.sh (a release archive has them, and configure): fetch them first.
+list(APPEND PATCH_COMMANDS COMMAND sh -c "cd '<SOURCE_DIR>' && (test -f configure || ./update.sh)")
+
 list(APPEND PATCH_COMMANDS COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_LIST_DIR}/common/arc4random_prng.c" "<SOURCE_DIR>/crypto/compat/arc4random.c")
 list(APPEND PATCH_COMMANDS COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_LIST_DIR}/common/arc4random_prng.h" "<SOURCE_DIR>/crypto/compat/arc4random.h")
 
