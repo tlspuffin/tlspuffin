@@ -200,11 +200,7 @@ where
         None | Some("experiment" | "quick-experiment" | "differential" | "differential-experiment")
     );
     if fuzzes {
-        if let Some(problem) = asan_abort_on_error_problem(
-            &env::var_os("ASAN_OPTIONS")
-                .unwrap_or_default()
-                .to_string_lossy(),
-        ) {
+        if let Some(problem) = asan_abort_on_error_problem() {
             eprintln!("error: {problem}");
             return ExitCode::FAILURE;
         }
