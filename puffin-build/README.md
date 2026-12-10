@@ -3,6 +3,16 @@
 Build helpers of puffin: vendor libraries (`mk_vendor`), C harnesses and PUT bundles. This page documents the
 vulnerability catalogue; see the [developer documentation](../docs/docs/developer/build.md) for the build process.
 
+**TL;DR**
+- `vendors/<vendor>/vulnerabilities.toml` lists the known bugs of a library: for each, the affected versions, a patch
+  per range of versions, the oracle (how the bug shows: a crash, an ASan report, a claim violation) and a witness trace.
+- `vendors/<vendor>/presets.toml` lists the versions tested; every build is a name: `mk_vendor make wolfssl:5.4.0,asan`,
+  `wolfssl:5.4.0,only-BUF` (only that bug left), `wolfssl:5.4.0,fix-all` (every known bug patched).
+- A build knows its bugs (`.catalogue` in its directory), and its PUT gets a cfg per active or fixed bug.
+- The catalogue test runs each witness on builds with and without its patch: `cargo test -p tlspuffin --features cputs
+  --test catalogue`.
+- Adding a bug: an entry, a patch, a witness ([Adding a known bug](#adding-a-known-bug)).
+
 ## Vulnerability catalogue
 
 Each vendor directory `vendors/<vendor>/` has a `vulnerabilities.toml`: the known vulnerabilities of the library, the
