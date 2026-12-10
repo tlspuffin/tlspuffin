@@ -97,6 +97,15 @@ enum Commands {
         /// Only this vendor
         vendor: Option<String>,
     },
+
+    /// `mk_vendor check-latest [<vendor>…]`: whether presets.toml's `[library] latest` is the
+    /// vendor's newest release, read where its versions come from (the tags of `[library] repo`
+    /// that `[library] ref` names, the archives of the directory of `[library] url`); fails when
+    /// it is not, the line of the vendor saying which release to add.
+    CheckLatest {
+        /// Only these vendors (default: every vendor)
+        vendors: Vec<String>,
+    },
 }
 
 pub fn main() -> std::process::ExitCode {
@@ -132,6 +141,7 @@ pub fn main() -> std::process::ExitCode {
         } => resolve(&vendor, &name, json),
         Commands::Modifiers { vendor, json } => modifiers(&vendor, json),
         Commands::CheckPatches { vendor } => check_patches(vendor.as_deref()),
+        Commands::CheckLatest { vendors } => check_latest(&vendors),
         Commands::List { .. } => Err("expected <vendor>:<name> or --check".into()),
     };
 
@@ -580,6 +590,58 @@ fn list_check(json: bool) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn check_latest(only: &[String]) -> Result<(), String> {
+    let vendors = if only.is_empty() {
+        catalogue::vendors()
+    } else {
+        only.to_vec()
+    };
+    let mut failures = 0;
+    for vendor in &vendors {
+        let line = (|| {
+            let presets = library::presets::load(vendor)?;
+            let latest = presets
+                .latest
+                .ok_or("presets.toml has no [library] latest")?;
+            let releases = presets
+                .releases
+                .ok_or("presets.toml says no releases (repo and ref, or url)")?;
+            let newest = releases
+                .newest(&releases.fetch()?)?
+                .ok_or_else(|| format!("no release found at {}", releases.source()))?;
+            if newest.version == latest.parse::<Version>()? {
+                Ok(format!(
+                    "latest {latest} is the newest release ({})",
+                    newest.name
+                ))
+            } else {
+                Err(format!(
+                    "latest {latest}, but the newest release is {} ({} at {}): add it to [versions] \
+                     and make it latest",
+                    newest.version,
+                    newest.name,
+                    releases.source()
+                ))
+            }
+        })();
+        match line {
+            Ok(ok) => println!("{vendor}: {ok}"),
+            Err(e) => {
+                failures += 1;
+                println!("{vendor}: {e}");
+            }
+        }
+    }
+    match failures {
+        0 => Ok(()),
+        n => Err(format!(
+            "{n} of {} vendor(s) fail: [library] latest is not their newest release, or none was \
+             read (their lines above)",
+            vendors.len()
+        )),
+    }
 }
 
 fn check_patches(only: Option<&str>) -> Result<(), String> {

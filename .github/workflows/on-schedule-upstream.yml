@@ -3,22 +3,52 @@ name: upstream
 # Each vendor's development branch (`<vendor>:upstream`, puffin-build/README.md) and puffin's harness on it: the
 # library builds, the protocol crate builds with it as its only PUT, and every seed of the crate runs to its end on it
 # (`execute` itself exits 0 when a trace fails: the job counts the failures and lists their errors in its summary).
+# The job `latest` checks that each vendor's presets.toml `[library] latest` is its newest release
+# (`mk_vendor check-latest`, puffin-build/README.md): when it fails, the summary says which release to add.
 #
 # Never a check of a pull request, so it blocks no merge: a failure says that a harness will need adapting to the
-# vendor's next release (the newest code there is), not that a change broke something. Weekly, and by hand
-# (Actions > upstream > Run workflow). The summary of each job gives the commit it built.
+# vendor's next release (the newest code there is), or that a release is to be added, not that a change broke
+# something. Weekly, and on demand: Actions > upstream > Run workflow (both by default, or one of them), or
+# `gh workflow run on-schedule-upstream.yml [-f run=latest|upstream]`. The summary of each upstream job gives the
+# commit it built.
 
 on:
   schedule:
     - cron: "17 3 * * 1" # Mondays, 03:17 UTC
   workflow_dispatch:
+    inputs:
+      run:
+        description: "What to run: the upstream builds and the latest-release check, or one of them"
+        type: choice
+        options: [all, latest, upstream]
+        default: all
 
 permissions:
   contents: read
 
 jobs:
+  latest:
+    name: latest releases
+    if: inputs.run != 'upstream' # a scheduled run has no inputs: all
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: setup
+        uses: ./.github/actions/setup
+
+      - name: each vendor's [library] latest is its newest release
+        run: |
+          rc=0
+          ./tools/mk_vendor check-latest 2>&1 | tee check-latest.log || rc=$?
+          { printf '### latest releases\n\n'; grep -E '^[a-z0-9_-]+: ' check-latest.log | sed 's/^/- /' || true; } >> "${GITHUB_STEP_SUMMARY}"
+          exit "${rc}"
+
   upstream:
     name: upstream ${{ matrix.vendor }}
+    if: inputs.run != 'latest'
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false

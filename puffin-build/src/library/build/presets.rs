@@ -15,7 +15,9 @@
 //! latest = "5.8.4"                                # the newest release, one of [versions] (what "the latest
 //!                                                 # version" of the vendor means: its versions' names
 //!                                                 # need not sort, e.g. BoringSSL's 1.1.1g+git.… then
-//!                                                 # 0.20260508.0)
+//!                                                 # 0.20260508.0); `mk_vendor check-latest` compares it
+//!                                                 # with the newest tag of the ref template (or archive
+//!                                                 # of the url template)
 //! upstream = "master"                             # the development branch: a version of that name
 //!                                                 # (or { repo = "<url>", ref = "<branch>" })
 //!
@@ -59,6 +61,7 @@ use serde::Deserialize;
 use super::builder::Builder;
 use super::config::Config;
 use super::options::Options;
+use super::releases::Releases;
 use super::sources::Sources;
 use crate::catalogue::{self, spec, Version, VersionRange};
 use crate::utils::git;
@@ -76,6 +79,8 @@ pub struct Presets {
     pub versions: BTreeMap<String, String>,
     /// The newest release of the vendor (`[library] latest`, one of `[versions]`), when given
     pub latest: Option<String>,
+    /// Where the vendor's releases are: the tags of its repository or the archives of its url
+    pub releases: Option<Releases>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -461,12 +466,25 @@ fn parse_v2(
         configs.insert(alias.clone(), config);
     }
 
+    let templates = match &file.library.reference {
+        Some(RefRule::One(template)) => vec![(None, template.clone())],
+        Some(RefRule::ByVersions(rules)) => rules
+            .iter()
+            .map(|r| (Some(r.versions.clone()), r.reference.clone()))
+            .collect(),
+        None => vec![],
+    };
     Ok(Presets {
         configs,
         patches: file.patches,
         modifiers: file.modifiers,
         versions,
         latest: file.library.latest,
+        releases: Releases::of(
+            file.library.repo.as_deref(),
+            file.library.url.as_deref(),
+            templates,
+        ),
     })
 }
 
@@ -580,6 +598,38 @@ why = "claims"
                 library["versions"].get(latest).is_some(),
                 "{}: latest = '{latest}' is not a version",
                 file.display()
+            );
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn every_vendor_reads_its_latest_release_back_from_its_name() {
+        // every vendor of this repository: the tag (or archive) of its latest release is a
+        // release name of its presets, read back as that version (what `check-latest` compares)
+        let mut checked = 0;
+        for vendor in catalogue::vendors() {
+            let presets = load(&vendor).unwrap();
+            let latest = presets.latest.as_deref().unwrap();
+            let releases = presets
+                .releases
+                .as_ref()
+                .unwrap_or_else(|| panic!("{vendor}: no releases (repo and ref, or url)"));
+            let version = latest.parse::<Version>().unwrap();
+            let name = match releases {
+                Releases::Tags { templates, .. } => templates
+                    .iter()
+                    .find(|(range, _)| range.as_ref().is_none_or(|r| r.contains(&version)))
+                    .map(|(_, template)| expand(template, latest))
+                    .unwrap_or_else(|| panic!("{vendor}: no ref template for {latest}")),
+                Releases::Archives { file, .. } => expand(file, latest),
+            };
+            let found = releases.newest(&[name.as_str(), "master", "main"]).unwrap();
+            assert_eq!(
+                found.map(|r| (r.version.to_string(), r.name)),
+                Some((latest.to_string(), name)),
+                "{vendor}"
             );
             checked += 1;
         }
