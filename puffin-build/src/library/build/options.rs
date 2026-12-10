@@ -20,14 +20,14 @@ impl Options {
         self.0.remove(name)
     }
 
-    /// The boolean options (CMake `option()`s of the builders).
+    /// The options as booleans (CMake `option()`s of the builders), as CMake reads the values it is
+    /// given (`if(<variable>)`, `$<BOOL:>`): `0`, `OFF`, `NO`, `FALSE`, `N`, `IGNORE`, `NOTFOUND`,
+    /// `*-NOTFOUND` (in any case) and the empty string are false, any other number or string true.
     pub fn booleans(&self) -> std::collections::BTreeMap<String, bool> {
         self.0
             .iter()
-            .filter_map(|(name, value)| match value {
-                Value::Boolean(b) => Some((name.clone(), *b)),
-                _ => None,
-            })
+            .filter(|(name, value)| *name != "fix" && !matches!(value, Value::Array(_)))
+            .map(|(name, value)| (name.clone(), cmake_bool(&value.to_cmake_value())))
             .collect()
     }
 
@@ -47,6 +47,12 @@ impl Options {
     }
 }
 
+fn cmake_bool(value: &str) -> bool {
+    let value = value.to_ascii_uppercase();
+    !(["", "0", "OFF", "NO", "FALSE", "N", "IGNORE", "NOTFOUND"].contains(&value.as_str())
+        || value.ends_with("-NOTFOUND"))
+}
+
 impl<'a> IntoIterator for &'a Options {
     type IntoIter = std::collections::hash_map::Iter<'a, String, Value>;
     type Item = (&'a String, &'a Value);
@@ -59,5 +65,35 @@ impl<'a> IntoIterator for &'a Options {
 impl AsRef<Options> for Options {
     fn as_ref(&self) -> &Options {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_boolean_option_is_what_cmake_reads() {
+        let mut options = Options::default();
+        for (name, value) in [("a", Value::Integer(0)), ("b", Value::Integer(2))] {
+            options.insert(name, value);
+        }
+        for (name, value) in [("c", "OFF"), ("d", "no"), ("e", ""), ("f", "x-NOTFOUND")] {
+            options.insert(name, value.to_string());
+        }
+        for (name, value) in [("g", "ON"), ("h", "1"), ("i", "yes"), ("j", "anything")] {
+            options.insert(name, value.to_string());
+        }
+        options.insert("k", true);
+        options.insert("fix", "CVE-A".to_string());
+        options.insert("l", Value::Array(vec![]));
+        let booleans = options.booleans();
+        let truths: Vec<_> = booleans
+            .iter()
+            .filter(|(_, b)| **b)
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert_eq!(truths, ["b", "g", "h", "i", "j", "k"]);
+        assert_eq!(booleans.len(), 11);
     }
 }
