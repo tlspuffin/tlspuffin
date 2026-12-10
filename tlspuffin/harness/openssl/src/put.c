@@ -271,7 +271,9 @@ const char *openssl_describe_state(AGENT agent)
 
 bool openssl_is_successful(AGENT agent)
 {
-    return (strstr(openssl_describe_state(agent), "SSL negotiation finished successfully") != NULL);
+    // "SSL negotiation finished successfully" until 4.1, "TLS negotiation finished successfully" in
+    // the development branch since openssl/openssl#30835 (4.2.0-dev)
+    return (strstr(openssl_describe_state(agent), "negotiation finished successfully") != NULL);
 }
 
 #ifdef HAS_CLAIMS
