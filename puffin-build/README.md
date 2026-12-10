@@ -156,7 +156,8 @@ ref = "v{version}-stable"                          # branch or tag of a version;
 latest = "5.8.4"                                   # the newest release, one of [versions]: what tools take
                                                    # for "the latest version" (names need not sort: BoringSSL's
                                                    # 1.1.1g+git.… are older than 0.20260508.0); update it with
-                                                   # [versions] (`mk_vendor modifiers <vendor>` shows it)
+                                                   # [versions] (`mk_vendor modifiers <vendor>` shows it,
+                                                   # `mk_vendor check-latest` checks it: below)
 upstream = "master"                                # the development branch: the version "master", which
                                                    # `upstream` names in every vendor (below)
 
@@ -187,6 +188,14 @@ entry affects it and the presets.toml patches without an upper bound apply to it
 it (`check-patches` skips it). Its harness may not build: it is the newest code there is. The weekly workflow
 `upstream` (`.github/workflows/on-schedule-upstream.yml`, also run by hand) builds every vendor's upstream, puffin on it
 and executes the seeds, and blocks no merge: when it fails, a harness needs adapting to the vendor's next release.
+
+**latest.** `mk_vendor check-latest [<vendor>…]` reads each vendor's newest release where its versions come from: the
+tags of `[library] repo` that the `ref` template names (pre-releases such as `openssl-4.1.0-alpha1` are not releases),
+or the archives of the directory of the `url` template. It fails when `[library] latest` is not that release, and says
+which one to add to `[versions]`. The workflow `upstream` runs it too, in its job `latest`.
+
+Both checks run weekly and on demand: Actions > upstream > Run workflow runs them both (or one of them: its input
+`run`), as does `gh workflow run on-schedule-upstream.yml [-f run=latest|upstream]`.
 
 Templates: `{version}`, `{version_}` (its dots as `_`), `{compact}` (without dots). Two kinds of patches, two files:
 presets.toml's are applied to every build of their versions (instrumentation for tlspuffin, build fixes); the
