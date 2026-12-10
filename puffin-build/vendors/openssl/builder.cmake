@@ -10,12 +10,16 @@ if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "1.1.1")
   list(APPEND PATCH_COMMANDS
     COMMAND ${CMAKE_COMMAND} -E copy "${CLAIMS_DIR}/puffin_claims.h" "<SOURCE_DIR>/ssl/puffin_claims.h"
     COMMAND sh -c "cat '${CLAIMS_DIR}/puffin_claims.c' >> '<SOURCE_DIR>/ssl/ssl_lib.c'"
-    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=<SOURCE_DIR> -DVENDOR_VERSION=${VENDOR_VERSION} -P "${CLAIMS_DIR}/apply_hooks.cmake"
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=<SOURCE_DIR> -DVENDOR_VERSION=${VENDOR_VERSION_ORDER} -P "${CLAIMS_DIR}/apply_hooks.cmake"
   )
 endif()
 
-# deterministic clock (OpenSSL >= 3.2): ossl_time_now() returns a fake, monotonic time
-if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "3.2.0")
+# deterministic clock (OpenSSL >= 3.2): ossl_time_now() returns the zero time; from 3.5.0 on (the
+# development branch too, a version without numbers: 999999), whose crypto/time.c the patch no
+# longer fits, it is rewritten in place
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "3.5.0")
+  list(APPEND PATCH_COMMANDS COMMAND ${CMAKE_COMMAND} -DFILE=<SOURCE_DIR>/crypto/time.c -P "${CMAKE_CURRENT_LIST_DIR}/patch_time.cmake")
+elseif(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "3.2.0")
   patch(FILE "${CMAKE_CURRENT_LIST_DIR}/patches/deterministic-time.patch")
 endif()
 
