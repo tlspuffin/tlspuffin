@@ -186,8 +186,9 @@ the branch, which `upstream` also names in every vendor: `mk_vendor make libssh:
 build's `src/git.<branch>.commit` records the commit. A development head is newer than every release, so no catalogue
 entry affects it and the presets.toml patches without an upper bound apply to it; the CI of pull requests never builds
 it (`check-patches` skips it). Its harness may not build: it is the newest code there is. The weekly workflow
-`upstream` (`.github/workflows/on-schedule-upstream.yml`, also run by hand) builds every vendor's upstream, puffin on it
-and executes the seeds, and blocks no merge: when it fails, a harness needs adapting to the vendor's next release.
+`upstream` (`.github/workflows/on-schedule-upstream.yml`, also run by hand) builds every vendor's upstream, puffin on it,
+executes the seeds and runs the protocol crate's tests, and blocks no merge: when it fails, a harness needs adapting to
+the vendor's next release.
 
 **latest.** `mk_vendor check-latest [<vendor>…]` reads each vendor's newest release where its versions come from: the
 tags of `[library] repo` that the `ref` template names (pre-releases such as `openssl-4.1.0-alpha1` are not releases),
