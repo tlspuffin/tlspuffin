@@ -1300,6 +1300,14 @@ static AGENT wolfssl_create_agent(TLS_AGENT_DESCRIPTOR const *descriptor,
 #if defined(USE_CUSTOM_PRNG) && LIBWOLFSSL_VERSION_HEX >= 0x04004000
     // Register a device to provide seed (for determinism)
     int_retval = wc_CryptoCb_RegisterDevice(1, myCryptoCb_Func, agent->ctx);
+#if LIBWOLFSSL_VERSION_HEX >= 0x05009004
+    // Every agent registers device 1, whose callback ignores its context: wolfSSL replaced it until
+    // 5.9.4, which refuses a second registration (ALREADY_E) and keeps the first.
+    if (int_retval == ALREADY_E)
+    {
+        int_retval = 0;
+    }
+#endif
     if (int_retval != 0)
     {
         strncpy(error_msg, "wolfssl register device failed", 128);
