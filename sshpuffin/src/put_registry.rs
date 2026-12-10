@@ -87,6 +87,25 @@ pub fn put_names(vendor: &str) -> Vec<String> {
         .collect()
 }
 
+/// The version of the library of the registered PUT `put`, from its library version
+/// (`"wolfssh 1.6.0"`: `[1, 6, 0]`); `None` for a PUT this binary does not have. A build of a
+/// development branch (`<vendor>:upstream`, `"libssh master"`) has no number: it is newer than
+/// every release, as puffin-build orders it (`[u32::MAX]`).
+pub fn library_version(put: &str) -> Option<Vec<u32>> {
+    let version = registration::all()
+        .into_iter()
+        .find(|f| f.name() == put)?
+        .versions()
+        .into_iter()
+        .find(|(component, _)| component == "library")?
+        .1;
+    let number = version.split(' ').nth(1).unwrap_or_default();
+    if !number.starts_with(|c: char| c.is_ascii_digit()) {
+        return Some(vec![u32::MAX]);
+    }
+    Some(number.split('.').map(|n| n.parse().unwrap_or(0)).collect())
+}
+
 /// The capability of a PUT that serves keyboard-interactive (RFC 4256), server and client: every
 /// libssh, and a wolfSSH built with it (wolfSSH 1.6.0 here). puffin-build records it in the build's
 /// metadata, and `build.rs` derives it for older builds (`with_derived_capabilities`).
