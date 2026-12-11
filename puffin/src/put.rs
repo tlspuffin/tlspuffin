@@ -113,6 +113,13 @@ pub trait Put<PB: ProtocolBehavior>: Stream<PB> + 'static {
     /// Checks whether the Put is in a good state
     fn is_state_successful(&self) -> bool;
 
+    /// What the PUT did in its session, as the protocol can tell from outside the harness: for
+    /// `execute`'s report next to [`Put::describe_state`], whose success criterion may be narrower
+    /// than the outcome a trace was written for. `None` by default.
+    fn describe_outcome(&self) -> Option<String> {
+        None
+    }
+
     /// Shut down the PUT by consuming it and returning a string that summarizes the execution.
     fn shutdown(&mut self) -> String;
 

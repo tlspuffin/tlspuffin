@@ -984,7 +984,11 @@ fn execute<PB: ProtocolBehavior, P: AsRef<Path>>(
             crate::execution::TimedRunner::new(runner, input.as_ref().display().to_string());
         ForkedRunner::new(timed).execute_config(trace, config_trace, &mut 0)
     } else {
-        ForkedRunner::new(runner).execute_config(trace, config_trace, &mut 0)
+        ForkedRunner::new(crate::execution::ReportingRunner::new(runner)).execute_config(
+            trace,
+            config_trace,
+            &mut 0,
+        )
     };
 
     match status {
