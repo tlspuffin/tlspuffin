@@ -2,6 +2,9 @@
 #
 # usage: cmake -DSOURCE_DIR=<dir> -DVENDOR_VERSION=<version> -P apply_hooks.cmake
 #
+# <version> is the version's order (run.cmake's VENDOR_VERSION_ORDER): its numbers, 999999 for the
+# development branch (openssl:upstream), which CMake would otherwise compare as 0, the oldest.
+#
 # The hooks are one-liners calling into puffin_claims.h / puffin_claims.c, which are shared
 # by all versions. Each insertion is anchored on a literal string that must match exactly once, so
 # a change in the vendor sources makes the build fail loudly instead of silently dropping a claim.

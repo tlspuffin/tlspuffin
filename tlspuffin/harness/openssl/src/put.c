@@ -271,7 +271,9 @@ const char *openssl_describe_state(AGENT agent)
 
 bool openssl_is_successful(AGENT agent)
 {
-    return (strstr(openssl_describe_state(agent), "SSL negotiation finished successfully") != NULL);
+    // "SSL negotiation finished successfully" until 4.1, "TLS negotiation finished successfully" in
+    // the development branch since openssl/openssl#30835 (4.2.0-dev)
+    return (strstr(openssl_describe_state(agent), "negotiation finished successfully") != NULL);
 }
 
 #ifdef HAS_CLAIMS
@@ -373,6 +375,23 @@ static void openssl_set_groups_list(SSL_CTX *ssl_ctx, const char *groups)
 #endif
 }
 
+// The groups of an agent: those of its descriptor, else, from OpenSSL 3.5 on, OpenSSL's default
+// before 3.5. OpenSSL 3.5 put the hybrid X25519MLKEM768 first, with a key share: the agents of a
+// trace would agree on a group tlspuffin's model does not compute (X25519, P-256 and P-384 only).
+static void openssl_set_agent_groups(SSL_CTX *ssl_ctx, const char *groups)
+{
+    if (groups != NULL)
+    {
+        openssl_set_groups_list(ssl_ctx, groups);
+        return;
+    }
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    openssl_set_groups_list(ssl_ctx,
+                            "x25519:secp256r1:x448:secp521r1:secp384r1:ffdhe2048:ffdhe3072:"
+                            "ffdhe4096:ffdhe6144:ffdhe8192");
+#endif
+}
+
 static void openssl_set_sigalgs_list(SSL_CTX *ssl_ctx, const char *sigalgs)
 {
 #if OPENSSL_VERSION_NUMBER >= 0x10002000L
@@ -412,10 +431,7 @@ AGENT openssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
         SSL_CTX_set_cipher_list(ssl_ctx, descriptor->cipher_string_tls12);
     }
 
-    if (descriptor->group_list != NULL)
-    {
-        openssl_set_groups_list(ssl_ctx, descriptor->group_list);
-    }
+    openssl_set_agent_groups(ssl_ctx, descriptor->group_list);
 
     if (descriptor->sigalgs_list != NULL)
     {
@@ -494,10 +510,7 @@ AGENT openssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
         SSL_CTX_set_cipher_list(ssl_ctx, descriptor->cipher_string_tls12);
     }
 
-    if (descriptor->group_list != NULL)
-    {
-        openssl_set_groups_list(ssl_ctx, descriptor->group_list);
-    }
+    openssl_set_agent_groups(ssl_ctx, descriptor->group_list);
 
     if (descriptor->sigalgs_list != NULL)
     {

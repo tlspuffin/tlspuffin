@@ -336,7 +336,9 @@ enum Opener {
         key: Vec<u8>,
         iv: [u8; 12],
     },
+    /// OpenSSH's chacha20-poly1305, under either of its names
     ChaCha {
+        name: &'static str,
         main: [u8; 32],
         header: [u8; 32],
     },
@@ -395,9 +397,16 @@ impl Opener {
         match enc {
             "aes128-gcm@openssh.com" => Ok(gcm(16)),
             "aes256-gcm@openssh.com" => Ok(gcm(32)),
-            "chacha20-poly1305@openssh.com" => {
+            // wolfSSH's development branch offers it under both names, the one without the domain
+            // first (wolfSSL/wolfssh#1396): the same cipher
+            "chacha20-poly1305@openssh.com" | "chacha20-poly1305" => {
                 let key = kdf(hash, rec, key_l, 64);
                 Ok(Opener::ChaCha {
+                    name: if enc == "chacha20-poly1305" {
+                        "chacha20-poly1305"
+                    } else {
+                        "chacha20-poly1305@openssh.com"
+                    },
                     main: key[..32].try_into().unwrap(),
                     header: key[32..].try_into().unwrap(),
                 })
@@ -435,7 +444,7 @@ impl Opener {
         match self {
             Opener::Gcm { key, .. } if key.len() == 16 => ("aes128-gcm@openssh.com", 16, true),
             Opener::Gcm { .. } => ("aes256-gcm@openssh.com", 16, true),
-            Opener::ChaCha { .. } => ("chacha20-poly1305@openssh.com", 8, true),
+            Opener::ChaCha { name, .. } => (*name, 8, true),
             Opener::Ctr { cipher, etm, .. } => (cipher.name(), 16, *etm),
         }
     }
@@ -490,7 +499,7 @@ impl Opener {
                 iv[4..].copy_from_slice(&counter.to_be_bytes());
                 opened(self, total, &body)
             }
-            Opener::ChaCha { main, header } => {
+            Opener::ChaCha { main, header, .. } => {
                 if buf.len() < 4 {
                     return Ok(None);
                 }
@@ -1356,7 +1365,8 @@ mod tests {
                 first_len = wire.len();
             }
         }
-        check("chacha20-poly1305@openssh.com", "", wire, first_len);
+        check("chacha20-poly1305@openssh.com", "", wire.clone(), first_len);
+        check("chacha20-poly1305", "", wire, first_len);
 
         // aes256-ctr with hmac-sha2-256 (the keystream runs on across packets)
         let (key, iv, mac) = (

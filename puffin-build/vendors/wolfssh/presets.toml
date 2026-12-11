@@ -16,6 +16,7 @@ repo = "https://github.com/wolfSSL/wolfssh.git"
 builder = "wolfssh"
 ref = "v{version}-stable"
 latest = "1.6.0" # the newest release (a vendor's versions need not sort by their names)
+upstream = "master" # the development branch: wolfssh:upstream (never tested by the CI, see above)
 
 [versions]
 "1.4.16" = { ref = "v1.4.16" } # CVE-2024-2873: channels before user auth (fixed in 1.4.17); tagged without -stable

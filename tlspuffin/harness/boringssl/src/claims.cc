@@ -18,8 +18,30 @@
 #include <openssl/x509.h>
 
 #include <string.h>
+#include <type_traits>
 
 #define MIN(a, b) (((a) < (b)) ? (a) : (b))
+
+// The internal state of an SSL. From BoringSSL 0.20261208.0 on, `SSL` is opaque: its state is the
+// bssl::SSLImpl that ssl_st::ImplType names (bssl::FromOpaque casts to it); before, SSL was the
+// state itself. (DECLARE_OPAQUE_STRUCT is older, for other structures: it decides nothing.)
+template <typename S, typename = void> struct puffin_ssl_state
+{
+    static S *of(S *ssl)
+    {
+        return ssl;
+    }
+};
+template <typename S> struct puffin_ssl_state<S, std::void_t<typename S::ImplType>>
+{
+    using Impl =
+        std::conditional_t<std::is_const_v<S>, const typename S::ImplType, typename S::ImplType>;
+    static Impl *of(S *ssl)
+    {
+        return static_cast<Impl *>(ssl);
+    }
+};
+#define PUFFIN_SSL(ssl) (puffin_ssl_state<std::remove_pointer_t<decltype(ssl)>>::of(ssl))
 
 // ---------------------------------------------------------------------------
 // Ex-data index for storing AGENT pointer on SSL objects.
@@ -94,12 +116,12 @@ static void *get_agent_for_ssl(const SSL *ssl)
 
 extern "C" int boringssl_extract_transcript_safe(const SSL *ssl, uint8_t *out, size_t out_max)
 {
-    if (ssl == NULL || ssl->s3 == NULL || ssl->s3->hs == NULL)
+    if (ssl == NULL || PUFFIN_SSL(ssl)->s3 == NULL || PUFFIN_SSL(ssl)->s3->hs == NULL)
     {
         return 0;
     }
 
-    bssl::SSL_HANDSHAKE *hs = ssl->s3->hs.get();
+    bssl::SSL_HANDSHAKE *hs = PUFFIN_SSL(ssl)->s3->hs.get();
 
     const EVP_MD *md = hs->transcript.Digest();
     if (md == NULL)
@@ -127,12 +149,12 @@ extern "C" int boringssl_extract_transcript_with_msg(const SSL *ssl,
                                                      uint8_t *out,
                                                      size_t out_max)
 {
-    if (ssl == NULL || ssl->s3 == NULL || ssl->s3->hs == NULL)
+    if (ssl == NULL || PUFFIN_SSL(ssl)->s3 == NULL || PUFFIN_SSL(ssl)->s3->hs == NULL)
     {
         return 0;
     }
 
-    bssl::SSL_HANDSHAKE *hs = ssl->s3->hs.get();
+    bssl::SSL_HANDSHAKE *hs = PUFFIN_SSL(ssl)->s3->hs.get();
 
     const EVP_MD *md = hs->transcript.Digest();
     if (md == NULL)
@@ -250,12 +272,12 @@ extern "C" void boringssl_extract_ch_sh_and_secrets(void *agent_opaque)
 extern "C" void boringssl_snapshot_secrets(void *agent_opaque)
 {
     SSL *ssl = boringssl_agent_get_ssl(agent_opaque);
-    if (ssl == NULL || ssl->s3 == NULL || ssl->s3->hs == NULL)
+    if (ssl == NULL || PUFFIN_SSL(ssl)->s3 == NULL || PUFFIN_SSL(ssl)->s3->hs == NULL)
     {
         return;
     }
 
-    bssl::SSL_HANDSHAKE *hs = ssl->s3->hs.get();
+    bssl::SSL_HANDSHAKE *hs = PUFFIN_SSL(ssl)->s3->hs.get();
 
     SnappedTLS13Secrets secrets;
     memset(&secrets, 0, sizeof(secrets));
@@ -289,11 +311,11 @@ extern "C" void boringssl_snapshot_secrets(void *agent_opaque)
 
     // Exporter master secret (on ssl->s3, not hs)
     secrets.exporter_secret_len =
-        MIN(ssl->s3->exporter_secret.size(), (size_t)CLAIM_MAX_SECRET_SIZE);
+        MIN(PUFFIN_SSL(ssl)->s3->exporter_secret.size(), (size_t)CLAIM_MAX_SECRET_SIZE);
     if (secrets.exporter_secret_len > 0)
     {
         memcpy(secrets.exporter_secret,
-               ssl->s3->exporter_secret.data(),
+               PUFFIN_SSL(ssl)->s3->exporter_secret.data(),
                secrets.exporter_secret_len);
     }
 
@@ -517,9 +539,9 @@ extern "C" void boringssl_fill_claim(void *agent_opaque, Claim *claim)
         SnappedTLS13Secrets snapped;
         bool have_snapped = boringssl_agent_get_snapped_secrets(agent_opaque, &snapped);
 
-        if (ssl->s3 != NULL && ssl->s3->hs != NULL)
+        if (PUFFIN_SSL(ssl)->s3 != NULL && PUFFIN_SSL(ssl)->s3->hs != NULL)
         {
-            bssl::SSL_HANDSHAKE *hs = ssl->s3->hs.get();
+            bssl::SSL_HANDSHAKE *hs = PUFFIN_SSL(ssl)->s3->hs.get();
 
             auto copy_secret =
                 [](ClaimSecret &dest, const bssl::InplaceVector<uint8_t, SSL_MAX_MD_SIZE> &src)
@@ -558,11 +580,11 @@ extern "C" void boringssl_fill_claim(void *agent_opaque, Claim *claim)
         }
 
         // Exporter master secret: try live (ssl->s3), fall back to snapped
-        if (ssl->s3 != NULL && ssl->s3->exporter_secret.size() > 0)
+        if (PUFFIN_SSL(ssl)->s3 != NULL && PUFFIN_SSL(ssl)->s3->exporter_secret.size() > 0)
         {
-            size_t elen = ssl->s3->exporter_secret.size();
+            size_t elen = PUFFIN_SSL(ssl)->s3->exporter_secret.size();
             memcpy(claim->exporter_master_secret.secret,
-                   ssl->s3->exporter_secret.data(),
+                   PUFFIN_SSL(ssl)->s3->exporter_secret.data(),
                    MIN(elen, (size_t)CLAIM_MAX_SECRET_SIZE));
         }
         else if (have_snapped && snapped.exporter_secret_len > 0)

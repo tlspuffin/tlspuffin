@@ -1,0 +1,118 @@
+name: upstream
+
+# Each vendor's development branch (`<vendor>:upstream`, puffin-build/README.md) and puffin's harness on it: the
+# library builds, the protocol crate builds with it as its only PUT, every seed of the crate runs to its end on it
+# (`execute` itself exits 0 when a trace fails: the job counts the failures and lists their errors in its summary),
+# and the crate's tests pass on it (they check what `execute` does not: that the handshakes succeed).
+# The job `latest` checks that each vendor's presets.toml `[library] latest` is its newest release
+# (`mk_vendor check-latest`, puffin-build/README.md): when it fails, the summary says which release to add.
+#
+# Never a check of a pull request, so it blocks no merge: a failure says that a harness will need adapting to the
+# vendor's next release (the newest code there is), or that a release is to be added, not that a change broke
+# something. Weekly, and on demand: Actions > upstream > Run workflow (both by default, or one of them), or
+# `gh workflow run on-schedule-upstream.yml [-f run=latest|upstream]`. The summary of each upstream job gives the
+# commit it built.
+
+on:
+  schedule:
+    - cron: "17 3 * * 1" # Mondays, 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      run:
+        description: "What to run: the upstream builds and the latest-release check, or one of them"
+        type: choice
+        options: [all, latest, upstream]
+        default: all
+
+permissions:
+  contents: read
+
+jobs:
+  latest:
+    name: latest releases
+    if: inputs.run != 'upstream' # a scheduled run has no inputs: all
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: setup
+        uses: ./.github/actions/setup
+
+      - name: each vendor's [library] latest is its newest release
+        run: |
+          rc=0
+          ./tools/mk_vendor check-latest 2>&1 | tee check-latest.log || rc=$?
+          { printf '### latest releases\n\n'; grep -E '^[a-z0-9_-]+: ' check-latest.log | sed 's/^/- /' || true; } >> "${GITHUB_STEP_SUMMARY}"
+          exit "${rc}"
+
+  upstream:
+    name: upstream ${{ matrix.vendor }}
+    if: inputs.run != 'latest'
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        vendor: [libssh, wolfssh, openssl, wolfssl, libressl, boringssl]
+    env:
+      # sshpuffin with the job's vendor only: without it, sshpuffin's build.rs builds the other SSH
+      # vendor's default preset (wolfssh150) next to libssh:upstream
+      SSHPUFFIN_ONLY_VENDOR: ${{ contains(fromJSON('["libssh", "wolfssh"]'), matrix.vendor) && matrix.vendor || '' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: setup
+        uses: ./.github/actions/setup
+
+      - name: build ${{ matrix.vendor }}:upstream
+        run: just mk_vendor "${{ matrix.vendor }}" upstream
+
+      - name: the commit built
+        if: always()
+        run: |
+          for commit in vendor/*/src/git.*.commit; do
+            [[ -r ${commit} ]] && printf '%s:upstream built at `%s`\n' "${{ matrix.vendor }}" "$(cat "${commit}")" >> "${GITHUB_STEP_SUMMARY}"
+          done
+          true
+
+      - name: the protocol crate
+        id: crate
+        run: |
+          case "${{ matrix.vendor }}" in
+            libssh | wolfssh) printf 'cargo=--bin sshpuffin\n' >> "${GITHUB_OUTPUT}" ;;
+            *) printf 'cargo=--bin tlspuffin --features=cputs\n' >> "${GITHUB_OUTPUT}" ;;
+          esac
+
+      - name: build the protocol crate
+        id: build
+        run: just run cargo build ${{ steps.crate.outputs.cargo }} --target x86_64-unknown-linux-gnu --profile=release
+
+      - name: execute the seeds
+        run: |
+          puffin() { just run cargo run ${{ steps.crate.outputs.cargo }} --target x86_64-unknown-linux-gnu --profile=release -- "$@"; }
+          puffin seed && [[ -n "$(ls -A ./seeds)" ]]
+          puffin execute ./seeds 2>&1 | tee execute.log
+          failures=$(grep -c 'execution finished with status Failure' execute.log || true)
+          {
+            printf '%s of %s seeds fail on %s:upstream\n' "${failures}" "$(ls ./seeds | wc -l)" "${{ matrix.vendor }}"
+            grep -E 'error executing|panicked' execute.log | cut -f2- | sort | uniq -c | sed 's/^/    /' || true
+          } >> "${GITHUB_STEP_SUMMARY}"
+          [[ ${failures} -eq 0 ]]
+
+      - name: the protocol crate's tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          rc=0
+          case "${{ matrix.vendor }}" in
+            libssh | wolfssh) just test sshpuffin x86_64-unknown-linux-gnu "" "--no-fail-fast" 2>&1 | tee tests.log || rc=$? ;;
+            *) just test tlspuffin x86_64-unknown-linux-gnu "cputs" "--no-fail-fast" 2>&1 | tee tests.log || rc=$? ;;
+          esac
+          {
+            printf 'tests on %s:upstream: %s\n' "${{ matrix.vendor }}" \
+              "$(grep -E '^test result' tests.log | awk '{p+=$4; f+=$6} END {print p" passed, "f" failed"}')"
+            grep -E '^test .* FAILED$' tests.log | sed 's/^/    /' || true
+          } >> "${GITHUB_STEP_SUMMARY}"
+          exit "${rc}"
