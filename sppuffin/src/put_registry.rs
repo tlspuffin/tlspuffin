@@ -22,13 +22,16 @@ use crate::swisspost::postgres::{
 };
 use crate::swisspost::{visit_covered_probes, JacocoCoverageClient, JmsConfig, JmsProducer};
 
+/// Thread-safe handle shared by the PUT factory and its managed services.
 type SharedServices = Arc<Mutex<ManagedServices>>;
 
+/// Keeps one JMS producer alive and serializes access to its session.
 struct JmsWorker {
     producer: Mutex<JmsProducer>,
 }
 
 impl JmsWorker {
+    /// Connects to the configured broker and creates a reusable producer.
     fn connect() -> Result<Self, PuffinError> {
         let producer = JmsProducer::connect(JmsConfig::from_env()).map_err(|error| {
             PuffinError::Put(format!("failed to connect to JMS broker: {error}"))
@@ -39,6 +42,7 @@ impl JmsWorker {
         })
     }
 
+    /// Sends one serialized vote message through this worker's producer.
     fn send_bytes(&self, message: &[u8]) -> Result<(), PuffinError> {
         self.producer
             .lock()
@@ -49,6 +53,7 @@ impl JmsWorker {
 }
 
 impl Drop for JmsWorker {
+    /// Closes the producer when its final worker-owned reference is dropped.
     fn drop(&mut self) {
         self.producer
             .get_mut()
@@ -57,13 +62,16 @@ impl Drop for JmsWorker {
     }
 }
 
+/// Shared reference to a worker's reusable JMS connection.
 type SharedJmsWorker = Arc<JmsWorker>;
 
+/// Keeps one JaCoCo JMX client alive and serializes coverage queries.
 struct JacocoWorker {
     client: Mutex<JacocoCoverageClient>,
 }
 
 impl JacocoWorker {
+    /// Connects to the configured JaCoCo JMX endpoint.
     fn connect() -> Result<Self, PuffinError> {
         let client = JacocoCoverageClient::from_env().map_err(|error| {
             PuffinError::Put(format!("failed to connect to JaCoCo JMX: {error}"))
@@ -74,6 +82,7 @@ impl JacocoWorker {
         })
     }
 
+    /// Fetches JaCoCo execution data, optionally clearing JaCoCo's probe counters.
     fn get_execution_data(&self, reset: bool) -> Result<Vec<u8>, PuffinError> {
         self.client
             .lock()
@@ -86,6 +95,7 @@ impl JacocoWorker {
 }
 
 impl Drop for JacocoWorker {
+    /// Closes the JMX connection when the worker is no longer shared.
     fn drop(&mut self) {
         self.client
             .get_mut()
@@ -94,8 +104,10 @@ impl Drop for JacocoWorker {
     }
 }
 
+/// Shared reference to a worker's reusable JaCoCo client.
 type SharedJacocoWorker = Arc<JacocoWorker>;
 
+/// Coordinates the Control Component and PostgreSQL services used by the PUT.
 struct ManagedServices {
     owner_pid: u32,
     control_component: ControlComponentService,
@@ -103,6 +115,7 @@ struct ManagedServices {
 }
 
 impl ManagedServices {
+    /// Creates the service handles before either external service is started.
     fn new() -> Self {
         Self {
             owner_pid: std::process::id(),
@@ -111,6 +124,7 @@ impl ManagedServices {
         }
     }
 
+    /// Starts PostgreSQL first, then starts the Control Component.
     fn start(&mut self) -> Result<(), PuffinError> {
         // The Control Component needs PostgreSQL to be available during startup.
         start_postgres(&self.postgres)?;
@@ -118,6 +132,7 @@ impl ManagedServices {
         self.control_component.start()
     }
 
+    /// Restores PostgreSQL between PUTs while keeping the Control Component running.
     fn restart_for_put(&mut self) -> Result<(), PuffinError> {
         if std::process::id() != self.owner_pid {
             return if self.control_component.has_child_handle() {
@@ -139,6 +154,7 @@ impl ManagedServices {
 }
 
 impl Drop for ManagedServices {
+    /// Stops managed services only in the process that originally started them.
     fn drop(&mut self) {
         if std::process::id() != self.owner_pid {
             return;
@@ -150,6 +166,7 @@ impl Drop for ManagedServices {
     }
 }
 
+/// Starts the shared managed services during factory preparation.
 fn start_managed_services(services: &SharedServices) -> Result<(), PuffinError> {
     services
         .lock()
@@ -157,6 +174,7 @@ fn start_managed_services(services: &SharedServices) -> Result<(), PuffinError> 
         .start()
 }
 
+/// Resets managed state before creating a PUT, starting services if necessary.
 fn restart_managed_services_for_put(services: &SharedServices) -> Result<(), PuffinError> {
     services
         .lock()
@@ -164,7 +182,7 @@ fn restart_managed_services_for_put(services: &SharedServices) -> Result<(), Puf
         .restart_for_put()
 }
 
-// Minimal Rust factory and Put implementation to integrate with puffin's fuzzer.
+/// Builds PUT instances and caches one JMS and JaCoCo connection per worker.
 struct SppRustFactory {
     services: SharedServices,
     jms: Mutex<Option<SharedJmsWorker>>,
@@ -172,6 +190,7 @@ struct SppRustFactory {
 }
 
 impl SppRustFactory {
+    /// Creates a factory with empty worker-level connection caches.
     fn new() -> Self {
         Self {
             services: Arc::new(Mutex::new(ManagedServices::new())),
@@ -180,6 +199,7 @@ impl SppRustFactory {
         }
     }
 
+    /// Returns this factory's cached JMS connection, connecting it on first use.
     fn jms_worker(&self) -> Result<SharedJmsWorker, PuffinError> {
         let mut cached = self
             .jms
@@ -196,6 +216,7 @@ impl SppRustFactory {
             .ok_or_else(|| PuffinError::Put("JMS producer was not initialized".to_string()))
     }
 
+    /// Returns this factory's cached JaCoCo client, connecting it on first use.
     fn jacoco_worker(&self) -> Result<SharedJacocoWorker, PuffinError> {
         let mut cached = self
             .jacoco
@@ -214,10 +235,12 @@ impl SppRustFactory {
 }
 
 impl Factory<SwissProtocolBehavior> for SppRustFactory {
+    /// Starts shared services before the fuzzer begins creating PUTs.
     fn prepare(&self) -> Result<(), PuffinError> {
         start_managed_services(&self.services)
     }
 
+    /// Creates a PUT with shared service and worker-scoped connection handles.
     fn create(
         &self,
         agent_descriptor: &AgentDescriptor<SwissPUTConfig>,
@@ -240,18 +263,22 @@ impl Factory<SwissProtocolBehavior> for SppRustFactory {
         )))
     }
 
+    /// Names this factory for Puffin's PUT registry.
     fn name(&self) -> String {
         "spp-rust-put".to_string()
     }
 
+    /// Reports the harness version associated with this factory.
     fn versions(&self) -> Vec<(String, String)> {
         vec![("harness".to_string(), "sppuffin-prototype".to_string())]
     }
 
+    /// Reports whether this factory supports a requested optional capability.
     fn supports(&self, _capability: &str) -> bool {
         false
     }
 
+    /// Clones the factory while giving the new worker fresh JMS and JaCoCo clients.
     fn clone_factory(&self) -> Box<dyn Factory<SwissProtocolBehavior>> {
         Box::new(SppRustFactory {
             services: Arc::clone(&self.services),
@@ -261,6 +288,7 @@ impl Factory<SwissProtocolBehavior> for SppRustFactory {
     }
 }
 
+/// Implements the SwissPost PUT by forwarding messages and reporting JaCoCo coverage.
 struct SppPut {
     descriptor: AgentDescriptor<SwissPUTConfig>,
     stream: MemoryStream,
@@ -271,6 +299,7 @@ struct SppPut {
 }
 
 impl SppPut {
+    /// Creates a PUT using the shared database, JMS, and JaCoCo service handles.
     fn new(
         descriptor: AgentDescriptor<SwissPUTConfig>,
         postgres: SharedPostgres,
@@ -292,6 +321,7 @@ use puffin::algebra::ConcreteMessage;
 use puffin::stream::Stream;
 
 impl Stream<SwissProtocolBehavior> for SppPut {
+    /// Sends the produced message to JMS and retains it in the local memory stream.
     fn add_to_inbound(&mut self, message: &ConcreteMessage) {
         let json_fields = serde_json::from_slice::<Value>(message)
             .ok()
@@ -315,6 +345,7 @@ impl Stream<SwissProtocolBehavior> for SppPut {
         );
     }
 
+    /// Leaves the outbound protocol flight empty because this PUT is message-driven.
     fn take_message_from_outbound(
         &mut self,
         _output_flight: &mut Option<
@@ -330,6 +361,7 @@ impl Stream<SwissProtocolBehavior> for SppPut {
 }
 
 impl Put<SwissProtocolBehavior> for SppPut {
+    /// Reads and resets JaCoCo coverage, then records covered probes in LibAFL's map.
     fn progress(&mut self) -> Result<(), PuffinError> {
         let data = self.jacoco.get_execution_data(true)?;
         record_jacoco_coverage(&data).map_err(|error| {
@@ -341,22 +373,27 @@ impl Put<SwissProtocolBehavior> for SppPut {
         Ok(())
     }
 
+    /// Restores the PostgreSQL tables from the configured golden snapshot.
     fn reset(&mut self, _new_name: puffin::agent::AgentName) -> Result<(), PuffinError> {
         reset_postgres(&self.postgres)
     }
 
+    /// Returns this PUT's descriptor and configuration.
     fn descriptor(&self) -> &AgentDescriptor<SwissPUTConfig> {
         &self.descriptor
     }
 
+    /// Provides a short human-readable description of this PUT's state.
     fn describe_state(&self) -> String {
         "sppuffin: idle".to_string()
     }
 
+    /// Indicates whether the PUT reports a successful execution state.
     fn is_state_successful(&self) -> bool {
         true
     }
 
+    /// Saves the most recently collected JaCoCo data when the PUT shuts down.
     fn shutdown(&mut self) -> String {
         if let Some(data) = self.coverage_data.take() {
             let destination =
@@ -368,6 +405,7 @@ impl Put<SwissProtocolBehavior> for SppPut {
         "sppuffin: shutdown".to_string()
     }
 
+    /// Returns the implementation version used by this PUT.
     fn version() -> String
     where
         Self: Sized,
@@ -376,6 +414,7 @@ impl Put<SwissProtocolBehavior> for SppPut {
     }
 }
 
+/// Hashes each covered JaCoCo probe into the shared map Puffin uses for feedback.
 fn record_jacoco_coverage(data: &[u8]) -> Result<(), String> {
     let map_len = unsafe { libafl_targets::MAX_EDGES_FOUND };
     if map_len == 0 {
@@ -390,6 +429,7 @@ fn record_jacoco_coverage(data: &[u8]) -> Result<(), String> {
     })
 }
 
+/// Maps one JaCoCo class/probe pair to a stable slot in LibAFL's coverage map.
 fn jacoco_probe_slot(class_id: u64, probe_index: usize, map_len: usize) -> usize {
     let mut hash = class_id.wrapping_add((probe_index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
     hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -398,6 +438,7 @@ fn jacoco_probe_slot(class_id: u64, probe_index: usize, map_len: usize) -> usize
     (hash as usize) % map_len
 }
 
+/// Sets the coverage map's active length before Puffin creates its observer.
 fn initialize_jacoco_coverage_map() {
     // Puffin sizes its edge observer from MAX_EDGES_FOUND before fuzzing starts.
     unsafe {
@@ -407,7 +448,7 @@ fn initialize_jacoco_coverage_map() {
     }
 }
 
-/// Return a PutRegistry wired into puffin for SwissPost (sppuffin)
+/// Builds the PUT registry with the SwissPost implementation as its default PUT.
 pub fn spp_registry() -> PutRegistry<SwissProtocolBehavior> {
     initialize_jacoco_coverage_map();
     let puts: Vec<(String, Box<dyn Factory<SwissProtocolBehavior>>)> =
