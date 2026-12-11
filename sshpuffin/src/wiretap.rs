@@ -136,6 +136,46 @@ impl Frame {
     }
 }
 
+/// The name of the SSH message number `t` (RFC 4250 §4.1), without its `SSH_MSG_` prefix; `None`
+/// for a number without one here. 60 and 61 are named after keyboard-interactive (RFC 4256); 60 is
+/// also publickey's PK_OK.
+pub fn message_name(t: u8) -> Option<&'static str> {
+    Some(match t {
+        1 => "DISCONNECT",
+        2 => "IGNORE",
+        3 => "UNIMPLEMENTED",
+        4 => "DEBUG",
+        5 => "SERVICE_REQUEST",
+        6 => "SERVICE_ACCEPT",
+        7 => "EXT_INFO",
+        20 => "KEXINIT",
+        21 => "NEWKEYS",
+        30 => "KEX_ECDH_INIT",
+        31 => "KEX_ECDH_REPLY",
+        50 => "USERAUTH_REQUEST",
+        51 => "USERAUTH_FAILURE",
+        52 => "USERAUTH_SUCCESS",
+        53 => "USERAUTH_BANNER",
+        60 => "USERAUTH_INFO_REQUEST",
+        61 => "USERAUTH_INFO_RESPONSE",
+        80 => "GLOBAL_REQUEST",
+        81 => "REQUEST_SUCCESS",
+        82 => "REQUEST_FAILURE",
+        90 => "CHANNEL_OPEN",
+        91 => "CHANNEL_OPEN_CONFIRMATION",
+        92 => "CHANNEL_OPEN_FAILURE",
+        93 => "CHANNEL_WINDOW_ADJUST",
+        94 => "CHANNEL_DATA",
+        95 => "CHANNEL_EXTENDED_DATA",
+        96 => "CHANNEL_EOF",
+        97 => "CHANNEL_CLOSE",
+        98 => "CHANNEL_REQUEST",
+        99 => "CHANNEL_SUCCESS",
+        100 => "CHANNEL_FAILURE",
+        _ => return None,
+    })
+}
+
 /// Which way the bytes went, seen from the PUT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dir {
