@@ -118,10 +118,13 @@ wolfssh160	Server	UA2	52	userAttackerAuthorized (keyboard-interactive), proven a
 # it. USERAUTH_SUCCESS then says the password was changed: UA6, a conformance finding (the triage
 # session's reading, 2026-11-29: not a bypass; the old password proves the identity). The
 # password-change seed fires it on 0.12.2, 0.11.4 and 0.10.4 (wire_oracle_audit
-# ua6_a_success_to_a_password_change_request); libssh 0.8.3 is not measured (no AES-GCM).
+# ua6_a_success_to_a_password_change_request); libssh 0.8.3 is not measured (no AES-GCM). Its
+# development branch (`libssh:upstream`, libsshmaster) grants it the same way (the same test,
+# 2026-12-10, at a97f9d899f2f).
 libssh0122	Server	UA6	52	USERAUTH_SUCCESS answers the password-change request
 libssh0114	Server	UA6	52	USERAUTH_SUCCESS answers the password-change request
 libssh0104	Server	UA6	52	USERAUTH_SUCCESS answers the password-change request
+libsshmaster	Server	UA6	52	USERAUTH_SUCCESS answers the password-change request
 #
 # wolfSSH 1.5.0 (the fix-all build), the same two root causes as 1.6.0 above: the 27,394 objectives of
 # the 2026-11-26 wolfSSH 1.6.0 campaigns replayed on it. 56,003 of their 56,025 findings fall in these
