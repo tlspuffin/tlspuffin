@@ -1,12 +1,6 @@
 use serde_json::Value;
 use std::env;
-use std::fs::OpenOptions;
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
-
-use postgres::{Client, NoTls};
 
 use puffin::agent::AgentDescriptor;
 use puffin::claims::GlobalClaimList;
@@ -22,13 +16,11 @@ use puffin::put_registry::PutRegistry;
 use puffin::stream::MemoryStream;
 
 use crate::protocol::{SwissPUTConfig, SwissProtocolBehavior};
+use crate::swisspost::control_component::ControlComponentService;
+use crate::swisspost::postgres::{
+    postgres_is_started, reset_postgres, start_postgres, stop_postgres, SharedPostgres,
+};
 use crate::swisspost::{visit_covered_probes, JacocoCoverageClient, JmsConfig, JmsProducer};
-
-const CONTROL_COMPONENT_JAR: &str =
-    "/home/binj/Documents/stageM2/e-voting/control-component/target/control-component-1.6.2.0-runnable.jar";
-const CONTROL_COMPONENT_STDOUT: &str = "/tmp/sppuffin-control-component.stdout.log";
-const CONTROL_COMPONENT_STDERR: &str = "/tmp/sppuffin-control-component.stderr.log";
-const POSTGRES_LOG: &str = "/tmp/pg.log";
 
 type SharedServices = Arc<Mutex<ManagedServices>>;
 
@@ -106,32 +98,30 @@ type SharedJacocoWorker = Arc<JacocoWorker>;
 
 struct ManagedServices {
     owner_pid: u32,
-    control_component: Option<Child>,
-    postgres_started: bool,
-    client: Option<Client>,
+    control_component: ControlComponentService,
+    postgres: SharedPostgres,
 }
 
 impl ManagedServices {
     fn new() -> Self {
         Self {
             owner_pid: std::process::id(),
-            control_component: None,
-            postgres_started: false,
-            client: None,
+            control_component: ControlComponentService::new(),
+            postgres: crate::swisspost::postgres::PostgresService::shared(),
         }
     }
 
     fn start(&mut self) -> Result<(), PuffinError> {
-        // We first need to start the Postgres Database, at the CC will crash at start without it
-        self.start_postgres()?;
+        // The Control Component needs PostgreSQL to be available during startup.
+        start_postgres(&self.postgres)?;
 
-        self.start_control_component()
+        self.control_component.start()
     }
 
     fn restart_for_put(&mut self) -> Result<(), PuffinError> {
         if std::process::id() != self.owner_pid {
-            return if self.control_component.is_some() {
-                self.restart_postgres()
+            return if self.control_component.has_child_handle() {
+                reset_postgres(&self.postgres)
             } else {
                 Err(PuffinError::Put(
                     "managed services must be started before the fuzzer launcher forks".to_string(),
@@ -139,220 +129,11 @@ impl ManagedServices {
             };
         }
 
-        if !self.postgres_started {
+        if !postgres_is_started(&self.postgres)? {
             self.start()
         } else {
-            self.restart_postgres()?;
-            self.start_control_component()
-        }
-    }
-
-    fn start_postgres(&mut self) -> Result<(), PuffinError> {
-        log::debug!("Starting the Postgres Database");
-        let pgdata = env::var("PGDATA").map_err(|_| {
-            PuffinError::Put("PGDATA is not set; enter the sppuffin nix shell first".to_string())
-        })?;
-        let pghost = env::var("PGHOST").map_err(|_| {
-            PuffinError::Put("PGHOST is not set; enter the sppuffin nix shell first".to_string())
-        })?;
-        let user = std::env::var("POSTGRES_USER").unwrap_or_else(|_| "control_component".into());
-        let pass =
-            std::env::var("POSTGRES_PASSWORD").unwrap_or_else(|_| "control_component".into());
-        let db = std::env::var("POSTGRES_DB").unwrap_or_else(|_| "control_component".into());
-
-        Command::new("pg_ctl")
-            .args([
-                "-D",
-                &pgdata,
-                "restart",
-                "-m",
-                "fast",
-                "-l",
-                POSTGRES_LOG,
-                "-o",
-                &format!("-k {pghost}"),
-            ])
-            .output()
-            .map_err(|e| PuffinError::Put(format!("failed to run pg_ctl restart: {e}")))?;
-
-        // Now we wait for it to be actually started
-
-        let url = format!("host={pghost} user={user} password={pass} dbname={db}");
-        log::debug!("waiting for postgres ({url}) ...");
-        let postgres_start_timeout = Duration::from_secs(20);
-        let start_time = Instant::now();
-
-        while start_time.elapsed() < postgres_start_timeout {
-            match Client::connect(&url, NoTls) {
-                Ok(mut client) => match client.query_one("SELECT 1", &[]) {
-                    Ok(_) => {
-                        log::debug!("Postgres is started");
-                        self.postgres_started = true;
-                        self.client = Some(client);
-                        return Ok(());
-                    }
-                    Err(e) => log::error!("query failed: {e}"),
-                },
-                Err(e) => log::error!("not ready: {e}"),
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-
-        log::error!("Postgres startup timeout");
-        Err(PuffinError::Put("Postgres startup timeout".to_string()))
-    }
-
-    fn restart_postgres(&mut self) -> Result<(), PuffinError> {
-        log::debug!("Restarting the PostgreSQL Database");
-
-        let client = self.client.as_mut().unwrap(); // TODO: remove unwrap
-        let role = "control_component_1";
-        match client.query(
-            "DO $$
-DECLARE
-  t text;
-BEGIN
-  -- skip FK enforcement during restore (superuser only); golden is consistent, so order doesn't matter
-  PERFORM set_config('session_replication_role', 'replica', true);
-  FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'control_component_1' ORDER BY tablename LOOP
-    EXECUTE format('DELETE FROM control_component_1.%I', t);
-    EXECUTE format('INSERT INTO control_component_1.%I SELECT * FROM golden.%I', t, t);
-  END LOOP;
-END $$;",
-                &[],
-        ) {
-            Ok(_) => {
-                self.postgres_started = true;
-                Ok(())
-            }
-            Err(e) => {
-                log::error!("{}", e);
-                panic!()
-
-            }
-        }
-    }
-
-    fn start_control_component(&mut self) -> Result<(), PuffinError> {
-        let existing_status = self.control_component.as_mut().map(Child::try_wait);
-        match existing_status {
-            Some(Ok(None)) => return Ok(()),
-            Some(Ok(Some(status))) => {
-                self.control_component.take();
-                return Err(PuffinError::Put(format!(
-                    "control component exited unexpectedly ({status})"
-                )));
-            }
-            Some(Err(err)) => {
-                return Err(PuffinError::Put(format!(
-                    "failed to inspect control component: {err}"
-                )));
-            }
-            None => {}
-        }
-
-        let stdout = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(CONTROL_COMPONENT_STDOUT)
-            .map_err(|e| {
-                PuffinError::Put(format!("failed to open {CONTROL_COMPONENT_STDOUT}: {e}"))
-            })?;
-        let stderr = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(CONTROL_COMPONENT_STDERR)
-            .map_err(|e| {
-                PuffinError::Put(format!("failed to open {CONTROL_COMPONENT_STDERR}: {e}"))
-            })?;
-
-        log::debug!("Starting the Control Component");
-        let child = Command::new("java")
-            .args([
-                "-javaagent:/home/binj/Programmes/jacoco-0.8.14/lib/jacocoagent.jar=output=tcpserver,address=127.0.0.1,port=6300,jmx=true",
-                "-Dcom.sun.management.jmxremote",
-                "-Dcom.sun.management.jmxremote.host=127.0.0.1",
-                "-Dcom.sun.management.jmxremote.port=9010",
-                "-Dcom.sun.management.jmxremote.rmi.port=9010",
-                "-Dcom.sun.management.jmxremote.authenticate=false",
-                "-Dcom.sun.management.jmxremote.ssl=false",
-                "-Djava.rmi.server.hostname=127.0.0.1",
-                "-jar",
-                CONTROL_COMPONENT_JAR,
-            ])
-            .stdin(Stdio::null())
-            .stdout(stdout)
-            .stderr(stderr)
-            .spawn()
-            .map_err(|e| {
-                PuffinError::Put(format!(
-                    "failed to start control component with java -jar {CONTROL_COMPONENT_JAR}: {e}"
-                ))
-            })?;
-
-        // Check the status to wait for the CC to be up
-        log::debug!("Waiting for the Control Component");
-
-        let mut cc_up = false;
-        while !cc_up {
-            while !cc_up {
-                match reqwest::blocking::get("http://localhost:8080/actuator/health") {
-                    Ok(resp) if resp.status().is_success() => match resp.json::<Value>() {
-                        Ok(v) => {
-                            if v.get("status").is_some_and(|status| status == "UP") {
-                                println!("health is UP");
-                                cc_up = true;
-                            } else {
-                            }
-                        }
-                        Err(e) => {
-                            log::error!("invalid JSON : {e}");
-                        }
-                    },
-                    Ok(_) => {}
-                    Err(_) => {}
-                };
-                thread::sleep(Duration::from_secs(1));
-            }
-        }
-
-        self.control_component = Some(child);
-        Ok(())
-    }
-
-    fn stop_control_component(&mut self) {
-        if let Some(mut control_component) = self.control_component.take() {
-            match control_component.try_wait() {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    if let Err(err) = control_component.kill() {
-                        log::warn!("failed to stop control component: {err}");
-                    }
-                    let _ = control_component.wait();
-                }
-                Err(err) => log::warn!("failed to inspect control component: {err}"),
-            }
-        }
-    }
-
-    fn stop_postgres(&mut self) -> Result<(), PuffinError> {
-        if !self.postgres_started {
-            return Ok(());
-        }
-
-        let pgdata = env::var("PGDATA").map_err(|_| {
-            PuffinError::Put("PGDATA is not set; cannot stop PostgreSQL".to_string())
-        })?;
-        let output = Command::new("pg_ctl")
-            .args(["-D", &pgdata, "stop", "-m", "fast"])
-            .output()
-            .map_err(|e| PuffinError::Put(format!("failed to run pg_ctl stop: {e}")))?;
-
-        if output.status.success() {
-            self.postgres_started = false;
-            Ok(())
-        } else {
-            Err(PuffinError::Put("Failed to stop PostgreSQL".to_string()))
+            reset_postgres(&self.postgres)?;
+            self.control_component.start()
         }
     }
 }
@@ -362,8 +143,8 @@ impl Drop for ManagedServices {
         if std::process::id() != self.owner_pid {
             return;
         }
-        self.stop_control_component();
-        if let Err(err) = self.stop_postgres() {
+        self.control_component.stop();
+        if let Err(err) = stop_postgres(&self.postgres) {
             log::warn!("failed to stop PostgreSQL: {err}");
         }
     }
@@ -381,13 +162,6 @@ fn restart_managed_services_for_put(services: &SharedServices) -> Result<(), Puf
         .lock()
         .map_err(|_| PuffinError::Put("sppuffin managed service lock is poisoned".to_string()))?
         .restart_for_put()
-}
-
-fn restart_managed_postgres(services: &SharedServices) -> Result<(), PuffinError> {
-    services
-        .lock()
-        .map_err(|_| PuffinError::Put("sppuffin managed service lock is poisoned".to_string()))?
-        .restart_postgres()
 }
 
 // Minimal Rust factory and Put implementation to integrate with puffin's fuzzer.
@@ -452,9 +226,15 @@ impl Factory<SwissProtocolBehavior> for SppRustFactory {
     ) -> Result<Box<dyn Put<SwissProtocolBehavior>>, PuffinError> {
         log::debug!("NEW");
         restart_managed_services_for_put(&self.services)?;
+        let postgres = self
+            .services
+            .lock()
+            .map_err(|_| PuffinError::Put("sppuffin managed service lock is poisoned".to_string()))?
+            .postgres
+            .clone();
         Ok(Box::new(SppPut::new(
             agent_descriptor.clone(),
-            Arc::clone(&self.services),
+            postgres,
             self.jms_worker()?,
             self.jacoco_worker()?,
         )))
@@ -487,13 +267,13 @@ struct SppPut {
     jms: SharedJmsWorker,
     jacoco: SharedJacocoWorker,
     coverage_data: Option<Vec<u8>>,
-    services: SharedServices,
+    postgres: SharedPostgres,
 }
 
 impl SppPut {
     fn new(
         descriptor: AgentDescriptor<SwissPUTConfig>,
-        services: SharedServices,
+        postgres: SharedPostgres,
         jms: SharedJmsWorker,
         jacoco: SharedJacocoWorker,
     ) -> Self {
@@ -503,7 +283,7 @@ impl SppPut {
             jms,
             jacoco,
             coverage_data: None,
-            services,
+            postgres,
         }
     }
 }
@@ -562,7 +342,7 @@ impl Put<SwissProtocolBehavior> for SppPut {
     }
 
     fn reset(&mut self, _new_name: puffin::agent::AgentName) -> Result<(), PuffinError> {
-        restart_managed_postgres(&self.services)
+        reset_postgres(&self.postgres)
     }
 
     fn descriptor(&self) -> &AgentDescriptor<SwissPUTConfig> {
