@@ -24,7 +24,7 @@ use crate::put_registry::bindings::{
     SSH_PUT_INTERFACE,
 };
 use crate::ssh::deframe::SshMessageDeframer;
-use crate::wiretap::{Role, WireTap};
+use crate::wiretap::{message_name, Dir, Role, WireTap};
 
 // ── Claim FFI bridge ──────────────────────────────────────────────────────
 //
@@ -692,6 +692,37 @@ impl Put<SshProtocolBehavior> for CAgent {
 
     fn is_state_successful(&self) -> bool {
         unsafe { ccall!(self.put, is_state_successful, self.c_agent) }
+    }
+
+    /// From the session's wire log, decrypted: whether a USERAUTH_SUCCESS went out or came in, and
+    /// the last messages the PUT sent. The harnesses' DONE is narrower than acceptance (a server is
+    /// DONE once a channel carries a session request), so a seed that ends accepted but before a
+    /// session request reads "not successful" there; this says what happened.
+    fn describe_outcome(&self) -> Option<String> {
+        let log = self.tap.log();
+        let decrypted = crate::wire_crypto::decrypt(&log);
+        let types = |dir: Dir| -> Vec<u8> {
+            decrypted
+                .packets
+                .iter()
+                .filter(|p| p.dir == dir)
+                .filter_map(|p| p.payload.first().copied())
+                .collect()
+        };
+        let (sent, received) = (types(Dir::Out), types(Dir::In));
+        const USERAUTH_SUCCESS: u8 = 52;
+        let success = if sent.contains(&USERAUTH_SUCCESS) {
+            "USERAUTH_SUCCESS sent"
+        } else if received.contains(&USERAUTH_SUCCESS) {
+            "USERAUTH_SUCCESS received"
+        } else {
+            "no USERAUTH_SUCCESS"
+        };
+        let last: Vec<String> = sent[sent.len().saturating_sub(4)..]
+            .iter()
+            .map(|t| message_name(*t).map_or_else(|| t.to_string(), str::to_owned))
+            .collect();
+        Some(format!("{success}, last sent: {}", last.join(", ")))
     }
 
     fn shutdown(&mut self) -> String {
