@@ -45,7 +45,7 @@ pkgs.mkShell {
   GIT_SSL_CAINFO = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
   NIX_SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
 
-  POSTGRES_DB = "control_component";
+  POSTGRES_DB = "it";
   POSTGRES_USER = "control_component";
   POSTGRES_PASSWORD = "control_component";
 
