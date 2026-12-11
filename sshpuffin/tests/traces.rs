@@ -562,10 +562,12 @@ fn a_key_exchange_batched_with_the_authentication_gives_its_secrets_to_the_claim
 /// A rekey that never completes: the attacker sends the KEXINIT and KEX_ECDH_INIT of its rekey,
 /// not its NEWKEYS, then opens a channel under the first keys. The server's outbound keys switch
 /// at its own NEWKEYS all the same, and its last claim carries the secrets of both key exchanges
-/// from then on. wolfSSH answers the channel open in that window (the RFC 4253 §7.1 divergence of
-/// `seed_client_attacker_rekey_channel_auto`): the differential decrypts its
+/// from then on. wolfSSH up to 1.6.0 answers the channel open in that window (the RFC 4253 §7.1
+/// divergence of `seed_client_attacker_rekey_channel_auto`): the differential decrypts its
 /// CHANNEL_OPEN_CONFIRMATION, after the server's second NEWKEYS, with the keys of the rekey.
-/// libssh refuses it, and ends the session there ("Packet filter: rejected packet").
+/// libssh refuses it, and ends the session there ("Packet filter: rejected packet"); so does
+/// wolfSSH after 1.6.0, which keeps a rekey window to transport messages (wolfSSL/wolfssh#1383:
+/// "message ID not allowed at this point in the connection").
 #[test]
 fn the_differential_decrypts_the_server_in_a_rekey_that_never_completes() {
     let server = AgentName::first();
@@ -586,11 +588,17 @@ fn the_differential_decrypts_the_server_in_a_rekey_that_never_completes() {
     let _exec = put_exec_lock();
     for put in all_puts() {
         let (res, ctx) = execute_on(&put, &[server], &trace);
-        if wolfssh.contains(&put) {
+        let answers = wolfssh.contains(&put) && library_version(&put) <= vec![1, 6, 0];
+        if answers {
             assert!(res.is_ok(), "{put}: {res:?}");
         } else {
+            let refusal = if wolfssh.contains(&put) {
+                "message ID not allowed"
+            } else {
+                "Packet filter"
+            };
             assert!(
-                matches!(&res, Err(puffin::error::Error::Put(e)) if e.contains("Packet filter")),
+                matches!(&res, Err(puffin::error::Error::Put(e)) if e.contains(refusal)),
                 "{put}: {res:?}"
             );
             assert_eq!(ctx.executed_until, moved_open, "{put}");
@@ -598,7 +606,7 @@ fn the_differential_decrypts_the_server_in_a_rekey_that_never_completes() {
         assert_kex_secrets(&last_claim(&ctx, server, &put), 2, &put);
         let messages = decrypted_transcript(&ctx, server, &put);
         let after_rekey = after_rekey_newkeys(&messages, &put);
-        if wolfssh.contains(&put) {
+        if answers {
             assert!(
                 after_rekey
                     .iter()
