@@ -7,9 +7,15 @@
 # top bit is set, then K), so the harness can pass them to sshpuffin (puffin_wolfssh_keylog_take),
 # which derives the keys itself and decrypts what the PUT sent and received. Pure observation.
 #
+# It also keeps each session's last derivation, H and K as they are (puffin_wolfssh_kex_derived), for
+# the claims' accessor (puffin_wolfssh_get_kex_secret, instrument_claims.cmake): from
+# wolfSSL/wolfssh#1275 on (after 1.6.0), K is wiped as soon as the keys are derived, before the
+# harness can read it.
+#
 # Anchored on the definition `static int GenerateKeys(WOLFSSH* ssh, byte hashId, byte doKeyPad)`,
-# exactly once in wolfSSH 1.4.20, 1.4.21, 1.5.0 and 1.6.0: the record is defined right before it and
-# called first thing in its body. Elsewhere nothing is changed and the accessor is not defined.
+# exactly once in wolfSSH 1.4.20, 1.4.21, 1.5.0, 1.6.0 and its development branch: the records are
+# defined right before it and called first thing in its body. Elsewhere nothing is changed and the
+# accessors are not defined.
 
 file(READ "${FILE}" content)
 
@@ -112,12 +118,72 @@ size_t puffin_wolfssh_keylog_take(WOLFSSH* ssh, unsigned char* buf, size_t cap)
     puffin_keylog[best].order = 0;
     return puffin_keylog[best].len;
 }
+
+/* <ssh>'s last key derivation, H and K as GenerateKeys found them, for the claims: from
+ * wolfSSL/wolfssh#1275 on, K is wiped once the keys are derived. One slot per session (the newest
+ * sessions'), per thread, as the key log. */
+#define PUFFIN_KEX_DERIVED_SLOTS 8
+static __thread struct {
+    WOLFSSH* ssh;
+    word32 hSz;
+    word32 kSz;
+    byte h[sizeof(((WOLFSSH*)0)->h)];
+    byte k[sizeof(((WOLFSSH*)0)->k)];
+} puffin_kex_derived[PUFFIN_KEX_DERIVED_SLOTS];
+static __thread unsigned int puffin_kex_derived_next;
+
+int puffin_wolfssh_kex_derived(WOLFSSH* ssh, const unsigned char** h, unsigned int* h_len,
+                               const unsigned char** k, unsigned int* k_len);
+
+static void puffin_wolfssh_kex_derived_record(WOLFSSH* ssh)
+{
+    unsigned int i, slot = PUFFIN_KEX_DERIVED_SLOTS;
+    if (ssh == NULL || ssh->hSz == 0 || ssh->hSz > sizeof(ssh->h) || ssh->kSz == 0 ||
+        ssh->kSz > sizeof(ssh->k)) {
+        return;
+    }
+    for (i = 0; i < PUFFIN_KEX_DERIVED_SLOTS; i++) {
+        if (puffin_kex_derived[i].ssh == ssh) {
+            slot = i;
+        }
+    }
+    if (slot == PUFFIN_KEX_DERIVED_SLOTS) {
+        slot = puffin_kex_derived_next++ % PUFFIN_KEX_DERIVED_SLOTS;
+    }
+    puffin_kex_derived[slot].ssh = ssh;
+    puffin_kex_derived[slot].hSz = ssh->hSz;
+    WMEMCPY(puffin_kex_derived[slot].h, ssh->h, ssh->hSz);
+    puffin_kex_derived[slot].kSz = ssh->kSz;
+    WMEMCPY(puffin_kex_derived[slot].k, ssh->k, ssh->kSz);
+}
+
+/* H and K of <ssh>'s last key derivation, if its H is still <ssh>'s (a later session at the same
+ * address has another): 0, else -1. */
+int puffin_wolfssh_kex_derived(WOLFSSH* ssh, const unsigned char** h, unsigned int* h_len,
+                               const unsigned char** k, unsigned int* k_len)
+{
+    unsigned int i;
+    if (ssh == NULL || ssh->hSz == 0) {
+        return -1;
+    }
+    for (i = 0; i < PUFFIN_KEX_DERIVED_SLOTS; i++) {
+        if (puffin_kex_derived[i].ssh == ssh && puffin_kex_derived[i].hSz == ssh->hSz &&
+            WMEMCMP(puffin_kex_derived[i].h, ssh->h, ssh->hSz) == 0) {
+            *h = puffin_kex_derived[i].h;
+            *h_len = puffin_kex_derived[i].hSz;
+            *k = puffin_kex_derived[i].k;
+            *k_len = puffin_kex_derived[i].kSz;
+            return 0;
+        }
+    }
+    return -1;
+}
 /* ===== end of the key log ===== */
 
 ")
 
 # The call is a declaration, so the body's own declarations still come first (C89, and
 # -Wdeclaration-after-statement).
-string(REPLACE "${definition}" "${record}${definition}\n    int puffin_keylog_done __attribute__((unused)) = (puffin_wolfssh_keylog_record(ssh, doKeyPad), 0);" content "${content}")
+string(REPLACE "${definition}" "${record}${definition}\n    int puffin_keylog_done __attribute__((unused)) = (puffin_wolfssh_keylog_record(ssh, doKeyPad), puffin_wolfssh_kex_derived_record(ssh), 0);" content "${content}")
 file(WRITE "${FILE}" "${content}")
 message(STATUS "PUFFIN wolfssh instrument: key log added to ${FILE}")
