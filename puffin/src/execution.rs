@@ -84,10 +84,83 @@ impl<PB: ProtocolBehavior> TraceRunner for &Runner<PB> {
     }
 }
 
+/// A [`Runner`] that logs, after each execution, how far the trace ran and the final state of each
+/// of its agents: whether its PUT counts it as successful, the PUT's description of the state, and
+/// what it did, if its protocol can tell ([`crate::put::Put::describe_outcome`]) (`execute`). It
+/// logs also when the trace fails, and where the execution runs, in the child of a [`ForkedRunner`]
+/// too. "Successful" is the PUT's own criterion (`Put::is_state_successful`), which a trace need
+/// not reach: a seed may be designed to end elsewhere, the protocol's tests say where.
+#[derive(Debug)]
+pub struct ReportingRunner<'a, PB: ProtocolBehavior> {
+    runner: &'a Runner<PB>,
+}
+
+impl<'a, PB: ProtocolBehavior> ReportingRunner<'a, PB> {
+    pub fn new(runner: &'a Runner<PB>) -> Self {
+        Self { runner }
+    }
+}
+
+impl<PB: ProtocolBehavior> Clone for ReportingRunner<'_, PB> {
+    fn clone(&self) -> Self {
+        Self::new(self.runner)
+    }
+}
+
+impl<PB: ProtocolBehavior> TraceRunner for ReportingRunner<'_, PB> {
+    type E = Error;
+    type PB = PB;
+    type R = TraceContext<PB>;
+
+    fn execute_config<T>(
+        self,
+        trace: T,
+        config_trace: ConfigTrace,
+        executed_until: &mut usize,
+    ) -> Result<Self::R, Self::E>
+    where
+        T: AsRef<Trace<<Self::PB as ProtocolBehavior>::ProtocolTypes>>,
+    {
+        let trace = trace.as_ref();
+        if config_trace.with_reseed {
+            self.runner.registry.determinism_reseed_all_factories();
+        }
+        let mut ctx = TraceContext::new_config(self.runner.spawner.clone(), config_trace);
+        let result = trace.execute(&mut ctx, &mut 0, config_trace.check_security_violation);
+        *executed_until = ctx.executed_until;
+        log::info!(
+            "the trace ran to step {} of {}",
+            ctx.executed_until,
+            trace.steps.len()
+        );
+        for descriptor in &trace.descriptors {
+            match ctx.find_agent(descriptor.name) {
+                Ok(agent) => log::info!(
+                    "final state of agent {}: {} ({}){}",
+                    descriptor.name,
+                    if agent.is_state_successful() {
+                        "successful"
+                    } else {
+                        "not successful"
+                    },
+                    agent.describe_state(),
+                    agent
+                        .describe_outcome()
+                        .map(|outcome| format!("; {outcome}"))
+                        .unwrap_or_default()
+                ),
+                Err(_) => log::info!("final state of agent {}: not spawned", descriptor.name),
+            }
+        }
+        result.map(|()| ctx)
+    }
+}
+
 /// A [`Runner`] that prints, after each execution, the time spent in the PUTs and in the whole
 /// execution (`crate::vendor_time`), on stdout: `vendor=<x>ms total=<y>ms <label>` (`execute
 /// --time`). It prints where the execution runs, in the child of a [`ForkedRunner`] too, where the
-/// per-thread count is.
+/// per-thread count is. It runs the trace through a [`ReportingRunner`], so the final states are
+/// logged as without `--time`.
 #[derive(Debug)]
 pub struct TimedRunner<'a, PB: ProtocolBehavior> {
     runner: &'a Runner<PB>,
@@ -125,9 +198,8 @@ impl<PB: ProtocolBehavior> TraceRunner for TimedRunner<'_, PB> {
     {
         crate::vendor_time::reset();
         let start = Instant::now();
-        let result = self
-            .runner
-            .execute_config(trace, config_trace, executed_until);
+        let result =
+            ReportingRunner::new(self.runner).execute_config(trace, config_trace, executed_until);
         let total = start.elapsed();
         let vendor = crate::vendor_time::read();
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
