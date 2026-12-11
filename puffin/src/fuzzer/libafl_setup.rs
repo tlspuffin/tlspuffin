@@ -380,7 +380,7 @@ where
             &mut fuzzer,
             &mut state,
             &mut self.event_manager,
-            Duration::new(5, 0),
+            Duration::from_secs(10),
         )?;
 
         // In case the corpus is empty (on first run), reset
@@ -444,8 +444,9 @@ type EdgesTracking = ExplicitTracking<EdgesObserver, true, false>;
 
 type ConcreteObservers<'a> = (EdgesTracking, (TimeObserver, ()));
 
-type ConcreteFeedback<'a> =
+type CoverageFeedback<'a> =
     CombinedFeedback<MaxMapFeedback<EdgesTracking, EdgesObserver>, TimeFeedback, LogicEagerOr>;
+type ConcreteFeedback<'a> = CoverageFeedback<'a>;
 
 impl<'harness, 'a, H, SC, C, R, EM, OF, CS, PT>
     RunClientBuilder<
@@ -514,15 +515,7 @@ where
 
             let map_feedback = MaxMapFeedback::with_name(MAP_FEEDBACK_NAME, &edges_observer);
 
-            let feedback = feedback_or!(
-                // New maximization map feedback linked to the edges observer and the feedback
-                // state `track_indexes` needed because of
-                // IndexesLenTimeMinimizerCorpusScheduler
-                map_feedback,
-                // Time feedback, this one does not need a feedback state
-                // needed for IndexesLenTimeMinimizerCorpusScheduler
-                TimeFeedback::new(&time_observer)
-            );
+            let feedback = feedback_or!(map_feedback, TimeFeedback::new(&time_observer));
             let observers = tuple_list!(edges_observer, time_observer);
             (feedback, observers)
         }
