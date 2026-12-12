@@ -94,13 +94,17 @@ jobs:
         run: |
           puffin() { just run cargo run ${{ steps.crate.outputs.cargo }} --target x86_64-unknown-linux-gnu --profile=release -- "$@"; }
           puffin seed && [[ -n "$(ls -A ./seeds)" ]]
-          puffin execute ./seeds 2>&1 | tee execute.log
+          # the summary is written whatever execute does: a seed that crashes its forked child makes
+          # execute exit non-zero, which would otherwise end the step before it
+          rc=0
+          puffin execute ./seeds 2>&1 | tee execute.log || rc=$?
           failures=$(grep -c 'execution finished with status Failure' execute.log || true)
           {
             printf '%s of %s seeds fail on %s:upstream\n' "${failures}" "$(ls ./seeds | wc -l)" "${{ matrix.vendor }}"
-            grep -E 'error executing|panicked' execute.log | cut -f2- | sort | uniq -c | sed 's/^/    /' || true
+            [[ ${rc} -eq 0 ]] || printf 'execute exited with %s (a crashed seed?)\n' "${rc}"
+            grep -E 'error executing|panicked|Crashed|failed to execute' execute.log | cut -f2- | sort | uniq -c | sed 's/^/    /' || true
           } >> "${GITHUB_STEP_SUMMARY}"
-          [[ ${failures} -eq 0 ]]
+          [[ ${rc} -eq 0 && ${failures} -eq 0 ]]
 
       - name: the protocol crate's tests
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
