@@ -1041,7 +1041,22 @@ fn execute<PB: ProtocolBehavior, P: AsRef<Path>>(
     };
 
     match status {
-        Ok(s) => log::info!("execution finished with status {s:?}"),
+        Ok(s) => {
+            log::info!("execution finished with status {s:?}");
+            // the child reports how far the trace ran and the agents' states when the trace ends;
+            // killed before (a crash, a timeout), it reported nothing
+            if matches!(
+                s,
+                crate::execution::ExecutionStatus::Crashed
+                    | crate::execution::ExecutionStatus::Timeout
+                    | crate::execution::ExecutionStatus::Interrupted
+            ) {
+                log::info!(
+                    "no final state: the execution ended ({s:?}) before reporting how far the \
+                     trace ran; see the crash report above"
+                );
+            }
+        }
         Err(reason) => panic!("failed to execute trace: {reason}"),
     }
 }

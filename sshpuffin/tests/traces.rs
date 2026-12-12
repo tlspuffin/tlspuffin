@@ -22,7 +22,7 @@ use sshpuffin::ssh::fn_impl::*;
 use sshpuffin::ssh::message::{OnWireData, RawSshMessage, SshBytes, SshMessage, Username};
 use sshpuffin::ssh::seeds::*;
 use sshpuffin::ssh::transcript::AlignedTranscript;
-use sshpuffin::wire_crypto::decrypt;
+use sshpuffin::wire_crypto::{decrypt, message_types};
 use sshpuffin::wiretap::{Dir, WireTap};
 
 /// Serialises the tests that EXECUTE PUTs, which `cargo test` runs on parallel threads. The
@@ -327,19 +327,23 @@ const CHANNEL_CLOSE: u8 = 97;
 const CHANNEL_REQUEST: u8 = 98;
 const CHANNEL_SUCCESS: u8 = 99;
 
-/// How a seed ends for one agent, as designed. Judged on what the agent sent, decrypted from its
-/// wire log: the harness's own verdict (`is_state_successful`) is narrower than acceptance, since a
-/// server is DONE only once a channel carries a session request.
+/// How a seed ends for one agent, as designed. Judged on what the agent sent, its cleartext packets
+/// and those decrypted from its wire log: the harness's own verdict (`is_state_successful`) is
+/// narrower than acceptance, since a server is DONE only once a channel carries a session request.
+/// It is required too where the seed is designed to get there: a session seed.
 #[derive(Debug, Clone, Copy)]
 enum End {
     /// The trace runs to its last step, the agent was accepted, and its last messages are these.
     /// Accepted means that a server sent USERAUTH_SUCCESS, and that a client went on to open its
-    /// channel, which it does only after a USERAUTH_SUCCESS.
+    /// channel, which it does only after a USERAUTH_SUCCESS. A session seed's PUT (a server whose
+    /// last message is CHANNEL_SUCCESS, a client whose last is its CHANNEL_REQUEST) also reaches
+    /// the harness's success state: the session request was answered.
     Accepted(&'static [u8]),
     /// The trace runs to its last step, the server's last message is a USERAUTH_FAILURE, and it
     /// sent no USERAUTH_SUCCESS.
     Refused,
-    /// The PUT stops the trace with an error of its own.
+    /// The PUT stops the trace with an error of its own, after its session started (it sent its
+    /// KEXINIT) and before it accepted.
     PutError,
 }
 
@@ -455,14 +459,54 @@ fn sent_types(ctx: &TraceContext<SshProtocolBehavior>, agent: AgentName) -> Opti
     let inner = ctx.find_claim(agent, TypeShape::of::<WireTap>())?;
     let tap = (*inner).as_any().downcast_ref::<WireTap>()?.clone();
     let log = tap.log();
-    Some(
-        decrypt(&log)
-            .packets
-            .iter()
-            .filter(|p| p.dir == Dir::Out)
-            .filter_map(|p| p.payload.first().copied())
-            .collect(),
-    )
+    Some(message_types(&log, &decrypt(&log), Dir::Out))
+}
+
+/// Whether the designed ends of the seeds were measured on `put`: libssh from 0.11.4, wolfSSH from
+/// 1.5.0.
+fn ends_measured(put: &str) -> bool {
+    let libssh = put_names("libssh").iter().any(|p| p == put);
+    library_version(put) >= if libssh { vec![0, 11, 4] } else { vec![1, 5] }
+}
+
+/// Whether `agent` (the server if `is_server`) ended an execution as `end` says.
+fn ends_as(
+    end: End,
+    is_server: bool,
+    res: &Result<(), puffin::error::Error>,
+    ctx: &TraceContext<SshProtocolBehavior>,
+    agent: AgentName,
+    steps: usize,
+) -> bool {
+    let sent = sent_types(ctx, agent).unwrap_or_default();
+    let to_the_end = res.is_ok() && ctx.executed_until == steps;
+    let accepted = if is_server {
+        sent.contains(&USERAUTH_SUCCESS)
+    } else {
+        sent.contains(&CHANNEL_OPEN)
+    };
+    match end {
+        End::Accepted(tail) => {
+            let session = tail.last()
+                == Some(if is_server {
+                    &CHANNEL_SUCCESS
+                } else {
+                    &CHANNEL_REQUEST
+                });
+            to_the_end
+                && accepted
+                && sent.ends_with(tail)
+                && (!session || ctx.find_agent(agent).is_ok_and(|a| a.is_state_successful()))
+        }
+        End::Refused => {
+            to_the_end
+                && !sent.contains(&USERAUTH_SUCCESS)
+                && sent.last() == Some(&USERAUTH_FAILURE)
+        }
+        End::PutError => {
+            matches!(res, Err(puffin::error::Error::Put(_))) && sent.contains(&KEXINIT) && !accepted
+        }
+    }
 }
 
 /// Every seed of the `default` and `with-divergent` corpora ends as designed ([`designed_end`]) on
@@ -479,14 +523,15 @@ fn every_seed_ends_as_designed() {
     let seeds = create_with_divergent_corpus(factory);
     let _exec = put_exec_lock();
     let mut failures = Vec::new();
+    let (mut measured, mut checked) = (0, 0);
     for put in all_puts() {
-        let libssh = put_names("libssh").contains(&put);
-        if library_version(&put) < if libssh { vec![0, 11, 4] } else { vec![1, 5] } {
+        if !ends_measured(&put) {
             eprintln!(
                 "skipped, no designed ends measured before libssh 0.11.4 / wolfSSH 1.5.0: {put}"
             );
             continue;
         }
+        measured += 1;
         for (trace, name) in &seeds {
             if aborts(name, &put) || (name.contains("kbdint") && !has_kbdint(&put)) {
                 continue;
@@ -496,39 +541,77 @@ fn every_seed_ends_as_designed() {
                 continue;
             };
             let (res, ctx) = execute_on(&put, &[client, server], trace);
-            let to_the_end = res.is_ok() && ctx.executed_until == trace.steps.len();
             for (agent, end) in [(client, client_end), (server, server_end)] {
                 let Some(end) = end else { continue };
-                let sent = sent_types(&ctx, agent).unwrap_or_default();
-                let ok = match end {
-                    End::Accepted(tail) => {
-                        let accepted = if agent == server {
-                            sent.contains(&USERAUTH_SUCCESS)
-                        } else {
-                            sent.contains(&CHANNEL_OPEN)
-                        };
-                        to_the_end && accepted && sent.ends_with(tail)
-                    }
-                    End::Refused => {
-                        to_the_end
-                            && !sent.contains(&USERAUTH_SUCCESS)
-                            && sent.last() == Some(&USERAUTH_FAILURE)
-                    }
-                    End::PutError => matches!(res, Err(puffin::error::Error::Put(_))),
-                };
-                if !ok {
+                checked += 1;
+                if !ends_as(end, agent == server, &res, &ctx, agent, trace.steps.len()) {
                     failures.push(format!(
                         "{name} on {put}, {agent}: want {end:?}, got {res:?} at step {} of {}, \
-                         sent {sent:?}, {:?}",
+                         sent {:?}, {:?}",
                         ctx.executed_until,
                         trace.steps.len(),
+                        sent_types(&ctx, agent).unwrap_or_default(),
                         ctx.find_agent(agent)
                     ));
                 }
             }
         }
     }
+    if measured == 0 {
+        eprintln!("skipped: no PUT of libssh 0.11.4 or later, or of wolfSSH 1.5.0 or later");
+    } else if checked == 0 {
+        failures.push(format!(
+            "no seed end checked on the {measured} PUTs measured"
+        ));
+    }
     assert!(failures.is_empty(), "seed ends:\n{}", failures.join("\n"));
+}
+
+/// The client of a session seed whose server leaves its session request unanswered (an IGNORE where
+/// the seed's server sends CHANNEL_SUCCESS) does not end as designed, though it sent all the seed's
+/// client sends (audit F-04): its PUT is not in its success state.
+#[test]
+fn an_unanswered_session_request_is_not_the_designed_end() {
+    let client = AgentName::first();
+    let puts: Vec<String> = all_puts()
+        .into_iter()
+        .filter(|p| ends_measured(p))
+        .collect();
+    if puts.is_empty() {
+        eprintln!("skipped: no PUT of libssh 0.11.4 or later, or of wolfSSH 1.5.0 or later");
+        return;
+    }
+    let mut trace = seed_server_attacker_session_aesgcm(client);
+    let last_input = trace
+        .steps
+        .iter()
+        .rposition(|s| matches!(s.action, Action::Input(_)))
+        .unwrap();
+    let Action::Input(input) = &mut trace.steps[last_input].action else {
+        unreachable!()
+    };
+    let DYTerm::Application(_, args) = &mut input.recipe.term else {
+        panic!("the last input of seed_server_attacker_session_aesgcm is no sealed packet");
+    };
+    args[0] = term! { fn_ignore((fn_ssh_bytes_empty)) };
+    let designed = &[USERAUTH_REQUEST, CHANNEL_OPEN, CHANNEL_REQUEST];
+    let _exec = put_exec_lock();
+    for put in &puts {
+        let (res, ctx) = execute_on(put, &[client], &trace);
+        let sent = sent_types(&ctx, client).unwrap_or_default();
+        assert!(sent.ends_with(designed), "{put}: sent {sent:?}");
+        assert!(
+            !ends_as(
+                End::Accepted(designed),
+                false,
+                &res,
+                &ctx,
+                client,
+                trace.steps.len()
+            ),
+            "{put}: an unanswered session request taken for the designed end"
+        );
+    }
 }
 
 /// Whether `agent` answered the input step `step`: an input step's reply is the flight read right

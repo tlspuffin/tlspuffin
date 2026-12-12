@@ -723,6 +723,31 @@ pub fn decrypt_cached(log: &WireLog) -> std::rc::Rc<Decrypted> {
     d
 }
 
+/// The message numbers `dir` carried, in the order of the log: the cleartext packets, then those
+/// [`decrypt`] opened. A message the tap could not open (see [`Decrypted::tail`]) is not there.
+pub fn message_types(log: &WireLog, decrypted: &Decrypted, dir: Dir) -> Vec<u8> {
+    let mut types: Vec<(usize, u8)> = log
+        .events()
+        .iter()
+        .enumerate()
+        .filter_map(|(event, e)| match e {
+            WireEvent::Plain {
+                dir: d, payload, ..
+            } if *d == dir => payload.first().map(|t| (event, *t)),
+            _ => None,
+        })
+        .collect();
+    types.extend(
+        decrypted
+            .packets
+            .iter()
+            .filter(|p| p.dir == dir)
+            .filter_map(|p| p.payload.first().map(|t| (p.event, *t))),
+    );
+    types.sort_by_key(|(event, _)| *event);
+    types.into_iter().map(|(_, t)| t).collect()
+}
+
 /// Decrypt everything the tap sealed, both directions.
 pub fn decrypt(log: &WireLog) -> Decrypted {
     let dirs = c2s_s2c(log.role());

@@ -699,17 +699,11 @@ impl Put<SshProtocolBehavior> for CAgent {
     /// DONE once a channel carries a session request), so a seed that ends accepted but before a
     /// session request reads "not successful" there; this says what happened.
     fn describe_outcome(&self) -> Option<String> {
+        use crate::wire_crypto::{decrypt, message_types, Tail};
         let log = self.tap.log();
-        let decrypted = crate::wire_crypto::decrypt(&log);
-        let types = |dir: Dir| -> Vec<u8> {
-            decrypted
-                .packets
-                .iter()
-                .filter(|p| p.dir == dir)
-                .filter_map(|p| p.payload.first().copied())
-                .collect()
-        };
-        let (sent, received) = (types(Dir::Out), types(Dir::In));
+        let decrypted = decrypt(&log);
+        let sent = message_types(&log, &decrypted, Dir::Out);
+        let received = message_types(&log, &decrypted, Dir::In);
         const USERAUTH_SUCCESS: u8 = 52;
         let success = if sent.contains(&USERAUTH_SUCCESS) {
             "USERAUTH_SUCCESS sent"
@@ -718,11 +712,26 @@ impl Put<SshProtocolBehavior> for CAgent {
         } else {
             "no USERAUTH_SUCCESS"
         };
-        let last: Vec<String> = sent[sent.len().saturating_sub(4)..]
-            .iter()
-            .map(|t| message_name(*t).map_or_else(|| t.to_string(), str::to_owned))
-            .collect();
-        Some(format!("{success}, last sent: {}", last.join(", ")))
+        let last = if sent.is_empty() {
+            "nothing sent".to_string()
+        } else {
+            let names: Vec<String> = sent[sent.len().saturating_sub(4)..]
+                .iter()
+                .map(|t| message_name(*t).map_or_else(|| t.to_string(), str::to_owned))
+                .collect();
+            format!("last sent: {}", names.join(", "))
+        };
+        // what the tap could not read: a message number list without it would mislead
+        let unread = |dir: Dir, what: &str| match decrypted.tail(dir) {
+            Tail::NoKeys { why, .. } => format!("; {what} undecryptable from there ({why})"),
+            Tail::Failed { why, .. } => format!("; {what} not decrypted from there ({why})"),
+            Tail::Complete | Tail::Incomplete(_) => String::new(),
+        };
+        Some(format!(
+            "{success}, {last}{}{}",
+            unread(Dir::Out, "what it sent"),
+            unread(Dir::In, "what it received")
+        ))
     }
 
     fn shutdown(&mut self) -> String {

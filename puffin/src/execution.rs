@@ -133,7 +133,7 @@ impl<PB: ProtocolBehavior> TraceRunner for ReportingRunner<'_, PB> {
             ctx.executed_until,
             trace.steps.len()
         );
-        for descriptor in &trace.descriptors {
+        for descriptor in trace.all_descriptors() {
             match ctx.find_agent(descriptor.name) {
                 Ok(agent) => log::info!(
                     "final state of agent {}: {} ({}){}",
