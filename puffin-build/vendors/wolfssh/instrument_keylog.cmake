@@ -119,7 +119,8 @@ size_t puffin_wolfssh_keylog_take(WOLFSSH* ssh, unsigned char* buf, size_t cap)
     return puffin_keylog[best].len;
 }
 
-/* <ssh>'s last key derivation, H and K as GenerateKeys found them, for the claims: from
+/* <ssh>'s last key derivation, H and K as GenerateKeys found them, and how it hashed K (doKeyPad: as
+ * an mpint, else as a string, as for a hybrid post-quantum exchange), for the claims: from
  * wolfSSL/wolfssh#1275 on, K is wiped once the keys are derived. One slot per session (the newest
  * sessions'), per thread, as the key log. */
 #define PUFFIN_KEX_DERIVED_SLOTS 8
@@ -127,6 +128,7 @@ static __thread struct {
     WOLFSSH* ssh;
     word32 hSz;
     word32 kSz;
+    byte doKeyPad;
     byte h[sizeof(((WOLFSSH*)0)->h)];
     byte k[sizeof(((WOLFSSH*)0)->k)];
 } puffin_kex_derived[PUFFIN_KEX_DERIVED_SLOTS];
@@ -134,8 +136,9 @@ static __thread unsigned int puffin_kex_derived_next;
 
 int puffin_wolfssh_kex_derived(WOLFSSH* ssh, const unsigned char** h, unsigned int* h_len,
                                const unsigned char** k, unsigned int* k_len);
+int puffin_wolfssh_kex_k_is_mpint(WOLFSSH* ssh);
 
-static void puffin_wolfssh_kex_derived_record(WOLFSSH* ssh)
+static void puffin_wolfssh_kex_derived_record(WOLFSSH* ssh, byte doKeyPad)
 {
     unsigned int i, slot = PUFFIN_KEX_DERIVED_SLOTS;
     if (ssh == NULL || ssh->hSz == 0 || ssh->hSz > sizeof(ssh->h) || ssh->kSz == 0 ||
@@ -155,6 +158,24 @@ static void puffin_wolfssh_kex_derived_record(WOLFSSH* ssh)
     WMEMCPY(puffin_kex_derived[slot].h, ssh->h, ssh->hSz);
     puffin_kex_derived[slot].kSz = ssh->kSz;
     WMEMCPY(puffin_kex_derived[slot].k, ssh->k, ssh->kSz);
+    puffin_kex_derived[slot].doKeyPad = doKeyPad;
+}
+
+/* Whether <ssh>'s last key derivation, if its H is still <ssh>'s, hashed K as an mpint (doKeyPad):
+ * 1, as a string (a hybrid post-quantum exchange): 0, unknown: -1. */
+int puffin_wolfssh_kex_k_is_mpint(WOLFSSH* ssh)
+{
+    unsigned int i;
+    if (ssh == NULL || ssh->hSz == 0) {
+        return -1;
+    }
+    for (i = 0; i < PUFFIN_KEX_DERIVED_SLOTS; i++) {
+        if (puffin_kex_derived[i].ssh == ssh && puffin_kex_derived[i].hSz == ssh->hSz &&
+            WMEMCMP(puffin_kex_derived[i].h, ssh->h, ssh->hSz) == 0) {
+            return puffin_kex_derived[i].doKeyPad ? 1 : 0;
+        }
+    }
+    return -1;
 }
 
 /* H and K of <ssh>'s last key derivation, if its H is still <ssh>'s (a later session at the same
@@ -184,6 +205,6 @@ int puffin_wolfssh_kex_derived(WOLFSSH* ssh, const unsigned char** h, unsigned i
 
 # The call is a declaration, so the body's own declarations still come first (C89, and
 # -Wdeclaration-after-statement).
-string(REPLACE "${definition}" "${record}${definition}\n    int puffin_keylog_done __attribute__((unused)) = (puffin_wolfssh_keylog_record(ssh, doKeyPad), puffin_wolfssh_kex_derived_record(ssh), 0);" content "${content}")
+string(REPLACE "${definition}" "${record}${definition}\n    int puffin_keylog_done __attribute__((unused)) = (puffin_wolfssh_keylog_record(ssh, doKeyPad), puffin_wolfssh_kex_derived_record(ssh, doKeyPad), 0);" content "${content}")
 file(WRITE "${FILE}" "${content}")
 message(STATUS "PUFFIN wolfssh instrument: key log added to ${FILE}")

@@ -605,6 +605,14 @@ fn transcript_of(
     t.order.iter().map(|key| t.by_key[key].clone()).collect()
 }
 
+/// The key exchange `agent` negotiated first, read off its wire.
+fn negotiated_kex(ctx: &TraceContext<SshProtocolBehavior>, agent: AgentName) -> Option<String> {
+    let inner = ctx.find_claim(agent, TypeShape::of::<WireTap>())?;
+    let tap = (*inner).as_any().downcast_ref::<WireTap>()?.clone();
+    let log = tap.log();
+    decrypt(&log).algorithms.first().map(|a| a.kex.clone())
+}
+
 /// The last claim of `agent`: the one the decryption recipes read (`((agent, 0))` resolves to it).
 fn last_claim(
     ctx: &TraceContext<SshProtocolBehavior>,
@@ -884,27 +892,48 @@ fn the_differential_decrypts_the_client_after_its_rekey() {
 /// ML-KEM (K in `hybrid_shared_secret`). As an mpint, a K starting with 0 or 0x80 and more would
 /// derive wrong keys; without secrets, the differential decrypts the first epoch from the wire. In
 /// the same trace, curve25519-sha256 gives its secrets to both claims, and the differential
-/// decrypts what each peer sends from them.
+/// decrypts what each peer sends from them. wolfSSH (1.6 on, mlkem768x25519-sha256) likewise.
 #[test]
 fn a_hybrid_key_exchange_gives_no_secrets_to_the_claims() {
     let client = AgentName::first();
     let server = client.next();
-    let libssh_hybrid: Vec<String> = put_names("libssh")
+    // libssh from 0.12 has the hybrid exchanges. wolfSSH has mlkem768x25519-sha256 from 1.6 when
+    // its wolfSSL has ML-KEM (its claims then know it from the key log's record of
+    // GenerateKeys' doKeyPad, audit F-14); the vendor builds of wolfSSL have none so far, and
+    // wolfSSH then negotiates another exchange: checked where it negotiated the hybrid only
+    let mut cases: Vec<(String, Vec<(&str, usize)>)> = put_names("libssh")
         .into_iter()
         .filter(|put| library_version(put) >= vec![0, 12])
+        .map(|put| {
+            (
+                put,
+                vec![
+                    ("sntrup761x25519-sha512", 0),
+                    ("sntrup761x25519-sha512@openssh.com", 0),
+                    ("mlkem768x25519-sha256", 0),
+                    ("curve25519-sha256", 1),
+                ],
+            )
+        })
         .collect();
-    if libssh_hybrid.is_empty() {
-        eprintln!("skipped: no libssh PUT from 0.12 on");
+    cases.extend(
+        put_names("wolfssh")
+            .into_iter()
+            .filter(|put| library_version(put) >= vec![1, 6])
+            .map(|put| {
+                (
+                    put,
+                    vec![("mlkem768x25519-sha256", 0), ("curve25519-sha256", 1)],
+                )
+            }),
+    );
+    if cases.is_empty() {
+        eprintln!("skipped: no libssh PUT from 0.12 on, no wolfSSH PUT from 1.6 on");
         return;
     }
     let _exec = put_exec_lock();
-    for put in &libssh_hybrid {
-        for (kex, secrets) in [
-            ("sntrup761x25519-sha512", 0),
-            ("sntrup761x25519-sha512@openssh.com", 0),
-            ("mlkem768x25519-sha256", 0),
-            ("curve25519-sha256", 1),
-        ] {
+    for (put, kexes) in &cases {
+        for &(kex, secrets) in kexes {
             let mut trace = seed_handshake_two_party_packet_complete(client, server);
             for agent in &mut trace.descriptors {
                 agent.protocol_config.kex = Some(kex.into());
@@ -912,6 +941,11 @@ fn a_hybrid_key_exchange_gives_no_secrets_to_the_claims() {
             }
             let (res, ctx) = execute_on(put, &[client, server], &trace);
             assert!(res.is_ok(), "{put}, {kex}: {res:?}");
+            let negotiated = negotiated_kex(&ctx, client);
+            if put_names("wolfssh").contains(put) && negotiated.as_deref() != Some(kex) {
+                eprintln!("skipped {put}, {kex}: it negotiated {negotiated:?}, a build without it");
+                continue;
+            }
             for agent in [client, server] {
                 assert_eq!(
                     last_claim(&ctx, agent, put).kex_secrets.len(),

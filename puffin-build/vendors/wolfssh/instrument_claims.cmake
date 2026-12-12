@@ -101,6 +101,10 @@ set(kex_secret_accessor "
 extern int puffin_wolfssh_kex_derived(WOLFSSH *ssh, const unsigned char **h, unsigned int *h_len,
                                       const unsigned char **k, unsigned int *k_len)
     __attribute__((weak));
+/* K of a hybrid post-quantum exchange (GenerateKeys' doKeyPad 0) is hashed as a string, while the
+ * claims derive the keys with K as an mpint: none is given then, as libssh's accessor gives none for
+ * its hybrid exchanges. Known from the key log (weak, as above); without it, K is given. */
+extern int puffin_wolfssh_kex_k_is_mpint(WOLFSSH *ssh) __attribute__((weak));
 
 __attribute__((visibility(\"default\")))
 int puffin_wolfssh_get_kex_secret(WOLFSSH *ssh, const unsigned char **h, unsigned int *h_len,
@@ -118,6 +122,9 @@ int puffin_wolfssh_get_kex_secret(WOLFSSH *ssh, const unsigned char **h, unsigne
     self_keying = ssh->isKeying != 0;
 #endif
     if (self_keying || ssh->hSz == 0) {
+        return -1;
+    }
+    if (puffin_wolfssh_kex_k_is_mpint != NULL && puffin_wolfssh_kex_k_is_mpint(ssh) == 0) {
         return -1;
     }
     if (ssh->kSz == 0) {
