@@ -107,7 +107,7 @@ vendors — and the fuzzer:
 just mk_vendor libssh  libssh0114     # -> vendor/libssh0114
 just mk_vendor wolfssh wolfssh150     # -> vendor/wolfssh150
 cargo build -p sshpuffin --release    # -> target/release/sshpuffin
-target/release/sshpuffin seed         # dumps the honest corpus to ./seeds (16 traces)
+target/release/sshpuffin seed         # dumps the honest corpus to ./seeds (14 traces)
 ```
 
 This build has no sanitizer. A build with an ASan vendor (`libssh0114-asan`, `wolfssh150-asan`)
@@ -148,14 +148,15 @@ honest seeds are 0-diff and real divergences still surface.
 
 The DDYF protocol-layer interface (`puffin::ProtocolTypes`) is identical for both
 protocols; SSH overrides every one of its differential hooks
-(`impl ProtocolTypes for SshProtocolTypes`, `sshpuffin/src/protocol.rs`) but the claims
-blacklist, which it does not need: the one claim field that differs between two stacks by
-construction, the session id, is excluded from the comparison by `#[comparable_ignore]`:
+(`impl ProtocolTypes for SshProtocolTypes`, `sshpuffin/src/protocol.rs`). Its claims blacklist
+holds the wire claims only (one per session, carrying its wire log, which differs between two
+stacks by construction and which the wire oracle judges); the one field of the session claims that
+differs by construction, the session id, is excluded from the comparison by `#[comparable_ignore]`:
 
 | DDYF oracle feature (TLS origin)          | SSH hook | prevents the false positive… |
 |-------------------------------------------|---|---|
 | knowledge type whitelist                  | `differential_fuzzing_whitelist` | compare only meaningful knowledge types |
-| claims blacklist                          | not overridden (`None`); `SshClaimInner.session_id` is `#[comparable_ignore]` | the per-stack session id |
+| claims blacklist                          | `differential_fuzzing_claims_blacklist`: the wire claims (`WireTap`); `SshClaimInner.session_id` is `#[comparable_ignore]` | the per-stack wire log and session id |
 | decryption recipes + encryption-key claim | `differential_fuzzing_terms_to_eval` (+ `fn_fold_s2c_transcript`, `fn_claim_exchange_hash`) | compare the *decrypted* record layer |
 | PUT-config alignment API                  | `differential_fuzzing_uniformise_put_config` | algorithm-advertisement / cipher-choice diffs |
 | custom comparison + field blacklist       | `AlignedTranscript` + 16× `#[comparable_ignore]`/`_synthetic` (`ssh/message.rs`) | server-chosen channel numbers, timestamps |
@@ -187,11 +188,12 @@ for t in ./seeds/*.trace; do
   target/release/sshpuffin differential-execute libssh0114 wolfssh150 "$t"
 done
 ```
-Observed — **16 / 16 `No differences`**: the client-attacker seeds
-`channel_data, ext_info, flow_control, forwarding, full_aesgcm, impersonate_a_with_b,
-passwd_change, pubkey_aesgcm, pubkey_b, pubkey_query, rekey, rekey_complete,
-session_requests, unauthorized_key_c` and the server-attacker seeds
-`server_attacker_full_aesgcm, server_attacker_session_aesgcm`.
+Observed — **14 / 14 `No differences`** (rechecked 2026-12-12): the client-attacker seeds
+`channel_data, ext_info, flow_control, forwarding, full_aesgcm, impersonate_honest,
+pubkey_aesgcm, pubkey_query, rekey, rekey_complete, session_requests, unauthorized_key` and the
+server-attacker seeds `server_attacker_full_aesgcm, server_attacker_session_aesgcm`.
+(`passwd_change` is in the `with-divergent` corpus: the two stacks answer a password change
+differently by design.)
 
 That the *shadowing* is load-bearing (not just cosmetic) is shown concretely in §2b(iv):
 the honest `forwarding` seed is `No differences` by default but re-surfaces the filed
@@ -269,29 +271,30 @@ PUFFIN_PATH=target/release/sshpuffin \
 ```sh
 # REPRODUCIBILITY STEPS
 OBJ=$(find experiments -type d -name objective -path '*ddyf_eval*' | sort | tail -1)   # (re-)resolve; newest campaign if several
-find "$OBJ/diverge_wolfssh_accepts_bad_service"    -name '*.trace' | wc -l  # RFC 4252 §5 service-name (wolfSSH)
-find "$OBJ/known_rekey_kexinit_presence"           -name '*.trace' | wc -l  # RFC 4253 §7.1 incomplete rekey (wolfSSH)
-find "$OBJ/diverge_wolfssh_accepts_libssh_rejects" -name '*.trace' | wc -l  # RFC 4253 §4.2 over-strict banner (libssh)
+find "$OBJ/known_wolfssh_userauth_service_name_not_validated" -name '*.trace' | wc -l  # RFC 4252 §5 service-name (wolfSSH)
+find "$OBJ/known_wolfssh_server_sends_during_incomplete_rekey" -name '*.trace' | wc -l  # RFC 4253 §7.1 incomplete rekey (wolfSSH)
+find "$OBJ/known_libssh_rejects_long_banner"                   -name '*.trace' | wc -l  # RFC 4253 §4.2 over-strict banner (libssh)
 ```
 
 **What you should see:** three non-zero counts — all three bug buckets are non-empty.
 
-For this artifact's run: a ~10-minute, 4-core campaign produced **37,313 objectives**;
-triaging a random **8,000-objective sample** filled all three buckets —
+The bucket list is `evaluation-ddyf/ssh/rootcause_table.py`. Its rows come from a census of the
+objectives of 2026-09-23 and carry the keys of the classifier of then (the file says so): on a new
+campaign many objectives stay unbucketed until the table is regenerated (`rootcause_census.py`,
+then `gen_rootcause_table.py`). The three bug buckets above have rows under the current keys.
+
+In this artifact's run of 2026-09 (a ~10-minute, 4-core campaign, **37,313 objectives**, a random
+**8,000-objective sample** triaged), the three bugs filled the buckets of the table of then:
 `diverge_wolfssh_accepts_bad_service` = **10**, `known_rekey_kexinit_presence` = **9**,
-`diverge_wolfssh_accepts_libssh_rejects` = **143** (the last is the wolfSSH-accepts /
-libssh-rejects class, of which the over-strict banner is one member). To make this
-**deterministic** (independent of campaign luck), the by-design probe traces sort into
-exactly these three buckets — verified for this artifact by feeding them through the same
-script: `bad_service → diverge_wolfssh_accepts_bad_service`,
-`kexinit_injection → known_rekey_kexinit_presence`, and the oversized-banner probe
-`banner_oversized → diverge_wolfssh_accepts_libssh_rejects` (libssh errors "too large
-banner" on a >129-byte identification string while wolfSSH completes; emit it with
-`cargo test -p sshpuffin emit_banner_probe_traces -- --ignored`). The
-`diverge_wolfssh_accepts_bad_service` bucket was **added to the triaging script for this
-finding**: both stacks complete without a status error, so it is neither an accept-vs-reject
-status bucket nor benign — it matches the decrypted-transcript signature "`UserAuthSuccess`
-(msg 52) added ∧ `UserAuthFailure` (msg 51) removed".
+`diverge_wolfssh_accepts_libssh_rejects` = **143** (the wolfSSH-accepts / libssh-rejects class, of
+which the over-strict banner is one member). To make the check **deterministic** (independent of
+campaign luck), feed the by-design probe traces through the same script; on 2026-12-12 they sorted
+into exactly the three buckets: `bad_service → known_wolfssh_userauth_service_name_not_validated`,
+`kexinit_injection → known_wolfssh_server_sends_during_incomplete_rekey`, and the oversized-banner
+probe `banner_oversized → known_libssh_rejects_long_banner` (libssh errors "too large banner" on a
+200-character identification string, which RFC 4253 §4.2 allows, while wolfSSH completes; emit the
+probes with `cargo test -p sshpuffin --lib -- --ignored emit_eval_probe_traces emit_banner_probe_traces`,
+which writes them to `/tmp/eval_probes/` and `/tmp/banner_probe/`).
 
 **(iv) The fourth bug is shadowed — reveal it on its seed.** The filed wolfSSH port-echo
 (RFC 4254 §7.1, [wolfSSL/wolfssh#1246](https://github.com/wolfSSL/wolfssh/issues/1246)) rides the honest `forwarding` seed and is suppressed by

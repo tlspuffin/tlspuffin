@@ -807,5 +807,39 @@ class Rekeys(unittest.TestCase):
         self.assertTrue(invalid((21, 0), (21, 1), (21, 2)))
 
 
+
+class AuditRegressions(unittest.TestCase):
+    """The audit of 2026-12-12 (F-02, F-15), with the fixed expectations."""
+
+    def test_ext_info_is_not_permitted_in_a_rekey_window(self):
+        from evaluation_ddyf.diff_analyzer import RekeyWindowViolationC
+
+        # RFC 8308 s2.4: EXT_INFO right after the first NEWKEYS or before USERAUTH_SUCCESS only
+        self.assertNotIn(7, RekeyWindowViolationC.PERMITTED)
+        self.assertNotIn(5, RekeyWindowViolationC.PERMITTED)
+        self.assertNotIn(6, RekeyWindowViolationC.PERMITTED)
+        self.assertIn(2, RekeyWindowViolationC.PERMITTED)
+
+    def test_the_buckets_ssh_evaluation_names_exist(self):
+        names = {row[0] for row in table.ROWS}
+        doc = (EVALUATION / "SSH_EVALUATION.md").read_text()
+        for name in (
+            "known_wolfssh_userauth_service_name_not_validated",
+            "known_wolfssh_server_sends_during_incomplete_rekey",
+            "known_libssh_rejects_long_banner",
+        ):
+            self.assertIn(name, names)
+            self.assertIn(f'"$OBJ/{name}"', doc)
+
+    def test_the_oversized_banner_has_a_bucket(self):
+        banner = rc.error_class("Receiving banner: too large banner")
+        self.assertEqual(banner, "libssh_receiving_banner_too_large_banner")
+        buckets = {key: name for name, key, *_ in table.ROWS}
+        self.assertEqual(buckets[f"claim:server:L:{banner}"], "known_libssh_rejects_long_banner")
+        self.assertEqual(
+            buckets[f"status:server:L:{banner}"], "known_libssh_rejects_long_banner_status"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

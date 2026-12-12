@@ -607,7 +607,9 @@ class RekeyWindowViolationC(BucketCondition):
     messages other than: Transport layer generic messages (1 to 19) (but SSH_MSG_SERVICE_REQUEST
     and SSH_MSG_SERVICE_ACCEPT MUST NOT be sent); Algorithm negotiation messages (20 to 29) (but
     further SSH_MSG_KEXINIT messages MUST NOT be sent); Specific key exchange method messages
-    (30 to 49)." This is a live, per-agent, order-sensitive check that the DSL's substring-based
+    (30 to 49)." SSH_MSG_EXT_INFO (7), a transport message, is not permitted either: RFC 8308
+    section 2.4 allows it only right after the first NEWKEYS or before USERAUTH_SUCCESS (the wire
+    oracle's SM2 too). This is a live, per-agent, order-sensitive check that the DSL's substring-based
     primitives (InnerKnowledgeC etc.) cannot express -- added specifically because a cold-eye
     audit (2026-09-19) found the two named-bucket approximations for this class (claim-shape and
     error-string based) captured only 29/1,256 and 0/1,256 of the true corpus-wide population.
@@ -632,7 +634,7 @@ class RekeyWindowViolationC(BucketCondition):
     one), but not structurally guaranteed.
     """
 
-    PERMITTED = (set(range(1, 20)) - {5, 6}) | (set(range(20, 30)) - {20}) | set(range(30, 50))
+    PERMITTED = (set(range(1, 20)) - {5, 6, 7}) | (set(range(20, 30)) - {20}) | set(range(30, 50))
     _ORDER_ENTRY_RE = re.compile(
         r"AlignmentKey\s*\{\s*channel:\s*\d+,\s*msg_number:\s*(\d+),\s*ordinal:\s*(\d+)\s*\}"
     )
