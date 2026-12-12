@@ -155,6 +155,39 @@ where
         ])
 }
 
+/// The subcommands on which `-T` has no effect: they take their PUTs as arguments, or run none of
+/// the registry's.
+const IGNORE_THE_PUT: [&str; 6] = [
+    "plot",
+    "mapper",
+    "tcp",
+    "differential-execute",
+    "differential",
+    "differential-experiment",
+];
+
+/// Why `-T` cannot be given here, if it would be ignored: on a subcommand that takes its PUTs as
+/// arguments or runs none of the registry's, and with `seed --puts`, which names the PUTs itself.
+fn put_flag_problem(matches: &clap::ArgMatches) -> Option<String> {
+    matches.get_one::<String>("put")?;
+    match matches.subcommand() {
+        Some((name, _)) if IGNORE_THE_PUT.contains(&name) => Some(format!(
+            "-T/--put has no effect on `{name}`{}",
+            if name.starts_with("differential") {
+                ", which takes its PUTs as arguments"
+            } else {
+                ""
+            }
+        )),
+        Some(("seed", seed))
+            if seed.contains_id("puts") && seed.get_many::<String>("puts").is_some() =>
+        {
+            Some("give either -T/--put or `seed --puts`, not both".to_string())
+        }
+        _ => None,
+    }
+}
+
 pub fn main<S, PB>(title: S, put_registry: PutRegistry<PB>) -> ExitCode
 where
     S: AsRef<str>,
@@ -185,6 +218,11 @@ where
         Duration::from_millis(*matches.get_one::<u64>("stats-interval").unwrap_or(&250));
 
     let mut put_registry = put_registry.clone();
+
+    if let Some(problem) = put_flag_problem(&matches) {
+        eprintln!("error: {problem}");
+        return ExitCode::FAILURE;
+    }
 
     if let Some(name) = target_put {
         if let Err((available_puts, non_available_puts)) =
@@ -476,6 +514,12 @@ where
             timeout_of(matches),
         );
     } else if let Some(matches) = matches.subcommand_matches("catalogue") {
+        // with -T, the catalogue of that PUT only
+        if let Some(name) = target_put {
+            put_registry
+                .retain_only(name)
+                .expect("PUT should exist after validation");
+        }
         if let Some(check) = matches.subcommand_matches("check") {
             return catalogue_check_cmd(&put_registry, check.get_one::<String>("report"));
         }
@@ -1366,6 +1410,40 @@ mod tests {
                 matches.get_one::<String>("put").map(String::as_str),
                 Some("p")
             );
+        }
+    }
+
+    /// `-T` is refused where it would be ignored (audit F-12).
+    #[test]
+    fn the_put_is_refused_where_it_would_be_ignored() {
+        let problem = |args: &[&str]| {
+            super::put_flag_problem(&super::create_app("puffin").get_matches_from(args)).is_some()
+        };
+        assert!(problem(&["puffin", "-T", "a", "seed", "--puts", "b"]));
+        assert!(problem(&["puffin", "seed", "--puts", "b", "-T", "a"]));
+        assert!(problem(&[
+            "puffin",
+            "-T",
+            "a",
+            "differential-execute",
+            "b",
+            "c",
+            "t"
+        ]));
+        assert!(problem(&["puffin", "-T", "a", "plot", "t", "svg", "out"]));
+        assert!(!problem(&["puffin", "-T", "a", "seed"]));
+        assert!(!problem(&["puffin", "seed", "--puts", "a,b"]));
+        assert!(!problem(&["puffin", "-T", "a", "execute", "t"]));
+        assert!(!problem(&["puffin", "-T", "a", "catalogue"]));
+        assert!(!problem(&["puffin", "differential-execute", "b", "c", "t"]));
+    }
+
+    /// Every subcommand -T is refused on exists (audit F-12).
+    #[test]
+    fn the_subcommands_that_ignore_the_put_exist() {
+        let app = super::create_app("puffin");
+        for name in super::IGNORE_THE_PUT {
+            assert!(app.find_subcommand(name).is_some(), "{name}");
         }
     }
 }
