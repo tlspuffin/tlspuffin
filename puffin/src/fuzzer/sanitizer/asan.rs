@@ -35,11 +35,12 @@ pub fn asan_runtime_linked() -> bool {
     unsafe { !libc::dlsym(libc::RTLD_DEFAULT, c"__asan_init".as_ptr()).is_null() }
 }
 
-/// The default options the ASan runtime took: those of the `__asan_default_options` it resolved.
-fn runtime_default_options() -> String {
-    // SAFETY: the symbol is `const char *__asan_default_options(void)`, a static C string.
+/// The default options a sanitizer runtime took from the hook `symbol` (`const char *(void)`): the
+/// binary's or a library's definition, else the runtime's own (empty), else none.
+fn default_options_of(symbol: &CStr) -> String {
+    // SAFETY: the hooks are `const char *__<sanitizer>_default_options(void)`, static C strings.
     unsafe {
-        let symbol = libc::dlsym(libc::RTLD_DEFAULT, c"__asan_default_options".as_ptr());
+        let symbol = libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr());
         if symbol.is_null() {
             return String::new();
         }
@@ -56,16 +57,42 @@ fn runtime_default_options() -> String {
     }
 }
 
+/// The default options of the ASan runtime, in the order asan_flags.cpp parses them:
+/// `__asan_default_options`, then `__ubsan_default_options` and `__lsan_default_options`, whose
+/// parsers also set `abort_on_error`.
+fn runtime_default_options() -> [String; 3] {
+    [
+        c"__asan_default_options",
+        c"__ubsan_default_options",
+        c"__lsan_default_options",
+    ]
+    .map(default_options_of)
+}
+
 /// ASan's own default of `abort_on_error` (sanitizer_flags.inc).
 const ABORT_ON_ERROR_DEFAULT: bool = cfg!(any(target_vendor = "apple", target_os = "android"));
 
 const SEPARATORS: [char; 6] = [' ', ',', ':', '\n', '\t', '\r'];
 
+/// How deep `include` files may nest before a flag they could set counts as unknown.
+const MAX_INCLUDE_DEPTH: usize = 8;
+
 /// The last setting of the boolean flag `name` in `options`, parsed as ASan's flag parser does:
 /// flags separated by spaces, commas, colons or newlines, a value quoted with `'` or `"` or up to
-/// the next separator; `1`, `yes` and `true` mean true. `Some(None)`: an `include` after it may set
-/// it.
+/// the next separator; `1`, `yes` and `true` mean true. An `include` or `include_if_exists` file is
+/// read where it stands, as more options. `Some(None)`: the setting is unknown (an `include` file
+/// that cannot be read, which stops ASan, or a path with ASan's `%` substitutions).
 fn bool_flag(options: &str, name: &str) -> Option<Option<bool>> {
+    bool_flag_in(options, name, &|path| std::fs::read_to_string(path).ok(), 0)
+}
+
+/// [`bool_flag`], with `read` for the contents of an included file.
+fn bool_flag_in(
+    options: &str,
+    name: &str,
+    read: &dyn Fn(&str) -> Option<String>,
+    depth: usize,
+) -> Option<Option<bool>> {
     let mut setting = None;
     let mut rest = options.trim_start_matches(SEPARATORS);
     while let Some((key, after)) = rest.split_once('=') {
@@ -82,7 +109,20 @@ fn bool_flag(options: &str, name: &str) -> Option<Option<bool>> {
         if key == name {
             setting = Some(Some(matches!(value, "1" | "yes" | "true")));
         } else if key == "include" || key == "include_if_exists" {
-            setting = Some(None);
+            if value.contains('%') || depth >= MAX_INCLUDE_DEPTH {
+                setting = Some(None);
+            } else {
+                match read(value) {
+                    Some(text) => {
+                        if let Some(included) = bool_flag_in(&text, name, read, depth + 1) {
+                            setting = Some(included);
+                        }
+                    }
+                    // ASan skips a missing include_if_exists file, and stops at a missing include
+                    None if key == "include_if_exists" => {}
+                    None => setting = Some(None),
+                }
+            }
         }
         rest = next.trim_start_matches(SEPARATORS);
     }
@@ -90,7 +130,7 @@ fn bool_flag(options: &str, name: &str) -> Option<Option<bool>> {
 }
 
 /// Whether ASan aborts on an error: its default, then each option string in the order ASan's flag
-/// parsers read them, a later setting overriding an earlier one; `None` if an `include` hides it.
+/// parsers read them, a later setting overriding an earlier one; `None` if it is unknown.
 fn aborts_on_error(sources: &[&str]) -> Option<bool> {
     let mut aborts = Some(ABORT_ON_ERROR_DEFAULT);
     for options in sources {
@@ -112,17 +152,29 @@ fn env_options(name: &str) -> String {
 /// Why this process must not fuzz, if ASan is linked and does not abort on an error: an ASan
 /// report would end a client with `exit()`, which the fuzzer neither records nor restarts.
 pub fn asan_abort_on_error_problem() -> Option<String> {
-    // the order of asan_flags.cpp: the LSan and UBSan parsers also set abort_on_error
+    // the order of asan_flags.cpp: the default options of ASan, UBSan and LSan, then the variables
+    // of ASan, LSan and UBSan; the LSan and UBSan parsers also set abort_on_error
     let [asan, lsan, ubsan] = ["ASAN_OPTIONS", "LSAN_OPTIONS", "UBSAN_OPTIONS"].map(env_options);
-    let defaults = runtime_default_options();
-    if !asan_runtime_linked() || aborts_on_error(&[&defaults, &asan, &lsan, &ubsan]) == Some(true) {
+    let [asan_defaults, ubsan_defaults, lsan_defaults] = runtime_default_options();
+    if !asan_runtime_linked()
+        || aborts_on_error(&[
+            &asan_defaults,
+            &ubsan_defaults,
+            &lsan_defaults,
+            &asan,
+            &lsan,
+            &ubsan,
+        ]) == Some(true)
+    {
         return None;
     }
     Some(format!(
         "ASan's abort_on_error is off or unknown, so the fuzzer would miss ASan's reports. Set \
          abort_on_error=1 in ASAN_OPTIONS (now \"{asan}\"), after any include, and not to 0 in \
          LSAN_OPTIONS (\"{lsan}\") or UBSAN_OPTIONS (\"{ubsan}\"), e.g. \
-         ASAN_OPTIONS=verify_asan_link_order=1:detect_leaks=0:abort_on_error=1."
+         ASAN_OPTIONS=verify_asan_link_order=1:detect_leaks=0:abort_on_error=1. The runtime's \
+         default options: ASan \"{asan_defaults}\", UBSan \"{ubsan_defaults}\", LSan \
+         \"{lsan_defaults}\"."
     ))
 }
 
@@ -147,7 +199,7 @@ pub fn asan_info() {
     log::info!(
         "ASAN default options: {} (the runtime took \"{}\")",
         DEFAULT_OPTIONS.to_string_lossy(),
-        runtime_default_options(),
+        runtime_default_options()[0],
     );
 }
 
@@ -188,13 +240,83 @@ mod tests {
     }
 
     #[test]
-    fn an_include_after_the_last_setting_hides_it() {
-        let flag = |options| bool_flag(options, "abort_on_error");
-        assert_eq!(flag("abort_on_error=1:include=/tmp/asan.opts"), Some(None));
-        assert_eq!(flag("include_if_exists=/tmp/asan.opts"), Some(None));
+    fn an_include_is_read_where_it_stands() {
+        let files = |path: &str| match path {
+            "/opts/abort" => Some("abort_on_error=1".to_string()),
+            "/opts/no-abort" => Some("detect_leaks=0:abort_on_error=0".to_string()),
+            "/opts/nested" => Some("include=/opts/no-abort".to_string()),
+            "/opts/loop" => Some("include=/opts/loop".to_string()),
+            "/opts/other" => Some("detect_leaks=0".to_string()),
+            _ => None,
+        };
+        let flag = |options| bool_flag_in(options, "abort_on_error", &files, 0);
         assert_eq!(
-            flag("include=/tmp/asan.opts:abort_on_error=1"),
+            flag("abort_on_error=1:include=/opts/no-abort"),
+            Some(Some(false))
+        );
+        assert_eq!(
+            flag("include=/opts/no-abort:abort_on_error=1"),
             Some(Some(true))
+        );
+        assert_eq!(
+            flag("abort_on_error=0:include=/opts/nested"),
+            Some(Some(false))
+        );
+        assert_eq!(flag("include_if_exists=/opts/abort"), Some(Some(true)));
+        // a file without the flag leaves the setting before it
+        assert_eq!(
+            flag("abort_on_error=1:include=/opts/other"),
+            Some(Some(true))
+        );
+        // ASan skips a missing include_if_exists, and stops at a missing include
+        assert_eq!(
+            flag("abort_on_error=1:include_if_exists=/opts/missing"),
+            Some(Some(true))
+        );
+        assert_eq!(flag("include_if_exists=/opts/missing"), None);
+        assert_eq!(flag("abort_on_error=1:include=/opts/missing"), Some(None));
+        // ASan's %b and %p substitutions, and includes nested too deep, are unknown
+        assert_eq!(
+            flag("abort_on_error=1:include_if_exists=/opts/%b.opts"),
+            Some(None)
+        );
+        assert_eq!(flag("abort_on_error=1:include=/opts/loop"), Some(None));
+    }
+
+    /// The audit's case (F-05): a missing include_if_exists file is no reason to refuse to fuzz.
+    #[test]
+    fn a_missing_optional_include_keeps_the_default_options() {
+        let defaults = DEFAULT_OPTIONS.to_str().unwrap();
+        assert_eq!(
+            aborts_on_error(&[
+                defaults,
+                "",
+                "",
+                "include_if_exists=/nonexistent/asan.opts",
+                "",
+                ""
+            ]),
+            Some(true)
+        );
+    }
+
+    /// The audit's case (F-05): UBSan's and LSan's default options come after ASan's.
+    #[test]
+    fn the_ubsan_and_lsan_default_options_override_asans() {
+        let defaults = DEFAULT_OPTIONS.to_str().unwrap();
+        assert_eq!(aborts_on_error(&[defaults, "", "", "", "", ""]), Some(true));
+        assert_eq!(
+            aborts_on_error(&[defaults, "abort_on_error=0", "", "", "", ""]),
+            Some(false)
+        );
+        assert_eq!(
+            aborts_on_error(&[defaults, "", "abort_on_error=0", "", "", ""]),
+            Some(false)
+        );
+        // ASAN_OPTIONS comes after all of them
+        assert_eq!(
+            aborts_on_error(&[defaults, "abort_on_error=0", "", "abort_on_error=1", "", ""]),
+            Some(true)
         );
     }
 
@@ -224,7 +346,7 @@ mod tests {
             Some(false)
         );
         assert_eq!(
-            aborts_on_error(&["abort_on_error=1", "include=/tmp/asan.opts"]),
+            aborts_on_error(&["abort_on_error=1", "include=/nonexistent/asan.opts"]),
             None
         );
     }
