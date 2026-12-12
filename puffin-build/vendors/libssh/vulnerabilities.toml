@@ -41,10 +41,18 @@ summary = "libssh heap buffer over-read/over-write when a key re-exchange (rekey
 category = "dos"
 cwe = "CWE-787"
 cvss = { version = "3.1", score = 6.5, vector = "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:N/I:N/A:H", source = "nvd" }
-affected = ">= 0.9.1, < 0.9.6"
+# The advisory lists 0.9.1 - 0.9.5, the releases supported then. The 0.8 branch has the same shared
+# length too: on libssh 0.8.3 and 0.8.4 (ASan), a curve25519-sha256 handshake over aes256-ctr, then
+# a rekey to diffie-hellman-group16-sha512, over-reads the session id in a memcpy of
+# ssh_server_connection_callback (server.c), from ssh_packet_newkeys (checked 2026-12-12, the trace
+# of the audit's F-03; 0.12.2 refuses that rekey). Upstream has no fix for 0.8: no patch there.
+affected = "< 0.9.6"
 oracle = { kind = "crash", asan = "heap-buffer-overflow" }
-top_frames = ["ssh_packet_set_newkeys"]
+top_frames = ["ssh_packet_set_newkeys"] # 0.9; ssh_server_connection_callback on 0.8
 reference = "0.9.5,asan"
+# The witness's first exchange uses aes256-gcm@openssh.com, which 0.8 does not have: it stops at the
+# KEXINIT there, before the rekey.
+witness_versions = ">= 0.9.1"
 references = [
     "https://nvd.nist.gov/vuln/detail/CVE-2021-3634",
     "https://www.libssh.org/security/advisories/CVE-2021-3634.txt",
