@@ -54,6 +54,14 @@ impl<PB> PutRegistry<PB> {
     pub fn default_put_descriptor(&self) -> PutDescriptor {
         PutDescriptor::new(self.default_put_name(), self.default_put_options().clone())
     }
+
+    /// Keep only the PUT `name`, as the default PUT (`catalogue -T <put>`).
+    #[must_use]
+    pub fn retain_only(&mut self, name: &str) -> Result<(), String> {
+        self.set_default_factory(name)?;
+        self.factories.retain(|id, _| id == name);
+        Ok(())
+    }
 }
 
 impl<PB: ProtocolBehavior> PartialEq for PutRegistry<PB> {
@@ -162,5 +170,12 @@ pub trait Factory<PB: ProtocolBehavior> {
 
     fn rng_reseed(&self) {
         log::warn!("[RNG] reseed failed ({}): not supported", self.name());
+    }
+
+    /// What the PUT knows about the vulnerability catalogue: the state of every entry in its
+    /// library and the library's instrumentation (`None` for PUTs outside the catalogue, e.g.
+    /// TCP).
+    fn catalogue(&self) -> Option<crate::catalogue::PutCatalogue> {
+        None
     }
 }
