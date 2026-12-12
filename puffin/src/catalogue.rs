@@ -426,7 +426,8 @@ pub fn every_patch_applied(state: &LibraryState, catalogue: &Catalogue) -> bool 
 }
 
 /// Problems with the catalogue state of the PUTs of a binary (missing state, state of another
-/// catalogue revision).
+/// catalogue revision). Every PUT but the TCP one has a catalogue state: a factory that leaves
+/// [`Factory::catalogue`] to its default would otherwise drop out of the catalogue test silently.
 fn state_problems<PB: ProtocolBehavior>(
     registry: &PutRegistry<PB>,
     catalogues: &BTreeMap<String, Catalogue>,
@@ -434,6 +435,11 @@ fn state_problems<PB: ProtocolBehavior>(
     let mut problems = vec![];
     for (name, factory) in registry.puts() {
         let Some(put) = factory.catalogue() else {
+            if name != crate::put_registry::TCP_PUT {
+                problems.push(format!(
+                    "PUT {name}: no catalogue state (its Factory::catalogue() returns None)"
+                ));
+            }
             continue;
         };
         match &put.state {
@@ -1040,12 +1046,47 @@ where
 /// }
 /// ```
 ///
-/// One test checks the witnesses against the catalogues (it needs no PUT), one per PUT checks its
-/// catalogue state, and one per (witness, PUT) runs the witness ([`cases`]). The usual test
-/// arguments apply (filter, `--list`, ...).
+/// One test checks the witnesses against the catalogues (it needs no PUT), one checks that the
+/// binary has a PUT in the catalogue, one per PUT checks its catalogue state, and one per (witness,
+/// PUT) runs the witness ([`cases`]). The usual test arguments apply (filter, `--list`, ...).
 pub fn test_main<PB: ProtocolBehavior + 'static>(
     registry: fn() -> PutRegistry<PB>,
     vendors: &[&str],
+) -> std::process::ExitCode
+where
+    PB::ProtocolTypes: 'static,
+{
+    test_main_with(registry, vendors, true)
+}
+
+/// Why the catalogue test would check no PUT, if the binary has none in the catalogue.
+fn no_catalogued_put<PB: ProtocolBehavior>(registry: &PutRegistry<PB>) -> Option<String> {
+    let names: Vec<&str> = registry.puts().map(|(name, _)| name).collect();
+    if registry
+        .puts()
+        .any(|(_, factory)| factory.catalogue().is_some())
+    {
+        None
+    } else {
+        Some(format!(
+            "no PUT of this binary is in the catalogue (PUTs: {}): no vendor library linked, or \
+             Factory::catalogue() not wired; the witnesses ran nowhere",
+            if names.is_empty() {
+                "none".to_string()
+            } else {
+                names.join(", ")
+            }
+        ))
+    }
+}
+
+/// [`test_main`], and whether the binary must have a PUT in the catalogue (`require_puts`): false
+/// for a build that only checks the witnesses against the catalogues, as a build of tlspuffin
+/// without its C PUTs (`cputs`).
+pub fn test_main_with<PB: ProtocolBehavior + 'static>(
+    registry: fn() -> PutRegistry<PB>,
+    vendors: &[&str],
+    require_puts: bool,
 ) -> std::process::ExitCode
 where
     PB::ProtocolTypes: 'static,
@@ -1100,6 +1141,20 @@ where
                 Err(Failed::from(problems.join("\n")))
             }
         }));
+    }
+
+    if require_puts {
+        let report = report.clone();
+        trials.push(Trial::test(
+            "catalogue::puts",
+            move || match no_catalogued_put(&registry()) {
+                None => Ok(()),
+                Some(problem) => {
+                    report.lock().unwrap().problems.push(problem.clone());
+                    Err(Failed::from(problem))
+                }
+            },
+        ));
     }
 
     {
@@ -1571,5 +1626,74 @@ files = ["patches/e.patch"]
             1,
             "BUG-OTHER is unknown to lib alone"
         );
+    }
+
+    /// Audit F-06: a factory without catalogue state is reported, and so is a binary without any.
+    #[test]
+    fn an_unwired_factory_is_a_problem_not_a_silent_skip() {
+        use crate::agent::AgentDescriptor;
+        use crate::algebra::test_signature::TestProtocolBehavior;
+        use crate::claims::GlobalClaimList;
+        use crate::error::Error;
+        use crate::protocol::ProtocolTypes;
+        use crate::put::{Put, PutDescriptor, PutOptions};
+        use crate::put_registry::Factory;
+
+        struct UnwiredPutFactory;
+        impl Factory<TestProtocolBehavior> for UnwiredPutFactory {
+            fn create(
+                &self,
+                _desc: &AgentDescriptor<<TestProtocolTypes as ProtocolTypes>::PUTConfig>,
+                _claims: &GlobalClaimList<<TestProtocolBehavior as ProtocolBehavior>::Claim>,
+                _options: &PutOptions,
+            ) -> Result<Box<dyn Put<TestProtocolBehavior>>, Error> {
+                unreachable!()
+            }
+
+            fn name(&self) -> String {
+                "lib100".into()
+            }
+
+            fn versions(&self) -> Vec<(String, String)> {
+                vec![("lib".into(), "1.0.0".into())]
+            }
+
+            fn supports(&self, _capability: &str) -> bool {
+                true
+            }
+
+            fn clone_factory(&self) -> Box<dyn Factory<TestProtocolBehavior>> {
+                Box::new(UnwiredPutFactory)
+            }
+            // Deliberately relies on the default `Factory::catalogue() -> None`.
+        }
+
+        let (_dir, catalogue, _) = fixture();
+        let catalogues = BTreeMap::from([("lib".to_string(), catalogue)]);
+        fn never_run() -> Box<dyn Any> {
+            unreachable!()
+        }
+        let witnesses = [Witness::<TestProtocolTypes> {
+            entry: "BUG-A",
+            name: "w",
+            module: "m",
+            extra_capabilities: &[],
+            build: never_run,
+            _protocol: std::marker::PhantomData,
+        }];
+        let reg = PutRegistry::new(
+            [(
+                "lib100".to_string(),
+                Box::new(UnwiredPutFactory) as Box<dyn Factory<TestProtocolBehavior>>,
+            )],
+            PutDescriptor::new("lib100", PutOptions::default()),
+        );
+        // audit F-06: the unwired PUT runs no witness, but its state check and the binary's check
+        // fail
+        assert!(cases(&reg, &catalogues, &witnesses).is_empty());
+        let problems = state_problems(&reg, &catalogues);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("lib100"), "{problems:?}");
+        assert!(no_catalogued_put(&reg).is_some_and(|p| p.contains("lib100")));
     }
 }
