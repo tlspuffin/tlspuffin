@@ -19,6 +19,7 @@ Usage: mk_vendor make [OPTIONS] <CONFIG>
        mk_vendor list <CONFIG> [--json]
        mk_vendor list --check [--json]
        mk_vendor check-patches [<VENDOR>]
+       mk_vendor check-latest [<VENDOR>...]
 
 make: build a vendor library
   <CONFIG>      '<vendor>:<version>[,<modifier>…]' (e.g. 'openssl:1.1.1j,asan', 'wolfssl:5.4.0,only-BUF',
@@ -35,6 +36,9 @@ list: the known vulnerabilities of a build and their state, the validation set o
 list --check: the builds the vulnerability catalogue is checked on
 check-patches: dry-run the catalogue's patches on the sources of the versions of their ranges (after
                the patches presets.toml applies to each version)
+check-latest: whether presets.toml's [library] latest is the vendor's newest release (from the tags of
+              its repository, or the archives of its download directory); fails when it is not, saying
+              which release to add
 ```
 
 For the complete list of preconfigured targets `<CONFIG>`, you can look at our [support matrix](./support-matrix).

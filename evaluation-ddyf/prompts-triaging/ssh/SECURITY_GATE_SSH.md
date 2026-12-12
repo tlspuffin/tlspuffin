@@ -54,7 +54,7 @@ An SSH finding that fails the strict gates in isolation is **not necessarily uni
 
 ### SSH-specific Gate-0 trap: harness vs library
 
-The single most important SSH Gate-0 check. sshpuffin's oracle is **claim-based** (`check_violation` is a `None` stub; the differential signal is the `SshClaimInner` claims emitted by the C harnesses `sshpuffin/harness/{libssh,wolfssh}/src/put.c`). A claim can therefore fire from a harness callback **before** the library's own cryptographic verification runs — producing a "one stack authenticated, the other didn't" symptom that is **indistinguishable in the metadata from a real auth bypass** but is actually a defect in the measurement apparatus.
+The single most important SSH Gate-0 check. sshpuffin's oracle is **claim-based**: `check_violation` (`sshpuffin/src/violation.rs`) reports the entity-authentication flags the C harnesses (`sshpuffin/harness/{libssh,wolfssh}/src/put.c`) raise in their claims, then the wire oracle's findings, and the differential signal is the `SshClaimInner` claims those harnesses emit. A claim can therefore fire from a harness callback **before** the library's own cryptographic verification runs — producing a "one stack authenticated, the other didn't" symptom that is **indistinguishable in the metadata from a real auth bypass** but is actually a defect in the measurement apparatus.
 
 Before treating any auth/channel claim as in-library state, confirm which side emitted it and when:
 

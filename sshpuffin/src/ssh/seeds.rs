@@ -1563,7 +1563,8 @@ pub fn seed_client_attacker_full_ctr(server: AgentName) -> Trace<SshProtocolType
 // followed by a channel open. A libssh server vulnerable to CVE-2018-10933
 // wrongly transitions to the authenticated state on the stray USERAUTH_SUCCESS
 // and then accepts the channel open, with NO authentication method. An
-// entity-authentication oracle would flag this; SSH has none yet (`violation.rs`).
+// authenticated state without an approved credential is what the entity-authentication
+// invariant S1 checks (`violation.rs`).
 // A patched server ignores/rejects the stray message and never completes.
 pub fn seed_client_attacker_auth_bypass(server: AgentName) -> Trace<SshProtocolTypes> {
     let server_banner_raw = term! { (server, 0)[None]/RawSshMessage };
