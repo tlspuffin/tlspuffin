@@ -31,17 +31,38 @@ scan_experiment() {
   local nobj=0
   [ -d "$e/objective" ] && nobj=$(find "$e/objective" -maxdepth 1 -name '*.trace' 2>/dev/null | wc -l)
 
-  # signal crashes: group "Crashed with <SIG>" by signal + first vendored-PUT frame (the function name
-  # and its "at <file>" are on consecutive backtrace lines, so track the last-seen function name)
+  # signal crashes: group "Crashed with <SIG>" by signal and the first frame in a vendored PUT library
+  # (a frame's "at <file>:<line>" is on its own line, or on the frame's line); a crash with no such frame
+  # is kept too, at its first frame in C sources (a harness, say), else its first frame past the handler
   local sig_tab asan_tab
   sig_tab=$(catlog "$log/error.log" | awk '
-    /Crashed with SIG/ { sig=$0; sub(/.*Crashed with /,"",sig); gsub(/[[:space:]]+$/,"",sig); have=1; fn="?"; next }
+    function site(loc, s) {
+        s = loc; sub(/^[[:space:]]*at[[:space:]]+/, "", s); sub(/:[0-9]+(:[0-9]+)?[[:space:]]*$/, "", s)
+        if (s ~ /\/vendor2?\//) { sub(/.*\/vendor2?\//, "", s); sub(/[^ ]*\/src\/vendor\//, "", s) }
+        gsub(/[[:space:]]/, "", s); return s }
+    function frame(name, loc) {
+        if (vfn != "") return
+        if (loc ~ /\/vendor[^ ]*\.(c|cc|cpp|h):[0-9]+/) { vfn = name; vsite = site(loc); return }
+        if (cfn == "" && loc ~ /\.(c|cc|cpp|h|S):[0-9]+/) { cfn = name; csite = site(loc) }
+        if (ofn == "" && name !~ /^(libafl|<unknown>|std::|core::|__rust)/) ofn = name }
+    function emit() {
+        if (!have) return
+        if (fn != "") frame(fn, "")
+        if (vfn != "") print sig "\t" vfn "\t" vsite
+        else if (cfn != "") print sig "\t" cfn "\t" csite " (not a vendor library)"
+        else print sig "\t" (ofn == "" ? "?" : ofn) "\t(no source line)"
+        have = 0 }
+    /Crashed with SIG/ { emit(); sig = $0; sub(/.*Crashed with /, "", sig); gsub(/[[:space:]]+$/, "", sig)
+                         have = 1; fn = ""; vfn = ""; cfn = ""; ofn = ""; next }
     have && /^[[:space:]]*[0-9]+:[[:space:]]*[^[:space:]]/ {
-        fn=$0; sub(/^[[:space:]]*[0-9]+:[[:space:]]*/,"",fn); sub(/[[:space:]]+at .*/,"",fn); next }
-    have && /\/vendor[^ ]*\.(c|cc|cpp|h):[0-9]+/ {
-        src=$0; sub(/.*\/vendor2?\//,"",src); sub(/[^ ]*\/src\/vendor\//,"",src);
-        sub(/:[0-9]+(:[0-9]+)?$/,"",src); gsub(/[[:space:]]/,"",src);
-        print sig "\t" fn "\t" src; have=0 }
+        if (fn != "") frame(fn, "")
+        fn = $0; sub(/^[[:space:]]*[0-9]+:[[:space:]]*/, "", fn)
+        if (fn ~ /[[:space:]]at[[:space:]]+[^[:space:]]+:[0-9]+/) {
+            loc = fn; sub(/.*[[:space:]]at[[:space:]]+/, "", loc); sub(/[[:space:]]+at[[:space:]].*/, "", fn)
+            frame(fn, loc); fn = "" }
+        next }
+    have && /^[[:space:]]+at[[:space:]]/ { if (fn != "") { frame(fn, $0); fn = "" }; next }
+    END { emit() }
   ' | sort | uniq -c | sort -rn || true)
 
   # ASan memory errors: group by the SUMMARY one-liner (class + function), dropping the noisy module path
@@ -83,12 +104,17 @@ for root in "$@"; do
   # (`campaign-<title>.log` -> `<title>`, and the experiment dir name embeds `<title>`).
   mapfile -t titles < <(find "$root" -maxdepth 2 -name 'campaign-*.log' -printf '%f\n' 2>/dev/null \
                         | sed -E 's/^campaign-//; s/\.log$//' | sort -u)
-  exproot=$(find "$root" -maxdepth 2 -name experiments 2>/dev/null | head -1)
+  exproot=$(find "$root" -maxdepth 2 -name experiments 2>/dev/null | head -1 || true)
   [ -n "$exproot" ] && exproot=$(readlink -f "$exproot")
   found=0
   if [ "${#titles[@]}" -gt 0 ] && [ -n "$exproot" ] && [ -d "$exproot" ]; then
+    # an experiment dir is named <date>--<put>-<n>c<flags><title>--<time>--<n>: match the title up to
+    # its "--", so lane-1 does not take lane-10's dirs, and scan each dir once
+    declare -A scanned=()
     for t in "${titles[@]}"; do
-      for d in "$exproot"/*"$t"*/; do [ -d "${d}log" ] && { found=1; scan_experiment "${d%/}"; }; done
+      for d in "$exproot"/*"$t"--*/; do
+        [ -d "${d}log" ] && [ -z "${scanned[$d]:-}" ] && { scanned[$d]=1; found=1; scan_experiment "${d%/}"; }
+      done
     done
     [ "$found" = 0 ] && echo "no experiment dirs matching this campaign's titles (${titles[*]}) under $exproot" >&2
   else
