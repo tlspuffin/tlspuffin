@@ -46,7 +46,8 @@ static thread_local struct drand48_data rng_states = {};
 #endif
 #define CUSTOM_SEED_SIZE 256
 #ifdef USE_CUSTOM_PRNG
-static TYPETIME clock_value = 0;
+// Per thread, as the RNG state it goes with: the tests run agents of several threads at once.
+static thread_local TYPETIME clock_value = 0;
 #endif
 
 static AGENT make_agent(AGENT agent, TLS_AGENT_DESCRIPTOR const *descriptor);
@@ -1298,21 +1299,7 @@ static AGENT wolfssl_create_agent(TLS_AGENT_DESCRIPTOR const *descriptor,
 #endif
 
 #if defined(USE_CUSTOM_PRNG) && LIBWOLFSSL_VERSION_HEX >= 0x04004000
-    // Register a device to provide seed (for determinism)
-    int_retval = wc_CryptoCb_RegisterDevice(1, myCryptoCb_Func, agent->ctx);
-#if LIBWOLFSSL_VERSION_HEX >= 0x05009004
-    // Every agent registers device 1, whose callback ignores its context: wolfSSL replaced it until
-    // 5.9.4, which refuses a second registration (ALREADY_E) and keeps the first.
-    if (int_retval == ALREADY_E)
-    {
-        int_retval = 0;
-    }
-#endif
-    if (int_retval != 0)
-    {
-        strncpy(error_msg, "wolfssl register device failed", 128);
-        goto ERROR__wolfssl_create_agent;
-    }
+    // The seed device, registered once by REGISTER()
     int_retval = wolfSSL_CTX_SetDevId(agent->ctx, 1);
     if (int_retval != WOLFSSL_SUCCESS)
     {
@@ -1771,6 +1758,26 @@ TLS_PUT_INTERFACE const *REGISTER()
         _log(PUFFIN.error, "wolfssl init failed");
         return NULL; // ToDo check if possible to return NULL
     }
+
+#if defined(USE_CUSTOM_PRNG) && LIBWOLFSSL_VERSION_HEX >= 0x04004000
+    // The device that provides the PRNG's seed (for determinism), for every agent (each sets device
+    // 1 on its context). Registered once, without a context, which its callback does not use:
+    // registered per agent, wolfCrypt's global device table was written while other threads' agents
+    // read it (before 5.9.4), or kept the context of the first agent after it was freed (5.9.4 on,
+    // which refuses a second registration with ALREADY_E).
+    int_retval = wc_CryptoCb_RegisterDevice(1, myCryptoCb_Func, NULL);
+#if LIBWOLFSSL_VERSION_HEX >= 0x05009004
+    if (int_retval == ALREADY_E) // already registered (REGISTER() called again)
+    {
+        int_retval = 0;
+    }
+#endif
+    if (int_retval != 0)
+    {
+        _log(PUFFIN.error, "wolfssl register device failed: %d", int_retval);
+        return NULL;
+    }
+#endif
 
     return &WOLFSSL_PUT;
 }
