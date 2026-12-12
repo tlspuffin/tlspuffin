@@ -92,7 +92,7 @@ where
                 .arg(arg!(<inputs> "The file which stores a trace").num_args(1..))
                 .arg(arg!(-n --number <n> "Amount of files to execute starting at index.").value_parser(value_parser!(usize)))
                 .arg(arg!(-i --index <i> "Index of file to execute.").value_parser(value_parser!(usize)))
-                .arg(arg!(--"wo-bit" "Disable evaluating payloads created through bit-level mutations"))
+                .arg(arg!(--"wo-bit" "Do not evaluate the payloads of bit-level mutations (evaluated by default)"))
                 .arg(arg!(-s --sort "Sort files in ascending order by the creation date before executing"))
                 .arg(arg!(-u --uniformise "Apply the differential PUT-config uniformisation to each trace first, as differential-execute does (use when batch-triaging differential objectives on one PUT)"))
                 .arg(arg!(--outcome <file> "Write the outcome of each execution (JSON: objective kind, signal, ASan report, claim violation) to <file>"))
@@ -123,7 +123,8 @@ where
                 .arg(arg!(-p --differential_post_computations "Evaluate the post execution terms used in differential fuzzing").value_parser(value_parser!(bool)))
                 .arg(arg!(-j --json "Export trace execution as JSON").value_parser(value_parser!(bool)))
                 .arg(arg!(-C --disable_security_oracle "Disable the protocol security oracle").value_parser(value_parser!(bool)))
-                .arg(arg!(-u --uniformise "Apply the differential PUT-config uniformisation first, as differential-execute does (use when re-executing a differential objective on one PUT)").value_parser(value_parser!(bool))),
+                .arg(arg!(-u --uniformise "Apply the differential PUT-config uniformisation first, as differential-execute does (use when re-executing a differential objective on one PUT)").value_parser(value_parser!(bool)))
+                .arg(arg!(--"wo-bit" "Do not evaluate the payloads of bit-level mutations (evaluated by default)")),
             Command::new("binary-attack")
                 .about("Serializes a trace as much as possible and output its")
                 .arg(arg!(<input> "The file which stores a trace"))
@@ -464,6 +465,9 @@ where
 
         let runner = Runner::new(put_registry.clone(), Spawner::new(put_registry));
 
+        // a trace carries the payloads of its bit-level mutations: evaluate them unless --wo-bit,
+        // or an objective of a bit-level campaign would replay as another trace
+        let with_bit_level = with_bit_level || !matches.get_flag("wo-bit");
         let config_trace = ConfigTrace {
             with_bit_level,
             ..Default::default()
@@ -556,6 +560,7 @@ where
         let disable_security_oracle: &bool = matches.get_one("disable_security_oracle").unwrap();
         let uniformise: &bool = matches.get_one("uniformise").unwrap();
 
+        let with_bit_level = with_bit_level || !matches.get_flag("wo-bit");
         let config_trace = ConfigTrace {
             with_bit_level,
             ..Default::default()
