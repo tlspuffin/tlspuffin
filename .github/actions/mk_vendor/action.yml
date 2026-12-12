@@ -21,16 +21,17 @@ runs:
       run: |
         #!/usr/bin/env bash
         # everything a vendor build depends on: the vendor's builder, presets, catalogue and patches, the generic
-        # build logic (CMake and Rust) and the claims interface
-        SCRIPTS=${{ hashFiles(format('puffin-build/vendors/{0}/**',inputs.vendor), 'puffin-build/cmake/**', 'puffin-build/src/**', 'tlspuffin-claims/claim-interface.h') }}
+        # build logic (CMake and Rust, with its dependencies), the claims interface, and the justfile (its
+        # mk_vendor recipe and the compiler environment)
+        SCRIPTS=${{ hashFiles(format('puffin-build/vendors/{0}/**',inputs.vendor), 'puffin-build/cmake/**', 'puffin-build/src/**', 'puffin-build/Cargo.toml', 'Cargo.lock', 'justfile', 'tlspuffin-claims/claim-interface.h') }}
 
         printf 'scripts=%s\n' "${SCRIPTS}" >> "${GITHUB_OUTPUT}"
-        printf 'confuid=%s\n' "${CONFUID}" >> "${GITHUB_OUTPUT}"
 
     - uses: actions/cache@v4
       id: library-cache
       with:
-        key: mk_vendor_cache-${{ runner.os }}-${{ steps.compute-hash.outputs.scripts }}-${{ inputs.vendor }}-${{ inputs.preset }}
+        # the name too: the cached directory is named after it
+        key: mk_vendor_cache-${{ runner.os }}-${{ steps.compute-hash.outputs.scripts }}-${{ inputs.vendor }}-${{ inputs.preset }}-${{ inputs.name || inputs.preset }}
         path: |
           vendor/${{ inputs.name || inputs.preset }}
 
