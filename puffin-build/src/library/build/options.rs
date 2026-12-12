@@ -21,8 +21,9 @@ impl Options {
     }
 
     /// The options as booleans (CMake `option()`s of the builders), as CMake reads the values it is
-    /// given (`if(<variable>)`, `$<BOOL:>`): `0`, `OFF`, `NO`, `FALSE`, `N`, `IGNORE`, `NOTFOUND`,
-    /// `*-NOTFOUND` (in any case) and the empty string are false, any other number or string true.
+    /// given (`if(<variable>)`, `$<BOOL:>`): `0`, `OFF`, `NO`, `FALSE`, `N`, `IGNORE`, `NOTFOUND`
+    /// (in any case), `*-NOTFOUND` (the suffix in upper case only) and the empty string are
+    /// false, any other number or string true.
     pub fn booleans(&self) -> std::collections::BTreeMap<String, bool> {
         self.0
             .iter()
@@ -48,8 +49,9 @@ impl Options {
 }
 
 fn cmake_bool(value: &str) -> bool {
-    let value = value.to_ascii_uppercase();
-    !(["", "0", "OFF", "NO", "FALSE", "N", "IGNORE", "NOTFOUND"].contains(&value.as_str())
+    // CMake compares the named constants in any case, but the -NOTFOUND suffix as it is
+    let upper = value.to_ascii_uppercase();
+    !(["", "0", "OFF", "NO", "FALSE", "N", "IGNORE", "NOTFOUND"].contains(&upper.as_str())
         || value.ends_with("-NOTFOUND"))
 }
 
@@ -95,5 +97,25 @@ mod tests {
             .collect();
         assert_eq!(truths, ["b", "g", "h", "i", "j", "k"]);
         assert_eq!(booleans.len(), 11);
+    }
+
+    /// As CMake 3.27 reads them (audit F-11): the suffix `-NOTFOUND` is case-sensitive, the
+    /// constant `NOTFOUND` is not.
+    #[test]
+    fn only_an_upper_case_notfound_suffix_is_false() {
+        let mut options = Options::default();
+        for (name, value) in [
+            ("upper_suffix", "FOO-NOTFOUND"),
+            ("lower_suffix", "foo-notfound"),
+            ("mixed_suffix", "foo-NotFound"),
+            ("lower_constant", "notfound"),
+        ] {
+            options.insert(name, value.to_string());
+        }
+        let booleans = options.booleans();
+        assert!(!booleans["upper_suffix"]);
+        assert!(booleans["lower_suffix"]);
+        assert!(booleans["mixed_suffix"]);
+        assert!(!booleans["lower_constant"]);
     }
 }
