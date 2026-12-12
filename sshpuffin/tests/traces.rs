@@ -442,7 +442,9 @@ fn designed_end(seed: &str, put: &str) -> Option<(Option<End>, Option<End>)> {
         "seed_server_attacker_kbdint" => client(Accepted(&[USERAUTH_INFO_RESPONSE, CHANNEL_OPEN])),
         // the client refuses the host key
         "seed_server_attacker_session_aesgcm_untrusted" => client(PutError),
-        "seed_handshake_two_party_packet_complete" | "seed_handshake_two_party_publickey" => both(
+        "seed_handshake_two_party_packet_complete"
+        | "seed_handshake_two_party_publickey"
+        | "seed_handshake_two_party_key_first" => both(
             Accepted(&[USERAUTH_REQUEST, CHANNEL_OPEN, CHANNEL_REQUEST]),
             Accepted(session),
         ),
@@ -565,6 +567,43 @@ fn every_seed_ends_as_designed() {
         ));
     }
     assert!(failures.is_empty(), "seed ends:\n{}", failures.join("\n"));
+}
+
+/// A client that offers its key first logs in by publickey where its library asks for the key
+/// first: libssh's client harness, and wolfSSH's development branch (wolfSSL/wolfssh#1391, after
+/// 1.6.0); by password where it asks for the password first (wolfSSH up to 1.6.0). The server lists
+/// both, as by default: with the default client, every PUT logs in by password (audit F-13).
+#[test]
+fn a_client_that_offers_its_key_first_logs_in_by_publickey() {
+    let client = AgentName::first();
+    let server = client.next();
+    let _exec = put_exec_lock();
+    for put in all_puts() {
+        if !ends_measured(&put) {
+            continue;
+        }
+        let wolfssh = put_names("wolfssh").contains(&put);
+        let key_first = !wolfssh || library_version(&put) > vec![1, 6, 0];
+        for (trace, method) in [
+            (
+                seed_handshake_two_party_key_first(client, server),
+                if key_first { "publickey" } else { "password" },
+            ),
+            (
+                seed_handshake_two_party_packet_complete(client, server),
+                "password",
+            ),
+        ] {
+            let (res, ctx) = execute_on(&put, &[client, server], &trace);
+            assert!(res.is_ok(), "{put}: {res:?}");
+            assert_eq!(
+                last_claim(&ctx, server, &put).auth_method,
+                method,
+                "{put}: the method the server authenticated, key first: {}",
+                trace.descriptors[0].protocol_config.client_key_first
+            );
+        }
+    }
 }
 
 /// The client of a session seed whose server leaves its session request unanswered (an IGNORE where

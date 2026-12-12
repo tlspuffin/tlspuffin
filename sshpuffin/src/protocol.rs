@@ -211,6 +211,12 @@ pub struct SshDescriptorConfig {
     /// its server's. Ignored for a client.
     #[serde(default)]
     pub login_method: Option<LoginMethod>,
+    /// A client's: whether it offers its key (keyHonest) wherever the server lists publickey,
+    /// first where the library asks for it first (the libssh client harness, wolfSSH from
+    /// wolfSSL/wolfssh#1391), rather than logging in by password or keyboard-interactive
+    /// wherever the server lists one (`false`, the default). Ignored for a server.
+    #[serde(default)]
+    pub client_key_first: bool,
 }
 
 impl ProtocolDescriptorConfig for SshDescriptorConfig {
@@ -224,6 +230,7 @@ impl ProtocolDescriptorConfig for SshDescriptorConfig {
             && self.server_sig_algs == other.server_sig_algs
             && self.trusted_host == other.trusted_host
             && self.login_method == other.login_method
+            && self.client_key_first == other.client_key_first
     }
 }
 
@@ -239,6 +246,7 @@ impl Default for SshDescriptorConfig {
             server_sig_algs: None,
             trusted_host: crate::put::HostId::default(),
             login_method: None,
+            client_key_first: false,
         }
     }
 }

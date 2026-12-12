@@ -509,6 +509,12 @@ pub fn divergent_seeds() -> Vec<(Trace<SshProtocolTypes>, &'static str)> {
             seed_handshake_two_party_publickey(client, server),
             "seed_handshake_two_party_publickey",
         ),
+        // A client that offers its key first: wolfSSH up to 1.6.0 logs in by password, libssh and
+        // wolfSSH's development branch by publickey (a divergence by design).
+        (
+            seed_handshake_two_party_key_first(client, server),
+            "seed_handshake_two_party_key_first",
+        ),
         // The password-CHANGE request (RFC 4252 §8; issue #1047 item 6), the positive control of
         // its message format: libssh grants it (UA6, acknowledged for libssh), every
         // wolfSSH build refuses it.
@@ -4246,6 +4252,26 @@ pub fn seed_handshake_two_party_packet_complete(
         steps,
         ..Default::default()
     }
+}
+
+/// `seed_handshake_two_party_packet_complete` with a client that offers its key first
+/// (`SshDescriptorConfig::client_key_first`): the server lists publickey and password, and the
+/// client logs in by publickey where its library asks for the key first (the libssh client
+/// harness, wolfSSH's development branch from wolfSSL/wolfssh#1391), by password where it asks for
+/// the password first (wolfSSH up to 1.6.0). The default client harnesses log in by password: the
+/// publickey-first order of #1391, and its fallback, would otherwise stay unexercised (audit F-13).
+/// The rounds are the password login's.
+pub fn seed_handshake_two_party_key_first(
+    client: AgentName,
+    server: AgentName,
+) -> Trace<SshProtocolTypes> {
+    let mut trace = seed_handshake_two_party_packet_complete(client, server);
+    for descriptor in &mut trace.descriptors {
+        if descriptor.name == client {
+            descriptor.protocol_config.client_key_first = true;
+        }
+    }
+    trace
 }
 
 /// `seed_handshake_two_party_packet_complete` with a keyboard-interactive login: the

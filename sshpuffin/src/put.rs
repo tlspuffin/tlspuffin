@@ -523,6 +523,7 @@ impl CAgent {
                 }
                 Some(LoginMethod::Publickey) => SSH_LOGIN_METHOD::SSH_LOGIN_PUBLICKEY,
             },
+            client_key_first: u8::from(cfg.client_key_first),
         };
 
         let c_agent = unsafe { (put.interface.create.unwrap())(&c_descriptor as *const _) };

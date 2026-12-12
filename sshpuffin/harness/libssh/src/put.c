@@ -1605,9 +1605,13 @@ static RESULT libssh_step(AGENT agent)
                     agent->auth_none_done = true; /* "none" refused: fall back */
                     /* password if the server lists it: against every server that lists password,
                      * the flow is unchanged. Otherwise keyboard-interactive, then
-                     * publickey with keyHonest, whichever it lists. */
+                     * publickey with keyHonest, whichever it lists. A client whose descriptor
+                     * sets client_key_first takes publickey first wherever it is listed. */
                     int methods = ssh_userauth_list(agent->session, NULL);
-                    agent->login = (methods & SSH_AUTH_METHOD_PASSWORD) ? SSH_LOGIN_PASSWORD
+                    agent->login = (agent->descriptor.client_key_first &&
+                                    (methods & SSH_AUTH_METHOD_PUBLICKEY))
+                                       ? SSH_LOGIN_PUBLICKEY
+                                   : (methods & SSH_AUTH_METHOD_PASSWORD) ? SSH_LOGIN_PASSWORD
                                    : (methods & SSH_AUTH_METHOD_INTERACTIVE)
                                        ? SSH_LOGIN_KEYBOARD_INTERACTIVE
                                    : (methods & SSH_AUTH_METHOD_PUBLICKEY) ? SSH_LOGIN_PUBLICKEY

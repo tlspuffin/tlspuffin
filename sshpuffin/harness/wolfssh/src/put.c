@@ -217,13 +217,17 @@ static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
            server lists neither password nor keyboard-interactive (authData->type: what it lists).
            The client logs in by password first, as the libssh client harness does, and as
            wolfSSH's client did until its development branch took OpenSSH's order, publickey first
-           (wolfSSL/wolfssh#1391), where a success without a key declines the method. */
+           (wolfSSL/wolfssh#1391), where a success without a key declines the method. A client
+           whose descriptor sets client_key_first gives its key wherever it is asked for one: on
+           the development branch, it logs in by publickey where the server lists password too
+           (the order of #1391, which the default leaves unexercised). */
         unsigned int other_methods = WOLFSSH_USERAUTH_PASSWORD;
 #ifdef WOLFSSH_KEYBOARD_INTERACTIVE
         other_methods |= WOLFSSH_USERAUTH_KEYBOARD;
 #endif
+        bool key_first = agent != NULL && agent->descriptor.client_key_first;
         if (authType == WOLFSSH_USERAUTH_PUBLICKEY && authData != NULL &&
-            (authData->type & other_methods) == 0)
+            (key_first || (authData->type & other_methods) == 0))
         {
             static const byte rsa[] = "ssh-rsa";
             authData->sf.publicKey.publicKeyType = rsa;

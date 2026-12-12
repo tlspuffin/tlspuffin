@@ -378,6 +378,8 @@ static void openssl_set_groups_list(SSL_CTX *ssl_ctx, const char *groups)
 // The groups of an agent: those of its descriptor, else, from OpenSSL 3.5 on, OpenSSL's default
 // before 3.5. OpenSSL 3.5 put the hybrid X25519MLKEM768 first, with a key share: the agents of a
 // trace would agree on a group tlspuffin's model does not compute (X25519, P-256 and P-384 only).
+// So a trace reaches OpenSSL's hybrid key-share code only with groups of its own that name it: the
+// default traces, and the campaigns from them, leave it unexercised.
 static void openssl_set_agent_groups(SSL_CTX *ssl_ctx, const char *groups)
 {
     if (groups != NULL)
