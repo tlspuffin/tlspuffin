@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::agent::{AgentDescriptor, ProtocolDescriptorConfig};
 use crate::algebra::signature::Signature;
-use crate::algebra::{Matcher, TermType};
+use crate::algebra::{Matcher, TermTree};
 use crate::claims::{Claim, SecurityViolationPolicy};
 use crate::codec;
 use crate::differential::TraceDifference;
@@ -305,7 +305,7 @@ fn oversized_step<PT: ProtocolTypes>(
         .enumerate()
         .find_map(|(i, step)| match &step.action {
             Action::Input(input) => {
-                let size = input.recipe.size();
+                let size = TermTree::size(&input.recipe);
                 (size >= max_result_term_size).then_some((i, size))
             }
             Action::Output(_) => None,
@@ -455,13 +455,13 @@ impl codec::CodecP for () {
 #[macro_export]
 macro_rules! dummy_extract_knowledge {
     ($protocol_type:ty, $extract_type:ty) => {
-        impl Extractable<$protocol_type> for $extract_type {
+        impl $crate::protocol::Extractable<$protocol_type> for $extract_type {
             fn extract_knowledge<'a>(
                 &'a self,
-                _knowledges: &mut Vec<Knowledge<'a, $protocol_type>>,
-                _matcher: Option<<$protocol_type as ProtocolTypes>::Matcher>,
-                _source: &'a Source,
-            ) -> Result<(), Error> {
+                _knowledges: &mut Vec<$crate::trace::Knowledge<'a, $protocol_type>>,
+                _matcher: Option<<$protocol_type as $crate::protocol::ProtocolTypes>::Matcher>,
+                _source: &'a $crate::trace::Source,
+            ) -> Result<(), $crate::error::Error> {
                 log::warn!(
                     "Trying to extract a dummy type: {}",
                     stringify!($extract_type)
@@ -502,15 +502,15 @@ macro_rules! dummy_extract_knowledge_codec {
 #[macro_export]
 macro_rules! atom_extract_knowledge {
     ($protocol_type:ty, $extract_type:ty) => {
-        impl Extractable<$protocol_type> for $extract_type {
+        impl $crate::protocol::Extractable<$protocol_type> for $extract_type {
             fn extract_knowledge<'a>(
                 &'a self,
-                knowledges: &mut Vec<Knowledge<'a, $protocol_type>>,
-                matcher: Option<<$protocol_type as ProtocolTypes>::Matcher>,
-                source: &'a Source,
-            ) -> Result<(), Error> {
+                knowledges: &mut Vec<$crate::trace::Knowledge<'a, $protocol_type>>,
+                matcher: Option<<$protocol_type as $crate::protocol::ProtocolTypes>::Matcher>,
+                source: &'a $crate::trace::Source,
+            ) -> Result<(), $crate::error::Error> {
                 log::trace!("Extract atom: {}", stringify!($extract_type));
-                knowledges.push(Knowledge {
+                knowledges.push($crate::trace::Knowledge {
                     source,
                     matcher,
                     data: self,

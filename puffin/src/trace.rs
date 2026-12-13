@@ -16,6 +16,7 @@
 
 use core::fmt;
 use std::any::TypeId;
+use std::cell::RefCell;
 use std::cmp::PartialEq;
 use std::collections::HashMap;
 use std::fmt::{Debug, Display};
@@ -26,15 +27,17 @@ use std::result::Result;
 use std::vec::IntoIter;
 
 use comparable::Comparable;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::agent::{Agent, AgentDescriptor, AgentName};
 use crate::algebra::bitstrings::Payloads;
 use crate::algebra::dynamic_function::TypeShape;
-use crate::algebra::{remove_prefix, Matcher, Term, TermType};
+use crate::algebra::sharing::{EvalCache, Session};
+use crate::algebra::{remove_prefix, Matcher, Term, TermTree, TermType};
 use crate::claims::{Claim, GlobalClaimList, SecurityViolationPolicy};
 use crate::differential::TraceDifference;
 use crate::error::Error;
+use crate::fuzzer::observed_knowledge::with_observed_knowledge;
 use crate::fuzzer::stats_stage::{
     ALL_EXEC, ALL_EXEC_AGENT_SUCCESS, ALL_EXEC_SUCCESS, ERROR_AGENT, ERROR_CODEC, ERROR_EXTRACTION,
     ERROR_FN, ERROR_IO, ERROR_PUT, ERROR_STREAM, ERROR_TERM, ERROR_TERMBUG,
@@ -50,6 +53,7 @@ use crate::trace::Action::Input;
 pub struct Query<M> {
     pub source: Option<Source>,
     pub matcher: Option<M>,
+    pub is_claim: bool,
     pub counter: u16, // in case an agent sends multiple messages of the same type
 }
 
@@ -196,6 +200,35 @@ impl<PT: ProtocolTypes> KnowledgeStore<PT> {
             associated_term: term,
             step,
         });
+    }
+
+    /// Feeds what this store holds into the pool of
+    /// [observed knowledge](crate::fuzzer::observed_knowledge), each value with the step it becomes
+    /// readable from. Prior traces and precomputations run first, hence readable from step 0.
+    pub fn record_observed_knowledge(&self) {
+        let current_trace = self
+            .raw_knowledge
+            .iter()
+            .filter_map(|raw| raw.step.as_ref().map(|step| step.trace))
+            .max()
+            .unwrap_or(0);
+
+        let observations = self.raw_knowledge.iter().flat_map(|raw| {
+            let available_from = match &raw.step {
+                Some(step) if step.trace == current_trace => step.step + 1,
+                Some(_) | None => 0,
+            };
+            raw.into_iter().map(move |knowledge| {
+                (
+                    knowledge.data.type_id(),
+                    knowledge.source.clone(),
+                    knowledge.matcher.clone(),
+                    available_from,
+                )
+            })
+        });
+
+        with_observed_knowledge::<PT, _>(|observed| observed.record(observations));
     }
 
     pub fn number_matching_message_with_source(
@@ -444,6 +477,10 @@ pub struct TraceContext<PB: ProtocolBehavior> {
     phantom: PhantomData<PB>,
     /// The number of steps that have been successfully executed
     pub executed_until: usize,
+
+    /// The values of the nodes shared between several places of the terms of the trace: a shared
+    /// node is evaluated only once, the next evaluations get the same value.
+    eval_cache: RefCell<EvalCache<PB::ProtocolTypes>>,
 }
 
 impl<PB: ProtocolBehavior> fmt::Display for TraceContext<PB> {
@@ -490,7 +527,25 @@ impl<PB: ProtocolBehavior> TraceContext<PB> {
             spawner,
             phantom: Default::default(),
             executed_until: 0,
+            eval_cache: RefCell::new(EvalCache::new()),
         }
+    }
+
+    /// The value of `term` if it is a shared node which was already evaluated.
+    pub(crate) fn cached_eval(
+        &self,
+        term: &Term<PB::ProtocolTypes>,
+    ) -> Option<Box<dyn EvaluatedTerm<PB::ProtocolTypes>>> {
+        self.eval_cache.borrow().get(term)
+    }
+
+    /// Remembers the value of `term`, if it is a shared node.
+    pub(crate) fn store_eval(
+        &self,
+        term: &Term<PB::ProtocolTypes>,
+        value: &dyn EvaluatedTerm<PB::ProtocolTypes>,
+    ) {
+        self.eval_cache.borrow_mut().insert(term, value);
     }
 
     pub fn verify_security_violations(&self) -> Result<(), Error> {
@@ -662,13 +717,125 @@ pub struct MetadataTrace {
     path_focus: Option<TracePath>,
 }
 
-#[derive(Clone, Deserialize, Serialize, Hash)]
-#[serde(bound = "PT: ProtocolTypes")]
+/// A trace owns its term nodes: they may be shared within the trace, never with another one
+/// ([`Clone`] copies them, keeping the internal sharing).
+#[derive(Hash)]
 pub struct Trace<PT: ProtocolTypes> {
     pub descriptors: Vec<AgentDescriptor<PT::PUTConfig>>,
     pub steps: Vec<Step<PT>>,
     pub prior_traces: Vec<Trace<PT>>,
     pub metadata_trace: MetadataTrace,
+}
+
+impl<PT: ProtocolTypes> Clone for Trace<PT> {
+    /// Clone the trace while keeping the internal sharing of its terms, but without sharing any
+    /// term with the original trace.
+    fn clone(&self) -> Self {
+        self.clone_detached_with(&mut HashMap::new())
+    }
+}
+
+/// Borrowed form of a [`Trace`] for its serialization.
+#[derive(Serialize)]
+#[serde(bound = "PT: ProtocolTypes", rename = "Trace")]
+struct TraceRef<'a, PT: ProtocolTypes> {
+    descriptors: &'a Vec<AgentDescriptor<PT::PUTConfig>>,
+    steps: &'a Vec<Step<PT>>,
+    prior_traces: &'a Vec<Trace<PT>>,
+    metadata_trace: &'a MetadataTrace,
+}
+
+/// Owned form of a [`Trace`] for its deserialization.
+#[derive(Deserialize)]
+#[serde(bound = "PT: ProtocolTypes", rename = "Trace")]
+struct TraceOwned<PT: ProtocolTypes> {
+    descriptors: Vec<AgentDescriptor<PT::PUTConfig>>,
+    steps: Vec<Step<PT>>,
+    prior_traces: Vec<Trace<PT>>,
+    metadata_trace: MetadataTrace,
+}
+
+/// The terms of a trace share their nodes: a whole trace is (de)serialized within a single session
+/// so that the sharing is kept, see [`crate::algebra::sharing`].
+impl<PT: ProtocolTypes> Serialize for Trace<PT> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let _session = Session::enter();
+        TraceRef {
+            descriptors: &self.descriptors,
+            steps: &self.steps,
+            prior_traces: &self.prior_traces,
+            metadata_trace: &self.metadata_trace,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de, PT: ProtocolTypes> Deserialize<'de> for Trace<PT> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let _session = Session::enter();
+        let TraceOwned {
+            descriptors,
+            steps,
+            prior_traces,
+            metadata_trace,
+        } = TraceOwned::deserialize(deserializer)?;
+        Ok(Self {
+            descriptors,
+            steps,
+            prior_traces,
+            metadata_trace,
+        })
+    }
+}
+
+impl<PT: ProtocolTypes> Trace<PT> {
+    /// Copies the trace (prior traces included) into fresh nodes, keeping its sharing via `copies`.
+    fn clone_detached_with(&self, copies: &mut HashMap<usize, Term<PT>>) -> Self {
+        Self {
+            descriptors: self.descriptors.clone(),
+            steps: self
+                .steps
+                .iter()
+                .map(|step| step.clone_detached_with(copies))
+                .collect(),
+            prior_traces: self
+                .prior_traces
+                .iter()
+                .map(|trace| trace.clone_detached_with(copies))
+                .collect(),
+            metadata_trace: self.metadata_trace.clone(),
+        }
+    }
+
+    /// All the terms of the trace and of its prior traces.
+    pub fn terms(&self) -> Vec<&Term<PT>> {
+        let mut terms = vec![];
+        for trace in &self.prior_traces {
+            terms.extend(trace.terms());
+        }
+        for step in &self.steps {
+            if let Action::Input(input) = &step.action {
+                terms.extend(input.precomputations.iter().map(|p| &p.recipe));
+                terms.push(&input.recipe);
+            }
+        }
+        terms
+    }
+
+    pub fn max_term_height(&self) -> usize {
+        self.steps
+            .iter()
+            .filter_map(|step| {
+                if let Action::Input(input_action) = &step.action {
+                    Some(input_action)
+                } else {
+                    None
+                }
+            })
+            .map(|action| action.recipe.height())
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 /// Identify a step and a (prior) trace
@@ -1116,6 +1283,10 @@ impl<PT: ProtocolTypes> Trace<PT> {
         let res =
             self.execute_until_step_wrap(ctx, stop_at_step, trace_number, check_security_violation);
 
+        // Recorded whatever the outcome: an execution that stopped early still produced the
+        // knowledge of the steps it went through, and it is the one a corpus entry is added on.
+        ctx.knowledge_store.record_observed_knowledge();
+
         if let Err(e) = res {
             match &e {
                 Error::Fn(_) => ERROR_FN.increment(),
@@ -1171,26 +1342,28 @@ impl<PT: ProtocolTypes> Trace<PT> {
     }
 
     #[must_use]
-    pub fn all_payloads(&self) -> Vec<&Payloads> {
-        self.steps
-            .iter()
-            .filter_map(|e| match &e.action {
-                Input(r) => Some(&r.recipe),
-                _ => None,
-            })
-            .flat_map(|t| t.all_payloads())
-            .collect()
+    pub fn all_payloads(&self) -> Vec<Payloads> {
+        let mut all = vec![];
+        self.for_each_payload(&mut |payloads| all.push(payloads.clone()));
+        all
     }
 
-    pub fn all_payloads_mut(&mut self) -> Vec<&mut Payloads> {
-        self.steps
-            .iter_mut()
-            .filter_map(|e| match &mut e.action {
-                Input(r) => Some(&mut r.recipe),
-                _ => None,
-            })
-            .flat_map(|t| t.all_payloads_mut())
-            .collect()
+    /// Calls `f` on the payloads [`Trace::all_payloads`] returns, without copying them.
+    pub fn for_each_payload(&self, f: &mut impl FnMut(&Payloads)) {
+        for step in &self.steps {
+            if let Input(r) = &step.action {
+                r.recipe.for_each_payload(f);
+            }
+        }
+    }
+
+    /// Calls `f` on every payload of the trace, see [`Term::for_each_payload_mut`].
+    pub fn for_each_payload_mut(&mut self, f: &mut impl FnMut(&mut Payloads)) {
+        for step in &mut self.steps {
+            if let Input(r) = &mut step.action {
+                r.recipe.for_each_payload_mut(f);
+            }
+        }
     }
 
     #[must_use]
@@ -1210,7 +1383,7 @@ impl<PT: ProtocolTypes> Trace<PT> {
     /// Size of trace (summing all input sizes, counting one for output)
     pub fn size(&self) -> usize {
         self.steps.iter().fold(0, |acc, s| match &s.action {
-            Action::Input(inp) => acc + inp.recipe.size(),
+            Action::Input(inp) => acc + TermTree::size(&inp.recipe),
             Action::Output(_) => acc + 1,
         })
     }
@@ -1274,6 +1447,31 @@ pub struct Step<PT: ProtocolTypes> {
 }
 
 impl<PT: ProtocolTypes> Step<PT> {
+    /// Copies the step into fresh nodes keeping its internal sharing (unlike [`Step::clone`]).
+    pub fn clone_detached(&self) -> Self {
+        self.clone_detached_with(&mut HashMap::new())
+    }
+
+    fn clone_detached_with(&self, copies: &mut HashMap<usize, Term<PT>>) -> Self {
+        Self {
+            agent: self.agent,
+            action: match &self.action {
+                Action::Input(input) => Action::Input(InputAction {
+                    precomputations: input
+                        .precomputations
+                        .iter()
+                        .map(|precomputation| Precomputation {
+                            label: precomputation.label.clone(),
+                            recipe: precomputation.recipe.clone_detached_with(copies),
+                        })
+                        .collect(),
+                    recipe: input.recipe.clone_detached_with(copies),
+                }),
+                Action::Output(output) => Action::Output(output.clone()),
+            },
+        }
+    }
+
     pub fn execute<PB>(
         &self,
         step_number: StepNumber,
@@ -1448,7 +1646,8 @@ impl<PT: ProtocolTypes> InputAction<PT> {
         PB: ProtocolBehavior<ProtocolTypes = PT>,
     {
         for precomputation in &self.precomputations {
-            let eval = precomputation.recipe.evaluate_dy(ctx)?; // We do not accept payloads in precomputation recipes
+            let eval = precomputation.recipe.evaluate_dy(ctx)?; // We do not accept payloads in
+                                                                // precomputation recipes
             ctx.knowledge_store.add_raw_boxed_knowledge(
                 eval,
                 None,
@@ -1479,9 +1678,9 @@ impl<PT: ProtocolTypes> fmt::Display for InputAction<PT> {
 /// input_action! {
 ///     // Here we are precomputing a decryption of TLS extension and using it in the following term
 ///     "decrypted_extensions" = term!{fn_decrypt_handshake_flight(
-///         ((server, 0)/MessageFlight),
+///         K((server, 0)/MessageFlight),
 ///         (@server_hello_transcript),
-///         (fn_get_server_key_share(((server, 0)[Some(TlsQueryMatcher::Handshake(Some(HandshakeType::ServerHello)))]))),
+///         (fn_get_server_key_share(K((server, 0)[Some(TlsQueryMatcher::Handshake(Some(HandshakeType::ServerHello)))]))),
 ///         fn_no_psk,
 ///         fn_named_group_secp384r1,
 ///         fn_true,
@@ -1493,9 +1692,9 @@ impl<PT: ProtocolTypes> fmt::Display for InputAction<PT> {
 ///         (@server_hello_transcript),
 ///         (
 ///             // We can query our precomputation
-///             (!"decrypted_extensions", 0)[
+///             K((!"decrypted_extensions", 0)[
 ///                 Some(TlsQueryMatcher::Handshake(Some(HandshakeType::EncryptedExtensions)))
-///             ] / Message
+///             ] / Message)
 ///         )
 ///     )}
 /// };

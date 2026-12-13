@@ -12,11 +12,13 @@ path = "src/lib.rs"
 
 [dependencies]
 quote = { workspace = true }
-syn = { workspace = true, features = ["full"] }
+syn = { workspace = true, features = ["full", "visit-mut"] }
 proc-macro2 = { workspace = true }
 comparable = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
 puffin = { path = "../puffin" }
+# required in scope by the code that `declare_signature!`/`define_signature!` expand to
+linkme = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

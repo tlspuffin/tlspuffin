@@ -41,7 +41,10 @@ pub mod atoms;
 pub mod bitstrings;
 pub mod dynamic_function;
 pub mod error;
+pub mod list_types;
 pub mod macros;
+pub mod readable_types;
+pub mod sharing;
 pub mod signature;
 pub mod term;
 
@@ -101,8 +104,9 @@ pub mod test_signature {
     use serde::{Deserialize, Serialize};
 
     use crate::agent::{AgentDescriptor, AgentName, ProtocolDescriptorConfig};
-    use crate::algebra::dynamic_function::{FunctionAttributes, TypeShape};
+    use crate::algebra::dynamic_function::TypeShape;
     use crate::algebra::error::FnError;
+    use crate::algebra::signature::Signature;
     use crate::algebra::{AnyMatcher, Term};
     use crate::claims::{Claim, GlobalClaimList, SecurityViolationPolicy};
     use crate::codec::{CodecP, Reader};
@@ -116,8 +120,8 @@ pub mod test_signature {
     use crate::put_registry::Factory;
     use crate::trace::{Action, InputAction, Knowledge, Source, Step, StepNumber, Trace};
     use crate::{
-        codec, define_signature, dummy_codec, dummy_extract_knowledge,
-        dummy_extract_knowledge_codec, term,
+        codec, declare_signature, define_list_types, define_signature, dummy_codec,
+        dummy_extract_knowledge, dummy_extract_knowledge_codec, term,
     };
 
     #[derive(Debug, Clone, Comparable)]
@@ -130,10 +134,8 @@ pub mod test_signature {
     pub struct ProtocolVersion;
     #[derive(Debug, Clone, Comparable)]
     pub struct Random;
-    #[derive(Debug, Clone, Comparable)]
+    #[derive(Debug, Clone, Comparable, PartialEq)]
     pub struct ClientExtension;
-    #[derive(Debug, Clone, Comparable)]
-    pub struct ClientExtensions;
     #[derive(Debug, Clone, Comparable)]
     pub struct Group;
     #[derive(Debug, Clone, Comparable)]
@@ -152,8 +154,20 @@ pub mod test_signature {
     dummy_extract_knowledge_codec!(TestProtocolTypes, Encrypted);
     dummy_extract_knowledge_codec!(TestProtocolTypes, ProtocolVersion);
     dummy_extract_knowledge_codec!(TestProtocolTypes, Random);
-    dummy_extract_knowledge_codec!(TestProtocolTypes, ClientExtension);
-    dummy_extract_knowledge_codec!(TestProtocolTypes, ClientExtensions);
+    dummy_extract_knowledge!(TestProtocolTypes, ClientExtension);
+
+    // A list element type needs a real `Codec` (and a `Vec<Self>` one), unlike the dummy types
+    // above: `Vec<ClientExtension>` is what the list terms of the test signature evaluate to.
+    impl codec::Codec for ClientExtension {
+        fn encode(&self, bytes: &mut Vec<u8>) {
+            bytes.push(0);
+        }
+
+        fn read(r: &mut Reader) -> Option<Self> {
+            r.take(1).map(|_| Self)
+        }
+    }
+    impl codec::VecCodecWoSize for ClientExtension {}
     dummy_extract_knowledge_codec!(TestProtocolTypes, Group);
     dummy_extract_knowledge_codec!(TestProtocolTypes, SessionID);
     dummy_extract_knowledge_codec!(TestProtocolTypes, CipherSuites);
@@ -179,7 +193,7 @@ pub mod test_signature {
         _id: &SessionID,
         _suites: &CipherSuites,
         _compressions: &Compressions,
-        _extensions: &ClientExtensions,
+        _extensions: &Vec<ClientExtension>,
     ) -> Result<HandshakeMessage, FnError> {
         Ok(HandshakeMessage)
     }
@@ -199,16 +213,17 @@ pub mod test_signature {
         Ok(Random)
     }
 
-    pub fn fn_client_extensions_append(
-        _extensions: &ClientExtensions,
-        _extension: &ClientExtension,
-    ) -> Result<ClientExtensions, FnError> {
-        Ok(ClientExtensions)
+    thread_local! {
+        /// Number of calls of [`fn_counted_extension`] on this thread.
+        pub static COUNTED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    pub fn fn_client_extensions_new() -> Result<ClientExtensions, FnError> {
-        Ok(ClientExtensions)
+    /// Counts its own evaluations, to check that a shared node is evaluated only once.
+    pub fn fn_counted_extension() -> Result<ClientExtension, FnError> {
+        COUNTED_CALLS.with(|calls| calls.set(calls.get() + 1));
+        Ok(ClientExtension)
     }
+
     pub fn fn_support_group_extension(_group: &Group) -> Result<ClientExtension, FnError> {
         Ok(ClientExtension)
     }
@@ -275,6 +290,69 @@ pub mod test_signature {
         Ok(u16::from(a + 1))
     }
 
+    /// A container holding an inner `Vec<u8>`, used to exercise the [`DYTerm::Deconstructor`]
+    /// mechanism: its `extract_knowledge` exposes both itself and its inner `Vec<u8>` sub-value.
+    #[derive(Debug, Clone, Comparable)]
+    pub struct TestByteContainer(pub Vec<u8>);
+
+    impl Extractable<TestProtocolTypes> for TestByteContainer {
+        fn extract_knowledge<'a>(
+            &'a self,
+            knowledges: &mut Vec<Knowledge<'a, TestProtocolTypes>>,
+            matcher: Option<AnyMatcher>,
+            source: &'a Source,
+        ) -> Result<(), Error> {
+            knowledges.push(Knowledge {
+                source,
+                matcher: matcher.clone(),
+                data: self,
+            });
+            // Expose the inner bytes as an extractable sub-value, tagged with a matcher so the
+            // `D(term, [matcher] / Type)` deconstructor syntax can select them.
+            self.0
+                .extract_knowledge(knowledges, Some(AnyMatcher), source)
+        }
+    }
+
+    dummy_codec!(TestProtocolTypes, TestByteContainer);
+
+    /// Builds a concretized [`TestByteContainer`]; used as the *source* term of a deconstructor.
+    pub fn fn_make_byte_container() -> Result<TestByteContainer, FnError> {
+        Ok(TestByteContainer(vec![4, 2]))
+    }
+
+    /// A container exposing two `Vec<u8>` sub-values, used to exercise the deconstructor counter
+    /// (the N-th matching sub-value).
+    #[derive(Debug, Clone, Comparable)]
+    pub struct TestBytePair(pub Vec<u8>, pub Vec<u8>);
+
+    impl Extractable<TestProtocolTypes> for TestBytePair {
+        fn extract_knowledge<'a>(
+            &'a self,
+            knowledges: &mut Vec<Knowledge<'a, TestProtocolTypes>>,
+            matcher: Option<AnyMatcher>,
+            source: &'a Source,
+        ) -> Result<(), Error> {
+            knowledges.push(Knowledge {
+                source,
+                matcher: matcher.clone(),
+                data: self,
+            });
+            // Exposed in order: counter 0 selects the first, counter 1 the second.
+            self.0
+                .extract_knowledge(knowledges, Some(AnyMatcher), source)?;
+            self.1
+                .extract_knowledge(knowledges, Some(AnyMatcher), source)
+        }
+    }
+
+    dummy_codec!(TestProtocolTypes, TestBytePair);
+
+    /// Builds a concretized [`TestBytePair`]; used as the *source* term of a deconstructor.
+    pub fn fn_make_byte_pair() -> Result<TestBytePair, FnError> {
+        Ok(TestBytePair(vec![1, 1], vec![2, 2]))
+    }
+
     fn create_client_hello() -> TestTerm {
         term! {
               fn_client_hello(
@@ -286,27 +364,16 @@ pub mod test_signature {
                     fn_cipher_suite12
                 )),
                 fn_compressions,
-                (fn_client_extensions_append(
-                    (fn_client_extensions_append(
-                        (fn_client_extensions_append(
-                            (fn_client_extensions_append(
-                                (fn_client_extensions_append(
-                                    (fn_client_extensions_append(
-                                        fn_client_extensions_new,
-                                        (fn_support_group_extension(fn_named_group_secp384r1))
-                                    )),
-                                    fn_signature_algorithm_extension
-                                )),
-                                fn_ec_point_formats_extension
-                            )),
-                            fn_signed_certificate_timestamp_extension
-                        )),
-                         // Enable Renegotiation
-                        (fn_renegotiation_info_extension(fn_empty_bytes_vec))
-                    )),
+                [
+                    (fn_support_group_extension(fn_named_group_secp384r1)),
+                    fn_signature_algorithm_extension,
+                    fn_ec_point_formats_extension,
+                    fn_signed_certificate_timestamp_extension,
+                    // Enable Renegotiation
+                    (fn_renegotiation_info_extension(fn_empty_bytes_vec)),
                     // Add signature cert extension
                     fn_signature_algorithm_cert_extension
-                ))
+                ]
             )
         }
     }
@@ -346,8 +413,14 @@ pub mod test_signature {
         }
     }
 
+    declare_signature!(TEST_SIGNATURE<TestProtocolTypes>);
+
+    // `fn_client_hello` is written by hand, so its list argument is registered by hand.
+    define_list_types!(TEST_SIGNATURE, TestProtocolTypes; Vec<ClientExtension>);
+
     define_signature!(
-        TEST_SIGNATURE<TestProtocolTypes>,
+        TEST_SIGNATURE,
+        TestProtocolTypes;
         fn_hmac256_new_key
         fn_hmac256
         fn_client_hello
@@ -355,10 +428,9 @@ pub mod test_signature {
         fn_protocol_version12
         fn_new_session_id
         fn_new_random
-        fn_client_extensions_append
-        fn_client_extensions_new
         fn_support_group_extension
         fn_signature_algorithm_extension
+        fn_counted_extension
         fn_ec_point_formats_extension
         fn_signed_certificate_timestamp_extension
         fn_renegotiation_info_extension
@@ -373,6 +445,8 @@ pub mod test_signature {
         fn_encrypt12
         fn_seq_0
         fn_seq_1
+        fn_make_byte_container
+        fn_make_byte_pair
     );
 
     pub type TestTrace = Trace<TestProtocolTypes>;
@@ -685,11 +759,11 @@ mod tests {
     use crate::algebra::dynamic_function::{DescribableFunction, TypeShape};
     use crate::algebra::signature::Signature;
     use crate::algebra::term::TermType;
-    use crate::algebra::{AnyMatcher, DYTerm, Term};
+    use crate::algebra::{AnyMatcher, DYTerm, Term, TermDAG, TermTree};
     use crate::put::{PutDescriptor, PutOptions};
     use crate::put_registry::{Factory, PutRegistry};
     use crate::term;
-    use crate::trace::{Source, Spawner, TraceContext};
+    use crate::trace::{Query, Source, Spawner, TraceContext};
 
     #[allow(dead_code)]
     fn test_compilation() {
@@ -703,7 +777,7 @@ mod tests {
                     (fn_client_hello(fn_protocol_version12,
                         fn_new_random,
                         fn_new_random,
-                        ((client,0)/ProtocolVersion)
+                        K((client,0)/ProtocolVersion)
                     ))
                 )),
                 fn_new_random
@@ -715,24 +789,21 @@ mod tests {
         };
 
         let _test_simple_function2: TestTerm = term! {
-           fn_new_random(((client,0)))
+           fn_new_random(K((client,0)))
         };
         let _test_simple_function1: TestTerm = term! {
            fn_protocol_version12
         };
         let _test_simple_function: TestTerm = term! {
-           fn_new_random(((client,0)/ProtocolVersion))
+           fn_new_random(K((client,0)/ProtocolVersion))
         };
         let _test_variable: TestTerm = term! {
-            (client,0)/ProtocolVersion
+            K((client,0)/ProtocolVersion)
         };
         let _set_nested_function: TestTerm = term! {
-           fn_client_extensions_append(
-                (fn_client_extensions_append(
-                    fn_client_extensions_new,
-                    (fn_support_group_extension(fn_named_group_secp384r1))
-                )),
-                (fn_support_group_extension(fn_named_group_secp384r1))
+           fn_hmac256(
+                fn_hmac256_new_key,
+                (fn_hmac256(fn_hmac256_new_key, fn_empty_bytes_vec))
             )
         };
     }
@@ -752,6 +823,7 @@ mod tests {
             Some(Source::Agent(AgentName::first())),
             None,
             0,
+            false,
         );
 
         let generated_term = Term::from(DYTerm::Application(
@@ -834,6 +906,7 @@ mod tests {
                                     Some(Source::Agent(AgentName::first())),
                                     None,
                                     0,
+                                    false,
                                 ))),
                             ],
                         )),
@@ -844,6 +917,7 @@ mod tests {
                             Some(Source::Agent(AgentName::first())),
                             None,
                             0,
+                            false,
                         ))),
                     ],
                 )),
@@ -860,6 +934,7 @@ mod tests {
                                     Some(Source::Agent(AgentName::first())),
                                     None,
                                     0,
+                                    false,
                                 ))),
                                 Term::from(DYTerm::Application(
                                     Signature::new_function(&example_op_c),
@@ -872,6 +947,7 @@ mod tests {
                                 Some(Source::Agent(AgentName::first())),
                                 None,
                                 0,
+                                false,
                             ),
                         )),
                     ],
@@ -889,37 +965,40 @@ mod tests {
     #[test_log::test]
     fn term_macro_optional_parentheses() {
         let with_parens: TestTerm = term! {
-            fn_client_extensions_append(
-                (fn_client_extensions_append(
-                    fn_client_extensions_new,
-                    (fn_support_group_extension(fn_named_group_secp384r1))
-                )),
-                (fn_support_group_extension(fn_named_group_secp384r1))
+            fn_hmac256(
+                fn_hmac256_new_key,
+                (fn_hmac256(
+                    fn_hmac256_new_key,
+                    (fn_hmac256(fn_hmac256_new_key, fn_empty_bytes_vec))
+                ))
             )
         };
         let without_parens: TestTerm = term! {
-            fn_client_extensions_append(
-                fn_client_extensions_append(
-                    fn_client_extensions_new,
-                    fn_support_group_extension(fn_named_group_secp384r1)
-                ),
-                fn_support_group_extension(fn_named_group_secp384r1)
+            fn_hmac256(
+                fn_hmac256_new_key,
+                fn_hmac256(
+                    fn_hmac256_new_key,
+                    fn_hmac256(fn_hmac256_new_key, fn_empty_bytes_vec)
+                )
             )
         };
         // Legacy and new spelling can also be freely mixed.
         let mixed: TestTerm = term! {
-            fn_client_extensions_append(
-                (fn_client_extensions_append(
-                    fn_client_extensions_new,
-                    fn_support_group_extension(fn_named_group_secp384r1)
-                )),
-                fn_support_group_extension(fn_named_group_secp384r1)
+            fn_hmac256(
+                fn_hmac256_new_key,
+                (fn_hmac256(
+                    fn_hmac256_new_key,
+                    fn_hmac256(fn_hmac256_new_key, fn_empty_bytes_vec)
+                ))
             )
         };
 
         assert_eq!(with_parens, without_parens);
         assert_eq!(with_parens, mixed);
-        assert_eq!(with_parens.size(), without_parens.size());
+        assert_eq!(
+            TermTree::size(&with_parens),
+            TermTree::size(&without_parens)
+        );
     }
 
     /// Nested applications without wrapping parentheses still work next to variable and constant
@@ -930,19 +1009,649 @@ mod tests {
         let term: TestTerm = term! {
             fn_client_hello(
                 fn_protocol_version12(),
-                ((client, 0) / Random),
+                K((client, 0) / Random),
                 fn_new_session_id,
                 fn_append_cipher_suite(fn_new_cipher_suites(), fn_cipher_suite12),
                 fn_compressions,
-                fn_client_extensions_append(
-                    fn_client_extensions_new,
-                    fn_support_group_extension(fn_named_group_secp384r1)
-                )
+                [fn_support_group_extension(fn_named_group_secp384r1)]
             )
         };
 
         // fn_client_hello has 6 arguments, one of which is a variable.
         assert_eq!(term.get(&[0]).unwrap().name(), fn_protocol_version12.name());
         assert!(term.has_variable());
+    }
+
+    /// The query of the variable at the root of `term`, which must be one.
+    fn root_query(term: &TestTerm) -> Query<AnyMatcher> {
+        match &*term.term() {
+            DYTerm::Variable(variable) => variable.query.clone(),
+            other => panic!("expected a variable at the root, got {other}"),
+        }
+    }
+
+    /// `K(...)` searches the knowledge, `C(...)` searches the claims: both build a variable, the
+    /// only difference being the `is_claim` flag of their query.
+    #[test_log::test]
+    fn term_macro_knowledge_and_claim_queries() {
+        let client = AgentName::first();
+
+        let knowledge: TestTerm = term! { K((client, 3)[Some(AnyMatcher)] / Random) };
+        let claim: TestTerm = term! { C((client, 3)[Some(AnyMatcher)] / Random) };
+
+        for term in [&knowledge, &claim] {
+            let query = root_query(term);
+            assert_eq!(query.source, Some(Source::Agent(client)));
+            assert_eq!(query.matcher, Some(AnyMatcher));
+            assert_eq!(query.counter, 3);
+            assert_eq!(term.get_type_shape(), TypeShape::of::<Random>());
+        }
+
+        assert!(!root_query(&knowledge).is_claim);
+        assert!(root_query(&claim).is_claim);
+    }
+
+    /// A knowledge query can also read a precomputation, selected by its label. Claims are only
+    /// produced by agents, so `C(...)` has no such form.
+    #[test_log::test]
+    fn term_macro_knowledge_query_on_precomputation() {
+        let term: TestTerm = term! { K((!"precomputed", 0) / Random) };
+        let query = root_query(&term);
+
+        assert_eq!(
+            query.source,
+            Some(Source::Label(Some("precomputed".to_owned())))
+        );
+        assert_eq!(query.matcher, None);
+        assert!(!query.is_claim);
+    }
+
+    /// Both query kinds may omit their type when used as a function argument: it is then inferred
+    /// from the type of the argument they are passed as.
+    #[test_log::test]
+    fn term_macro_queries_infer_their_type_from_the_argument() {
+        let client = AgentName::first();
+
+        let knowledge: TestTerm = term! { fn_renegotiation_info_extension(K((client, 0))) };
+        let claim: TestTerm =
+            term! { fn_renegotiation_info_extension(C((client, 0)[Some(AnyMatcher)])) };
+
+        for (term, is_claim) in [(&knowledge, false), (&claim, true)] {
+            let argument = term
+                .get(&[0])
+                .expect("fn_renegotiation_info_extension takes one argument");
+            assert_eq!(argument.get_type_shape(), TypeShape::of::<Vec<u8>>());
+            assert_eq!(root_query(&argument).is_claim, is_claim);
+        }
+    }
+
+    // ---- `DYTerm::Deconstructor` mechanism ----
+
+    fn empty_context() -> TraceContext<TestProtocolBehavior> {
+        fn dummy_factory() -> Box<dyn Factory<TestProtocolBehavior>> {
+            Box::new(TestFactory)
+        }
+        let registry = PutRegistry::<TestProtocolBehavior>::new(
+            [("teststub", dummy_factory())],
+            PutDescriptor::new("teststub", PutOptions::empty()),
+        );
+        TraceContext::new(Spawner::new(registry))
+    }
+
+    /// Builds `deconstruct[query]<Vec<u8>>(fn_make_byte_container)`: it concretizes a
+    /// [`TestByteContainer`] and extracts the inner `Vec<u8>` selected by `query`.
+    fn byte_container_deconstructor(counter: u16) -> TestTerm {
+        Term::from(DYTerm::Deconstructor(
+            TypeShape::of::<Vec<u8>>(),
+            Box::new(Term::from(DYTerm::Application(
+                Signature::new_function(&fn_make_byte_container),
+                vec![],
+            ))),
+            Query {
+                source: None,
+                matcher: None,
+                counter,
+                is_claim: false,
+            },
+        ))
+    }
+
+    /// The deconstructor concretizes its source term and extracts the inner `Vec<u8>` sub-value.
+    #[test_log::test]
+    fn deconstructor_extracts_inner_value() {
+        let context = empty_context();
+        let deconstructor = byte_container_deconstructor(0);
+
+        let evaluated = deconstructor
+            .evaluate_dy(&context)
+            .expect("deconstructor evaluation should succeed");
+        let extracted = evaluated
+            .as_any()
+            .downcast_ref::<Vec<u8>>()
+            .expect("deconstructor should extract a Vec<u8>");
+
+        assert_eq!(extracted, &vec![4u8, 2u8]);
+    }
+
+    /// A deconstructor's result type is the stored `TypeShape`, and its single source term is
+    /// exposed as a regular subterm.
+    #[test_log::test]
+    fn deconstructor_structure_and_display() {
+        let deconstructor = byte_container_deconstructor(0);
+
+        // The result type is the stored TypeShape.
+        assert_eq!(deconstructor.get_type_shape(), TypeShape::of::<Vec<u8>>());
+        assert_eq!(
+            deconstructor.name(),
+            TypeShape::<TestProtocolTypes>::of::<Vec<u8>>().name
+        );
+
+        // The source term is a real subterm: size counts it and `get` reaches it.
+        assert_eq!(TermTree::size(&deconstructor), 2);
+        assert_eq!(
+            deconstructor.get(&[0]).unwrap().name(),
+            fn_make_byte_container.name()
+        );
+        // Iteration visits the source term and the deconstructor node itself.
+        assert_eq!(deconstructor.into_iter().count(), 2);
+
+        // Display marks the node as a deconstructor.
+        assert!(deconstructor.to_string().contains("deconstruct"));
+    }
+
+    /// The `D(...)` `term!` operator builds a deconstructor, with or without an explicit matcher,
+    /// and accepts the same source-term spellings as a normal function argument.
+    #[test_log::test]
+    fn deconstructor_macro_syntax() {
+        let context = empty_context();
+
+        // `D(term, Type)` — no matcher — is equivalent to the manually built deconstructor.
+        let without_matcher: TestTerm = term! { D(fn_make_byte_container, Vec<u8>) };
+        assert_eq!(without_matcher, byte_container_deconstructor(0));
+
+        // The source term can also be written as an application (with or without parentheses).
+        let app_source: TestTerm = term! { D(fn_make_byte_container(), Vec<u8>) };
+        assert_eq!(app_source, byte_container_deconstructor(0));
+
+        // `D(term, [matcher] / Type)` — explicit matcher.
+        let with_matcher: TestTerm =
+            term! { D(fn_make_byte_container, [Some(AnyMatcher)] / Vec<u8>) };
+
+        // All spellings evaluate by extracting the inner Vec<u8>.
+        for deconstructor in [without_matcher, app_source, with_matcher] {
+            let evaluated = deconstructor.evaluate_dy(&context).unwrap();
+            assert_eq!(
+                evaluated.as_any().downcast_ref::<Vec<u8>>().unwrap(),
+                &vec![4u8, 2u8]
+            );
+        }
+    }
+
+    /// `fn_myfn(D(term))` infers the deconstructor's target type from the enclosing function's
+    /// argument type.
+    #[test_log::test]
+    fn deconstructor_macro_infers_argument_type() {
+        // fn_renegotiation_info_extension expects a `Vec<u8>` argument.
+        let term: TestTerm = term! {
+            fn_renegotiation_info_extension(D(fn_make_byte_container))
+        };
+
+        let arg = term.get(&[0]).unwrap();
+        assert!(matches!(&*arg.term(), DYTerm::Deconstructor(..)));
+        // The target type was inferred to be `Vec<u8>` (the argument type), not spelled out.
+        assert_eq!(arg.get_type_shape(), TypeShape::of::<Vec<u8>>());
+
+        // It also evaluates: the inner Vec<u8> is extracted and fed to the function.
+        let context = empty_context();
+        assert!(term.evaluate_dy(&context).is_ok());
+    }
+
+    /// The optional trailing counter selects the N-th matching sub-value.
+    #[test_log::test]
+    fn deconstructor_macro_counter_selects_nth() {
+        let context = empty_context();
+
+        let first: TestTerm = term! { D(fn_make_byte_pair, Vec<u8>, 0) };
+        let second: TestTerm = term! { D(fn_make_byte_pair, Vec<u8>, 1) };
+
+        let eval_first = first.evaluate_dy(&context).unwrap();
+        assert_eq!(
+            eval_first.as_any().downcast_ref::<Vec<u8>>().unwrap(),
+            &vec![1u8, 1u8]
+        );
+        let eval_second = second.evaluate_dy(&context).unwrap();
+        assert_eq!(
+            eval_second.as_any().downcast_ref::<Vec<u8>>().unwrap(),
+            &vec![2u8, 2u8]
+        );
+
+        // Omitting the counter defaults to 0.
+        let default: TestTerm = term! { D(fn_make_byte_pair, Vec<u8>) };
+        assert_eq!(default, first);
+
+        // The counter also works with the matcher form and the inferred-type argument form.
+        let with_matcher: TestTerm =
+            term! { D(fn_make_byte_pair, [Some(AnyMatcher)] / Vec<u8>, 1) };
+        assert_eq!(
+            with_matcher
+                .evaluate_dy(&context)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Vec<u8>>()
+                .unwrap(),
+            &vec![2u8, 2u8]
+        );
+
+        let inferred: TestTerm = term! { fn_renegotiation_info_extension(D(fn_make_byte_pair, 1)) };
+        let arg = inferred.get(&[0]).unwrap();
+        assert_eq!(arg.get_type_shape(), TypeShape::of::<Vec<u8>>());
+        assert!(inferred.evaluate_dy(&context).is_ok());
+    }
+
+    /// Requesting a counter beyond the number of matching sub-values fails cleanly (no panic).
+    #[test_log::test]
+    fn deconstructor_missing_value_errors() {
+        let context = empty_context();
+        // There is a single `Vec<u8>` reachable from the container, so counter 1 has no match.
+        let deconstructor = byte_container_deconstructor(1);
+
+        assert!(deconstructor.evaluate_dy(&context).is_err());
+    }
+
+    // ---- `DYTerm::List` mechanism ----
+
+    /// The `[t1, t2]` `term!` syntax builds a list, of the type spelled out after `/` when there
+    /// is no enclosing argument to take it from.
+    #[test_log::test]
+    fn list_macro_builds_and_evaluates() {
+        let context = empty_context();
+        let list: TestTerm = term! {
+            [fn_signature_algorithm_extension, fn_ec_point_formats_extension]
+                / Vec<ClientExtension>
+        };
+
+        assert_eq!(
+            list.get_type_shape(),
+            TypeShape::of::<Vec<ClientExtension>>()
+        );
+        // The elements are regular subterms: size counts them and `get` reaches them.
+        assert_eq!(TermTree::size(&list), 3);
+        assert_eq!(
+            list.get(&[1]).unwrap().name(),
+            fn_ec_point_formats_extension.name()
+        );
+
+        let evaluated = list.evaluate_dy(&context).unwrap();
+        assert_eq!(
+            evaluated
+                .as_any()
+                .downcast_ref::<Vec<ClientExtension>>()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    /// As a function argument, the list type is the argument type, so the empty list is writable
+    /// and the elements need no type of their own.
+    #[test_log::test]
+    fn list_macro_infers_argument_type() {
+        let context = empty_context();
+        let client_hello: TestTerm = term! {
+            fn_client_hello(
+                fn_protocol_version12,
+                fn_new_random,
+                fn_new_session_id,
+                fn_new_cipher_suites,
+                fn_compressions,
+                []
+            )
+        };
+
+        let extensions = client_hello.get(&[5]).unwrap();
+        assert!(matches!(&*extensions.term(), DYTerm::List(_, elements) if elements.is_empty()));
+        assert_eq!(
+            extensions.get_type_shape(),
+            TypeShape::of::<Vec<ClientExtension>>()
+        );
+        assert!(client_hello.evaluate_dy(&context).is_ok());
+    }
+
+    /// Every element of a list must have the element type of the list type.
+    #[test_log::test]
+    fn list_rejects_elements_of_another_type() {
+        let well_typed = DYTerm::<TestProtocolTypes>::list(
+            TypeShape::of::<Vec<ClientExtension>>(),
+            vec![term! { fn_signature_algorithm_extension }],
+        );
+        assert!(well_typed.is_ok());
+
+        // `fn_new_random` returns a `Random`, not a `ClientExtension`.
+        let ill_typed = DYTerm::<TestProtocolTypes>::list(
+            TypeShape::of::<Vec<ClientExtension>>(),
+            vec![
+                term! { fn_signature_algorithm_extension },
+                term! { fn_new_random },
+            ],
+        );
+        assert!(ill_typed.is_err());
+
+        // Only a `Vec<T>` registered with `define_list_types!` is a list type.
+        let unregistered = DYTerm::<TestProtocolTypes>::list(TypeShape::of::<Vec<u8>>(), vec![]);
+        assert!(unregistered.is_err());
+    }
+
+    /// A list is a list term, is neither opaque nor a leaf unless empty, and displays its
+    /// elements.
+    #[test_log::test]
+    fn list_structure_and_display() {
+        let empty: TestTerm =
+            Term::from(DYTerm::list(TypeShape::of::<Vec<ClientExtension>>(), vec![]).unwrap());
+        let filled: TestTerm = term! { [fn_signature_algorithm_extension] / Vec<ClientExtension> };
+
+        assert!(empty.is_list() && filled.is_list());
+        assert!(!filled.is_opaque() && !filled.is_get());
+        assert!(empty.is_leaf() && !filled.is_leaf());
+        assert_eq!(TermTree::size(&empty), 1);
+
+        // Iteration visits the elements and the list node itself.
+        assert_eq!(filled.into_iter().count(), 2);
+        assert!(empty.to_string().contains("[]"));
+        assert!(filled.to_string().contains("signature_algorithm_extension"));
+    }
+
+    /// A list of `ClientExtension`s.
+    fn list_of(elements: Vec<TestTerm>) -> TestTerm {
+        Term::from(DYTerm::list(TypeShape::of::<Vec<ClientExtension>>(), elements).unwrap())
+    }
+
+    /// A list sharing one `fn_counted_extension` `count` times.
+    fn shared_extension_list(count: usize) -> (TestTerm, TestTerm) {
+        let extension: TestTerm = term! { fn_counted_extension };
+        let list = list_of((0..count).map(|_| extension.share()).collect());
+        (extension, list)
+    }
+
+    /// A trace of one input step per recipe, with `prior` as prior traces.
+    fn trace_of(prior: Vec<TestTrace>, recipes: Vec<TestTerm>) -> TestTrace {
+        use crate::trace::{Action, InputAction, Step, Trace};
+        let step = |recipe| Step {
+            agent: AgentName::first(),
+            action: Action::Input(InputAction {
+                precomputations: vec![],
+                recipe,
+            }),
+        };
+        Trace {
+            prior_traces: prior,
+            steps: recipes.into_iter().map(step).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// `share` and `@var` share a node, `clone` and `clone_detached` copy it (keeping the internal
+    /// sharing); sharing does not change the denoted term.
+    #[test_log::test]
+    fn sharing_and_copying() {
+        let extension: TestTerm = term! { fn_signature_algorithm_extension };
+        let shared = term! { [(@extension), (@extension)] / Vec<ClientExtension> };
+        let unshared = term! {
+            [fn_signature_algorithm_extension, fn_signature_algorithm_extension] / Vec<ClientExtension>
+        };
+        assert!(shared.get(&[0]).unwrap().is_shared_with(&extension));
+        assert!(shared.get(&[1]).unwrap().is_shared_with(&extension));
+        assert!(!unshared
+            .get(&[0])
+            .unwrap()
+            .is_shared_with(&unshared.get(&[1]).unwrap()));
+        assert_eq!(shared, unshared);
+        assert_eq!(TermTree::size(&shared), TermTree::size(&unshared));
+        let context = empty_context();
+        assert_eq!(
+            shared.evaluate_symbolic(&context).unwrap(),
+            unshared.evaluate_symbolic(&context).unwrap()
+        );
+
+        let copy = shared.clone_detached();
+        assert_eq!(copy, shared);
+        assert!(copy
+            .get(&[0])
+            .unwrap()
+            .is_shared_with(&copy.get(&[1]).unwrap()));
+        assert!(!copy.get(&[0]).unwrap().is_shared_with(&extension));
+        assert!(!shared.clone().is_shared_with(&shared));
+    }
+
+    /// The copy-on-write accessors change one occurrence: the node is copied, its untouched
+    /// sub-terms stay shared, and so does a payload in the other occurrences.
+    #[test_log::test]
+    fn copy_on_write_changes_one_occurrence() {
+        let original: TestTerm = term! { fn_encrypt12(fn_finished, fn_seq_0) };
+        let mut copy = original.share();
+        let DYTerm::Application(_, args) = copy.dy_mut() else {
+            panic!("expected an application");
+        };
+        args[1] = term! { fn_seq_1 };
+        assert!(!copy.is_shared_with(&original));
+        assert!(original.to_string().contains("seq_0"));
+        assert!(copy
+            .get(&[0])
+            .unwrap()
+            .is_shared_with(&original.get(&[0]).unwrap()));
+
+        let mut extension: TestTerm = term! { fn_signature_algorithm_extension };
+        extension.add_payload(vec![1, 2, 3]);
+        let mut list = list_of(vec![extension.share(), extension.share()]);
+        assert_eq!(list.all_payloads().len(), 2);
+        let DYTerm::List(_, elements) = list.dy_mut() else {
+            panic!("expected a list");
+        };
+        elements[0].make_symbolic();
+        assert!(elements[0].is_symbolic() && !elements[1].is_symbolic());
+        assert!(elements[1].is_shared_with(&extension));
+    }
+
+    /// The sharing is kept by the serialization, in a term and between the terms of a trace, for
+    /// a text and a binary format; a shared node is written once.
+    #[test_log::test]
+    fn sharing_is_kept_through_serialization() {
+        let (_, shared) = shared_extension_list(2);
+        let DYTerm::List(_, elements) = &*shared.term() else {
+            panic!("expected a list");
+        };
+        let mut elements: Vec<_> = elements.iter().map(Term::share).collect();
+        elements.push(term! { fn_counted_extension });
+        let list = list_of(elements);
+        let check = |list: &TestTerm| {
+            assert!(list
+                .get(&[0])
+                .unwrap()
+                .is_shared_with(&list.get(&[1]).unwrap()));
+            assert!(!list
+                .get(&[0])
+                .unwrap()
+                .is_shared_with(&list.get(&[2]).unwrap()));
+        };
+        let json: TestTerm = serde_json::from_str(&serde_json::to_string(&list).unwrap()).unwrap();
+        let bytes: TestTerm = postcard::from_bytes(&postcard::to_allocvec(&list).unwrap()).unwrap();
+        for term in [&list, &json, &bytes] {
+            check(term);
+            assert_eq!(term, &list);
+        }
+
+        let unshared = term! {
+            [fn_counted_extension, fn_counted_extension, fn_counted_extension] / Vec<ClientExtension>
+        };
+        let (_, shared) = shared_extension_list(3);
+        assert!(
+            postcard::to_allocvec(&shared).unwrap().len()
+                < postcard::to_allocvec(&unshared).unwrap().len()
+        );
+
+        let node: TestTerm = term! { fn_encrypt12(fn_finished, fn_seq_0) };
+        let trace = trace_of(
+            vec![trace_of(vec![], vec![node.share()])],
+            vec![node.share(), node],
+        );
+        let check = |trace: &TestTrace| {
+            let recipes = trace.terms();
+            assert_eq!(recipes.len(), 3);
+            assert!(recipes.iter().all(|r| r.is_shared_with(recipes[0])));
+        };
+        check(&trace);
+        check(&serde_json::from_str(&serde_json::to_string(&trace).unwrap()).unwrap());
+        check(&postcard::from_bytes(&postcard::to_allocvec(&trace).unwrap()).unwrap());
+    }
+
+    /// No cycle can be created: putting a term inside itself through the copy-on-write `dy_mut`
+    /// builds a new node, and `mutate` refuses a term containing the target.
+    #[test_log::test]
+    fn no_cycle_can_be_created() {
+        let mut x: TestTerm = term! { fn_encrypt12(fn_finished, fn_seq_0) };
+        let old = x.share();
+        let DYTerm::Application(_, args) = x.dy_mut() else {
+            panic!("expected an application");
+        };
+        args[0] = old.share();
+        assert!(x.get(&[0]).unwrap().is_shared_with(&old));
+        x.assert_dag();
+        old.assert_dag();
+
+        let mut term: TestTerm = term! { fn_encrypt12(fn_finished, fn_seq_0) };
+        let before = term.clone_detached();
+        let query = Query {
+            source: None,
+            matcher: None,
+            counter: 0,
+            is_claim: false,
+        };
+        let wrapper = DYTerm::Deconstructor(term.get_type_shape(), Box::new(term.share()), query);
+        assert!(term.mutate(Term::from(wrapper)).is_err());
+        assert_eq!(term, before);
+        term.assert_dag();
+    }
+
+    /// `assert_dag` detects a node reachable from itself (built behind the API's back, leaked).
+    #[test_log::test]
+    #[should_panic(expected = "cycle")]
+    fn assert_dag_panics_on_a_cycle() {
+        let term: TestTerm = term! { fn_encrypt12(fn_finished, fn_seq_0) };
+        if let DYTerm::Application(_, args) = &mut term.rc().borrow_mut().term {
+            args[0] = term.share();
+        }
+        term.assert_dag();
+    }
+
+    /// `find_term_mut` copies nothing: `replace` and `mutate` under a root shared by two steps
+    /// change both; after `unshare_term`, only the occurrence at the path changes.
+    #[test_log::test]
+    fn in_place_changes_and_unshare() {
+        use crate::fuzzer::utils::{find_term, find_term_mut, unshare_term};
+
+        let root: TestTerm = term! { fn_encrypt12(fn_finished, fn_seq_0) };
+        let root_id = root.node_id();
+        let mut trace = trace_of(vec![], vec![root.share(), root]);
+        let at = |trace: &TestTrace, step| find_term(trace, &(step, vec![1])).unwrap().to_string();
+
+        find_term_mut(&mut trace, &(0, vec![1]))
+            .unwrap()
+            .replace(term! { fn_seq_1 })
+            .unwrap();
+        assert!(at(&trace, 1).contains("seq_1"));
+        assert_eq!(find_term(&trace, &(1, vec![])).unwrap().node_id(), root_id);
+        find_term_mut(&mut trace, &(0, vec![1]))
+            .unwrap()
+            .mutate(term! { fn_seq_0 })
+            .unwrap();
+        assert!(at(&trace, 1).contains("seq_0"));
+
+        unshare_term(&mut trace, &(0, vec![1])).unwrap();
+        find_term_mut(&mut trace, &(0, vec![1]))
+            .unwrap()
+            .mutate(term! { fn_seq_1 })
+            .unwrap();
+        assert!(at(&trace, 0).contains("seq_1") && at(&trace, 1).contains("seq_0"));
+        let (first, second) = (
+            find_term(&trace, &(0, vec![0])),
+            find_term(&trace, &(1, vec![0])),
+        );
+        assert!(first.unwrap().is_shared_with(&second.unwrap()));
+    }
+
+    /// `mutate` copies the node of `other` only, sharing its sub-terms; an inserted list element
+    /// keeps its node; a view `.clone()`d is a copy.
+    #[test_log::test]
+    fn mutate_and_insert_share_the_given_nodes() {
+        let other: TestTerm = term! { fn_encrypt12(fn_finished, fn_seq_0) };
+        let mut term: TestTerm = term! { fn_encrypt12(fn_finished, fn_seq_1) };
+        term.mutate(other.share()).unwrap();
+        assert!(!term.is_shared_with(&other));
+        assert!(term
+            .get(&[1])
+            .unwrap()
+            .is_shared_with(&other.get(&[1]).unwrap()));
+        term.assert_dag();
+
+        let extension: TestTerm = term! { fn_signature_algorithm_extension };
+        let mut list: TestTerm = term! { [] / Vec<ClientExtension> };
+        list.insert_element(0, extension.share()).unwrap();
+        let view = list.get(&[0]).unwrap();
+        assert!(view.is_shared_with(&extension));
+        assert!(!view.clone().is_shared_with(&view));
+    }
+
+    /// A shared node is evaluated once for all the terms evaluated with the same context, an
+    /// unshared one at every place.
+    #[test_log::test]
+    fn shared_node_is_evaluated_once() {
+        let context = empty_context();
+        let calls = |term: &TestTerm| {
+            COUNTED_CALLS.with(|calls| calls.set(0));
+            term.evaluate(&context).unwrap();
+            COUNTED_CALLS.with(std::cell::Cell::get)
+        };
+        let (extension, shared) = shared_extension_list(3);
+        let unshared = term! {
+            [fn_counted_extension, fn_counted_extension, fn_counted_extension] / Vec<ClientExtension>
+        };
+        assert_eq!(calls(&unshared), 3);
+        assert_eq!(calls(&shared), 1);
+        assert_eq!(calls(&shared), 0);
+        assert_eq!(calls(&list_of(vec![extension.share()])), 0);
+    }
+
+    /// Cloning a trace (or a step with `clone_detached`) keeps its structure and internal sharing
+    /// but shares no node with the original.
+    #[test_log::test]
+    fn cloning_a_trace_shares_nothing_with_the_original() {
+        use crate::trace::Action;
+
+        let node: TestTerm = term! { fn_encrypt12(fn_finished, fn_seq_0) };
+        let original = trace_of(
+            vec![trace_of(vec![], vec![node.share()])],
+            vec![node.share(), term! { fn_seq_1 }],
+        );
+        let copy = original.clone();
+        let (originals, copies) = (original.terms(), copy.terms());
+        assert_eq!(originals, copies);
+        assert!(copies[0].is_shared_with(copies[1]));
+        assert!(!copies[0].is_shared_with(copies[2]));
+        let ids = |trace: &TestTrace| {
+            trace
+                .terms()
+                .into_iter()
+                .flat_map(|r| r.into_iter().map(|t| t.node_id()))
+                .collect::<std::collections::HashSet<_>>()
+        };
+        assert!(ids(&original).is_disjoint(&ids(&copy)));
+
+        let (Action::Input(step), Action::Input(detached)) = (
+            &original.steps[0].action,
+            &original.steps[0].clone_detached().action,
+        ) else {
+            unreachable!()
+        };
+        assert!(!detached.recipe.is_shared_with(&step.recipe));
+        assert_eq!(detached.recipe, step.recipe);
     }
 }

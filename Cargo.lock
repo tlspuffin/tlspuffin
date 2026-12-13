@@ -541,6 +541,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "constructor-macro"
+version = "0.0.1"
+dependencies = [
+ "comparable",
+ "linkme",
+ "log",
+ "proc-macro2",
+ "puffin",
+ "quote",
+ "serde",
+ "syn 2.0.114",
+]
+
+[[package]]
 name = "convert_case"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -956,6 +970,7 @@ name = "extractable-macro"
 version = "0.0.1"
 dependencies = [
  "comparable",
+ "linkme",
  "log",
  "proc-macro2",
  "puffin",
@@ -1510,6 +1525,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "linkme"
+version = "0.3.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3045e122bd98aef8ec3ad58ce84f0791f64e70163d1a02710af4aa11a4d54cc5"
+dependencies = [
+ "linkme-impl",
+]
+
+[[package]]
+name = "linkme-impl"
+version = "0.3.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77060ebe535362c3da75682cd17b0431017b6e7c5661e714fc69a7ad017d1301"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1910,6 +1945,7 @@ dependencies = [
  "libafl_bolts",
  "libafl_targets",
  "libc",
+ "linkme",
  "log",
  "log4rs",
  "nix 0.29.0",
@@ -2439,6 +2475,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "signature-macro"
+version = "0.0.1"
+dependencies = [
+ "comparable",
+ "constructor-macro",
+ "extractable-macro",
+ "linkme",
+ "log",
+ "proc-macro2",
+ "puffin",
+ "quote",
+ "serde",
+ "syn 2.0.114",
+]
+
+[[package]]
 name = "simd-adler32"
 version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2482,6 +2534,7 @@ dependencies = [
  "extractable-macro",
  "foreign-types",
  "libssh-sys",
+ "linkme",
  "log",
  "puffin",
  "puffin-build",
@@ -2661,12 +2714,14 @@ version = "0.1.0"
 dependencies = [
  "bindgen 0.69.5",
  "comparable",
+ "constructor-macro",
  "criterion",
  "env_logger 0.10.2",
  "extractable-macro",
  "hex",
  "itertools 0.13.0",
  "libc",
+ "linkme",
  "log",
  "once_cell",
  "puffin",

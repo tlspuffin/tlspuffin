@@ -186,7 +186,7 @@ fn test_seed_bitmut_cve_2022_38153(put: &str) {
     let mut mutant_tries = 0;
     let trace = seed_successful12_with_tickets.build_trace();
     let runner = default_runner_for(put);
-    let path_make_message = (9, vec![1, 0]);
+    let path_make_message = (9, vec![1, 0, 1, 0, 1, 0]);
     for _ in 0..50 {
         let _ = runner.execute(trace.clone(), &mut 0).unwrap();
     }
@@ -209,7 +209,7 @@ fn test_seed_bitmut_cve_2022_38153(put: &str) {
         let ctx = runner
             .execute(seed_cve_simple_2022_38153.build_trace(), &mut 0)
             .unwrap();
-        let term_to_mutate = find_term_mut(&mut mutant, &path_make_message).unwrap();
+        let mut term_to_mutate = find_term_mut(&mut mutant, &path_make_message).unwrap();
         term_to_mutate.make_payload(&ctx).unwrap();
         // let long_vec: BytesInput = vec![42; 700].into(); -- Now reproduced with the following
         // mutations
@@ -243,10 +243,8 @@ fn test_seed_bitmut_cve_2022_38153(put: &str) {
                                 );
 
                                 if mut_idx == 27 {
-                                    if let Some(payload) = &find_term(&mutant, &path_make_message)
-                                        .as_ref()
-                                        .unwrap()
-                                        .payloads
+                                    if let Some(payload) =
+                                        &*find_term(&mutant, &path_make_message).unwrap().payloads()
                                     {
                                         log::error!(
                                             "[{all_tries}] [{j_mut}] ExpandLarge [{}] YESS: {}",
@@ -266,10 +264,7 @@ fn test_seed_bitmut_cve_2022_38153(put: &str) {
                     }
                 }
                 // Check length is long enough
-                if let Some(payload) = &find_term(&mutant, &path_make_message)
-                    .as_ref()
-                    .unwrap()
-                    .payloads
+                if let Some(payload) = &*find_term(&mutant, &path_make_message).unwrap().payloads()
                 {
                     // We mutate the payloads, so we need to make sure that the payload is readable
                     if payload.payload.len() > 250 {
@@ -369,7 +364,7 @@ W Fail to read a readable term (originated from ReadMessage), should never happe
 The ReadMessage mutation yields the same modification as the following ones, all at once:
 
 let path_make_message = (9, vec![]);
-let term_to_mutate = find_term_mut(&mut mutant, &path_make_message).unwrap();
+let mut term_to_mutate = find_term_mut(&mut mutant, &path_make_message).unwrap();
 term_to_mutate.make_payload(&ctx);
 // Reproduce correct record layer length
 term_to_mutate
