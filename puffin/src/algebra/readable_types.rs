@@ -251,7 +251,7 @@ macro_rules! __puffin_define_readable_types {
     // empty). `$name` is the final path segment — the signature identifier to which `_TYPEDEFS`
     // is appended.
     // ------------------------------------------------------------------
-    ([$($acc:tt)*] $name:ident, $pt:ident; $($t:ty),+ $(,)?) => {
+    ([$($acc:tt)*] $name:ident, $pt:ty; $($t:ty),+ $(,)?) => {
         const _: () = {
             $crate::paste::paste! {
                 #[$crate::linkme::distributed_slice($($acc)* [<$name _TYPEDEFS>])]

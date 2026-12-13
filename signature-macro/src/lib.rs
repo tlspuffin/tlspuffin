@@ -80,7 +80,8 @@ use syn::Token;
 ///
 /// The expansion names the derives by absolute path (`::comparable::Comparable` and friends), so
 /// the crate needs `comparable`, `extractable-macro`, and `constructor-macro`  as
-/// dependencies, but *no* `use` for any of them.
+/// dependencies, but *no* `use` for any of them. With `Comparable`, it also glob-imports `vec!`
+/// and `Vec` from `puffin`, so that the type works in a `no_std` crate.
 #[proc_macro_attribute]
 pub fn signature(
     args: proc_macro::TokenStream,
@@ -221,7 +222,16 @@ fn expand(args: Args, mut input: syn::DeriveInput) -> syn::Result<TokenStream> {
             .push(syn::parse_quote!(#[constructor(#signature, #protocol_types)]));
     }
 
-    Ok(quote! { #input })
+    // `Comparable`'s output names `vec!` and `Vec` bare, which a `no_std` crate lacks. A glob
+    // import is shadowed by the module's own imports and may repeat, unlike `use alloc::vec;`.
+    let alloc_import = (!args.disabled.comparable).then(|| {
+        quote! {
+            #[allow(unused_imports)]
+            use ::puffin::__alloc::*;
+        }
+    });
+
+    Ok(quote! { #alloc_import #input })
 }
 
 /// The trait names the type already derives, by last path segment, so that both `Comparable` and

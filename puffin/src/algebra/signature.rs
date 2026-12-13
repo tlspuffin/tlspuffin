@@ -769,7 +769,7 @@ macro_rules! __puffin_define_sig_decentral {
     // The static name uses only the first function to keep identifiers short.
     // Including every function name causes file-name-too-long errors when
     // rustdoc generates per-item HTML files on Linux (NAME_MAX = 255 bytes).
-    ([$($acc:tt)*] $name:ident, $pt:ident; $first_f:ident $([$first_flags:expr])* $($f:ident $([$flags:expr])*)*) => {
+    ([$($acc:tt)*] $name:ident, $pt:ty; $first_f:ident $([$first_flags:expr])* $($f:ident $([$flags:expr])*)*) => {
         $crate::paste::paste! {
             #[allow(non_upper_case_globals)]
             #[$crate::linkme::distributed_slice($($acc)* [<$name _FNDEFS>])]
@@ -777,7 +777,7 @@ macro_rules! __puffin_define_sig_decentral {
                 $crate::algebra::signature::SignatureDefinitionFactory<$pt> =
             || {
                 use $crate::algebra::dynamic_function::{make_dynamic, FunctionAttributes};
-                vec![
+                ::std::vec![
                     {
 
                         let mut _attrs = FunctionAttributes::default();

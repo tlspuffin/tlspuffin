@@ -264,7 +264,7 @@ macro_rules! define_list_types {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __puffin_define_list_types {
-    ([$($acc:tt)*] $name:ident, $pt:ident; $($t:ty),+ $(,)?) => {
+    ([$($acc:tt)*] $name:ident, $pt:ty; $($t:ty),+ $(,)?) => {
         const _: () = {
             $crate::paste::paste! {
                 #[$crate::linkme::distributed_slice($($acc)* [<$name _LISTDEFS>])]
