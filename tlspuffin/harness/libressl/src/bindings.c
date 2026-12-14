@@ -113,6 +113,12 @@ X509_STORE *make_store(const PEM *const *pems, size_t store_length)
 
 SSL_CTX *set_cert(SSL_CTX *ssl_ctx, const PEM *pem_cert)
 {
+    // NULL: an earlier step failed and freed the context
+    if (ssl_ctx == NULL)
+    {
+        return NULL;
+    }
+
     X509 *cert = load_inmem_cert(pem_cert);
     if (cert == NULL)
     {
@@ -133,6 +139,12 @@ SSL_CTX *set_cert(SSL_CTX *ssl_ctx, const PEM *pem_cert)
 
 SSL_CTX *set_pkey(SSL_CTX *ssl_ctx, const PEM *pem_pkey)
 {
+    // NULL: an earlier step failed and freed the context
+    if (ssl_ctx == NULL)
+    {
+        return NULL;
+    }
+
     EVP_PKEY *pkey = load_inmem_pkey(pem_pkey);
     if (pkey == NULL)
     {
@@ -153,6 +165,12 @@ SSL_CTX *set_pkey(SSL_CTX *ssl_ctx, const PEM *pem_pkey)
 
 SSL_CTX *set_store(SSL_CTX *ssl_ctx, const PEM *const *pems, size_t store_length)
 {
+    // NULL: an earlier step failed and freed the context
+    if (ssl_ctx == NULL)
+    {
+        return NULL;
+    }
+
     X509_STORE *store = make_store(pems, store_length);
     if (store == NULL)
     {

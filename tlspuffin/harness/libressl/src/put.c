@@ -104,6 +104,7 @@ static RESULT get_result(AGENT agent, int retcode, bool allow_would_block);
 
 static bool recreate_ssl_from_agent_ctx(AGENT agent);
 static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor);
+static void release_claimer(AGENT agent);
 
 static bool is_numeric_token(const char *token)
 {
@@ -1105,11 +1106,7 @@ AGENT openssl_create(const TLS_AGENT_DESCRIPTOR *descriptor)
 
 void openssl_destroy(AGENT agent)
 {
-    if (agent->claimer != NULL)
-    {
-        agent->claimer->destroy(agent->claimer->context);
-        free(agent->claimer);
-    }
+    release_claimer(agent);
 
     SSL_CTX_free(agent->ctx);
     SSL_free(agent->ssl);
@@ -1280,17 +1277,34 @@ bool openssl_is_successful(AGENT agent)
     return (strstr(openssl_describe_state(agent), "SSL negotiation finished successfully") != NULL);
 }
 
-void openssl_register_claimer(AGENT agent, const CLAIMER_CB *claimer)
+// Destroys the claimer of the agent, unless it is the static default one, which takes its place.
+static void release_claimer(AGENT agent)
 {
-    if (agent->claimer != NULL)
+    if (agent->claimer != NULL && agent->claimer != &DEFAULT_CLAIMER_CB)
     {
         agent->claimer->destroy(agent->claimer->context);
-        free(agent->claimer);
+        free((void *)agent->claimer);
     }
+    agent->claimer = &DEFAULT_CLAIMER_CB;
+}
 
-    CLAIMER_CB *new_claimer = malloc(sizeof(CLAIMER_CB));
-    memcpy(new_claimer, claimer, sizeof(CLAIMER_CB));
-    agent->claimer = new_claimer;
+void openssl_register_claimer(AGENT agent, const CLAIMER_CB *claimer)
+{
+    release_claimer(agent);
+
+    if (claimer != &DEFAULT_CLAIMER_CB)
+    {
+        CLAIMER_CB *new_claimer = malloc(sizeof(CLAIMER_CB));
+        if (new_claimer == NULL)
+        {
+            // the agent owns the claimer it is given: destroy it rather than lose it
+            _log(PUFFIN.error, "cannot allocate the claimer: the claims of the agent are lost");
+            claimer->destroy(claimer->context);
+            return;
+        }
+        memcpy(new_claimer, claimer, sizeof(CLAIMER_CB));
+        agent->claimer = new_claimer;
+    }
 }
 
 RESULT openssl_add_inbound(AGENT agent, const uint8_t *bytes, size_t length, size_t *written)
@@ -1345,6 +1359,10 @@ void openssl_set_protocol_version(SSL_CTX *ssl_ctx, int version)
 AGENT openssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     SSL_CTX *ssl_ctx = SSL_CTX_new(TLS_method());
+    if (ssl_ctx == NULL)
+    {
+        return NULL;
+    }
 
 #ifdef SSL_OP_ENABLE_MIDDLEBOX_COMPAT
     SSL_CTX_clear_options(ssl_ctx, SSL_OP_ENABLE_MIDDLEBOX_COMPAT);
@@ -1419,6 +1437,10 @@ AGENT openssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
 AGENT openssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     SSL_CTX *ssl_ctx = SSL_CTX_new(TLS_method());
+    if (ssl_ctx == NULL)
+    {
+        return NULL;
+    }
 
 #ifdef SSL_OP_ALLOW_NO_DHE_KEX
     SSL_CTX_set_options(ssl_ctx, SSL_OP_ALLOW_NO_DHE_KEX);
@@ -1492,34 +1514,27 @@ AGENT openssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
     return agent;
 }
 
+// Makes the agent of <ssl_ctx>, which it owns: the context is freed if the agent cannot be made.
 static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     SSL *ssl = SSL_new(ssl_ctx);
-    if (ssl == NULL)
-    {
-        return NULL;
-    }
-
     AGENT agent = malloc(sizeof(struct AGENT_TYPE));
-    if (agent == NULL)
+    BIO *in = BIO_new(BIO_s_mem());
+    BIO *out = BIO_new(BIO_s_mem());
+    if (ssl == NULL || agent == NULL || in == NULL || out == NULL)
     {
+        BIO_free(in);
+        BIO_free(out);
         SSL_free(ssl);
+        free(agent);
+        SSL_CTX_free(ssl_ctx);
         return NULL;
     }
 
     agent->name = descriptor->name;
     agent->ssl = ssl;
-    agent->in = BIO_new(BIO_s_mem());
-    agent->out = BIO_new(BIO_s_mem());
-
-    if (agent->in == NULL || agent->out == NULL)
-    {
-        BIO_free(agent->in);
-        BIO_free(agent->out);
-        SSL_free(ssl);
-        free(agent);
-        return NULL;
-    }
+    agent->in = in;
+    agent->out = out;
 
     agent->claimer = NULL;
     openssl_register_claimer(agent, &DEFAULT_CLAIMER_CB);
