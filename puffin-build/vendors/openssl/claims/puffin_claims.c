@@ -187,8 +187,8 @@ void fill_claim(SSL *s, Claim *claim)
         // no need to free "cert", only peer_cert needs to be cleared
     }
 
-    // peer cert
-    const X509 *peer_cert = SSL_get_peer_certificate(s);
+    // peer cert: a new reference, freed below (X509_free takes a non-const pointer)
+    X509 *peer_cert = SSL_get_peer_certificate(s);
     if (peer_cert != NULL)
     {
         const EVP_PKEY *peer_cert_pkey = X509_get0_pubkey(peer_cert);
