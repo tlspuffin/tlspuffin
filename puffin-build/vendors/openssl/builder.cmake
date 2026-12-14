@@ -116,9 +116,21 @@ list(APPEND CONFIGURE_COMMANDS COMMAND
       ${CONFIGURE_EXE} ${CFLAGS} ${CONFIGURE_FLAGS} ${OPENSSL_TARGET}
 )
 
+# make's jobs: OpenSSL <= 1.1.0 builds with one only; later versions with CMAKE_BUILD_PARALLEL_LEVEL
+# when it is set, else as many as make likes. This make runs from a recipe of the top-level build
+# without its job server (make warns "jobserver unavailable"): `cmake --build`'s own limit does not
+# reach it, and a bare -j started every compilation at once (a load of 23 on 12 cores for 4.1.1).
+if(VENDOR_VERSION_ORDER VERSION_LESS_EQUAL "1.1.0")
+  set(OPENSSL_MAKE_JOBS -j1)
+elseif(NOT "$ENV{CMAKE_BUILD_PARALLEL_LEVEL}" STREQUAL "")
+  set(OPENSSL_MAKE_JOBS "-j$ENV{CMAKE_BUILD_PARALLEL_LEVEL}")
+else()
+  set(OPENSSL_MAKE_JOBS -j)
+endif()
+
 list(APPEND BUILD_COMMANDS
   COMMAND make -C "<SOURCE_DIR>" depend
-  COMMAND make -C "<SOURCE_DIR>" $<IF:$<VERSION_LESS_EQUAL:${VENDOR_VERSION_ORDER},1.1.0>,-j1,-j>
+  COMMAND make -C "<SOURCE_DIR>" ${OPENSSL_MAKE_JOBS}
 )
 
 set(tls12 yes)
