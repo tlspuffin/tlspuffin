@@ -198,6 +198,11 @@ where
     S: AsRef<str>,
     PB: ProtocolBehavior + Clone,
 {
+    // The leak oracle is armed first, while the process has a single thread: the threads started
+    // later (the TUI's, a watchdog's) have their memory ignored, which forked children (a fuzzer's
+    // clients, `execute`) need. Its state is logged with ASan's, below.
+    let leak_oracle = crate::fuzzer::sanitizer::lsan::arm::<PB>();
+
     // Parsing CLI arguments
     let matches = create_app(title).get_matches();
 
@@ -265,6 +270,20 @@ where
     }
 
     asan_info();
+    if let Some(state) = leak_oracle {
+        log::info!("Leak oracle: {state}");
+        if !matches!(
+            state,
+            crate::fuzzer::sanitizer::lsan::OracleState::Unavailable(_)
+        ) && crate::fuzzer::sanitizer::asan::leak_check_at_exit() != Some(false)
+        {
+            log::warn!(
+                "LeakSanitizer checks the whole process again when it exits (leak_check_at_exit \
+                 is not 0): set leak_check_at_exit=0 in ASAN_OPTIONS, the leak oracle checks after \
+                 each trace"
+            );
+        }
+    }
 
     // Set up config
     let mut config = FuzzerConfig {

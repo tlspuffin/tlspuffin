@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
 use crate::execution::{run_in_subprocess_raw, ForkError, RawStatus, Runner, TraceRunner};
+use crate::fuzzer::sanitizer::lsan::{self, abort_on_leak, LeakWindow};
 use crate::protocol::ProtocolBehavior;
 use crate::trace::{ConfigTrace, Trace};
 
@@ -276,6 +277,8 @@ pub fn execute_outcome<PB: ProtocolBehavior>(
     let mut result_file = tempfile::tempfile().map_err(fork_error)?;
     let mut stderr_file = tempfile::tempfile().map_err(fork_error)?;
 
+    // armed in the parent, while it may still have a single thread: the child inherits it
+    lsan::arm::<PB>();
     let status = run_in_subprocess_raw(
         || {
             use std::os::fd::AsRawFd;
@@ -287,31 +290,42 @@ pub fn execute_outcome<PB: ProtocolBehavior>(
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 for (n, execution) in executions.iter().enumerate() {
                     let last = n + 1 == executions.len();
-                    match runner.execute_config(&execution.trace, execution.config, &mut 0) {
-                        Ok(_) => (),
-                        Err(e @ Error::SecurityClaim(message)) if last => {
-                            // the line the bench's replays have always parsed
-                            log::info!("{e}");
-                            return ChildResult::Violation {
-                                message: message.to_string(),
-                            };
-                        }
-                        Err(e) => {
-                            // the line the bench's replays have always parsed
-                            log::info!("{e}");
-                            return ChildResult::Error {
-                                message: if last {
-                                    e.to_string()
-                                } else {
-                                    format!(
-                                        "execution {} of {} failed: {e}",
-                                        n + 1,
-                                        executions.len()
-                                    )
-                                },
-                                setup: !last,
-                            };
-                        }
+                    // the leak oracle judges the memory of each execution, once its agents are
+                    // dropped: a leak aborts, whatever the execution's own result
+                    let leak_window = LeakWindow::open::<PB>();
+                    let result =
+                        match runner.execute_config(&execution.trace, execution.config, &mut 0) {
+                            Ok(_) => None,
+                            Err(e @ Error::SecurityClaim(message)) if last => {
+                                // the line the bench's replays have always parsed
+                                log::info!("{e}");
+                                Some(ChildResult::Violation {
+                                    message: message.to_string(),
+                                })
+                            }
+                            Err(e) => {
+                                // the line the bench's replays have always parsed
+                                log::info!("{e}");
+                                Some(ChildResult::Error {
+                                    message: if last {
+                                        e.to_string()
+                                    } else {
+                                        format!(
+                                            "execution {} of {} failed: {e}",
+                                            n + 1,
+                                            executions.len()
+                                        )
+                                    },
+                                    setup: !last,
+                                })
+                            }
+                        };
+                    abort_on_leak(
+                        leak_window.close(),
+                        &format!("execution {} of {}", n + 1, executions.len()),
+                    );
+                    if let Some(result) = result {
+                        return result;
                     }
                 }
                 ChildResult::Ok
