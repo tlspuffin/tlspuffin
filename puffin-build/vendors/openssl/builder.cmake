@@ -136,6 +136,10 @@ if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "3.0.0")
 endif()
 set(transcript_extraction yes)
 set(client_authentication_transcript_extraction yes)
+# the harness sets an agent's sigalgs with SSL_CTX_set1_sigalgs_list, which 1.0.2 introduced
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "1.0.2")
+  set(allow_setting_sigalgs yes)
+endif()
 # an agent reset with SSL_clear (use_clear) may negotiate another version than its previous
 # connection before 4.1.0 only: from then on, the version a connection negotiated is final
 # (negotiated_version, openssl/openssl#26465; checked by ssl_set_record_protocol_version since
