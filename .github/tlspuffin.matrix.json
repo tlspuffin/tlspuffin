@@ -119,6 +119,24 @@
     "labels": [
       "fast"
     ],
+    "name": "openssl411",
+    "mk_vendor": {
+      "vendor": "openssl",
+      "preset": "openssl411"
+    }
+  },
+  {
+    "labels": [],
+    "name": "openssl411-asan",
+    "mk_vendor": {
+      "vendor": "openssl",
+      "preset": "openssl411-asan"
+    }
+  },
+  {
+    "labels": [
+      "fast"
+    ],
     "name": "libressl333",
     "mk_vendor": {
       "vendor": "libressl",
@@ -133,6 +151,24 @@
     "mk_vendor": {
       "vendor": "libressl",
       "preset": "libressl421"
+    }
+  },
+  {
+    "labels": [
+      "fast"
+    ],
+    "name": "libressl441",
+    "mk_vendor": {
+      "vendor": "libressl",
+      "preset": "libressl441"
+    }
+  },
+  {
+    "labels": [],
+    "name": "libressl441-asan",
+    "mk_vendor": {
+      "vendor": "libressl",
+      "preset": "libressl441-asan"
     }
   },
   {
@@ -294,6 +330,42 @@
     }
   },
   {
+    "labels": [],
+    "name": "wolfssl580",
+    "mk_vendor": {
+      "vendor": "wolfssl",
+      "preset": "wolfssl580"
+    }
+  },
+  {
+    "labels": [
+      "fast"
+    ],
+    "name": "wolfssl584",
+    "mk_vendor": {
+      "vendor": "wolfssl",
+      "preset": "wolfssl584"
+    }
+  },
+  {
+    "labels": [
+      "fast"
+    ],
+    "name": "wolfssl594",
+    "mk_vendor": {
+      "vendor": "wolfssl",
+      "preset": "wolfssl594"
+    }
+  },
+  {
+    "labels": [],
+    "name": "wolfssl594-asan",
+    "mk_vendor": {
+      "vendor": "wolfssl",
+      "preset": "wolfssl594-asan"
+    }
+  },
+  {
     "labels": [
       "fast"
     ],
@@ -309,6 +381,24 @@
     "mk_vendor": {
       "vendor": "boringssl",
       "preset": "boringssl20260508-asan"
+    }
+  },
+  {
+    "labels": [
+      "fast"
+    ],
+    "name": "boringssl20261208",
+    "mk_vendor": {
+      "vendor": "boringssl",
+      "preset": "boringssl20261208"
+    }
+  },
+  {
+    "labels": [],
+    "name": "boringssl20261208-asan",
+    "mk_vendor": {
+      "vendor": "boringssl",
+      "preset": "boringssl20261208-asan"
     }
   }
 ]
