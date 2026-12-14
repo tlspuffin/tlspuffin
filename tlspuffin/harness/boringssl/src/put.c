@@ -1101,6 +1101,14 @@ void boringssl_register_claimer(AGENT agent, const CLAIMER_CB *claimer)
     {
         // Copy the CLAIMER_CB — the caller's struct may be stack-allocated.
         CLAIMER_CB *new_claimer = malloc(sizeof(CLAIMER_CB));
+        if (new_claimer == NULL)
+        {
+            // the agent owns the claimer it is given: destroy it rather than lose it
+            _log(PUFFIN.error, "cannot allocate the claimer: the claims of the agent are lost");
+            claimer->destroy(claimer->context);
+            agent->claimer = &DEFAULT_CLAIMER_CB;
+            return;
+        }
         memcpy(new_claimer, claimer, sizeof(CLAIMER_CB));
         agent->claimer = new_claimer;
     }
