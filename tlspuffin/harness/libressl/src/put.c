@@ -590,9 +590,11 @@ static void fill_claim(AGENT agent, struct Claim *claim)
     X509 *peer_cert = SSL_get_peer_certificate(agent->ssl);
     claim->peer_authentication = (peer_cert != NULL);
 
-    // Session ID
+    // Session ID (LibreSSL's SSL_SESSION_get_id dereferences the session without checking it)
     unsigned int sess_id_len = 0;
-    const unsigned char *sess_id = SSL_SESSION_get_id(SSL_get_session(agent->ssl), &sess_id_len);
+    const SSL_SESSION *current_session = SSL_get_session(agent->ssl);
+    const unsigned char *sess_id =
+        current_session != NULL ? SSL_SESSION_get_id(current_session, &sess_id_len) : NULL;
     if (sess_id != NULL && sess_id_len > 0)
     {
         claim->session_id.length = MIN(sess_id_len, CLAIM_SESSION_ID_LENGTH);
