@@ -8,8 +8,9 @@ patch(FIRST_OF ${CMAKE_CURRENT_LIST_DIR}/patches/reset_drbg.patch
                ${CMAKE_CURRENT_LIST_DIR}/patches/reset_drbg-since-20261208.patch)
 patch(FILE ${CMAKE_CURRENT_LIST_DIR}/patches/per_message_records.patch)
 
-# Swap TLS 1.3 cipher preference: AES-256-GCM first (matching OpenSSL default).
-list(APPEND PATCH_COMMANDS COMMAND ${CMAKE_COMMAND} -DFILE=<SOURCE_DIR>/ssl/handshake_client.cc -P "${CMAKE_CURRENT_LIST_DIR}/patch_cipher_order.cmake")
+# Swap TLS 1.3 cipher preference: AES-256-GCM first (matching OpenSSL default), in the file that has
+# the default table (it moved in 0.20260903.0).
+list(APPEND PATCH_COMMANDS COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=<SOURCE_DIR> -P "${CMAKE_CURRENT_LIST_DIR}/patch_cipher_order.cmake")
 
 # Relax session ID validation: allow echoed synthetic session IDs (for fuzzing).
 list(APPEND PATCH_COMMANDS COMMAND ${CMAKE_COMMAND} -DFILE=<SOURCE_DIR>/ssl/handshake_client.cc -P "${CMAKE_CURRENT_LIST_DIR}/patch_session_id.cmake")
