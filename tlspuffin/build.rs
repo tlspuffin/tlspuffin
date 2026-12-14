@@ -43,11 +43,11 @@ fn main() {
     );
 
     let out_dir = Path::new(&std::env::var("OUT_DIR").unwrap()).join("harness_bundle");
-    let puts: Vec<Put> = vendor_dir::from_env()
-        .all()
-        .iter()
-        .filter_map(harness)
-        .collect();
+    // the harness of every build of the vendor directory is linked: run again when one is added or
+    // removed, not only when a build already linked changes
+    let vendor_dir = vendor_dir::from_env();
+    vendor_dir.print_rerun_if_changed();
+    let puts: Vec<Put> = vendor_dir.all().iter().filter_map(harness).collect();
 
     let bundle = harness::bundle(puts).build(out_dir);
     if cfg!(target_os = "linux") {
