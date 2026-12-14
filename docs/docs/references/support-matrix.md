@@ -18,6 +18,13 @@ Then build *tlspuffin* with the harnesses (CPUTs) of all the libraries that have
 cargo build --release -p tlspuffin --features=cputs
 ```
 
+Every build of `vendor/` is linked into the same binary, several versions of a library included
+(two BoringSSL builds too: each PUT is linked apart, and a C++ PUT without section groups). The
+latest release of each library (presets.toml `latest`, checked by `mk_vendor check-latest`) is in
+the tables below. The CI tests each build alone; the latest releases were also tested together with
+`openssl340`, `boringssl20260508`, `libressl333`, `libressl421`, `wolfssl580` and `wolfssl584` in
+one `vendor/` (the test of linking two BoringSSL builds, which the CI does not run).
+
 ASAN is a modifier of the name (e.g. `openssl:3.4.0,asan`, also written `openssl:openssl340-asan`): `mk_vendor modifiers <vendor>` lists them.
 
 <Tabs>
@@ -25,6 +32,7 @@ ASAN is a modifier of the name (e.g. `openssl:3.4.0,asan`, also written `openssl
   <TabItem value="openssl" label="OpenSSL" default>
     | Version    | ASAN support[^1]  | security claims | transcript extraction | mk_vendor preset[^2]   |
     | :--------: | :---------------: | :-------------: | :-------------------: | ---------------------- |
+    | 4.1.1      | yes               | yes             | yes                   | `openssl:openssl411`   |
     | 3.4.1      | yes               | yes             | yes                   | `openssl:openssl341`   |
     | 3.4.0      | yes               | yes             | yes                   | `openssl:openssl340`   |
     | 3.2.0      | yes               | yes             | yes                   | `openssl:openssl320`   |
@@ -39,6 +47,7 @@ ASAN is a modifier of the name (e.g. `openssl:3.4.0,asan`, also written `openssl
   <TabItem value="libressl" label="LibreSSL">
     | Version    | ASAN support[^1]  | security claims | transcript extraction | mk_vendor preset[^2]                             |
     | :--------: | :---------------: | :-------------: | :-------------------: | ------------------------------------------------ |
+    | 4.4.1      | yes               | yes             | yes                   | `libressl:libressl441`                           |
     | 4.2.1      | yes               | yes             | yes                   | `libressl:libressl421`                           |
     | 3.3.3      | yes               | yes             | yes                   | `libressl:libressl333`                           |
   </TabItem>
@@ -46,6 +55,7 @@ ASAN is a modifier of the name (e.g. `openssl:3.4.0,asan`, also written `openssl
   <TabItem value="wolfssl" label="wolfSSL">
     | Version    | ASAN support[^1]  | security claims | transcript extraction | mk_vendor preset[^2]                             |
     | :--------: | :---------------: | :-------------: | :-------------------: | ------------------------------------------------ |
+    | 5.9.4      | yes               | yes             | yes                   | `wolfssl:wolfssl594`  |
     | 5.8.4      | yes               | yes             | yes                   | `wolfssl:wolfssl584`  |
     | 5.8.0      | yes               | yes             | yes                   | `wolfssl:wolfssl580`  |
     | 5.7.2      | yes               | yes             | yes                   | `wolfssl:wolfssl572`  |
@@ -65,10 +75,41 @@ ASAN is a modifier of the name (e.g. `openssl:3.4.0,asan`, also written `openssl
   <TabItem value="boringssl" label="BoringSSL">
     | Version    | ASAN support[^1]  | security claims | transcript extraction | mk_vendor preset[^2]   |
     | :--------: | :---------------: | :-------------: | :-------------------: | ---------------------- |
+    | 0.20261208.0 | yes             | yes             | yes                   | `boringssl:boringssl20261208` |
     | 0.20260508.0 | yes             | yes             | yes                   | `boringssl:boringssl20260508` |
+    | 1.1.1g+git.368d0d87d0bd | no[^5] | no[^5]       | no[^5]                | `boringssl:boringssl202403` |
+    | 1.1.1g+git.698aa894c964 | no[^5] | no[^5]       | no[^5]                | `boringssl:boringssl202311` |
   </TabItem>
 
 </Tabs>
+
+BoringSSL tags dated releases, `0.<YYYYMMDD>.0`: its presets take them (`main` is `boringssl:upstream`).
+
+## Capabilities
+
+A PUT's capabilities say what its harness can do; a test or a seed that needs one runs only on the
+PUTs that have it (`filter = all(tls13, allow_setting_sigalgs)` in `test_puts`, `put.supports(...)`
+in the seed corpora). A builder sets them (`set(<capability> yes)` in
+`puffin-build/vendors/<vendor>/builder.cmake`), and only those listed in
+`puffin-build/cmake/builder/cmake/vendorinfo.sh.in` reach the build's metadata (`vendor/<build>/.metadata`).
+
+| Capability | The PUT … | OpenSSL | BoringSSL | LibreSSL | wolfSSL |
+| ---------- | --------- | ------- | --------- | -------- | ------- |
+| `tls12`, `tls13` | negotiates TLS 1.2, TLS 1.3 | 1.2: all; 1.3: ≥ 1.1.1 | all | all | all |
+| `tls12_session_resumption` | resumes a TLS 1.2 session with a ticket | all | all | all | ≥ 5.0 |
+| `tls13_session_resumption` | resumes a TLS 1.3 session with a PSK | ≥ 1.1.1 | all | no | ≥ 5.0 |
+| `psk_ke_support` | resumes in TLS 1.3 without (EC)DHE (`psk_ke`) | ≥ 1.1.1 | no (`psk_dhe_ke` only) | no | ≥ 5.0 |
+| `allow_setting_tls12_ciphers` | uses the TLS 1.2 suites of its descriptor | ≥ 3.4.0 | all | all | all |
+| `allow_setting_tls13_ciphers` | uses the TLS 1.3 suites of its descriptor | ≥ 3.0.0 | ≥ 0.20260903.0 (and `main`) | all | all |
+| `allow_setting_sigalgs` | uses the signature algorithms of its descriptor | ≥ 1.0.2 | all | no | ≥ 5.1.0 |
+| `transcript_extraction` | gives the transcript hashes in its claims | all | all | all | all |
+| `client_authentication_transcript_extraction` | … including the one up to the client's Certificate | all | all | all | all |
+| `clear_reuse_other_version` | negotiates another version after a reset with `SSL_clear` | < 4.1.0 | no | no | no |
+| `disable_postauth` | was built without post-handshake authentication (option `postauth` off) | no | no | no | `no-postauth` builds |
+
+Measured on the builds `openssl340`, `openssl411`, `boringssl20260508`, `boringssl20261208`,
+`libressl333`, `libressl421`, `libressl441`, `wolfssl580`, `wolfssl584` and `wolfssl594` (their
+`.metadata`); the other versions follow their builder's conditions.
 
 ## SSH (*sshpuffin*)
 
@@ -97,6 +138,7 @@ Its single-PUT objective oracle is the entity-authentication oracle[^3]; a versi
 
 </Tabs>
 
+[^5]: **does not build**: the first patch of the BoringSSL builder (`patches/no_asan.patch`) no longer applies to these two commits of 2023 and 2024 (`CMakeLists.txt:148`), and the C harness was never run on them.
 [^1]: ASAN is available on platforms where *Clang* has [support for ASAN](https://clang.llvm.org/docs/AddressSanitizer.html#supported-platforms)
 [^2]: [*mk_vendor*](./mk_vendor) let you build a preset library independently of *tlspuffin*'s cargo-based build system, by running `./tools/mk_vendor make <preset>`
 [^3]: The entity-authentication oracle (`SshSecurityViolationPolicy`) has three invariants, each checked by the harness: **C1**, a client is never keyed without the server's host-key signature having verified; **C2**, a client never accepts user-authentication success before it is keyed; **S1**, a server never authenticates a client its harness did not approve. *yes*: instrumented on that version (its accessors are compiled in), no false alarm on the honest seed corpus, and shown to fire. C1 and S1 were shown to fire on every version marked *yes*, by mutation tests that disable the harness's record. C1 also fires on the CVE-2025-11625 witness (wolfSSH 1.4.20). C2 fires on the CVE-2025-14942 witness (wolfSSH 1.4.20, 1.4.21) and on the WOLFSSH-F-7628 witness (wolfSSH 1.5.0), a bug without CVE that C2 found; on 1.6.0 neither fires. On libssh, C2 was shown to fire by a mutation test of the client's authentication state.
