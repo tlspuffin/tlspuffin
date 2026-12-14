@@ -90,7 +90,14 @@ set(tls13_session_resumption yes)
 set(transcript_extraction yes)
 set(client_authentication_transcript_extraction yes)
 set(allow_setting_tls12_ciphers yes)
-set(allow_setting_tls13_ciphers no)
+# the harness sets the TLS 1.3 suites with SSL_CTX_set1_tls13_ciphers, which 0.20260903.0 introduced
+# (main, 999999, has it too); the 1.1.1g+git.… commits are older than every 0.2026….0 release
+if((VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "0.20260903.0" AND VENDOR_VERSION_ORDER VERSION_LESS "1")
+   OR VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "999999")
+  set(allow_setting_tls13_ciphers yes)
+else()
+  set(allow_setting_tls13_ciphers no)
+endif()
 set(allow_setting_sigalgs yes)
 
 list(APPEND INSTALL_COMMANDS COMMAND ${CMAKE_COMMAND} -E make_directory "<INSTALL_DIR>/${CMAKE_INSTALL_LIBDIR}/")
