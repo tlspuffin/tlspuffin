@@ -66,7 +66,9 @@ if [ ! -d "$crash_dir" ] || [ -z "$(ls -A "$crash_dir")" ]; then
 fi
 
 
-export ASAN_OPTIONS=detect_leaks=0
+# leaks reproduce (the leak oracle, puffin/src/fuzzer/sanitizer/lsan.rs), with whole allocation
+# stacks: the fast unwinder stops in libraries built without frame pointers
+export ASAN_OPTIONS=detect_leaks=1:leak_check_at_exit=0:malloc_context_size=30:fast_unwind_on_malloc=0
 export TIMEFORMAT="%Rs"
 export RUST_LOG=warn
 

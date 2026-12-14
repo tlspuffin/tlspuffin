@@ -17,7 +17,7 @@ set -euo pipefail
 run=$1; bin=$(realpath "$2"); put=$3; corpus=$4; shift 4
 [ -e "$run/seeds" ] && { echo "$run/seeds exists: remove it first" >&2; exit 1; }
 mkdir -p "$run/seeds"
-env_args=(TMPDIR=/tmp ASAN_OPTIONS=abort_on_error=1:detect_leaks=0)
+env_args=(TMPDIR=/tmp ASAN_OPTIONS=abort_on_error=1:detect_leaks=1:leak_check_at_exit=0:malloc_context_size=2)
 if [ "$corpus" != none ]; then
   (cd "$run" && env "${env_args[@]}" "$bin" -T "$put" seed --corpus "$corpus" > seed.log 2>&1) \
     || { echo "the seeds of $corpus could not be written: see $run/seed.log" >&2; exit 1; }
