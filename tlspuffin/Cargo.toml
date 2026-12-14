@@ -89,6 +89,11 @@ harness = false
 name = "catalogue"
 harness = false
 
+# a `main` that arms the leak oracle while the process has a single thread (see the file)
+[[test]]
+name = "leak_oracle"
+harness = false
+
 [[bin]]
 name = "tlspuffin"
 path = "src/main.rs"
