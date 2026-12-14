@@ -576,6 +576,22 @@ AGENT openssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
     return agent;
 }
 
+// The agent keeps the scalar fields of its descriptor only: the pointers of the caller's
+// descriptor (certificates, keys, cipher, group and signature algorithm strings) do not outlive the
+// call to create (tls.h), and no later call reads them. Through a copy: the descriptor of a reset
+// may be the agent's own.
+static void keep_descriptor(AGENT agent, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    const TLS_AGENT_DESCRIPTOR kept = {
+        .name = descriptor->name,
+        .role = descriptor->role,
+        .tls_version = descriptor->tls_version,
+        .client_authentication = descriptor->client_authentication,
+        .server_authentication = descriptor->server_authentication,
+    };
+    memcpy((void *)&agent->descriptor, &kept, sizeof(kept));
+}
+
 // Makes the agent of <ssl_ctx>, which it owns: the context is freed if the agent cannot be made.
 static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
 {
@@ -602,7 +618,7 @@ static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor
     openssl_register_claimer(agent, &DEFAULT_CLAIMER_CB);
 
     SSL_set_bio(agent->ssl, agent->in, agent->out);
-    memcpy(&(agent->descriptor), descriptor, sizeof(TLS_AGENT_DESCRIPTOR));
+    keep_descriptor(agent, descriptor);
 
     agent->ctx = ssl_ctx;
 
