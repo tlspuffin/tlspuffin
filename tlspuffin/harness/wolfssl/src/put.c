@@ -10,6 +10,7 @@
 
 #include <claim-interface.h>
 
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
@@ -434,7 +435,9 @@ static void fill_claim(AGENT agent, struct Claim *claim)
         //_log(PUFFIN.warn, "wolfSSL_get_peer_certificate return NULL");
     }
 
-    int32_t secret_size = agent->ssl->specs.hash_size;
+    // the secrets of wolfSSL are SECRET_LEN (48) bytes long, those of the claims
+    // CLAIM_MAX_SECRET_SIZE (64): a longer hash would read past them
+    int32_t secret_size = MIN(agent->ssl->specs.hash_size, SECRET_LEN);
 
     if (agent->ssl->arrays != NULL)
     {
@@ -675,10 +678,9 @@ static int wolfssl_tls13secrets_callback(WOLFSSL *ssl,
             }
             fprintf(stderr, "\n");
 #endif
-            agent->secret_size = secret_size;
-            memcpy(agent->handshake_secret,
-                   ssl->arrays->preMasterSecret,
-                   MIN(secret_size, SECRET_LEN));
+            // the size of what is stored: fill_claim copies that many bytes of handshake_secret
+            agent->secret_size = MIN(secret_size, SECRET_LEN);
+            memcpy(agent->handshake_secret, ssl->arrays->preMasterSecret, agent->secret_size);
         }
         else
         {
@@ -1604,15 +1606,10 @@ static void wolfssl_rng_reseed(uint8_t const *buffer, size_t length)
     if ((buffer != NULL) && (length > 0))
     {
         clock_value = CLOCKVALUE_DEFAULT;
+        // the first bytes of the buffer, at most those of the seed: a shorter buffer was read past
+        // its end (and through an unaligned pointer)
         unsigned int seed = 0;
-        if (length <= sizeof(unsigned int))
-        {
-            seed = *((unsigned int *)buffer);
-        }
-        else
-        {
-            memcpy(&seed, buffer, sizeof(unsigned int));
-        }
+        memcpy(&seed, buffer, MIN(length, sizeof(unsigned int)));
 #ifdef __linux__
         srand48_r(seed, &rng_states);
 #else
@@ -1716,7 +1713,8 @@ static void AnalyseLogLevel()
     {
         if ((logLevel[i] == '=') || (logLevel[i] == ','))
         {
-            if ((i + 1) < logLevelSz)
+            // start[] keeps the first 255 directives: a longer RUST_LOG overflowed it
+            if ((i + 1) < logLevelSz && curIndex + 1 < sizeof(start) / sizeof(start[0]))
             {
                 curIndex++;
                 start[curIndex] = &(logLevel[i + 1]);
