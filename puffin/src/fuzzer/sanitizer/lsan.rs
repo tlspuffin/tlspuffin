@@ -184,6 +184,18 @@ mod imp {
     type MallocHook = unsafe extern "C" fn(*const libc::c_void, libc::size_t);
     type FreeHook = unsafe extern "C" fn(*const libc::c_void);
     type InstallHooksFn = unsafe extern "C" fn(Option<MallocHook>, Option<FreeHook>) -> libc::c_int;
+    type AllocStackFn = unsafe extern "C" fn(
+        *mut libc::c_void,
+        *mut *mut libc::c_void,
+        libc::size_t,
+        *mut libc::c_int,
+    ) -> libc::size_t;
+    type SymbolizeFn = unsafe extern "C" fn(
+        *mut libc::c_void,
+        *const libc::c_char,
+        *mut libc::c_char,
+        libc::size_t,
+    );
 
     /// The functions of the LSan runtime, found by `dlsym`: puffin links without them.
     struct Runtime {
@@ -282,6 +294,7 @@ mod imp {
                 );
             }
             // the first check: memory already lost could only be blamed on a trace
+            scrub_stack();
             if check() != 0 {
                 return OracleState::Disabled(
                     "memory was lost before the first trace (see LeakSanitizer's report above)"
@@ -339,11 +352,67 @@ mod imp {
                 ""
             }
         );
+        log_survivors(3);
+        scrub_stack();
         // SAFETY: the runtime's function, with its declared signature
         if unsafe { (runtime.check)() } != 0 {
             Verdict::Leaked
         } else {
             Verdict::NoLeak
+        }
+    }
+
+    /// Zeroes the stack below the caller. LeakSanitizer scans the stack of the checking thread from
+    /// its stack pointer up, as roots: a pointer to a lost block left in a slot of a returned frame
+    /// (of the trace, or of the code that lost it) would make it look reached.
+    #[inline(never)]
+    fn scrub_stack() {
+        let mut zeros = [0u8; 32 * 1024];
+        std::hint::black_box(&mut zeros);
+    }
+
+    /// Logs where the first `limit` blocks of the trace still allocated come from (debug level):
+    /// what makes a window need a check of LeakSanitizer. The stack is as deep as
+    /// `malloc_context_size` allows (2 by default: the allocator's caller).
+    fn log_survivors(limit: usize) {
+        if !log::log_enabled!(log::Level::Debug) {
+            return;
+        }
+        let (Some(alloc_stack), Some(symbolize)) = (
+            symbol::<AllocStackFn>(c"__asan_get_alloc_stack"),
+            symbol::<SymbolizeFn>(c"__sanitizer_symbolize_pc"),
+        ) else {
+            return;
+        };
+        // SAFETY: the window is closed: no hook uses the set
+        for block in unsafe { LIVE.pointers(limit) } {
+            let mut trace = [std::ptr::null_mut(); 16];
+            let mut thread = 0;
+            // SAFETY: the runtime's functions, with their declared signatures, on a block ASan
+            // allocated and that is still allocated; the buffers are as long as given
+            let frames = unsafe {
+                let depth = alloc_stack(
+                    block as *mut libc::c_void,
+                    trace.as_mut_ptr(),
+                    trace.len(),
+                    &mut thread,
+                );
+                trace[..depth.min(trace.len())]
+                    .iter()
+                    .skip(1) // the allocator
+                    .map(|pc| {
+                        let mut name = [0 as libc::c_char; 256];
+                        symbolize(*pc, c"%f".as_ptr(), name.as_mut_ptr(), name.len());
+                        std::ffi::CStr::from_ptr(name.as_ptr())
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            log::debug!(
+                "leak oracle: block {block:#x} of the trace still allocated, from {}",
+                frames.join(" < ")
+            );
         }
     }
 
@@ -468,6 +537,18 @@ mod imp {
 
         unsafe fn live(&self) -> usize {
             self.live.get()
+        }
+
+        /// The first `limit` blocks of the current window still allocated.
+        unsafe fn pointers(&self, limit: usize) -> Vec<usize> {
+            let generation = self.generation.get();
+            let slots = unsafe { &*self.slots.get() };
+            slots
+                .iter()
+                .filter(|slot| *slot >> 48 == generation && *slot & POINTER_MASK != TOMBSTONE)
+                .map(|slot| (slot & POINTER_MASK) as usize)
+                .take(limit)
+                .collect()
         }
 
         unsafe fn overflowed(&self) -> bool {

@@ -270,20 +270,6 @@ where
     }
 
     asan_info();
-    if let Some(state) = leak_oracle {
-        log::info!("Leak oracle: {state}");
-        if !matches!(
-            state,
-            crate::fuzzer::sanitizer::lsan::OracleState::Unavailable(_)
-        ) && crate::fuzzer::sanitizer::asan::leak_check_at_exit() != Some(false)
-        {
-            log::warn!(
-                "LeakSanitizer checks the whole process again when it exits (leak_check_at_exit \
-                 is not 0): set leak_check_at_exit=0 in ASAN_OPTIONS, the leak oracle checks after \
-                 each trace"
-            );
-        }
-    }
 
     // Set up config
     let mut config = FuzzerConfig {
@@ -376,6 +362,22 @@ where
             return ExitCode::FAILURE;
         }
     };
+
+    // after the logger is set up (the lines logged before it, ASan's included, are lost)
+    if let Some(state) = leak_oracle {
+        log::info!("Leak oracle: {state}");
+        if !matches!(
+            state,
+            crate::fuzzer::sanitizer::lsan::OracleState::Unavailable(_)
+        ) && crate::fuzzer::sanitizer::asan::leak_check_at_exit() != Some(false)
+        {
+            log::warn!(
+                "LeakSanitizer checks the whole process again when it exits (leak_check_at_exit \
+                 is not 0): set leak_check_at_exit=0 in ASAN_OPTIONS, the leak oracle checks after \
+                 each trace"
+            );
+        }
+    }
 
     if let Some(matches) = matches.subcommand_matches("seed") {
         let default_puts = put_registry.default_put_name().to_string();
