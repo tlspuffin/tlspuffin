@@ -699,7 +699,7 @@ static RESULT get_result(AGENT agent, int retcode, bool allow_would_block)
         break;
     default:
         error_type = malloc(32 * sizeof(char));
-        snprintf(error_type, sizeof(error_type), "UNKNOWN SSL ERROR %d", ssl_ecode);
+        snprintf(error_type, 32, "UNKNOWN SSL ERROR %d", ssl_ecode); // not sizeof: a pointer
         res = RESULT_ERROR_OTHER;
     }
 
