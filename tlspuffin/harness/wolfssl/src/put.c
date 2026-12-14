@@ -1120,7 +1120,7 @@ static AGENT make_agent(AGENT agent, TLS_AGENT_DESCRIPTOR const *descriptor)
     agent->secret_size = 0;
     memset(agent->handshake_secret, 0, SECRET_LEN);
 
-    memset((void *)&agent->claimer, 0, sizeof(CLAIMER_CB));
+    // the claimer in place is destroyed, not overwritten: it may hold the closure of the Rust side
     wolfssl_register_claimer(agent, &DEFAULT_CLAIMER_CB);
 
     wolfSSL_set_bio(agent->ssl, agent->in, agent->out);
@@ -1432,15 +1432,16 @@ static AGENT wolfssl_create_agent(TLS_AGENT_DESCRIPTOR const *descriptor,
                      128,
                      "wolfSSL_BIO_write failed to write descriptor->cert: %d",
                      int_retval);
+            wolfSSL_BIO_free(bio);
             goto ERROR__wolfssl_create_agent;
         }
         x509 = wolfSSL_PEM_read_bio_X509(bio, NULL, NULL, NULL);
+        wolfSSL_BIO_free(bio);
         if (x509 == NULL)
         {
             snprintf(error_msg, 128, "wolfSSL_PEM_read_bio_X509 failed to create certificat");
             goto ERROR__wolfssl_create_agent;
         }
-        wolfSSL_BIO_free(bio);
         int_retval = wolfSSL_CTX_use_certificate(agent->ctx, x509);
         wolfSSL_X509_free(x509);
 #else
