@@ -439,3 +439,177 @@ pub fn test_mutations(
         registry,
     )
 }
+
+/// The names in the filters of `test_puts` are cfgs that the build script sets for each PUT (its
+/// capabilities, vendor, instrumentation, preset name), and the macro allows unexpected cfgs: a
+/// misspelt name is a cfg no PUT has, and its test silently runs on none. These tests check every
+/// filter of this crate against the names a PUT can have.
+#[cfg(test)]
+mod filter_names {
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+
+    fn manifest_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    }
+
+    /// The capabilities and instrumentations of vendorinfo.sh.in (`$<$<BOOL:@tls13@>:tls13>`), and
+    /// `claimer`, which the script adds when the library has the claim symbols.
+    fn vendorinfo_names() -> BTreeSet<String> {
+        let path = manifest_dir().join("../puffin-build/cmake/builder/cmake/vendorinfo.sh.in");
+        let content = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        content
+            .split("$<$<BOOL:@")
+            .skip(1)
+            .filter_map(|rest| rest.split('@').next())
+            .map(String::from)
+            .chain(std::iter::once("claimer".to_string()))
+            .collect()
+    }
+
+    /// The vendors of puffin-build (their directories).
+    fn vendors() -> BTreeSet<String> {
+        std::fs::read_dir(manifest_dir().join("../puffin-build/vendors"))
+            .expect("puffin-build/vendors is readable")
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().to_str().map(String::from))
+            .collect()
+    }
+
+    fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn is_ident_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || c == '_'
+    }
+
+    /// The expressions after `filter =` in a source: a name, with its parenthesised arguments.
+    fn filters(content: &str) -> Vec<String> {
+        let mut found = vec![];
+        let mut rest = content;
+        while let Some(pos) = rest.find("filter") {
+            let preceded_by_ident = rest[..pos].chars().next_back().is_some_and(is_ident_char);
+            rest = &rest[pos + "filter".len()..];
+            if preceded_by_ident || rest.starts_with(is_ident_char) {
+                continue;
+            }
+            let Some(expr) = rest.trim_start().strip_prefix('=') else {
+                continue;
+            };
+            let expr = expr.trim_start();
+            let name_len = expr.find(|c| !is_ident_char(c)).unwrap_or(expr.len());
+            if name_len == 0 {
+                continue;
+            }
+            let mut end = name_len;
+            if expr[name_len..].starts_with('(') {
+                let mut depth = 0;
+                for (i, c) in expr[name_len..].char_indices() {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => continue,
+                    }
+                    if depth == 0 {
+                        end = name_len + i + 1;
+                        break;
+                    }
+                }
+            }
+            found.push(expr[..end].to_string());
+            rest = &expr[end..];
+        }
+        found
+    }
+
+    /// The names of `filter` that no PUT can have. Names starting with an upper-case letter
+    /// (vulnerability identifiers) are not checked; a vendor's name followed by a digit is a PUT.
+    fn unknown_names(
+        filter: &str,
+        known: &BTreeSet<String>,
+        vendors: &BTreeSet<String>,
+    ) -> Vec<String> {
+        filter
+            .split(|c| !is_ident_char(c))
+            .filter(|name| name.starts_with(|c: char| c.is_ascii_lowercase()))
+            .filter(|name| !["all", "any", "not"].contains(name))
+            .filter(|name| !known.contains(*name) && !vendors.contains(*name))
+            .filter(|name| {
+                !vendors.iter().any(|v| {
+                    name.strip_prefix(v.as_str())
+                        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+                })
+            })
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    fn filters_are_read_with_their_arguments() {
+        let source = concat!(
+            "#[apply(test_puts, filter = all(tls13, any(not(openssl), openssl340), not(libressl))\n)]\n",
+            "#[apply(test_puts, filter = tls12)]\nlet x = it.filter(|p| p);\n",
+            "#[apply(test_puts, attrs = [ignore], filter = boringssl20260508)]\n"
+        );
+        assert_eq!(
+            filters(source),
+            vec![
+                "all(tls13, any(not(openssl), openssl340), not(libressl))",
+                "tls12",
+                "boringssl20260508"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_misspelt_capability_is_unknown() {
+        let known = vendorinfo_names();
+        let vendors = vendors();
+        assert_eq!(
+            unknown_names(
+                "all(tls13, tls13_resumption, not(openssl101f), WITNESS_X, asan, claimer)",
+                &known,
+                &vendors
+            ),
+            vec!["tls13_resumption"]
+        );
+    }
+
+    #[test]
+    fn every_filter_names_what_a_put_can_have() {
+        let known = vendorinfo_names();
+        let vendors = vendors();
+        let mut files = vec![];
+        rust_files(&manifest_dir().join("src"), &mut files);
+        rust_files(&manifest_dir().join("tests"), &mut files);
+
+        let mut checked = 0;
+        let mut problems = vec![];
+        for file in files {
+            let content = std::fs::read_to_string(&file).unwrap();
+            for filter in filters(&content) {
+                checked += 1;
+                let unknown = unknown_names(&filter, &known, &vendors);
+                if !unknown.is_empty() {
+                    problems.push(format!("{}: {unknown:?} in `{filter}`", file.display()));
+                }
+            }
+        }
+        assert!(checked > 20, "only {checked} filters found");
+        assert!(
+            problems.is_empty(),
+            "names no PUT can have (misspelt capabilities?):\n{}",
+            problems.join("\n")
+        );
+    }
+}
