@@ -24,6 +24,7 @@ pub mod conversation;
 pub mod differential_rfc_violations;
 pub mod rustls;
 pub mod seeds;
+pub mod seeds_record;
 pub mod violation;
 pub mod vulnerabilities;
 

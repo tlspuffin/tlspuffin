@@ -65,8 +65,26 @@ fn run_checked(put: &str, trace: &T, what: &str) -> Result<Ctx, Error> {
 // -------------------------------------------------------------------------------------------------
 // Negative controls
 
+/// The seeds of the corpora on which the oracle reports a deviation of a PUT, (seed, vendor,
+/// violation): RFC 6066 §4 requires a client to abort when the server answers another maximum
+/// fragment length than the one it requested; a wolfSSL client checks that it requested the
+/// extension, not its value (`TLSX_MFL_Parse`), and negotiates the other value.
+const ORACLE_FINDINGS: &[(&str, &str, &str)] = &[
+    (
+        "seed_server_attacker_mfl_other_value",
+        "wolfssl",
+        "Negotiated max fragment length was not requested by the agent",
+    ),
+    (
+        "seed_server_attacker12_mfl_other_value",
+        "wolfssl",
+        "Negotiated max fragment length was not requested by the agent",
+    ),
+];
+
 /// Every seed of the default and extra corpora: no violation, and the same outcome as without the
-/// oracle (how far the trace runs, whether its agents succeed).
+/// oracle (how far the trace runs, whether its agents succeed); on the seeds of
+/// `ORACLE_FINDINGS`, the violation of the deviation.
 #[apply(test_puts)]
 fn the_seeds_violate_nothing(put: &str) {
     let runner = default_runner_for(put);
@@ -78,6 +96,17 @@ fn the_seeds_violate_nothing(put: &str) {
         let off = (&runner).execute_config(&trace, without_oracle(), &mut until_off);
         let mut until_on = 0;
         let on = (&runner).execute_config(&trace, ConfigTrace::default(), &mut until_on);
+        if let Some((_, _, expected)) = ORACLE_FINDINGS
+            .iter()
+            .find(|(seed, vendor, _)| name.ends_with(seed) && put.contains(vendor))
+        {
+            // a deviation of the PUT the oracle exists to see: it must keep seeing it
+            assert!(
+                matches!(&on, Err(Error::SecurityClaim(v)) if v == expected),
+                "{put} {name}: the oracle no longer reports '{expected}'"
+            );
+            continue;
+        }
         if let Err(Error::SecurityClaim(violation)) = &on {
             panic!("{put} {name}: the oracle reports '{violation}'");
         }
