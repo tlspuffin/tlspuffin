@@ -17,6 +17,7 @@
 
 pub mod legacy;
 pub mod options;
+pub mod probes;
 pub mod tables;
 #[cfg(test)]
 mod tests;
