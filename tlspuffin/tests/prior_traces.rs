@@ -7,7 +7,7 @@
 //!   PUTs with `tls13_session_resumption` run them (not LibreSSL).
 
 use puffin::agent::AgentName;
-use puffin::trace::{Spawner, StepNumber, Trace, TraceContext};
+use puffin::trace::{Action, ExecutionResult, Spawner, StepNumber, Trace, TraceContext};
 use tlspuffin::protocol::{TLSProtocolBehavior, TLSProtocolTypes};
 use tlspuffin::test_utils::prelude::*;
 use tlspuffin::tls::seeds::seed_client_attacker;
@@ -71,4 +71,65 @@ fn execution_stops_at_a_step_of_a_prior_trace(put: &str) {
 
     assert_eq!(ctx.executed_steps, vec![1]);
     assert_eq!(ctx.executed_until, 0);
+}
+
+/// The execution report (`execute`, `--export-json`) has the prior trace, with its steps, the
+/// knowledges its outputs gave and its claims. A recipe's raw bytes are those of its evaluation,
+/// which may read the knowledges of earlier steps: the report evaluates the recipes before it
+/// hands out the knowledges.
+#[apply(test_puts, filter = all(tls13))]
+fn execution_report_shows_the_prior_trace(put: &str) {
+    let trace = two_sessions();
+    let mut ctx = context(put);
+    trace.execute(&mut ctx, &mut 0, true).unwrap();
+    let knowledges_of = |number: usize| {
+        ctx.knowledge_store
+            .knowledges()
+            .iter()
+            .filter(|k| k.step.map(|s| s.trace) == Some(number))
+            .count()
+    };
+    let knowledges = [knowledges_of(0), knowledges_of(1)];
+    assert!(knowledges[0] > 0, "the prior trace gave knowledges");
+
+    let report = ExecutionResult::from(put.into(), None, &trace, ctx, true, true, true, true);
+    let json = serde_json::to_value(&report).unwrap();
+    let main = &json["execution"];
+    let prior = &main["prior_traces"][0];
+    assert_eq!(prior["number_of_steps"], trace.prior_traces[0].steps.len());
+    assert_eq!(prior["executed_until"], trace.prior_traces[0].steps.len());
+    assert_eq!(main["executed_until"], trace.steps.len());
+
+    let mut claims = vec![];
+    for (number, (sub_trace, report)) in [(&trace.prior_traces[0], prior), (&trace, main)]
+        .into_iter()
+        .enumerate()
+    {
+        let steps = report["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), sub_trace.steps.len());
+        for (step, reported) in sub_trace.steps.iter().zip(steps) {
+            if let Action::Input(_) = step.action {
+                assert!(
+                    reported["action"]["Input"]["raw"].is_string(),
+                    "sub-trace {number}: an input without its raw bytes: {reported}"
+                );
+            }
+        }
+        let count = |field: &str| -> usize {
+            steps
+                .iter()
+                .map(|s| s[field].as_array().unwrap().len())
+                .sum()
+        };
+        assert_eq!(
+            count("knowledges"),
+            knowledges[number],
+            "sub-trace {number}"
+        );
+        claims.push(count("claims"));
+    }
+    assert_eq!(
+        claims[0], claims[1],
+        "the same handshake makes the same claims"
+    );
 }

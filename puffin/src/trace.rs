@@ -879,7 +879,7 @@ pub struct TraceExecution<PT: ProtocolTypes> {
 }
 
 /// Get a trace and return a `TraceExecution` containing the selected informations (terms,
-/// knowledges, claims, raw bytes)
+/// knowledges, claims, raw bytes), for the trace and for each of its prior traces.
 impl<PT: ProtocolTypes> TraceExecution<PT> {
     pub fn from<PB>(
         trace: &Trace<PT>,
@@ -892,57 +892,62 @@ impl<PT: ProtocolTypes> TraceExecution<PT> {
     where
         PB: ProtocolBehavior<ProtocolTypes = PT>,
     {
-        let mut steps = Vec::with_capacity(trace.steps.len());
+        // The recipes first, of every sub-trace: they may read any knowledge the execution got
+        // before their step, of their (sub-)trace or of a prior trace, and the knowledges are then
+        // moved out of the store, step by step.
+        let main = trace.main_trace_number();
+        let mut execution = Self::actions(trace, 0, main, ctx, export_terms, export_raw);
+        execution.take_knowledges_and_claims(trace, 0, ctx, export_knowledges, export_claims);
 
-        let trace_number = Self::count_prior_traces(trace) - 1;
+        execution.extra_knowledges = if export_knowledges {
+            Some(
+                Self::take_knowledges(ctx, |k| k.step.is_none())
+                    .into_iter()
+                    .map(|k| (k.source, k.data))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        execution
+    }
+
+    /// The steps of `trace` (whose first sub-trace has the number `first`) and of its prior
+    /// traces, with their actions but without knowledge nor claim yet.
+    fn actions<PB>(
+        trace: &Trace<PT>,
+        first: usize,
+        main: usize,
+        ctx: &mut TraceContext<PB>,
+        export_terms: bool,
+        export_raw: bool,
+    ) -> Self
+    where
+        PB: ProtocolBehavior<ProtocolTypes = PT>,
+    {
+        let mut number = first;
+        let mut prior_traces = Vec::with_capacity(trace.prior_traces.len());
+        for prior in &trace.prior_traces {
+            prior_traces.push(Self::actions(
+                prior,
+                number,
+                main,
+                ctx,
+                export_terms,
+                export_raw,
+            ));
+            number += prior.sub_trace_count();
+        }
+        // `number` is now the number of `trace` itself
 
         // What the PUTs received: the execution runs the preprocessed trace.
         let preprocessed = PT::preprocess_trace(trace);
         let executed = preprocessed.as_ref().unwrap_or(trace);
 
+        let mut steps = Vec::with_capacity(trace.steps.len());
         for (idx, step) in trace.steps.iter().enumerate() {
-            let knowledges = if export_knowledges {
-                let mut step_knowledges = Vec::new();
-                let mut old_knowledges = Vec::new();
-
-                mem::swap(&mut old_knowledges, &mut ctx.knowledge_store.raw_knowledge);
-
-                for k in old_knowledges {
-                    if k.step == Some(StepNumber::new(trace_number, idx)) {
-                        step_knowledges.push(k.data);
-                    } else {
-                        ctx.knowledge_store.raw_knowledge.push(k);
-                    }
-                }
-                Some(step_knowledges)
-                // TODO : Bump rust version to 1.87 to use `extract_if` instead of mem:swap code
-                // Some(
-                //     ctx.knowledge_store
-                //         .raw_knowledge
-                //         .extract_if(.., |k| k.step == Some(StepNumber::new(trace_number, idx)))
-                //         .map(|k| k.data)
-                //         .collect(),
-                // )
-            } else {
-                None
-            };
-
-            // Get the claims emitted at the current step
-            let claims = if export_claims {
-                Some(
-                    ctx.claims
-                        .deref_borrow()
-                        .iter()
-                        .filter(|c| c.get_step() == Some(StepNumber::new(trace_number, idx)))
-                        .map(|c| c.inner())
-                        .collect(),
-                )
-            } else {
-                None
-            };
-
             // the recipe reads the claims it read when its step ran
-            ctx.claims_before = Some(StepNumber::new(trace_number, idx));
+            ctx.claims_before = Some(StepNumber::new(number, idx));
             let action = ActionType::from(
                 step.action.clone(),
                 executed.steps.get(idx).map(|s| &s.action),
@@ -956,55 +961,93 @@ impl<PT: ProtocolTypes> TraceExecution<PT> {
                 step_number: idx,
                 action,
                 agent: step.agent,
-                knowledges,
-                claims,
+                knowledges: None,
+                claims: None,
             });
         }
 
-        let extra_knowledges = if export_knowledges {
-            let mut knowledges = Vec::new();
-            let mut old_knowledges = Vec::new();
-
-            mem::swap(&mut old_knowledges, &mut ctx.knowledge_store.raw_knowledge);
-
-            for k in old_knowledges {
-                if k.step == None {
-                    knowledges.push((k.source, k.data));
-                } else {
-                    ctx.knowledge_store.raw_knowledge.push(k);
-                }
-            }
-            Some(knowledges)
-            // TODO : Bump rust version to 1.87 to use `extract_if` instead of mem:swap code
-            // Some(
-            //     ctx.knowledge_store
-            //         .raw_knowledge
-            //         .extract_if(.., |k| k.step == None)
-            //         .map(|k| (k.source, k.data))
-            //         .collect(),
-            // )
-        } else {
-            None
-        };
-
         Self {
+            prior_traces,
             agents: trace.descriptors.clone(),
             number_of_steps: trace.steps.len(),
-            executed_until: ctx.executed_until,
+            executed_until: if number == main {
+                ctx.executed_until
+            } else {
+                ctx.executed_steps.get(number).copied().unwrap_or(0)
+            },
             steps,
-            // right now we exclude prior traces
-            // TODO: add prior traces
-            prior_traces: Vec::new(),
-            extra_knowledges,
+            extra_knowledges: None,
         }
     }
 
-    fn count_prior_traces(trace: &Trace<PT>) -> usize {
-        let prior: usize = trace
-            .prior_traces
-            .iter()
-            .fold(0, |acc, p| acc + Self::count_prior_traces(p));
-        1 + prior
+    /// Moves to each step of `trace` (whose first sub-trace has the number `first`) and of its
+    /// prior traces the knowledges of the store and the claims that step made.
+    fn take_knowledges_and_claims<PB>(
+        &mut self,
+        trace: &Trace<PT>,
+        first: usize,
+        ctx: &mut TraceContext<PB>,
+        export_knowledges: bool,
+        export_claims: bool,
+    ) where
+        PB: ProtocolBehavior<ProtocolTypes = PT>,
+    {
+        let mut number = first;
+        for (execution, prior) in self.prior_traces.iter_mut().zip(&trace.prior_traces) {
+            execution.take_knowledges_and_claims(
+                prior,
+                number,
+                ctx,
+                export_knowledges,
+                export_claims,
+            );
+            number += prior.sub_trace_count();
+        }
+
+        for (idx, step) in self.steps.iter_mut().enumerate() {
+            let step_number = Some(StepNumber::new(number, idx));
+            if export_knowledges {
+                step.knowledges = Some(
+                    Self::take_knowledges(ctx, |k| k.step == step_number)
+                        .into_iter()
+                        .map(|k| k.data)
+                        .collect(),
+                );
+            }
+            // the claims emitted at the step
+            if export_claims {
+                step.claims = Some(
+                    ctx.claims
+                        .deref_borrow()
+                        .iter()
+                        .filter(|c| c.get_step() == step_number)
+                        .map(|c| c.inner())
+                        .collect(),
+                );
+            }
+        }
+    }
+
+    /// Moves out of the knowledge store the knowledges that satisfy `take`, in their order.
+    fn take_knowledges<PB>(
+        ctx: &mut TraceContext<PB>,
+        take: impl Fn(&RawKnowledge<PT>) -> bool,
+    ) -> Vec<RawKnowledge<PT>>
+    where
+        PB: ProtocolBehavior<ProtocolTypes = PT>,
+    {
+        // TODO : Bump rust version to 1.87 to use `extract_if` instead of mem:swap code
+        let mut taken = Vec::new();
+        let mut old_knowledges = Vec::new();
+        mem::swap(&mut old_knowledges, &mut ctx.knowledge_store.raw_knowledge);
+        for k in old_knowledges {
+            if take(&k) {
+                taken.push(k);
+            } else {
+                ctx.knowledge_store.raw_knowledge.push(k);
+            }
+        }
+        taken
     }
 
     pub fn print(&self, f: &mut std::fmt::Formatter<'_>, depth: usize) -> std::fmt::Result {
