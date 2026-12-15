@@ -494,6 +494,9 @@ pub struct TraceContext<PB: ProtocolBehavior> {
     /// When set, a variable resolved on the claims sees only the claims of the steps before this
     /// one: a term evaluated after the trace reads the claims it read when its step ran.
     claims_before: Option<StepNumber>,
+    /// What the security policy knows of the trace of the execution, see
+    /// [`SecurityViolationPolicy::facts`].
+    violation_facts: Option<Box<dyn std::any::Any>>,
 }
 
 impl<PB: ProtocolBehavior> TraceContext<PB> {
@@ -548,13 +551,25 @@ impl<PB: ProtocolBehavior> TraceContext<PB> {
             executed_until: 0,
             executed_steps: Vec::new(),
             claims_before: None,
+            violation_facts: None,
         }
+    }
+
+    /// The claims of the execution so far, in the order they were made.
+    #[must_use]
+    pub fn claims(&self) -> &GlobalClaimList<PB::Claim> {
+        &self.claims
     }
 
     pub fn verify_security_violations(&self) -> Result<(), Error> {
         let claims = self.claims.deref_borrow();
         claims.log();
-        if let Some(msg) = PB::SecurityViolationPolicy::check_violation(claims.slice()) {
+        let facts: &dyn std::any::Any = match &self.violation_facts {
+            Some(facts) => facts.as_ref(),
+            None => &(),
+        };
+        if let Some(msg) = PB::SecurityViolationPolicy::check_violation_with(claims.slice(), facts)
+        {
             // [TODO] Lucca: versus checking at each step ? Could detect violation earlier, before a
             // blocking state is reached ? [BENCH] benchmark the efficiency loss of doing so
             // Max: We only check for Finished claims right now, so its fine to check only at the
@@ -1446,6 +1461,10 @@ impl<PT: ProtocolTypes> Trace<PT> {
     {
         let main = *trace_number + self.main_trace_number();
         ctx.executed_until = 0;
+        if check_security_violation {
+            // the whole trace, prior traces included: what the policy knows of the execution
+            ctx.violation_facts = Some(PB::SecurityViolationPolicy::facts(self));
+        }
         self.execute_sub_traces(ctx, stop, main, trace_number, check_security_violation)
             .map(|_stopped| ())
     }

@@ -97,6 +97,22 @@ pub trait SecurityViolationPolicy {
     type C: Claim;
 
     fn check_violation(claims: &[Self::C]) -> Option<&'static str>;
+
+    /// What the policy needs to know of an execution besides its claims, read from the trace it
+    /// executes (its prior traces included): computed once per execution, before its first step,
+    /// and handed to [`Self::check_violation_with`] at each check. Default: nothing.
+    fn facts(_trace: &crate::trace::Trace<<Self::C as Claim>::PT>) -> Box<dyn std::any::Any> {
+        Box::new(())
+    }
+
+    /// The check of the claims of an execution, with the [`Self::facts`] of its trace (`()` when
+    /// the check runs outside an execution). Default: [`Self::check_violation`].
+    fn check_violation_with(
+        claims: &[Self::C],
+        _facts: &dyn std::any::Any,
+    ) -> Option<&'static str> {
+        Self::check_violation(claims)
+    }
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
