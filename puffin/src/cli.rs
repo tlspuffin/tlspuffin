@@ -1344,8 +1344,9 @@ fn binary_attack<PB: ProtocolBehavior>(
 
     let mut f = File::create(output).expect("Unable to create file");
 
-    for step in trace.steps {
-        match step.action {
+    // the steps of the prior traces first, in the order they execute
+    for (_, step) in trace.numbered_steps() {
+        match &step.action {
             Action::Input(input) => {
                 if let Ok(evaluated) = input.recipe.evaluate(&ctx) {
                     f.write_all(&evaluated).expect("Unable to write data");

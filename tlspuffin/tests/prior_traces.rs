@@ -6,7 +6,11 @@
 //! - the session resumption seeds, whose trace resumes the session of its prior trace; only the
 //!   PUTs with `tls13_session_resumption` run them (not LibreSSL).
 
+use std::process::Command;
+
 use puffin::agent::AgentName;
+use puffin::algebra::TermType;
+use puffin::libafl::inputs::Input;
 use puffin::trace::{Action, ExecutionResult, Spawner, StepNumber, Trace, TraceContext};
 use tlspuffin::protocol::{TLSProtocolBehavior, TLSProtocolTypes};
 use tlspuffin::test_utils::prelude::*;
@@ -132,4 +136,41 @@ fn execution_report_shows_the_prior_trace(put: &str) {
         claims[0], claims[1],
         "the same handshake makes the same claims"
     );
+}
+
+/// `binary-attack` writes the inputs of the prior traces first, then those of the trace.
+#[test]
+fn binary_attack_writes_the_prior_traces_first() {
+    let dir = std::env::temp_dir().join(format!("prior_traces_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (input, output) = (dir.join("two_sessions.trace"), dir.join("two_sessions.bin"));
+    let trace = two_sessions();
+    trace.to_file(&input).unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_tlspuffin"))
+        .arg("binary-attack")
+        .arg(&input)
+        .arg(&output)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let written = std::fs::read(&output).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // without execution, only the recipes that read no knowledge evaluate (the ClientHellos)
+    let ctx = TraceContext::new(Spawner::new(tls_registry()));
+    let inputs = |trace: &Trace<TLSProtocolTypes>| -> Vec<u8> {
+        trace
+            .steps
+            .iter()
+            .filter_map(|step| match &step.action {
+                Action::Input(input) => input.recipe.evaluate(&ctx).ok(),
+                Action::Output(_) => None,
+            })
+            .flatten()
+            .collect()
+    };
+    let prior = inputs(&trace.prior_traces[0]);
+    assert!(!prior.is_empty());
+    assert_eq!(written, [prior, inputs(&trace)].concat());
 }

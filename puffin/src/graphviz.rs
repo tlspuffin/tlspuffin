@@ -79,9 +79,19 @@ impl<PT: ProtocolTypes> Trace<PT> {
     pub fn dot_subgraphs(&self, tree_mode: bool) -> Vec<String> {
         log::warn!("Calling dot_subgraphs on: {}", self);
         let mut subgraphs = Vec::new();
+        let main = self.main_trace_number();
 
-        for (i, step) in self.steps.iter().enumerate() {
-            let subgraph_name = format!("Step #{} (Agent  {})", i, step.agent);
+        // the steps of the prior traces first, in the order they execute; `i` numbers the clusters
+        // (without prior trace, the index of the step)
+        for (i, (number, step)) in self.numbered_steps().enumerate() {
+            let subgraph_name = if number.trace == main {
+                format!("Step #{} (Agent  {})", number.step, step.agent)
+            } else {
+                format!(
+                    "Prior trace #{}, step #{} (Agent  {})",
+                    number.trace, number.step, step.agent
+                )
+            };
 
             let subgraph = match &step.action {
                 Action::Input(input) => input
@@ -244,5 +254,22 @@ mod tests {
         let trace = setup_simple_trace();
         let _string = trace.dot_graph(true);
         //println!("{}", string);
+    }
+
+    /// The plot has a cluster for each step of the prior traces too, each with its own id.
+    #[test_log::test]
+    fn test_dot_subgraphs_of_the_prior_traces() {
+        let alone = setup_simple_trace();
+        let mut trace = setup_simple_trace();
+        trace.prior_traces = vec![setup_simple_trace()];
+
+        let subgraphs = trace.dot_subgraphs(true);
+        assert_eq!(subgraphs.len(), 2 * alone.steps.len());
+        for (i, subgraph) in subgraphs.iter().enumerate() {
+            assert!(
+                subgraph.starts_with(&format!("subgraph cluster{i} ")),
+                "{subgraph}"
+            );
+        }
     }
 }
