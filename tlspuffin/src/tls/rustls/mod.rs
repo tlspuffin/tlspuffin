@@ -45,15 +45,10 @@ pub mod error;
 pub mod hash_hs;
 pub mod key;
 pub mod key_log;
-pub mod limited_cache;
 pub mod msgs;
-pub mod rand;
 /// Message signing interfaces and implementations.
-pub mod sign;
-pub mod ticketer;
 pub mod tls12;
 pub mod tls13;
-pub mod vecbuf;
 pub mod verify;
 pub mod versions;
 pub mod x509;

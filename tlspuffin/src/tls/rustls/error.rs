@@ -3,7 +3,6 @@ use std::fmt;
 use std::time::SystemTimeError;
 
 use crate::tls::rustls::msgs::enums::{AlertDescription, ContentType, HandshakeType};
-use crate::tls::rustls::rand;
 
 /// Context around a corrupt TLS message payload that resulted in
 /// an error.
@@ -199,12 +198,6 @@ impl From<SystemTimeError> for Error {
 
 impl StdError for Error {}
 
-impl From<rand::GetRandomFailed> for Error {
-    fn from(_: rand::GetRandomFailed) -> Self {
-        Self::FailedToGetRandomBytes
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{CorruptMessagePayload, Error};
@@ -252,13 +245,6 @@ mod tests {
             // println!("{:?}:", err);
             // println!("  fmt '{}'", err);
         }*/
-    }
-
-    #[test_log::test]
-    fn rand_error_mapping() {
-        use super::rand;
-        let err: Error = rand::GetRandomFailed.into();
-        assert_eq!(err, Error::FailedToGetRandomBytes);
     }
 
     #[test_log::test]
