@@ -79,7 +79,67 @@ struct AGENT_TYPE
     uint8_t handshake_secret[SECRET_LEN];
     uint16_t peer_sig_wire_value;  /* peer CertificateVerify sig algo, TLS wire format */
     uint16_t local_sig_wire_value; /* own CertificateVerify sig algo, TLS wire format */
+
+    /* What the claim of the end of a handshake (CLAIM_HANDSHAKE_DONE) needs and wolfSSL frees with
+     * its arrays once the handshake is done: the randoms of the hellos, and the TLS 1.3 secrets
+     * the secret callback hands over (the CLAIM_FIELD_BIT of each one held in
+     * `tls13_secrets_held`). */
+    uint8_t cached_client_random[RAN_LEN];
+    uint8_t cached_server_random[RAN_LEN];
+    bool has_cached_client_random;
+    bool has_cached_server_random;
+    uint64_t tls13_secrets_held;
+    uint32_t tls13_secret_size;
+    uint8_t early_secret[SECRET_LEN];
+    uint8_t master_secret[SECRET_LEN];
+    uint8_t client_app_traffic_secret[SECRET_LEN];
+    uint8_t server_app_traffic_secret[SECRET_LEN];
+    uint8_t exporter_secret[SECRET_LEN];
+    /* the randoms of the last handshake whose end was claimed, if any */
+    bool done_claimed;
+    uint8_t done_randoms[2 * RAN_LEN];
 };
+
+/* Keeps the randoms of the handshake while wolfSSL holds them in its arrays, which it frees once
+ * the handshake is done: for the claim of its end. After a HelloRetryRequest, the second
+ * ServerHello replaces its random. */
+static void cache_randoms(AGENT agent)
+{
+    static const uint8_t zero[RAN_LEN] = {0};
+    if (agent->ssl == NULL || agent->ssl->arrays == NULL)
+    {
+        return;
+    }
+    if (memcmp(agent->ssl->arrays->clientRandom, zero, RAN_LEN) != 0)
+    {
+        memcpy(agent->cached_client_random, agent->ssl->arrays->clientRandom, RAN_LEN);
+        agent->has_cached_client_random = true;
+    }
+    if (memcmp(agent->ssl->arrays->serverRandom, zero, RAN_LEN) != 0)
+    {
+        memcpy(agent->cached_server_random, agent->ssl->arrays->serverRandom, RAN_LEN);
+        agent->has_cached_server_random = true;
+    }
+}
+
+/* Forgets what the agent kept of its last handshake: a new one starts (reset of the agent). */
+static void forget_handshake(AGENT agent)
+{
+    agent->secret_size = 0;
+    memset(agent->handshake_secret, 0, sizeof(agent->handshake_secret));
+    agent->peer_sig_wire_value = 0;
+    agent->local_sig_wire_value = 0;
+    agent->has_cached_client_random = false;
+    agent->has_cached_server_random = false;
+    agent->tls13_secrets_held = 0;
+    agent->tls13_secret_size = 0;
+    memset(agent->early_secret, 0, sizeof(agent->early_secret));
+    memset(agent->master_secret, 0, sizeof(agent->master_secret));
+    memset(agent->client_app_traffic_secret, 0, sizeof(agent->client_app_traffic_secret));
+    memset(agent->server_app_traffic_secret, 0, sizeof(agent->server_app_traffic_secret));
+    memset(agent->exporter_secret, 0, sizeof(agent->exporter_secret));
+    agent->done_claimed = false;
+}
 
 void CheckServerClaimFinished(AGENT agent, bool outbound);
 
@@ -209,20 +269,9 @@ static int extract_current_transcript(AGENT agent, unsigned char *buffer, int bu
 //   ed448_sa_algo  (11) : wire = 0x0808
 //   default (ECDSA=3, RSA-PKCS1=1): wire = (hashAlgo << 8) | sigAlgo
 // Field location changed between versions: Suites (< 5.6) → Options (>= 5.6).
-static int wolfssl_get_sig_wire_value(WOLFSSL *ssl)
+// The SignatureScheme of a signature algorithm and hash algorithm of wolfSSL, 0 if none.
+static int wire_value(byte sigAlgo, byte hashAlgo)
 {
-    byte sigAlgo, hashAlgo;
-
-#if LIBWOLFSSL_VERSION_HEX >= 0x05006000 /* 5.6.0: fields moved from Suites to Options */
-    sigAlgo = ssl->options.sigAlgo;
-    hashAlgo = ssl->options.hashAlgo;
-#else
-    if (ssl->suites == NULL)
-        return 0;
-    sigAlgo = ssl->suites->sigAlgo;
-    hashAlgo = ssl->suites->hashAlgo;
-#endif
-
     if (sigAlgo == 0)
         return 0;
 
@@ -239,6 +288,23 @@ static int wolfssl_get_sig_wire_value(WOLFSSL *ssl)
     default: /* ecc_dsa_sa_algo=3, rsa_sa_algo=1 → (hashAlgo<<8)|sigAlgo */
         return (hashAlgo << 8) | sigAlgo;
     }
+}
+
+static int wolfssl_get_sig_wire_value(WOLFSSL *ssl)
+{
+    byte sigAlgo, hashAlgo;
+
+#if LIBWOLFSSL_VERSION_HEX >= 0x05006000 /* 5.6.0: fields moved from Suites to Options */
+    sigAlgo = ssl->options.sigAlgo;
+    hashAlgo = ssl->options.hashAlgo;
+#else
+    if (ssl->suites == NULL)
+        return 0;
+    sigAlgo = ssl->suites->sigAlgo;
+    hashAlgo = ssl->suites->hashAlgo;
+#endif
+
+    return wire_value(sigAlgo, hashAlgo);
 }
 
 // Populate a pre-allocated Claim structure from the current wolfSSL state
@@ -531,6 +597,196 @@ static void fill_claim(AGENT agent, struct Claim *claim)
     return;
 }
 
+// The group of a TLS 1.2 ECDHE key exchange, from the curve wolfSSL keeps (its OID sum); 0 if
+// it is not one of these.
+static uint16_t ecdhe_group(WOLFSSL *ssl)
+{
+    switch (ssl->ecdhCurveOID)
+    {
+    case ECC_SECP256R1_OID:
+        return 23;
+    case ECC_SECP384R1_OID:
+        return 24;
+    case ECC_SECP521R1_OID:
+        return 25;
+#ifdef HAVE_CURVE25519
+    case ECC_X25519_OID:
+        return 29;
+#endif
+#ifdef HAVE_CURVE448
+    case ECC_X448_OID:
+        return 30;
+#endif
+    default:
+        return 0;
+    }
+}
+
+static void set_secret(ClaimSecret *claim_secret, const uint8_t *secret, uint32_t size)
+{
+    memset(claim_secret->secret, 0, CLAIM_MAX_SECRET_SIZE);
+    memcpy(claim_secret->secret, secret, MIN(size, (uint32_t)CLAIM_MAX_SECRET_SIZE));
+}
+
+// The claim of the end of a handshake (CLAIM_HANDSHAKE_DONE): fill_claim, plus the fields it does
+// not fill, and the bits of the fields it holds (claim-interface.h). wolfSSL has freed its arrays
+// by then: the randoms and the TLS 1.3 secrets are those the agent kept.
+static void fill_done_claim(AGENT agent, struct Claim *claim)
+{
+    fill_claim(agent, claim);
+    claim->typ = CLAIM_HANDSHAKE_DONE;
+    claim->write = 0;
+    claim->present = 0;
+    if (claim->version.data == CLAIM_TLS_VERSION_UNDEFINED)
+    {
+        return;
+    }
+
+    WOLFSSL *ssl = agent->ssl;
+    bool tls13 = claim->version.data == CLAIM_TLS_VERSION_V1_3;
+    uint64_t present = CLAIM_FIELD_BIT(CLAIM_FIELD_VERSION) | CLAIM_FIELD_BIT(CLAIM_FIELD_CIPHER) |
+                       CLAIM_FIELD_BIT(CLAIM_FIELD_RESUMED);
+    bool resumed = wolfSSL_session_reused(ssl) == 1;
+    claim->resumed = resumed ? 1 : 0;
+
+    if (agent->has_cached_client_random && agent->has_cached_server_random)
+    {
+        memcpy(claim->client_random.data, agent->cached_client_random, RAN_LEN);
+        memcpy(claim->server_random.data, agent->cached_server_random, RAN_LEN);
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_RANDOMS);
+    }
+
+    // the signatures of this handshake: a resumed one has none. TLS 1.2: a server signs its
+    // ServerKeyExchange with the scheme wolfSSL keeps, which its client verifies (and a client
+    // that signs a CertificateVerify overwrites it: the scheme it verified is then not known).
+    bool signed_kex =
+        ssl->specs.kea == ecc_diffie_hellman_kea || ssl->specs.kea == diffie_hellman_kea;
+    present |= CLAIM_FIELD_BIT(CLAIM_FIELD_SIGALG) | CLAIM_FIELD_BIT(CLAIM_FIELD_PEER_SIGALG);
+    if (resumed)
+    {
+        claim->signature_algorithm = 0;
+        claim->peer_signature_algorithm = 0;
+    }
+    else if (!tls13 && agent->descriptor.role == SERVER)
+    {
+        claim->signature_algorithm = signed_kex ? wolfssl_get_sig_wire_value(ssl) : 0;
+        claim->peer_signature_algorithm = agent->peer_sig_wire_value;
+    }
+    else if (!tls13)
+    {
+        claim->signature_algorithm = agent->local_sig_wire_value;
+#if LIBWOLFSSL_VERSION_HEX >= 0x05007000 /* 5.7.0: the scheme of the peer is kept apart */
+        claim->peer_signature_algorithm =
+            signed_kex ? wire_value(ssl->options.peerSigAlgo, ssl->options.peerHashAlgo) : 0;
+#else
+        present &= ~CLAIM_FIELD_BIT(CLAIM_FIELD_PEER_SIGALG);
+#endif
+    }
+
+    // the group of the key exchange of this handshake, 0 if it performed none
+#if defined(WOLFSSL_TLS13) || defined(HAVE_FFDHE)
+    word16 named_group = ssl->namedGroup;
+#else
+    word16 named_group = 0;
+#endif
+    if (tls13)
+    {
+        // a server keeps the group of the key share it took from 5.x on only (5.1.0 does not):
+        // 0 is then unknown, not "no key exchange" (psk_ke)
+        if (named_group != 0)
+        {
+            claim->tmp_skey_group_id = named_group;
+            present |= CLAIM_FIELD_BIT(CLAIM_FIELD_GROUP);
+        }
+    }
+    else if (resumed || ssl->specs.kea == rsa_kea)
+    {
+        claim->tmp_skey_group_id = 0;
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_GROUP);
+    }
+    else if (ssl->specs.kea == ecc_diffie_hellman_kea && ecdhe_group(ssl) != 0)
+    {
+        claim->tmp_skey_group_id = ecdhe_group(ssl);
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_GROUP);
+    }
+    else if (ssl->specs.kea == diffie_hellman_kea && named_group != 0)
+    {
+        claim->tmp_skey_group_id = named_group;
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_GROUP);
+    }
+
+    // fill_claim took the DER of the certificate of the peer, if the claim can hold it
+    claim->peer_authentication = claim->peer_cert.data_length > 0;
+    {
+        WOLFSSL_X509 *peer_cert = wolfSSL_get_peer_certificate(ssl);
+        int length = 0;
+        if (peer_cert != NULL)
+        {
+            wolfSSL_X509_get_der(peer_cert, &length);
+        }
+        if (peer_cert == NULL || (length > 0 && length <= CLAIM_MAX_CERTIFICATE_LENGTH))
+        {
+            present |= CLAIM_FIELD_BIT(CLAIM_FIELD_PEER_CERT);
+        }
+        wolfSSL_X509_free(peer_cert);
+    }
+
+    if (tls13)
+    {
+        uint32_t size = agent->tls13_secret_size;
+        uint64_t held = agent->tls13_secrets_held;
+        set_secret(&claim->early_secret, agent->early_secret, size);
+        set_secret(&claim->handshake_secret, agent->handshake_secret, size);
+        set_secret(&claim->master_secret, agent->master_secret, size);
+        set_secret(&claim->client_app_traffic_secret, agent->client_app_traffic_secret, size);
+        set_secret(&claim->server_app_traffic_secret, agent->server_app_traffic_secret, size);
+        set_secret(&claim->exporter_master_secret, agent->exporter_secret, size);
+        present |= held;
+#if LIBWOLFSSL_VERSION_HEX >= 0x05003000
+        WOLFSSL_SESSION *session = ssl->session;
+#else
+        WOLFSSL_SESSION *session = &(ssl->session);
+#endif
+        // the resumption master secret: DeriveResumptionSecret writes it in the session
+        if (session != NULL && size > 0)
+        {
+            set_secret(&claim->resumption_master_secret, session->masterSecret, size);
+            present |= CLAIM_FIELD_BIT(CLAIM_FIELD_RESUMPTION_SECRET);
+        }
+    }
+    else
+    {
+        // fill_claim took it from the arrays or, once they are freed, from the session
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MASTER_SECRET_12);
+    }
+
+    claim->present = present;
+}
+
+// Claims the end of the handshake (CLAIM_HANDSHAKE_DONE) once, when the library says it is
+// finished: a handshake is told apart from the previous one by its randoms (a renegotiation).
+static void claim_handshake_done(AGENT agent)
+{
+    if (!wolfSSL_is_init_finished(agent->ssl) || agent->claimer.notify == NULL)
+    {
+        return;
+    }
+
+    uint8_t randoms[sizeof(agent->done_randoms)];
+    memcpy(randoms, agent->cached_client_random, RAN_LEN);
+    memcpy(randoms + RAN_LEN, agent->cached_server_random, RAN_LEN);
+    if (agent->done_claimed && memcmp(randoms, agent->done_randoms, sizeof(randoms)) == 0)
+    {
+        return;
+    }
+    memcpy(agent->done_randoms, randoms, sizeof(randoms));
+    agent->done_claimed = true;
+
+    struct Claim claim = {};
+    fill_done_claim(agent, &claim);
+    agent->claimer.notify(agent->claimer.context, &claim);
+}
+
 static void default_claimer_notify(void *context, Claim *claim)
 {
     _log(PUFFIN.trace, "call to default claimer `notify`");
@@ -686,11 +942,43 @@ static int wolfssl_tls13secrets_callback(WOLFSSL *ssl,
             // the size of what is stored: fill_claim copies that many bytes of handshake_secret
             agent->secret_size = MIN(secret_size, SECRET_LEN);
             memcpy(agent->handshake_secret, ssl->arrays->preMasterSecret, agent->secret_size);
+            // the early secret (DeriveEarlySecret keeps it in arrays->secret)
+            memcpy(agent->early_secret, ssl->arrays->secret, agent->secret_size);
+            agent->tls13_secret_size = agent->secret_size;
+            agent->tls13_secrets_held |= CLAIM_FIELD_BIT(CLAIM_FIELD_EARLY_SECRET) |
+                                         CLAIM_FIELD_BIT(CLAIM_FIELD_HANDSHAKE_SECRET);
         }
         else
         {
             _log(PUFFIN.warn, "agent->ssl->arrays is NULL, unable to extract handshake key");
         }
+    }
+
+    // the first application traffic secrets (a KeyUpdate derives others), the master secret they
+    // come from, and the exporter secret: for the claim of the end of the handshake
+    uint32_t size = secretSz > 0 ? MIN((uint32_t)secretSz, (uint32_t)SECRET_LEN) : 0;
+    if (id == CLIENT_TRAFFIC_SECRET &&
+        !(agent->tls13_secrets_held & CLAIM_FIELD_BIT(CLAIM_FIELD_CLIENT_APP_TRAFFIC_SECRET)))
+    {
+        memcpy(agent->client_app_traffic_secret, secret, size);
+        agent->tls13_secrets_held |= CLAIM_FIELD_BIT(CLAIM_FIELD_CLIENT_APP_TRAFFIC_SECRET);
+        if (ssl->arrays != NULL)
+        {
+            memcpy(agent->master_secret, ssl->arrays->masterSecret, size);
+            agent->tls13_secrets_held |= CLAIM_FIELD_BIT(CLAIM_FIELD_MASTER_SECRET);
+        }
+    }
+    else if (id == SERVER_TRAFFIC_SECRET &&
+             !(agent->tls13_secrets_held & CLAIM_FIELD_BIT(CLAIM_FIELD_SERVER_APP_TRAFFIC_SECRET)))
+    {
+        memcpy(agent->server_app_traffic_secret, secret, size);
+        agent->tls13_secrets_held |= CLAIM_FIELD_BIT(CLAIM_FIELD_SERVER_APP_TRAFFIC_SECRET);
+    }
+    else if (id == EXPORTER_SECRET &&
+             !(agent->tls13_secrets_held & CLAIM_FIELD_BIT(CLAIM_FIELD_EXPORTER_SECRET)))
+    {
+        memcpy(agent->exporter_secret, secret, size);
+        agent->tls13_secrets_held |= CLAIM_FIELD_BIT(CLAIM_FIELD_EXPORTER_SECRET);
     }
 
     return 0;
@@ -841,6 +1129,10 @@ static void wolfssl_message_callback(int write_p,
     {
         type = *((uint8_t *)buf);
     }
+
+    // the randoms, while wolfSSL holds them (it frees its arrays once the handshake is done)
+    cache_randoms(agent);
+
     if (write_p == 0) // packet being read
     {
         // TLS 1.3: a message read is claimed at once, with the transcript up to it; TLS 1.2: at the
@@ -1025,6 +1317,7 @@ static RESULT wolfssl_reset(AGENT agent, uint8_t new_name, uint8_t use_clear)
     }
 
     wolfssl_register_claimer(agent, NULL);
+    forget_handshake(agent);
     if (use_clear)
     {
         int ret = wolfSSL_clear(agent->ssl);
@@ -1151,6 +1444,10 @@ static RESULT wolfssl_progress(AGENT agent)
 
         agent->transcriptType = CLAIM_NOT_SET;
     }
+
+    // after the claims of the messages: the end of the handshake comes last
+    cache_randoms(agent);
+    claim_handshake_done(agent);
 
     // fprintf(stderr, "progress done\n");
     return result;
