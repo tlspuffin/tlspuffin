@@ -35,8 +35,11 @@ pub fn step_lock() -> Option<StepNumber> {
 ///
 /// All `*_size` values below are **node counts** in the term tree (`Term::size()`): every
 /// application/variable counts 1, summed over the whole (symbolic) tree; `Trace::size()` sums each
-/// input step's recipe size and additionally counts every output action as one node. They are NOT
-/// bytes.
+/// input step's recipe size and additionally counts every output action as one node, over the
+/// trace and its prior traces. They are NOT bytes.
+///
+/// Every cap on a recipe applies to the recipes of the prior traces as well, which the mutations
+/// change too; a number of steps counts the steps of the trace and of its prior traces.
 ///
 /// # How the caps relate
 ///
@@ -60,6 +63,11 @@ pub fn step_lock() -> Option<StepNumber> {
 /// |--------------------------------|------|--------|------|---------------------------------------------|
 /// | max single-step recipe (nodes) | 324  | 137    | 49   | `max_term_size >= 2 * max_seed_term`        |
 /// | max #steps                     | 13   | 10     | 21   | `max_result_trace_length >= max_seed_steps + 2` |
+///
+/// TLS counts its `default` corpus, prior traces included: its session resumption seeds have 5
+/// steps (3 in the prior trace) and recipes of at most 140 nodes. A seed of its `extra` corpus,
+/// `seed_session_resumption_dhe_full`, is above the recipe rules (a recipe of 12847 nodes): the
+/// mutations do not select in that recipe, nor grow it.
 ///
 /// SSH counts its `default` corpus. Its AES-GCM steps keep their key material in the step's
 /// precomputations, which are not part of the recipe. One seed of its `with-divergent` corpus is
