@@ -36,6 +36,10 @@ pub struct MutationConfig {
     /// Relative weights for the scope at which a *replacement* mutation is applied, see
     /// [`ScopeWeights`] and [`MutationScope`].
     pub scope_weights: ScopeWeights,
+    /// Mutate the agent configurations too (the [`ConfigMutator`] among the DY mutations).
+    ///
+    /// [`ConfigMutator`]: crate::fuzzer::config_mutations::ConfigMutator
+    pub with_config: bool,
 }
 
 impl Default for MutationConfig {
@@ -50,6 +54,7 @@ impl Default for MutationConfig {
             with_dy: true,
             with_focus: true,
             scope_weights: ScopeWeights::default(),
+            with_config: true,
         }
     }
 }
@@ -601,6 +606,7 @@ pub type DyMutations<'harness, PT, PB, S> = tuple_list_type!(
     RemoveAndLiftMutator<S>,
     GenerateMutator<'harness, S, PB>,
     SwapMutator<S>,
+    crate::fuzzer::config_mutations::ConfigMutator<S, PT>,
 );
 
 #[must_use]
@@ -637,6 +643,7 @@ where
             mutation_config,
         ), /* Refresh zoo after 100000M mutations */
         SwapMutator::new(term_constraints, with_dy),
+        crate::fuzzer::config_mutations::ConfigMutator::new(mutation_config, signature),
     )
 }
 

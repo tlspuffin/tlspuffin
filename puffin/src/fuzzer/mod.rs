@@ -20,6 +20,7 @@ pub mod term_zoo;
 // Public for benchmarks
 pub mod bit_mutations;
 pub mod config;
+pub mod config_mutations;
 pub mod feedback;
 pub mod mutations;
 pub mod utils;
