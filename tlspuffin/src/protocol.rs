@@ -686,7 +686,7 @@ impl ProtocolTypes for TLSProtocolTypes {
                 fn_seq_0,  // sequence 0
                 (fn_finished_get_client_random(((server, 0)))),
                 (fn_finished_get_cipher(((server, 0)))),
-                (fn_finished_get_handshake_secret(((server, 2))))
+                (fn_finished_get_handshake_secret(((server, 0))))
             )
             });
         }
