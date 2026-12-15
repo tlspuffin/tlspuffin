@@ -29,15 +29,17 @@ defines no C symbol.
 Crates outside RustCrypto's stable releases: `x25519-dalek` and `ed25519-dalek` (BSD-3-Clause,
 already used by sshpuffin), and `ed448-goldilocks` and `x448`, which exist only as pre-releases
 of RustCrypto's elliptic-curves and are pinned to their exact version. brainpoolP512r1 has no
-crate: `tlspuffin-crypto/src/bp512.rs` states its parameters (RFC 5639 §3.7) on the generic `primefield` and
-`primeorder` arithmetic, checked by the RFC 7027 §A.3 vector.
+crate: `tlspuffin-crypto/src/bp512.rs` states its parameters (RFC 5639 §3.7) on the generic
+`primefield` and `primeorder` arithmetic, checked by the RFC 7027 §A.3 vector.
 
 ### Two rules
 
 - **Determinism.** The only randomness is `DetRng`, SHA-256 in counter mode over a seed built
-  from the inputs. A key exchange is a function of its seed: the attacker's key pairs are those
-  of `ATTACKER_KX_SEED`, one per algorithm, so a share sent in one term and the secret computed in
-  another agree. A signature is a function of its key and data: RFC 6979 nonces for ECDSA and SM2,
+  from the inputs. A key exchange is a function of its seed or of a raw private key: the attacker
+  has one key pair per algorithm, so a share sent in one term and the secret computed in another
+  agree (for X25519, secp256r1 and secp384r1, the keys of the former `ring`-based mapper, the
+  scalar 0x2a..2a, so that existing seeds, traces and tests keep their bytes; for the others, the
+  key of `ATTACKER_KX_SEED`). A signature is a function of its key and data: RFC 6979 nonces for ECDSA and SM2,
   PKCS#1 v1.5, a PSS salt drawn from the key and the data, the deterministic variants of ML-DSA
   and SLH-DSA, EdDSA by construction. The same signature is the same bytes wherever a trace
   refers to it, so no signing symbol needs `[no_det]`, and bit-level mutations reach signatures.
