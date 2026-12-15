@@ -288,6 +288,7 @@ impl Extractable<TLSProtocolTypes> for Message {
             MessagePayload::ApplicationData(_) => Some(TlsQueryMatcher::ApplicationData),
             MessagePayload::Heartbeat(_) => Some(TlsQueryMatcher::Heartbeat),
             MessagePayload::TLS12EncryptedHandshake(_) => Some(TlsQueryMatcher::Handshake(None)),
+            MessagePayload::TLS12EncryptedAlert(_) => Some(TlsQueryMatcher::Alert),
         };
 
         knowledges.push(Knowledge {

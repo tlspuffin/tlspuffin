@@ -31,3 +31,47 @@ fn construct_all_types() {
         // println!("m' = {:?}", m);
     }
 }
+
+/// A record of type alert is an alert only when its fragment is exactly one alert; any other
+/// fragment (a TLS 1.2 protected alert: explicit nonce, ciphertext and tag) is kept whole, never
+/// read as a level and a description.
+#[test_log::test]
+fn an_alert_record_of_another_length_is_kept_whole() {
+    use super::base::Payload;
+    use super::enums::{ContentType, ProtocolVersion};
+    use super::message::MessagePayload;
+    use crate::query::TlsQueryMatcher;
+
+    let record = |fragment: &[u8]| OpaqueMessage {
+        typ: ContentType::Alert,
+        version: ProtocolVersion::TLSv1_2,
+        payload: Payload(fragment.to_vec()),
+    };
+    let alert = Message::try_from(record(&[2, 40]).into_plain_message()).unwrap();
+    assert!(matches!(
+        &alert.payload,
+        MessagePayload::Alert(a)
+            if a.level == AlertLevel::Fatal && a.description == AlertDescription::HandshakeFailure
+    ));
+    for length in [0, 1, 3, 4, 26] {
+        let fragment: Vec<u8> = (0..length as u8).map(|b| b.wrapping_mul(37)).collect();
+        let message = Message::try_from(record(&fragment).into_plain_message()).unwrap();
+        match &message.payload {
+            MessagePayload::TLS12EncryptedAlert(payload) => assert_eq!(payload.0, fragment),
+            other => panic!("{length} bytes: {other:?}"),
+        }
+        assert_eq!(message.payload.content_type(), ContentType::Alert);
+        // the same record again: the bytes are not lost
+        let again = super::message::PlainMessage::from(message.clone()).into_unencrypted_opaque();
+        assert_eq!(again.payload.0, fragment);
+        assert_eq!(again.typ, ContentType::Alert);
+        // the knowledge of a PUT's output finds it as an alert
+        use puffin::protocol::Extractable;
+        let source = puffin::trace::Source::Agent(puffin::agent::AgentName::first());
+        let mut knowledges = vec![];
+        message
+            .extract_knowledge(&mut knowledges, None, &source)
+            .unwrap();
+        assert_eq!(knowledges[0].matcher, Some(TlsQueryMatcher::Alert));
+    }
+}

@@ -42,6 +42,11 @@ pub enum MessagePayload {
     ChangeCipherSpec(ChangeCipherSpecPayload),
     ApplicationData(Payload),
     Heartbeat(HeartbeatPayload),
+    /// A record of type alert whose fragment is not exactly one alert (2 bytes): a TLS 1.2
+    /// protected alert (its header keeps the type alert), or a malformed alert. All its bytes are
+    /// kept, so that a protected alert can be decrypted (`fn_decrypt12`), and no level or
+    /// description is read from encrypted bytes.
+    TLS12EncryptedAlert(Payload),
 }
 
 impl codec::CodecP for MessagePayload {
@@ -69,6 +74,9 @@ impl PartialEq for MessagePayload {
             (MessagePayload::ChangeCipherSpec(_), MessagePayload::ChangeCipherSpec(_)) => true,
             (MessagePayload::ApplicationData(_), MessagePayload::ApplicationData(_)) => true,
             (MessagePayload::Heartbeat(_), MessagePayload::Heartbeat(_)) => true,
+            (MessagePayload::TLS12EncryptedAlert(_), MessagePayload::TLS12EncryptedAlert(_)) => {
+                true
+            }
             (_, _) => false,
         }
     }
@@ -83,6 +91,7 @@ impl MessagePayload {
             Self::ChangeCipherSpec(ref x) => x.encode(bytes),
             Self::ApplicationData(ref x) => x.encode(bytes),
             Self::Heartbeat(ref x) => x.encode(bytes),
+            Self::TLS12EncryptedAlert(ref x) => x.encode(bytes),
         }
     }
 
@@ -91,7 +100,10 @@ impl MessagePayload {
         let mut r = Reader::init(&payload.0);
         let parsed = match typ {
             ContentType::ApplicationData => return Ok(Self::ApplicationData(payload)),
-            ContentType::Alert => AlertMessagePayload::read(&mut r).map(MessagePayload::Alert),
+            ContentType::Alert => match AlertMessagePayload::read(&mut r) {
+                Some(alert) if !r.any_left() => Some(MessagePayload::Alert(alert)),
+                _ => Some(MessagePayload::TLS12EncryptedAlert(fallback_payload)),
+            },
             ContentType::Handshake => {
                 HandshakeMessagePayload::read_version_exact(&mut r, vers)
                     .map(MessagePayload::Handshake)
@@ -167,6 +179,7 @@ impl MessagePayload {
             Self::ChangeCipherSpec(_) => ContentType::ChangeCipherSpec,
             Self::ApplicationData(_) => ContentType::ApplicationData,
             Self::Heartbeat(_) => ContentType::Heartbeat,
+            Self::TLS12EncryptedAlert(_) => ContentType::Alert,
         }
     }
 }

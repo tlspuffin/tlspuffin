@@ -822,9 +822,10 @@ mod tests {
     #[test]
     fn the_unread_bytes_of_a_flight_are_its_records_or_an_error() {
         let messages = handshake_messages();
-        // a record that reads as a message which encodes to other bytes (an alert of three
-        // bytes reads as an alert of two): read as a record, not as a message
-        let not_a_message = record(ContentType::Alert, &[1, 0, 9]);
+        // a record that reads as a message which encodes to other bytes (a change_cipher_spec of
+        // two bytes reads as one of one byte): read as a record, not as a message (an alert record
+        // of another length than two bytes reads back whole: TLS12EncryptedAlert)
+        let not_a_message = record(ContentType::ChangeCipherSpec, &[1, 9]);
         let bytes = [
             messages[0].get_encoding(),
             not_a_message.get_encoding(),
@@ -838,6 +839,12 @@ mod tests {
         // bytes that are no record
         let flight = MessageFlight::read_bytes(&with_payload(&bytes, 0, 1)).unwrap();
         assert!(fn_opaque_flight(&flight).is_err());
+        // an alert record of three bytes is a message of the flight
+        let alert = record(ContentType::Alert, &[1, 0, 9]);
+        let bytes = [messages[0].get_encoding(), alert.get_encoding()].concat();
+        let flight = MessageFlight::read_bytes(&bytes).unwrap();
+        assert_eq!(flight.messages.len(), 2);
+        assert!(flight.unread.is_empty());
     }
 
     fn handshake_messages() -> Vec<Message> {
