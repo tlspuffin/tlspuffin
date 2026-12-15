@@ -273,6 +273,53 @@ Executes a trace against an external TCP client or server. The first agent of th
 | `-t, --host [h]`   | The host to connect to, or the server host (default: `127.0.0.1`).    |
 | `-p, --port [n]`   | The client port to connect to, or the server port (default: `44338`). |
 
+## Leak oracle
+
+With a PUT built with AddressSanitizer in the binary (the `asan` modifier, e.g. `openssl340-asan`), a trace that loses
+memory is an objective, as an ASan report is: LeakSanitizer, part of ASan's runtime, checks after the trace, and the
+process aborts after its report. The fuzzer records the input as a crash; `execute --outcome` gives a `crash` whose
+ASan report has the type `memory-leak`, and its frames are the allocation stack of the first leak.
+
+Only the memory the trace allocated is judged, once its agents are dropped (`puffin/src/fuzzer/sanitizer/lsan.rs`):
+
+- the oracle is armed when the executable starts, while it has a single thread; what the fuzzer allocates between two
+  traces, and what any other thread allocates, is ignored;
+- LeakSanitizer checks only when the trace kept more of its blocks than it freed of older ones: most traces free all
+  their memory, or replace older blocks (the oldest entry of an error queue, a state reseeded at each trace), and need no
+  check, which costs about ten executions. A block a library keeps in a cache is still reached and is no leak. A leak is
+  missed only if its trace also frees more older blocks than it keeps;
+- a protocol asks for the oracle (`ProtocolBehavior::LEAK_ORACLE`): `tlspuffin` does, `sshpuffin` does not yet.
+
+It needs these ASan options, which are the defaults of the release binaries and of `.cargo/config.toml` (`cargo run`,
+`cargo test`):
+
+| Option                  | Value | Why                                                                                           |
+|-------------------------|-------|-----------------------------------------------------------------------------------------------|
+| `detect_leaks`          | `1`   | LeakSanitizer is on from the start of the process; `detect_leaks=0` turns the oracle off.     |
+| `leak_check_at_exit`    | `0`   | Otherwise LeakSanitizer checks the whole process again when it exits.                         |
+| `malloc_context_size`   | `≥ 2` | LeakSanitizer drops every leak whose allocation has no caller. The release default is `2`: the allocator's caller only, without unwinding. |
+
+`ASAN_OPTIONS` overrides the defaults: a script that sets `detect_leaks=0` turns the oracle off. The executable logs the
+state of the oracle when it starts (`Leak oracle: armed`, or why it is unavailable or disabled).
+
+To read the allocation stack of a leak, replay its trace with whole stacks (the fast unwinder stops in libraries built
+without frame pointers):
+
+```sh
+ASAN_OPTIONS=detect_leaks=1:leak_check_at_exit=0:abort_on_error=1:malloc_context_size=30:fast_unwind_on_malloc=0 \
+  ./target/release/tlspuffin --put openssl340-asan execute --outcome outcome.json <trace>
+```
+
+With `RUST_LOG=puffin::fuzzer::sanitizer::lsan=debug`, a trace that needed a check logs where the blocks it left
+allocated come from.
+
+LeakSanitizer may print `Running thread <tid> was not suspended. False leaks are possible.` when it checks a forked
+process: the fuzzer's clients run with `--tui` (LibAFL's monitor thread exists before the launcher forks them), or a
+child of `execute` while a thread of the parent is alive. ASan's registry of threads is copied by `fork` and still lists
+the parent's other threads as running; they do not exist in the child, so LeakSanitizer can neither stop them nor scan
+their stacks. This cannot make a false objective: every block those threads allocated since the oracle was armed is
+ignored, and the oracle is armed when the executable starts, before any thread.
+
 ## Vulnerability catalogue
 
 ### `witness`

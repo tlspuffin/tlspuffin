@@ -27,6 +27,14 @@ When trying to execute an invalid trace, the `execute` command will signal wheth
 
 :::
 
+:::note[Memory Leaks]
+
+With a PUT built with AddressSanitizer, a trace that loses memory ends with LeakSanitizer's report and an abort, as an
+ASan error does: `execute --outcome` describes it as a crash of type `memory-leak`. See the leak oracle in the
+[CLI reference](../../references/executable-cli.md#leak-oracle) to replay it with whole allocation stacks.
+
+:::
+
 ## Replaying Against a Target in the Wild
 
 While it is useful to let *tlspuffin* spawn the agents (clients, servers) involved in a trace, the communication between these agents is made through a harness interface wrapping the library under test.

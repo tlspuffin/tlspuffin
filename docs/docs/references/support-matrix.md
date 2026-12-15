@@ -27,6 +27,12 @@ one `vendor/` (the test of linking two BoringSSL builds, which the CI does not r
 
 ASAN is a modifier of the name (e.g. `openssl:3.4.0,asan`, also written `openssl:openssl340-asan`): `mk_vendor modifiers <vendor>` lists them.
 
+With an ASAN build in the binary, a trace that loses memory is an objective (the [leak oracle](./executable-cli.md#leak-oracle)).
+The seeds `default` and `extra` lose no memory (`tlspuffin/tests/leak_oracle.rs`) on the ASAN builds of OpenSSL 1.0.1f,
+1.0.2u, 3.1.2, 3.2.0, 3.4.0, 3.4.1 and 4.1.1, LibreSSL 4.2.1 and 4.4.1, wolfSSL 4.3.0, 4.4.0, 5.2.0, 5.3.0, 5.4.0, 5.8.4 and
+5.9.4, and BoringSSL 0.20260508.0 and 0.20261208.0, the ASAN builds the CI tests. The harness of OpenSSL before 1.1.0 lost
+the temporary RSA key of every server agent (and its EC_KEY before 1.0.2) until it was fixed.
+
 <Tabs>
 
   <TabItem value="openssl" label="OpenSSL" default>
