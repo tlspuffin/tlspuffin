@@ -1082,6 +1082,13 @@ static RESULT get_result(AGENT agent, int retcode, bool allow_would_block)
         return PUFFIN.make_result(RESULT_OK, NULL);
     }
 
+    // the peer closed its side with close_notify: the end of its data, not an error (as in the
+    // harnesses of OpenSSL and LibreSSL)
+    if (err == SSL_ERROR_ZERO_RETURN)
+    {
+        return PUFFIN.make_result(RESULT_OK, "SSL_ERROR_ZERO_RETURN: close_notify received");
+    }
+
     if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE ||
         err == SSL_ERROR_WANT_CONNECT || err == SSL_ERROR_WANT_ACCEPT ||
         err == SSL_ERROR_WANT_X509_LOOKUP)
