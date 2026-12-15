@@ -4441,7 +4441,7 @@ mod tests {
     use puffin::fuzzer::bit_mutations::make_message_term;
     use puffin::fuzzer::mutations::MutationConfig;
     use puffin::protocol::ProtocolTypes;
-    use puffin::trace::{Action, Spawner, TraceContext};
+    use puffin::trace::{Action, Spawner, StepNumber, TraceContext};
 
     use super::*;
     use crate::put_registry::ssh_registry;
@@ -5007,7 +5007,7 @@ mod tests {
     fn make_message_on_a_sealed_step_keeps_its_keys_and_counter() {
         let mut trace = trace_of_steps(vec![sealed_service_request_step()]);
         let mut ctx = evaluation_context();
-        make_message_term(&mut trace, &(0, vec![]), &mut ctx).unwrap();
+        make_message_term(&mut trace, &(StepNumber::new(0, 0), vec![]), &mut ctx).unwrap();
 
         let recipe = input_recipe(&trace, 0);
         assert!(recipe.payloads.is_some());
@@ -5027,7 +5027,7 @@ mod tests {
 
         let mut trace = trace_of_steps(vec![sealed_service_request_step()]);
         let mut ctx = evaluation_context();
-        make_message_term(&mut trace, &(0, vec![3]), &mut ctx).unwrap();
+        make_message_term(&mut trace, &(StepNumber::new(0, 0), vec![3]), &mut ctx).unwrap();
         let payloads = counter_mut(&mut trace, 0)
             .payloads
             .as_mut()
@@ -5053,7 +5053,7 @@ mod tests {
     fn an_unchanged_counter_payload_is_renumbered() {
         let mut trace = trace_of_steps(vec![sealed_service_request_step()]);
         let mut ctx = evaluation_context();
-        make_message_term(&mut trace, &(0, vec![3]), &mut ctx).unwrap();
+        make_message_term(&mut trace, &(StepNumber::new(0, 0), vec![3]), &mut ctx).unwrap();
         trace.steps.insert(0, sealed_service_request_step());
 
         let run = SshProtocolTypes::preprocess_trace(&trace).expect("the steps have auto counters");

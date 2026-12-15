@@ -24,7 +24,7 @@ use crate::algebra::{Term, TermType};
 use crate::fuzzer::sanitizer::lsan::LeakWindow;
 use crate::fuzzer::utils::choose_term_filtered_mut;
 use crate::protocol::{ProtocolBehavior, ProtocolTypes};
-use crate::trace::{Action, ConfigTrace, Spawner, Trace, TraceContext};
+use crate::trace::{Action, ConfigTrace, Spawner, StepNumber, Trace, TraceContext};
 
 /* List from: https://docs.rs/libafl/latest/src/libafl/mutators/havoc_mutations.rs.html#60
     BitFlipMutator,
@@ -248,14 +248,16 @@ impl<'a, PB> MakeMessage<'a, PB> {
     }
 }
 
-/// Executes `tr` until step `step_index` (excluded), then the precomputations of that step, so
-/// that its terms can be evaluated in `ctx` as [`InputAction::execute`] would evaluate them.
+/// Executes `tr` until its step `step` (excluded), which may be a step of a prior trace (see
+/// [`Trace::execute_until`]), then the precomputations of that step, so that its terms can be
+/// evaluated in `ctx` as [`InputAction::execute`] would evaluate them.
 ///
-/// The trace that runs is the one [`ProtocolTypes::preprocess_trace`] gives, as in
-/// [`Trace::execute_until_step_wrap`]. It is returned when it differs from `tr` (`None`: `tr`
-/// itself), and the terms of the step must be evaluated in it: in `tr`, a term the preprocessing
-/// rewrites (e.g. an SSH auto counter) still evaluates to its placeholder. The preprocessing keeps
-/// the step count and the term paths, so `path` addresses the same term in both.
+/// Each sub-trace runs as [`ProtocolTypes::preprocess_trace`] gives it, as in
+/// [`Trace::execute_until_wrap`]. The sub-trace of `step`, preprocessed, is returned when it
+/// differs from the one in `tr` (`None`: the one in `tr`), and the terms of the step must be
+/// evaluated in it: in `tr`, a term the preprocessing rewrites (e.g. an SSH auto counter) still
+/// evaluates to its placeholder. The preprocessing keeps the step count and the term paths, so a
+/// path addresses the same term in both, see [`find_step_term`].
 ///
 /// The PUTs are reseeded first, as for a real execution: a payload can hold what a step derives
 /// from their messages (e.g. a packet sealed under the session keys), which must be what the
@@ -264,19 +266,40 @@ impl<'a, PB> MakeMessage<'a, PB> {
 /// [`InputAction::execute`]: crate::trace::InputAction
 fn execute_until_term<PT: ProtocolTypes, PB: ProtocolBehavior<ProtocolTypes = PT>>(
     tr: &Trace<PT>,
-    step_index: usize,
+    step: StepNumber,
     ctx: &mut TraceContext<PB>,
 ) -> Result<Option<Trace<PT>>, crate::error::Error> {
     if ctx.config_trace.with_reseed {
         ctx.determinism_reseed();
     }
-    let preprocessed = PT::preprocess_trace(tr);
-    let effective = preprocessed.as_ref().unwrap_or(tr);
-    effective.execute_until_step(ctx, step_index, &mut 0, true)?;
-    if let Some(Action::Input(input)) = effective.steps.get(step_index).map(|s| &s.action) {
+    tr.execute_until(ctx, step, &mut 0, true)?;
+    let sub_trace = tr
+        .sub_trace(step.trace)
+        .ok_or_else(|| crate::error::Error::Term(format!("no sub-trace for the {step}")))?;
+    let preprocessed = PT::preprocess_trace(sub_trace);
+    let effective = preprocessed.as_ref().unwrap_or(sub_trace);
+    if let Some(Action::Input(input)) = effective.steps.get(step.step).map(|s| &s.action) {
         input.execute_precomputations(ctx)?;
     }
     Ok(preprocessed)
+}
+
+/// The term at `path` in `tr`, evaluated as its execution evaluates it: in the preprocessed
+/// sub-trace `preprocessed` of its step when there is one (see `execute_until_term`), in `tr`
+/// otherwise.
+fn find_step_term<'a, PT: ProtocolTypes>(
+    tr: &'a Trace<PT>,
+    preprocessed: Option<&'a Trace<PT>>,
+    path: &TracePath,
+) -> Option<&'a Term<PT>> {
+    match preprocessed {
+        // the sub-trace alone: its own steps are its last sub-trace
+        Some(sub_trace) => find_term(
+            sub_trace,
+            &(sub_trace.main_step_number(path.0.step), path.1.clone()),
+        ),
+        None => find_term(tr, path),
+    }
 }
 
 /// `MakeMessage` on the term at path `path` in `tr`: the term gets as payload its encoding in
@@ -286,19 +309,19 @@ pub fn make_message_term<PT: ProtocolTypes, PB: ProtocolBehavior<ProtocolTypes =
     path: &TracePath,
     ctx: &mut TraceContext<PB>,
 ) -> Result<(), crate::error::Error> {
-    log::debug!("make_message_term: executing until path.0: {}", path.0);
-    // Only execute shorter trace: trace[0..step_index], then the precomputations of step_index
+    log::debug!("make_message_term: executing until the {}", path.0);
+    // Only execute shorter trace: until the step of the term, then the precomputations of the step
     let preprocessed = execute_until_term(tr, path.0, ctx).map_err(|e| {
         // 20% to 50% MakeMessage mutations fail, so this is a bit costly :(
         // TODO: we could memoize the term evaluation in a Option<ConcreteMessage> and use that here
-        log::debug!("mutation::MakeMessage trace is not executable until step {},\
+        log::debug!("mutation::MakeMessage trace is not executable until the {},\
             could only happen if this mutation is scheduled with other mutations that create a non-executable trace.\
             Error: {e}. Skipped MakeMessage...", path.0);
         log::trace!("{}", &tr);
         e
     })?;
-    let effective = preprocessed.as_ref().unwrap_or(&*tr);
-    let t = find_term(effective, path).expect("make_message_term - Should never happen.");
+    let t = find_step_term(tr, preprocessed.as_ref(), path)
+        .expect("make_message_term - Should never happen.");
     let eval_0 = t.evaluate_symbolic(ctx)?; // we compute the original encoding, without payloads!
 
     let t = find_term_mut(tr, path).expect("make_message_term - Should never happen.");
@@ -506,18 +529,17 @@ pub fn read_message_term<PT: ProtocolTypes, PB: ProtocolBehavior<ProtocolTypes =
     path: &TracePath,
     ctx: &mut TraceContext<PB>,
 ) -> Result<(), crate::error::Error> {
-    // Only execute shorter trace: trace[0..step_index], then the precomputations of step_index
-    log::debug!("Try eval until path.0: {}", path.0);
+    // Only execute shorter trace: until the step of the term, then the precomputations of the step
+    log::debug!("Try eval until the {}", path.0);
     let preprocessed = execute_until_term(tr, path.0, ctx).map_err(|e| {
-        log::debug!("mutation::ReadMessage trace is not executable until step {}, \
+        log::debug!("mutation::ReadMessage trace is not executable until the {}, \
             could only happen if this mutation is scheduled with other mutations that create a non-executable trace. Skipped ReadMessage\
             Error: {e}. Skipping ReadMessage...", path.0);
         log::trace!("{}", &tr);
         e
     })?;
-    let effective = preprocessed.as_ref().unwrap_or(&*tr);
-
-    let t = find_term(effective, path).expect("read_message_term - Should never happen.");
+    let t = find_step_term(tr, preprocessed.as_ref(), path)
+        .expect("read_message_term - Should never happen.");
     log::debug!(
         "[mutation::ReadMessage] [read_message_term] Mutate ReadMessage on term\n{}\n Trying read for type shape: {} and type id : {:?}",
         t, t.get_type_shape(), t.term.type_id()
@@ -1739,7 +1761,9 @@ mod tests {
     use crate::put::{Put, PutDescriptor, PutOptions};
     use crate::put_registry::{Factory, PutRegistry};
     use crate::term;
-    use crate::trace::{Action, InputAction, Precomputation, Spawner, Step, Trace, TraceContext};
+    use crate::trace::{
+        Action, InputAction, Precomputation, Spawner, Step, StepNumber, Trace, TraceContext,
+    };
 
     fn context() -> TraceContext<TestProtocolBehavior> {
         fn factory() -> Box<dyn Factory<TestProtocolBehavior>> {
@@ -1778,7 +1802,7 @@ mod tests {
     #[test_log::test]
     fn make_message_runs_the_precomputations_of_its_step() {
         let mut trace = trace_reading_its_precomputation();
-        make_message_term(&mut trace, &(0, vec![]), &mut context())
+        make_message_term(&mut trace, &(StepNumber::new(0, 0), vec![]), &mut context())
             .expect("the label is available once the step's precomputations ran");
         let Action::Input(input) = &trace.steps[0].action else {
             unreachable!()
@@ -1833,12 +1857,12 @@ mod tests {
 
         let mut trace = trace_reading_its_precomputation();
         let mut ctx = TraceContext::new(Spawner::new(registry.clone()));
-        make_message_term(&mut trace, &(0, vec![]), &mut ctx).unwrap();
+        make_message_term(&mut trace, &(StepNumber::new(0, 0), vec![]), &mut ctx).unwrap();
         assert_eq!(reseeds.load(Ordering::SeqCst), 1, "MakeMessage");
 
         let mut trace = trace_reading_its_precomputation();
         let mut ctx = TraceContext::new(Spawner::new(registry));
-        let _ = read_message_term(&mut trace, &(0, vec![]), &mut ctx); // no reader: codec error
+        let _ = read_message_term(&mut trace, &(StepNumber::new(0, 0), vec![]), &mut ctx); // no reader: codec error
         assert_eq!(reseeds.load(Ordering::SeqCst), 2, "ReadMessage");
     }
 
@@ -1847,7 +1871,7 @@ mod tests {
     #[test_log::test]
     fn read_message_runs_the_precomputations_of_its_step() {
         let mut trace = trace_reading_its_precomputation();
-        let err = read_message_term(&mut trace, &(0, vec![]), &mut context())
+        let err = read_message_term(&mut trace, &(StepNumber::new(0, 0), vec![]), &mut context())
             .expect_err("the test protocol has no reader");
         assert!(matches!(err, Error::Codec(_)), "unexpected error: {err}");
     }

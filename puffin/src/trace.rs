@@ -802,6 +802,12 @@ impl StepNumber {
     }
 }
 
+impl fmt::Display for StepNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "step {} of sub-trace {}", self.step, self.trace)
+    }
+}
+
 /// Store the result of a trace execution for displaying or serializing
 #[derive(Serialize)]
 #[serde(bound = "PT: ProtocolTypes")]
@@ -2242,5 +2248,17 @@ pub(crate) mod sub_traces {
             main.prior_traces[1].steps[1].agent,
             AgentName::first().next()
         );
+    }
+
+    /// A focus on a term of a prior trace survives the serialization of the trace.
+    #[test]
+    fn a_trace_with_a_focus_in_a_prior_trace_round_trips() {
+        let mut trace = nested_trace();
+        let focus = (StepNumber::new(1, 1), vec![]);
+        trace.set_focus(focus.clone());
+        let read = TestTrace::deserialize_postcard(&trace.serialize_postcard().unwrap()).unwrap();
+        assert_eq!(read.get_focus(), Some(&focus));
+        assert_eq!(read.sub_trace_count(), trace.sub_trace_count());
+        assert_eq!(read.total_steps(), trace.total_steps());
     }
 }
