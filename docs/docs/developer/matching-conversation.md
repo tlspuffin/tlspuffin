@@ -19,7 +19,8 @@ it), never compared — a zero is a value. The fields: version, randoms, cipher 
 exchange of this handshake (0 if none), signature schemes made and verified in this handshake (0 if
 none), the certificate of the peer (DER, empty if none), whether the handshake resumed a session, the
 TLS 1.3 secrets (early, handshake, master, client and server application traffic before any
-KeyUpdate, exporter, resumption) and the TLS 1.2 master secret.
+KeyUpdate, exporter, resumption), the TLS 1.2 master secret, and the maximum fragment length of the
+session (RFC 6066 §4, its code, 0 if none).
 
 **The transcripts.** The TLS 1.3 transcript hashes each agent claims at each point (see
 [how to read an agent's claims](./howto)).
@@ -75,7 +76,8 @@ preference and is gone); compare the outcome of the extensions that no option ma
 | `Mismatching versions`, `Mismatching master secrets`, `Mismatching server random`, `Mismatching client random`, `Mismatching ciphers`, `mismatching signature algorithms` | partners disagree (the messages of the former policy) |
 | `Mismatching groups`, `Mismatching resumption status`, `Mismatching early secrets`, `Mismatching handshake secrets`, `Mismatching traffic secrets`, `Mismatching exporter secrets`, `Mismatching resumption secrets`, `Mismatching peer identity`, `Mismatching transcripts` | idem, new fields |
 | `Version undefined after handshake`, `Negotiated version is not allowed by the agent's configuration` | conformance |
-| `Negotiated cipher is not in agent's configured ciphers list`, `Negotiated group is not in agent's configured groups list`, `Signature scheme not offered by the peer` | conformance, from the session probes |
+| `Mismatching max fragment lengths` | partners disagree on the maximum fragment length |
+| `Negotiated cipher is not in agent's configured ciphers list`, `Negotiated group is not in agent's configured groups list`, `Signature scheme not offered by the peer`, `Negotiated max fragment length was not requested by the agent` | conformance, from the session probes |
 | `Authentication bypass` | authentication |
 
 The details (agents, field, values) are logged at the `error` level. All are security violations.
@@ -88,6 +90,7 @@ harness that stops filling a field fails it). "yes": both roles, TLS 1.2 and 1.3
 
 | Field | OpenSSL 1.1.1k, 3.1.2, 3.4.0, 4.1.1 | BoringSSL 20260508, 20261208 | LibreSSL 3.3.3, 4.2.1, 4.4.1 | wolfSSL 4.3.0 to 5.9.4 (every preset) |
 |---|---|---|---|---|
+| maximum fragment length | yes | 0 (no implementation) | 0 (no implementation) | yes (0 without the option `maxfragment`) |
 | version, randoms, suite, resumption, certificate of the peer | yes | yes | yes | yes |
 | group | yes (1.1.1: TLS 1.3 only) | yes | yes from 4.0 | yes (a TLS 1.3 server from 5.7.2 on) |
 | signature scheme made / verified | yes | yes | yes from 4.0 | yes (verified by a TLS 1.2 client from 5.7.0 on) |
@@ -117,7 +120,10 @@ A PR that makes a parameter or an extension negotiable adds it to the oracle:
    `puffin_fill_done_claim` (`puffin-build/vendors/openssl/claims/puffin_claims.c`),
    `boringssl_fill_done_claim` (`harness/boringssl/src/claims.cc`), `fill_done_claim` (LibreSSL and
    wolfSSL `put.c`). A library or a version that cannot tell it sets no bit (a version guard), and the
-   matrix says so.
+   matrix says so. **One exception**: a library that implements no part of the parameter, so that
+   its value is known by construction, tells that value with the bit set. BoringSSL and LibreSSL
+   implement no `max_fragment_length` (checked up to their development branches): they tell 0, and
+   the oracle sees a client that believes a maximum fragment length was negotiated with them.
 3. **Rust.** Read it in `HandshakeDone::of` (`claims.rs`).
 4. **The check.** One line of `AGREEMENT` (`conversation.rs`) if two partners must agree on it, with
    its violation; or, for a value of a configuration option, the session probe of the option

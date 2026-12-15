@@ -38,6 +38,7 @@ const sidebars: SidebarsConfig = {
                 'developer/integrating-a-protocol',
                 'developer/agent-configuration',
                 'developer/matching-conversation',
+                'developer/record-layer',
                 'developer/benchmarks',
                 'developer/differential-fuzzing',
                 'developer/mutations',

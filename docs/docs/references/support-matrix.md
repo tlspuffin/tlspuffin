@@ -112,6 +112,8 @@ in the seed corpora). A builder sets them (`set(<capability> yes)` in
 | `client_authentication_transcript_extraction` | … including the one up to the client's Certificate | all | all | all | all |
 | `clear_reuse_other_version` | negotiates another version after a reset with `SSL_clear` | < 4.1.0 | no | no | no |
 | `disable_postauth` | was built without post-handshake authentication (option `postauth` off) | no | no | no | `no-postauth` builds |
+| `max_fragment_length` | negotiates `max_fragment_length` (RFC 6066 §4): accepts a client's request, requests the value of its descriptor | ≥ 1.1.1 | no (no implementation, `main` included) | no (no implementation, `openbsd/src` included) | with the option `maxfragment` (on by default) |
+| `allow_setting_max_send_fragment` | sends records of at most the size of its descriptor | all | all | TLS 1.2 only | no (no API) |
 
 Measured on the builds `openssl340`, `openssl411`, `boringssl20260508`, `boringssl20261208`,
 `libressl333`, `libressl421`, `libressl441`, `wolfssl580`, `wolfssl584` and `wolfssl594` (their
