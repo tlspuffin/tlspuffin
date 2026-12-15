@@ -339,9 +339,41 @@ static void release_claimer(AGENT agent)
     agent->claimer = &DEFAULT_CLAIMER_CB;
 }
 
+// Claims every alert the library writes or reads (CLAIM_ALERT). OpenSSL calls the message callback
+// for an alert it reads once it has checked that its record holds exactly two bytes, and for an
+// alert it writes when it dispatches it, in every version.
+static void openssl_msg_callback(int write_p,
+                                 int version,
+                                 int content_type,
+                                 const void *buf,
+                                 size_t len,
+                                 SSL *ssl,
+                                 void *arg)
+{
+    (void)version;
+    AGENT agent = (AGENT)arg;
+    if (agent == NULL || content_type != SSL3_RT_ALERT || len != 2)
+    {
+        return;
+    }
+    const uint8_t *alert = (const uint8_t *)buf;
+    Claim claim = {-1};
+    claim.typ = CLAIM_ALERT;
+    claim.write = write_p;
+    claim.server = agent->descriptor.role == SERVER;
+    claim.version.data = openssl_get_tls_version(ssl);
+    claim.alert_level = alert[0];
+    claim.alert_description = alert[1];
+    claim.handshake_done = SSL_is_init_finished(ssl) ? 1 : 0;
+    agent->claimer->notify(agent->claimer->context, &claim);
+}
+
 void openssl_register_claimer(AGENT agent, const CLAIMER_CB *claimer)
 {
     release_claimer(agent);
+
+    SSL_set_msg_callback(agent->ssl, openssl_msg_callback);
+    SSL_set_msg_callback_arg(agent->ssl, agent);
 
     if (claimer != &DEFAULT_CLAIMER_CB)
     {
