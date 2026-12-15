@@ -4,28 +4,28 @@ use libafl_bolts::rands::Rand;
 
 use crate::algebra::{DYTerm, Term, TermType};
 use crate::protocol::ProtocolTypes;
-use crate::trace::{Action, Step, Trace};
+use crate::trace::{Action, Step, StepNumber, Trace};
 
 thread_local! {
     /// Per-stage anchor step lock. When set to `Some(k)`, every anchor drawn by
     /// [`reservoir_sample`] -- and therefore all `choose*` helpers built on it -- is restricted to
-    /// step `k`. Set by [`crate::fuzzer::stages::StepLockedStackMutator`] so that all mutations
+    /// step `k` (a step of the trace or of one of its prior traces). Set by [`crate::fuzzer::stages::StepLockedStackMutator`] so that all mutations
     /// stacked in one mutational stage edit the SAME step. Global/Step *fan-out* (via
     /// `find_all_term_filtered` / `find_all_sub_term_filtered`) does NOT consult this lock, so a
     /// Global mutation still spreads its effect across the whole trace -- only its anchor choice is
     /// confined to the locked step. Safe as a thread-local: LibAFL runs a single mutation thread
     /// per fuzzer process (one process per core), so there is no cross-trace interference.
-    static STEP_LOCK: Cell<Option<StepIndex>> = const { Cell::new(None) };
+    static STEP_LOCK: Cell<Option<StepNumber>> = const { Cell::new(None) };
 }
 
 /// Set (or clear, with `None`) the process-local anchor step lock. Returns the previous value so
 /// the caller can restore it after the stage.
-pub fn set_step_lock(step: Option<StepIndex>) -> Option<StepIndex> {
+pub fn set_step_lock(step: Option<StepNumber>) -> Option<StepNumber> {
     STEP_LOCK.with(|c| c.replace(step))
 }
 
 /// Read the current anchor step lock (`None` when unlocked).
-pub fn step_lock() -> Option<StepIndex> {
+pub fn step_lock() -> Option<StepNumber> {
     STEP_LOCK.with(Cell::get)
 }
 
@@ -35,8 +35,11 @@ pub fn step_lock() -> Option<StepIndex> {
 ///
 /// All `*_size` values below are **node counts** in the term tree (`Term::size()`): every
 /// application/variable counts 1, summed over the whole (symbolic) tree; `Trace::size()` sums each
-/// input step's recipe size and additionally counts every output action as one node. They are NOT
-/// bytes.
+/// input step's recipe size and additionally counts every output action as one node, over the
+/// trace and its prior traces. They are NOT bytes.
+///
+/// Every cap on a recipe applies to the recipes of the prior traces as well, which the mutations
+/// change too; a number of steps counts the steps of the trace and of its prior traces.
 ///
 /// # How the caps relate
 ///
@@ -60,6 +63,11 @@ pub fn step_lock() -> Option<StepIndex> {
 /// |--------------------------------|------|--------|------|---------------------------------------------|
 /// | max single-step recipe (nodes) | 324  | 137    | 49   | `max_term_size >= 2 * max_seed_term`        |
 /// | max #steps                     | 13   | 10     | 21   | `max_result_trace_length >= max_seed_steps + 2` |
+///
+/// TLS counts its `default` corpus, prior traces included: its session resumption seeds have 5
+/// steps (3 in the prior trace) and recipes of at most 140 nodes. A seed of its `extra` corpus,
+/// `seed_session_resumption_dhe_full`, is above the recipe rules (a recipe of 12847 nodes): the
+/// mutations do not select in that recipe, nor grow it.
 ///
 /// SSH counts its `default` corpus. Its AES-GCM steps keep their key material in the step's
 /// precomputations, which are not part of the recipe. One seed of its `with-divergent` corpus is
@@ -272,13 +280,20 @@ where
     }
 }
 
+/// The index of a step among the steps of its (sub-)trace.
 pub type StepIndex = usize;
+/// The path of a sub-term inside a term: the index of the argument at each level.
 pub type TermPath = Vec<usize>;
-pub type TracePath = (StepIndex, TermPath);
-/// A sub-term of a precomputation: its step, its index among the precomputations of that step, and
-/// the path inside its recipe.
-pub type PrecomputationPath = (StepIndex, usize, TermPath);
+/// A sub-term of the recipe of a step: the step, which may belong to a prior trace (see
+/// [`StepNumber`]), and the path inside its recipe.
+pub type TracePath = (StepNumber, TermPath);
+/// A sub-term of a precomputation: its step (see [`StepNumber`]), its index among the
+/// precomputations of that step, and the path inside its recipe.
+pub type PrecomputationPath = (StepNumber, usize, TermPath);
 
+/// Draws a sub-term of the recipes of the trace and of its prior traces, uniformly among those that
+/// satisfy `filter` and `constraints`.
+///
 /// <https://en.wikipedia.org/wiki/Reservoir_sampling#Simple_algorithm>
 pub fn reservoir_sample<'a, R: Rand, PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool + Copy>(
     trace: &'a Trace<PT>,
@@ -291,10 +306,11 @@ pub fn reservoir_sample<'a, R: Rand, PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool
     let mut path = TermPath::new();
 
     let locked = step_lock();
-    for (step_index, step) in trace.steps.iter().enumerate() {
+    // the steps in the order they execute: without prior trace, those of the trace in order
+    for (step_number, step) in trace.numbered_steps() {
         // Anchor step lock: when a stage has locked a step, only draw anchors from that step.
         if let Some(k) = locked {
-            if step_index != k {
+            if step_number != k {
                 continue;
             }
         }
@@ -313,7 +329,7 @@ pub fn reservoir_sample<'a, R: Rand, PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool
                 path.clear();
                 sample_subterms(
                     term,
-                    step_index,
+                    step_number,
                     &mut path,
                     true,
                     &filter,
@@ -349,7 +365,7 @@ pub fn reservoir_sample<'a, R: Rand, PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool
 #[allow(clippy::too_many_arguments)]
 fn sample_subterms<'a, R: Rand, PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool>(
     term: &'a Term<PT>,
-    step_index: StepIndex,
+    step_number: StepNumber,
     path: &mut TermPath,
     selectable: bool,
     filter: &P,
@@ -418,7 +434,7 @@ fn sample_subterms<'a, R: Rand, PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool>(
             // `1/visited` chance of overwriting: replace elements with gradually decreasing
             // probability
             if reservoir.is_none() || rand.between(1, *visited) == 1 {
-                *reservoir = Some((frame.term, (step_index, path.clone())));
+                *reservoir = Some((frame.term, (step_number, path.clone())));
             }
         }
 
@@ -482,9 +498,9 @@ pub fn find_term_mut<'a, PT: ProtocolTypes>(
     trace: &'a mut Trace<PT>,
     trace_path: &TracePath,
 ) -> Option<&'a mut Term<PT>> {
-    let (step_index, term_path) = trace_path;
+    let (step_number, term_path) = trace_path;
 
-    let step: Option<&mut Step<PT>> = trace.steps.get_mut(*step_index);
+    let step: Option<&mut Step<PT>> = trace.step_mut(step_number);
     if let Some(step) = step {
         match &mut step.action {
             Action::Input(input) => {
@@ -502,9 +518,9 @@ pub fn find_term<'a, PT: ProtocolTypes>(
     trace: &'a Trace<PT>,
     trace_path: &TracePath,
 ) -> Option<&'a Term<PT>> {
-    let (step_index, term_path) = trace_path;
+    let (step_number, term_path) = trace_path;
 
-    let step: Option<&Step<PT>> = trace.steps.get(*step_index);
+    let step: Option<&Step<PT>> = trace.step(step_number);
     if let Some(step) = step {
         match &step.action {
             Action::Input(input) => find_term_by_term_path(&input.recipe, &term_path.clone()),
@@ -519,7 +535,7 @@ pub fn choose<'a, R: Rand, PT: ProtocolTypes>(
     trace: &'a Trace<PT>,
     constraints: &TermConstraints,
     rand: &mut R,
-) -> Option<(&'a Term<PT>, (usize, TermPath))> {
+) -> Option<(&'a Term<PT>, TracePath)> {
     reservoir_sample(trace, |_| true, constraints, rand)
 }
 
@@ -528,7 +544,7 @@ pub fn choose_filtered<'a, R: Rand, PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool 
     constraints: &TermConstraints,
     filter: P,
     rand: &mut R,
-) -> Option<(&'a Term<PT>, (usize, TermPath))> {
+) -> Option<(&'a Term<PT>, TracePath)> {
     reservoir_sample(trace, filter, constraints, rand)
 }
 
@@ -536,7 +552,7 @@ pub fn choose_mut<'a, R: Rand, PT: ProtocolTypes>(
     trace: &'a mut Trace<PT>,
     constraints: &TermConstraints,
     rand: &mut R,
-) -> Option<(&'a mut Term<PT>, (usize, TermPath))> {
+) -> Option<(&'a mut Term<PT>, TracePath)> {
     if let Some((_, (u, path))) = reservoir_sample(trace, |_| true, constraints, rand) {
         let t = find_term_mut(trace, &(u, path.clone()));
         t.map(|t| (t, (u, path)))
@@ -647,22 +663,21 @@ fn collect_subterms<PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool + Copy>(
     size
 }
 
-/// Finds all trace paths in a trace that satisfy a given filter predicate and term constraints.
+/// Finds all trace paths in a trace and its prior traces that satisfy a given filter predicate and
+/// term constraints.
 pub fn find_all_term_filtered<PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool + Copy>(
     trace: &Trace<PT>,
     filter: P,
     constraints: &TermConstraints,
 ) -> Vec<TracePath> {
     trace
-        .steps
-        .iter()
-        .enumerate()
-        .flat_map(|(step_index, step)| match &step.action {
+        .numbered_steps()
+        .flat_map(|(step_number, step)| match &step.action {
             Action::Input(input) => {
                 let term = &input.recipe;
                 find_all_sub_term_filtered(term, filter, constraints)
                     .into_iter()
-                    .map(move |term_path| (step_index, term_path))
+                    .map(move |term_path| (step_number, term_path))
                     .collect::<Vec<_>>()
             }
             Action::Output(_) => vec![],
@@ -670,14 +685,15 @@ pub fn find_all_term_filtered<PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool + Copy
         .collect()
 }
 
-/// [`find_all_term_filtered`] over the recipes of the precomputations.
+/// [`find_all_term_filtered`] over the recipes of the precomputations (of the trace and of its
+/// prior traces).
 pub fn find_all_precomputation_term_filtered<PT: ProtocolTypes, P: Fn(&Term<PT>) -> bool + Copy>(
     trace: &Trace<PT>,
     filter: P,
     constraints: &TermConstraints,
 ) -> Vec<PrecomputationPath> {
     let mut result = Vec::new();
-    for (step_index, step) in trace.steps.iter().enumerate() {
+    for (step_number, step) in trace.numbered_steps() {
         let Action::Input(input) = &step.action else {
             continue;
         };
@@ -685,7 +701,7 @@ pub fn find_all_precomputation_term_filtered<PT: ProtocolTypes, P: Fn(&Term<PT>)
             result.extend(
                 find_all_sub_term_filtered(&precomputation.recipe, filter, constraints)
                     .into_iter()
-                    .map(|term_path| (step_index, index, term_path)),
+                    .map(|term_path| (step_number, index, term_path)),
             );
         }
     }
@@ -697,8 +713,8 @@ pub fn find_precomputation_term_mut<'a, PT: ProtocolTypes>(
     trace: &'a mut Trace<PT>,
     path: &PrecomputationPath,
 ) -> Option<&'a mut Term<PT>> {
-    let (step_index, index, term_path) = path;
-    let Action::Input(input) = &mut trace.steps.get_mut(*step_index)?.action else {
+    let (step_number, index, term_path) = path;
+    let Action::Input(input) = &mut trace.step_mut(step_number)?.action else {
         return None;
     };
     find_term_by_term_path_mut(
@@ -727,7 +743,7 @@ mod tests {
         P: Fn(&Term<PT>) -> bool + Copy,
     >(
         term: &'a Term<PT>,
-        step_index: StepIndex,
+        step_index: StepNumber,
         path: &mut TermPath,
         selectable: bool,
         filter: P,
@@ -780,7 +796,7 @@ mod tests {
         let constraints = TermConstraints::default();
 
         for seed in 0..64u64 {
-            for (step_index, step) in trace.steps.iter().enumerate() {
+            for (step_index, step) in trace.numbered_steps() {
                 let Action::Input(input) = &step.action else {
                     continue;
                 };
@@ -938,12 +954,17 @@ mod tests {
 
         // With a lock set, every anchor drawn must come from exactly the locked step.
         for k in 0..n_steps {
-            let prev = set_step_lock(Some(k));
+            let prev = set_step_lock(Some(StepNumber::new(0, k)));
             for _ in 0..500 {
                 if let Some((_, (step_index, _))) =
                     choose(&trace, &TermConstraints::default(), &mut rand)
                 {
-                    assert_eq!(step_index, k, "anchor escaped the locked step {}", k);
+                    assert_eq!(
+                        step_index,
+                        StepNumber::new(0, k),
+                        "anchor escaped the locked step {}",
+                        k
+                    );
                 }
             }
             set_step_lock(prev);
@@ -965,5 +986,70 @@ mod tests {
             "unlocked anchors should span multiple steps, saw {:?}",
             seen
         );
+    }
+
+    /// `setup_simple_trace` with a prior trace, itself with a prior trace: they execute as the
+    /// innermost prior trace (0), the prior trace (1), the trace (2).
+    fn trace_with_prior_traces() -> TestTrace {
+        let mut prior = setup_simple_trace();
+        prior.prior_traces = vec![setup_simple_trace()];
+        let mut trace = setup_simple_trace();
+        trace.prior_traces = vec![prior];
+        trace
+    }
+
+    /// The selection reaches every sub-term of every recipe, in the trace and in its prior traces,
+    /// and the path it returns leads back to the term it drew.
+    #[test_log::test]
+    fn test_reservoir_reaches_every_sub_term_of_the_prior_traces() {
+        let trace = trace_with_prior_traces();
+        let all_sub_terms: usize = trace
+            .numbered_steps()
+            .map(|(_, step)| match &step.action {
+                Action::Input(input) => input.recipe.size(),
+                Action::Output(_) => 0,
+            })
+            .sum();
+        assert_eq!(
+            all_sub_terms,
+            3 * setup_simple_trace().count_functions(),
+            "test fixture"
+        );
+
+        let mut rand = StdRand::with_seed(45);
+        let mut seen: HashSet<TracePath> = HashSet::new();
+        for _ in 0..40000 {
+            let (term, path) = choose(&trace, &TermConstraints::default(), &mut rand).unwrap();
+            assert!(std::ptr::eq(find_term(&trace, &path).unwrap(), term));
+            seen.insert(path);
+        }
+        assert_eq!(seen.len(), all_sub_terms, "every sub-term is drawn");
+        for sub_trace in 0..3 {
+            assert!(seen.iter().any(|(step, _)| step.trace == sub_trace));
+        }
+
+        // `find_term_mut` reaches the same terms
+        let mut mutable = trace_with_prior_traces();
+        for path in &seen {
+            let expected = find_term(&trace, path).unwrap().clone();
+            assert_eq!(*find_term_mut(&mut mutable, path).unwrap(), expected);
+        }
+    }
+
+    /// A step lock on a step of a prior trace confines the anchors to that step.
+    #[test_log::test]
+    fn test_step_lock_on_a_step_of_a_prior_trace() {
+        let trace = trace_with_prior_traces();
+        let mut rand = StdRand::with_seed(45);
+        for (locked, _) in trace.numbered_steps() {
+            let prev = set_step_lock(Some(locked));
+            for _ in 0..200 {
+                if let Some((_, (step, _))) = choose(&trace, &TermConstraints::default(), &mut rand)
+                {
+                    assert_eq!(step, locked, "anchor escaped the locked {locked}");
+                }
+            }
+            set_step_lock(prev);
+        }
     }
 }

@@ -38,6 +38,7 @@ const sidebars: SidebarsConfig = {
                 'developer/integrating-a-protocol',
                 'developer/benchmarks',
                 'developer/differential-fuzzing',
+                'developer/mutations',
             ],
         }
     ],

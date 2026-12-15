@@ -485,8 +485,12 @@ pub struct TraceContext<PB: ProtocolBehavior> {
     spawner: Spawner<PB>,
 
     phantom: PhantomData<PB>,
-    /// The number of steps that have been successfully executed
+    /// The number of steps of the trace itself (not of its prior traces) that have been
+    /// successfully executed: 0 when a prior trace fails.
     pub executed_until: usize,
+    /// The number of steps of each sub-trace that have been successfully executed, indexed by the
+    /// number of the sub-trace (see [`StepNumber`]); a sub-trace that has not started has none.
+    pub executed_steps: Vec<usize>,
     /// When set, a variable resolved on the claims sees only the claims of the steps before this
     /// one: a term evaluated after the trace reads the claims it read when its step ran.
     claims_before: Option<StepNumber>,
@@ -542,6 +546,7 @@ impl<PB: ProtocolBehavior> TraceContext<PB> {
             spawner,
             phantom: Default::default(),
             executed_until: 0,
+            executed_steps: Vec::new(),
             claims_before: None,
         }
     }
@@ -772,18 +777,34 @@ pub struct Trace<PT: ProtocolTypes> {
     pub metadata_trace: MetadataTrace,
 }
 
-/// Identify a step and a (prior) trace
-#[derive(Clone, Debug, Deserialize, Serialize, Hash, PartialEq, Eq, Comparable)]
+/// Identify a step of a trace or of one of its prior traces.
+///
+/// The sub-traces of a trace (the trace and its prior traces, recursively) are numbered in the
+/// order they execute: the prior traces of a trace, in order and each with its own prior traces
+/// first, run before the trace that holds them, so the trace itself has the last number (see
+/// [`Trace::sub_traces`]). The same number dates the knowledge and the claims of an execution and
+/// addresses the steps the mutations change ([`crate::fuzzer::utils::TracePath`]).
+///
+/// The order of the fields makes the derived order the order of execution.
+#[derive(
+    Clone, Copy, Debug, Deserialize, Serialize, Hash, PartialEq, Eq, PartialOrd, Ord, Comparable,
+)]
 pub struct StepNumber {
-    /// identify the trace (allow to differentiate between prior traces)
+    /// The number of the sub-trace, see above
     pub trace: usize,
-    /// The step number in the trace
+    /// The index of the step in the steps of that sub-trace
     pub step: usize,
 }
 
 impl StepNumber {
     pub fn new(trace: usize, step: usize) -> Self {
         Self { trace, step }
+    }
+}
+
+impl fmt::Display for StepNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "step {} of sub-trace {}", self.step, self.trace)
     }
 }
 
@@ -858,7 +879,7 @@ pub struct TraceExecution<PT: ProtocolTypes> {
 }
 
 /// Get a trace and return a `TraceExecution` containing the selected informations (terms,
-/// knowledges, claims, raw bytes)
+/// knowledges, claims, raw bytes), for the trace and for each of its prior traces.
 impl<PT: ProtocolTypes> TraceExecution<PT> {
     pub fn from<PB>(
         trace: &Trace<PT>,
@@ -871,57 +892,62 @@ impl<PT: ProtocolTypes> TraceExecution<PT> {
     where
         PB: ProtocolBehavior<ProtocolTypes = PT>,
     {
-        let mut steps = Vec::with_capacity(trace.steps.len());
+        // The recipes first, of every sub-trace: they may read any knowledge the execution got
+        // before their step, of their (sub-)trace or of a prior trace, and the knowledges are then
+        // moved out of the store, step by step.
+        let main = trace.main_trace_number();
+        let mut execution = Self::actions(trace, 0, main, ctx, export_terms, export_raw);
+        execution.take_knowledges_and_claims(trace, 0, ctx, export_knowledges, export_claims);
 
-        let trace_number = Self::count_prior_traces(trace) - 1;
+        execution.extra_knowledges = if export_knowledges {
+            Some(
+                Self::take_knowledges(ctx, |k| k.step.is_none())
+                    .into_iter()
+                    .map(|k| (k.source, k.data))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        execution
+    }
+
+    /// The steps of `trace` (whose first sub-trace has the number `first`) and of its prior
+    /// traces, with their actions but without knowledge nor claim yet.
+    fn actions<PB>(
+        trace: &Trace<PT>,
+        first: usize,
+        main: usize,
+        ctx: &mut TraceContext<PB>,
+        export_terms: bool,
+        export_raw: bool,
+    ) -> Self
+    where
+        PB: ProtocolBehavior<ProtocolTypes = PT>,
+    {
+        let mut number = first;
+        let mut prior_traces = Vec::with_capacity(trace.prior_traces.len());
+        for prior in &trace.prior_traces {
+            prior_traces.push(Self::actions(
+                prior,
+                number,
+                main,
+                ctx,
+                export_terms,
+                export_raw,
+            ));
+            number += prior.sub_trace_count();
+        }
+        // `number` is now the number of `trace` itself
 
         // What the PUTs received: the execution runs the preprocessed trace.
         let preprocessed = PT::preprocess_trace(trace);
         let executed = preprocessed.as_ref().unwrap_or(trace);
 
+        let mut steps = Vec::with_capacity(trace.steps.len());
         for (idx, step) in trace.steps.iter().enumerate() {
-            let knowledges = if export_knowledges {
-                let mut step_knowledges = Vec::new();
-                let mut old_knowledges = Vec::new();
-
-                mem::swap(&mut old_knowledges, &mut ctx.knowledge_store.raw_knowledge);
-
-                for k in old_knowledges {
-                    if k.step == Some(StepNumber::new(trace_number, idx)) {
-                        step_knowledges.push(k.data);
-                    } else {
-                        ctx.knowledge_store.raw_knowledge.push(k);
-                    }
-                }
-                Some(step_knowledges)
-                // TODO : Bump rust version to 1.87 to use `extract_if` instead of mem:swap code
-                // Some(
-                //     ctx.knowledge_store
-                //         .raw_knowledge
-                //         .extract_if(.., |k| k.step == Some(StepNumber::new(trace_number, idx)))
-                //         .map(|k| k.data)
-                //         .collect(),
-                // )
-            } else {
-                None
-            };
-
-            // Get the claims emitted at the current step
-            let claims = if export_claims {
-                Some(
-                    ctx.claims
-                        .deref_borrow()
-                        .iter()
-                        .filter(|c| c.get_step() == Some(StepNumber::new(trace_number, idx)))
-                        .map(|c| c.inner())
-                        .collect(),
-                )
-            } else {
-                None
-            };
-
             // the recipe reads the claims it read when its step ran
-            ctx.claims_before = Some(StepNumber::new(trace_number, idx));
+            ctx.claims_before = Some(StepNumber::new(number, idx));
             let action = ActionType::from(
                 step.action.clone(),
                 executed.steps.get(idx).map(|s| &s.action),
@@ -935,55 +961,93 @@ impl<PT: ProtocolTypes> TraceExecution<PT> {
                 step_number: idx,
                 action,
                 agent: step.agent,
-                knowledges,
-                claims,
+                knowledges: None,
+                claims: None,
             });
         }
 
-        let extra_knowledges = if export_knowledges {
-            let mut knowledges = Vec::new();
-            let mut old_knowledges = Vec::new();
-
-            mem::swap(&mut old_knowledges, &mut ctx.knowledge_store.raw_knowledge);
-
-            for k in old_knowledges {
-                if k.step == None {
-                    knowledges.push((k.source, k.data));
-                } else {
-                    ctx.knowledge_store.raw_knowledge.push(k);
-                }
-            }
-            Some(knowledges)
-            // TODO : Bump rust version to 1.87 to use `extract_if` instead of mem:swap code
-            // Some(
-            //     ctx.knowledge_store
-            //         .raw_knowledge
-            //         .extract_if(.., |k| k.step == None)
-            //         .map(|k| (k.source, k.data))
-            //         .collect(),
-            // )
-        } else {
-            None
-        };
-
         Self {
+            prior_traces,
             agents: trace.descriptors.clone(),
             number_of_steps: trace.steps.len(),
-            executed_until: ctx.executed_until,
+            executed_until: if number == main {
+                ctx.executed_until
+            } else {
+                ctx.executed_steps.get(number).copied().unwrap_or(0)
+            },
             steps,
-            // right now we exclude prior traces
-            // TODO: add prior traces
-            prior_traces: Vec::new(),
-            extra_knowledges,
+            extra_knowledges: None,
         }
     }
 
-    fn count_prior_traces(trace: &Trace<PT>) -> usize {
-        let prior: usize = trace
-            .prior_traces
-            .iter()
-            .fold(0, |acc, p| acc + Self::count_prior_traces(p));
-        1 + prior
+    /// Moves to each step of `trace` (whose first sub-trace has the number `first`) and of its
+    /// prior traces the knowledges of the store and the claims that step made.
+    fn take_knowledges_and_claims<PB>(
+        &mut self,
+        trace: &Trace<PT>,
+        first: usize,
+        ctx: &mut TraceContext<PB>,
+        export_knowledges: bool,
+        export_claims: bool,
+    ) where
+        PB: ProtocolBehavior<ProtocolTypes = PT>,
+    {
+        let mut number = first;
+        for (execution, prior) in self.prior_traces.iter_mut().zip(&trace.prior_traces) {
+            execution.take_knowledges_and_claims(
+                prior,
+                number,
+                ctx,
+                export_knowledges,
+                export_claims,
+            );
+            number += prior.sub_trace_count();
+        }
+
+        for (idx, step) in self.steps.iter_mut().enumerate() {
+            let step_number = Some(StepNumber::new(number, idx));
+            if export_knowledges {
+                step.knowledges = Some(
+                    Self::take_knowledges(ctx, |k| k.step == step_number)
+                        .into_iter()
+                        .map(|k| k.data)
+                        .collect(),
+                );
+            }
+            // the claims emitted at the step
+            if export_claims {
+                step.claims = Some(
+                    ctx.claims
+                        .deref_borrow()
+                        .iter()
+                        .filter(|c| c.get_step() == step_number)
+                        .map(|c| c.inner())
+                        .collect(),
+                );
+            }
+        }
+    }
+
+    /// Moves out of the knowledge store the knowledges that satisfy `take`, in their order.
+    fn take_knowledges<PB>(
+        ctx: &mut TraceContext<PB>,
+        take: impl Fn(&RawKnowledge<PT>) -> bool,
+    ) -> Vec<RawKnowledge<PT>>
+    where
+        PB: ProtocolBehavior<ProtocolTypes = PT>,
+    {
+        // TODO : Bump rust version to 1.87 to use `extract_if` instead of mem:swap code
+        let mut taken = Vec::new();
+        let mut old_knowledges = Vec::new();
+        mem::swap(&mut old_knowledges, &mut ctx.knowledge_store.raw_knowledge);
+        for k in old_knowledges {
+            if take(&k) {
+                taken.push(k);
+            } else {
+                ctx.knowledge_store.raw_knowledge.push(k);
+            }
+        }
+        taken
     }
 
     pub fn print(&self, f: &mut std::fmt::Formatter<'_>, depth: usize) -> std::fmt::Result {
@@ -1153,6 +1217,124 @@ impl<PT: ProtocolTypes> StepExecution<PT> {
 /// server or client role and a specific TLs version. Essentially they are an [`Agent`] without a
 /// stream.
 impl<PT: ProtocolTypes> Trace<PT> {
+    /// The trace and its prior traces, recursively, in the order they execute: the prior traces of
+    /// a trace, each with its own prior traces first, then the trace itself. The index of a
+    /// sub-trace in this list is its number, the `trace` of a [`StepNumber`]; the trace itself is
+    /// the last one.
+    #[must_use]
+    pub fn sub_traces(&self) -> Vec<&Self> {
+        let mut sub_traces = Vec::with_capacity(1 + self.prior_traces.len());
+        self.collect_sub_traces(&mut sub_traces);
+        sub_traces
+    }
+
+    fn collect_sub_traces<'a>(&'a self, sub_traces: &mut Vec<&'a Self>) {
+        for prior in &self.prior_traces {
+            prior.collect_sub_traces(sub_traces);
+        }
+        sub_traces.push(self);
+    }
+
+    /// The number of sub-traces: the trace and its prior traces, recursively.
+    #[must_use]
+    pub fn sub_trace_count(&self) -> usize {
+        1 + self
+            .prior_traces
+            .iter()
+            .map(Self::sub_trace_count)
+            .sum::<usize>()
+    }
+
+    /// The number of the trace itself among its sub-traces (the last one).
+    #[must_use]
+    pub fn main_trace_number(&self) -> usize {
+        self.sub_trace_count() - 1
+    }
+
+    /// The step `step` of the trace itself (not of a prior trace).
+    #[must_use]
+    pub fn main_step_number(&self, step: usize) -> StepNumber {
+        StepNumber::new(self.main_trace_number(), step)
+    }
+
+    /// The sub-trace numbered `number`, see [`Self::sub_traces`].
+    #[must_use]
+    pub fn sub_trace(&self, number: usize) -> Option<&Self> {
+        let mut first = 0;
+        for prior in &self.prior_traces {
+            let count = prior.sub_trace_count();
+            if number < first + count {
+                return prior.sub_trace(number - first);
+            }
+            first += count;
+        }
+        (number == first).then_some(self)
+    }
+
+    /// The sub-trace numbered `number`, see [`Self::sub_traces`].
+    pub fn sub_trace_mut(&mut self, number: usize) -> Option<&mut Self> {
+        let mut first = 0;
+        for index in 0..self.prior_traces.len() {
+            let count = self.prior_traces[index].sub_trace_count();
+            if number < first + count {
+                return self.prior_traces[index].sub_trace_mut(number - first);
+            }
+            first += count;
+        }
+        (number == first).then_some(self)
+    }
+
+    /// The step `number` of a sub-trace, see [`StepNumber`].
+    #[must_use]
+    pub fn step(&self, number: &StepNumber) -> Option<&Step<PT>> {
+        self.sub_trace(number.trace)?.steps.get(number.step)
+    }
+
+    /// The step `number` of a sub-trace, see [`StepNumber`].
+    pub fn step_mut(&mut self, number: &StepNumber) -> Option<&mut Step<PT>> {
+        self.sub_trace_mut(number.trace)?.steps.get_mut(number.step)
+    }
+
+    /// Every step of the trace and of its prior traces, in the order they execute, with its
+    /// number.
+    pub fn numbered_steps(&self) -> impl Iterator<Item = (StepNumber, &Step<PT>)> {
+        self.sub_traces()
+            .into_iter()
+            .enumerate()
+            .flat_map(|(number, sub_trace)| {
+                sub_trace
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .map(move |(step, s)| (StepNumber::new(number, step), s))
+            })
+    }
+
+    /// Every step of the trace and of its prior traces, in the order they execute.
+    pub fn all_steps_mut(&mut self) -> Vec<&mut Step<PT>> {
+        let mut steps = Vec::new();
+        self.collect_steps_mut(&mut steps);
+        steps
+    }
+
+    fn collect_steps_mut<'a>(&'a mut self, steps: &mut Vec<&'a mut Step<PT>>) {
+        let Self {
+            prior_traces,
+            steps: own_steps,
+            ..
+        } = self;
+        for prior in prior_traces {
+            prior.collect_steps_mut(steps);
+        }
+        steps.extend(own_steps.iter_mut());
+    }
+
+    /// The number of steps of the trace and of its prior traces.
+    #[must_use]
+    pub fn total_steps(&self) -> usize {
+        self.sub_traces().iter().map(|t| t.steps.len()).sum()
+    }
+
     /// Recursively collect all agent descriptors from this trace and its prior traces.
     /// This is needed for differential testing: agents in prior traces must also be
     /// mapped to the correct PUT, otherwise they silently fall back to the default.
@@ -1186,17 +1368,8 @@ impl<PT: ProtocolTypes> Trace<PT> {
         Ok(())
     }
 
-    /// Whole-trace preprocessing funnel (see [`ProtocolTypes::preprocess_trace`]). EVERY
-    /// execution passes through here — the fuzz loop and its introspection stage
-    /// (`crate::fuzzer::libafl_setup`), prior-trace sub-executions (the loop in the inner body
-    /// re-enters this method per prior trace), and every CLI / unit-test replay — so a trace
-    /// reproduces the SAME way however it is reached.
-    ///
-    /// Default is a no-op for every protocol (returns `None` => `effective` borrows `self`, no
-    /// clone), keeping the hot path allocation-free. A protocol returning `Some(rewritten)` runs
-    /// that throwaway copy for this call while the stored testcase stays pristine. The rewrite
-    /// preserves the step count, so `stop_at_step` (an index into the same step list) stays valid,
-    /// and it is idempotent (a second pass finds nothing to rewrite and returns `None`).
+    /// Executes the trace until its step `stop_at_step` (excluded), after its prior traces, see
+    /// [`Self::execute_until_wrap`].
     pub fn execute_until_step_wrap<PB>(
         &self,
         ctx: &mut TraceContext<PB>,
@@ -1207,60 +1380,119 @@ impl<PT: ProtocolTypes> Trace<PT> {
     where
         PB: ProtocolBehavior<ProtocolTypes = PT>,
     {
-        let preprocessed = PT::preprocess_trace(self);
-        let effective = preprocessed.as_ref().unwrap_or(self);
-        effective.execute_until_step_wrap_inner(
-            ctx,
-            stop_at_step,
-            trace_number,
-            check_security_violation,
-        )
+        let stop = StepNumber::new(*trace_number + self.main_trace_number(), stop_at_step);
+        self.execute_until_wrap(ctx, stop, trace_number, check_security_violation)
     }
 
-    fn execute_until_step_wrap_inner<PB>(
+    /// Executes the sub-traces of the trace in order (see [`Trace::sub_traces`]) until the step
+    /// `stop` (excluded), which may be a step of a prior trace: the sub-traces before the one of
+    /// `stop` run in full, the ones after it do not run. `trace_number` is the number of the first
+    /// sub-trace (0 for a whole execution); it ends past the last sub-trace that ran.
+    ///
+    /// Whole-trace preprocessing funnel (see [`ProtocolTypes::preprocess_trace`]). EVERY
+    /// execution passes through here — the fuzz loop and its introspection stage
+    /// (`crate::fuzzer::libafl_setup`), prior-trace sub-executions (each sub-trace is preprocessed
+    /// before it runs), and every CLI / unit-test replay — so a trace reproduces the SAME way
+    /// however it is reached.
+    ///
+    /// Default is a no-op for every protocol (returns `None` => `effective` borrows `self`, no
+    /// clone), keeping the hot path allocation-free. A protocol returning `Some(rewritten)` runs
+    /// that throwaway copy for this call while the stored testcase stays pristine. The rewrite
+    /// preserves the step count, so `stop` (an index into the same step list) stays valid, and it
+    /// is idempotent (a second pass finds nothing to rewrite and returns `None`).
+    ///
+    /// [`TraceContext::executed_until`] counts the steps of the trace itself that ran, and
+    /// [`TraceContext::executed_steps`] those of each sub-trace.
+    pub fn execute_until_wrap<PB>(
         &self,
         ctx: &mut TraceContext<PB>,
-        stop_at_step: usize,
+        stop: StepNumber,
         trace_number: &mut usize,
         check_security_violation: bool,
     ) -> Result<(), Error>
     where
         PB: ProtocolBehavior<ProtocolTypes = PT>,
     {
+        let main = *trace_number + self.main_trace_number();
+        ctx.executed_until = 0;
+        self.execute_sub_traces(ctx, stop, main, trace_number, check_security_violation)
+            .map(|_stopped| ())
+    }
+
+    /// Preprocesses the trace and executes its sub-traces, see [`Self::execute_until_wrap`]
+    /// (`main` is the number of the trace the whole execution was asked for). Returns whether the
+    /// execution reached `stop`, in which case nothing after it runs.
+    fn execute_sub_traces<PB>(
+        &self,
+        ctx: &mut TraceContext<PB>,
+        stop: StepNumber,
+        main: usize,
+        trace_number: &mut usize,
+        check_security_violation: bool,
+    ) -> Result<bool, Error>
+    where
+        PB: ProtocolBehavior<ProtocolTypes = PT>,
+    {
+        let preprocessed = PT::preprocess_trace(self);
+        let effective = preprocessed.as_ref().unwrap_or(self);
+        effective.execute_sub_traces_inner(ctx, stop, main, trace_number, check_security_violation)
+    }
+
+    fn execute_sub_traces_inner<PB>(
+        &self,
+        ctx: &mut TraceContext<PB>,
+        stop: StepNumber,
+        main: usize,
+        trace_number: &mut usize,
+        check_security_violation: bool,
+    ) -> Result<bool, Error>
+    where
+        PB: ProtocolBehavior<ProtocolTypes = PT>,
+    {
         for trace in &self.prior_traces {
-            // Call wrap function to avoid counting these sub-executions in ALL_EXEC and
-            // ALL_EXEC_SUCCESS counters
-            trace
-                .execute_until_step_wrap(
-                    ctx,
-                    trace.steps.len(),
-                    trace_number,
-                    check_security_violation,
-                )
+            let stopped = trace
+                .execute_sub_traces(ctx, stop, main, trace_number, check_security_violation)
                 .map_err(|e| {
-                    log::warn!("[execute_until_step_wrap] fail executing prior traces {trace}");
+                    log::warn!("[execute_until_wrap] fail executing prior traces {trace}");
                     e
                 })?;
+            if stopped {
+                return Ok(true);
+            }
         }
 
+        let number = *trace_number;
         self.spawn_agents(ctx)?;
-        let steps = &self.steps[0..stop_at_step];
-        ctx.executed_until = 0;
+        let end = if stop.trace == number {
+            stop.step
+        } else {
+            self.steps.len()
+        };
+        let steps = &self.steps[0..end];
+        if ctx.executed_steps.len() <= number {
+            ctx.executed_steps.resize(number + 1, 0);
+        }
+        ctx.executed_steps[number] = 0;
         for (i, step) in steps.iter().enumerate() {
-            log::debug!("Executing step #{}", i);
-            step.execute(StepNumber::new(*trace_number, i), ctx)?;
+            log::debug!("Executing step #{} (sub-trace {})", i, number);
+            step.execute(StepNumber::new(number, i), ctx)?;
 
             if check_security_violation {
                 ctx.verify_security_violations()?;
             }
-            ctx.executed_until = i + 1;
+            ctx.executed_steps[number] = i + 1;
+            if number == main {
+                ctx.executed_until = i + 1;
+            }
         }
 
         *trace_number += 1;
 
-        Ok(())
+        Ok(stop.trace == number)
     }
 
+    /// Executes the trace until its step `stop_at_step` (excluded), after its prior traces, and
+    /// counts the execution in the fuzzer's statistics, see [`Self::execute_until`].
     pub fn execute_until_step<PB>(
         &self,
         ctx: &mut TraceContext<PB>,
@@ -1271,14 +1503,28 @@ impl<PT: ProtocolTypes> Trace<PT> {
     where
         PB: ProtocolBehavior<ProtocolTypes = PT>,
     {
+        let stop = StepNumber::new(*trace_number + self.main_trace_number(), stop_at_step);
+        self.execute_until(ctx, stop, trace_number, check_security_violation)
+    }
+
+    /// [`Self::execute_until_wrap`], counted in the fuzzer's statistics (`ALL_EXEC`, the errors).
+    pub fn execute_until<PB>(
+        &self,
+        ctx: &mut TraceContext<PB>,
+        stop: StepNumber,
+        trace_number: &mut usize,
+        check_security_violation: bool,
+    ) -> Result<(), Error>
+    where
+        PB: ProtocolBehavior<ProtocolTypes = PT>,
+    {
         ALL_EXEC.increment();
 
-        // `execute_until_step_wrap` applies the whole-trace preprocessing hook
+        // `execute_until_wrap` applies the whole-trace preprocessing hook
         // (`ProtocolTypes::preprocess_trace`) itself, so prior-trace sub-executions and the
         // fuzzer's introspection stage get the SAME rewrite as this top-level call (previously
         // they bypassed it). This method keeps only the ALL_EXEC accounting around that call.
-        let res =
-            self.execute_until_step_wrap(ctx, stop_at_step, trace_number, check_security_violation);
+        let res = self.execute_until_wrap(ctx, stop, trace_number, check_security_violation);
 
         if let Err(e) = res {
             match &e {
@@ -1334,11 +1580,12 @@ impl<PT: ProtocolTypes> Trace<PT> {
         postcard::from_bytes::<Self>(slice)
     }
 
+    /// The payloads of the recipes of the trace and of its prior traces, in the order the steps
+    /// execute.
     #[must_use]
     pub fn all_payloads(&self) -> Vec<&Payloads> {
-        self.steps
-            .iter()
-            .filter_map(|e| match &e.action {
+        self.numbered_steps()
+            .filter_map(|(_, e)| match &e.action {
                 Input(r) => Some(&r.recipe),
                 _ => None,
             })
@@ -1346,9 +1593,11 @@ impl<PT: ProtocolTypes> Trace<PT> {
             .collect()
     }
 
+    /// The payloads of the recipes of the trace and of its prior traces, in the order the steps
+    /// execute.
     pub fn all_payloads_mut(&mut self) -> Vec<&mut Payloads> {
-        self.steps
-            .iter_mut()
+        self.all_steps_mut()
+            .into_iter()
             .filter_map(|e| match &mut e.action {
                 Input(r) => Some(&mut r.recipe),
                 _ => None,
@@ -1357,26 +1606,28 @@ impl<PT: ProtocolTypes> Trace<PT> {
             .collect()
     }
 
+    /// Whether no recipe of the trace and of its prior traces has a payload.
     #[must_use]
     pub fn is_symbolic(&self) -> bool {
-        self.steps.iter().all(|e| match &e.action {
+        self.numbered_steps().all(|(_, e)| match &e.action {
             Input(r) => r.recipe.is_symbolic(),
             _ => true,
         })
     }
 
-    /// Remove the steps after (excluding) `after_step`
+    /// Remove the steps of the trace itself after (excluding) `after_step`
     pub fn truncate_at_step(&mut self, after_step: usize) {
         log::debug!("Truncating trace at step {after_step}");
         self.steps.truncate(after_step);
     }
 
-    /// Size of trace (summing all input sizes, counting one for output)
+    /// Size of trace and of its prior traces (summing all input sizes, counting one for output)
     pub fn size(&self) -> usize {
-        self.steps.iter().fold(0, |acc, s| match &s.action {
-            Action::Input(inp) => acc + inp.recipe.size(),
-            Action::Output(_) => acc + 1,
-        })
+        self.numbered_steps()
+            .fold(0, |acc, (_, s)| match &s.action {
+                Action::Input(inp) => acc + inp.recipe.size(),
+                Action::Output(_) => acc + 1,
+            })
     }
 
     /// Sets in the metadata the focus of the trace to a specific [`TracePath`].
@@ -1417,8 +1668,23 @@ impl<PT: ProtocolTypes> fmt::Debug for Trace<PT> {
 impl<PT: ProtocolTypes> fmt::Display for Trace<PT> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "Trace:")?;
+        self.fmt_steps(f, 0)
+    }
+}
+
+impl<PT: ProtocolTypes> Trace<PT> {
+    /// The prior traces (indented one level deeper), then the steps of the trace, one per line.
+    fn fmt_steps(&self, f: &mut fmt::Formatter, depth: usize) -> fmt::Result {
+        let indent = "  ".repeat(depth);
+        for (index, prior) in self.prior_traces.iter().enumerate() {
+            write!(f, "\n{indent}Prior trace #{index}:")?;
+            prior.fmt_steps(f, depth + 1)?;
+        }
+        if !self.prior_traces.is_empty() {
+            write!(f, "\n{indent}Steps:")?;
+        }
         for step in &self.steps {
-            write!(f, "\n{} -> {}", step.agent, step.action)?;
+            write!(f, "\n{indent}{} -> {}", step.agent, step.action)?;
         }
         Ok(())
     }
@@ -1943,5 +2209,119 @@ mod tests {
             !first.same_knowledge(&with(|k| k.data = Box::new(SessionID))),
             "different data"
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod sub_traces {
+    use crate::agent::AgentName;
+    use crate::algebra::test_signature::{fn_seq_0, TestTrace};
+    use crate::term;
+    use crate::trace::{Action, InputAction, Step, StepNumber, Trace};
+
+    /// A trace of `steps` input steps (each `fn_seq_0`) with the given prior traces.
+    pub(crate) fn trace_with(steps: usize, prior_traces: Vec<TestTrace>) -> TestTrace {
+        Trace {
+            descriptors: vec![],
+            steps: (0..steps)
+                .map(|_| Step {
+                    agent: AgentName::first(),
+                    action: Action::Input(InputAction {
+                        precomputations: vec![],
+                        recipe: term! { fn_seq_0 },
+                    }),
+                })
+                .collect(),
+            prior_traces,
+            metadata_trace: Default::default(),
+        }
+    }
+
+    /// `main` (4 steps) has the prior traces `p0` (2 steps, itself with the prior trace `q`, 1
+    /// step) and `p1` (3 steps): they execute as q, p0, p1, main.
+    pub(crate) fn nested_trace() -> TestTrace {
+        trace_with(
+            4,
+            vec![
+                trace_with(2, vec![trace_with(1, vec![])]),
+                trace_with(3, vec![]),
+            ],
+        )
+    }
+
+    #[test]
+    fn sub_traces_are_numbered_in_execution_order() {
+        let main = nested_trace();
+        let q = &main.prior_traces[0].prior_traces[0];
+        let p0 = &main.prior_traces[0];
+        let p1 = &main.prior_traces[1];
+
+        let sub_traces = main.sub_traces();
+        let expected: Vec<&TestTrace> = vec![q, p0, p1, &main];
+        assert_eq!(sub_traces.len(), 4);
+        for (number, (got, want)) in sub_traces.iter().zip(&expected).enumerate() {
+            assert!(std::ptr::eq(*got, *want), "sub-trace {number}");
+            assert!(
+                std::ptr::eq(main.sub_trace(number).unwrap(), *want),
+                "sub_trace({number})"
+            );
+        }
+        assert!(main.sub_trace(4).is_none());
+        assert_eq!(main.sub_trace_count(), 4);
+        assert_eq!(main.main_trace_number(), 3);
+        assert_eq!(main.main_step_number(2), StepNumber::new(3, 2));
+        assert_eq!(main.total_steps(), 1 + 2 + 3 + 4);
+
+        // a trace without prior trace is its only sub-trace, numbered 0
+        let alone = trace_with(2, vec![]);
+        assert_eq!(alone.main_trace_number(), 0);
+        assert!(std::ptr::eq(alone.sub_trace(0).unwrap(), &alone));
+    }
+
+    #[test]
+    fn numbered_steps_follow_the_execution() {
+        let main = nested_trace();
+        let numbers: Vec<StepNumber> = main.numbered_steps().map(|(n, _)| n).collect();
+        let expected: Vec<StepNumber> = [(0, 0), (1, 0), (1, 1), (2, 0), (2, 1), (2, 2)]
+            .into_iter()
+            .chain((0..4).map(|step| (3, step)))
+            .map(|(trace, step)| StepNumber::new(trace, step))
+            .collect();
+        assert_eq!(numbers, expected);
+        assert!(
+            numbers.windows(2).all(|w| w[0] < w[1]),
+            "ordered as executed"
+        );
+
+        for (number, step) in main.numbered_steps() {
+            assert!(std::ptr::eq(main.step(&number).unwrap(), step));
+        }
+        assert!(main.step(&StepNumber::new(0, 1)).is_none());
+        assert!(main.step(&StepNumber::new(4, 0)).is_none());
+
+        let mut main = main;
+        assert_eq!(main.all_steps_mut().len(), 10);
+        // a step reached by number is the one `sub_trace_mut` reaches
+        main.step_mut(&StepNumber::new(2, 1)).unwrap().agent = AgentName::first().next();
+        assert_eq!(
+            main.sub_trace_mut(2).unwrap().steps[1].agent,
+            AgentName::first().next()
+        );
+        assert_eq!(
+            main.prior_traces[1].steps[1].agent,
+            AgentName::first().next()
+        );
+    }
+
+    /// A focus on a term of a prior trace survives the serialization of the trace.
+    #[test]
+    fn a_trace_with_a_focus_in_a_prior_trace_round_trips() {
+        let mut trace = nested_trace();
+        let focus = (StepNumber::new(1, 1), vec![]);
+        trace.set_focus(focus.clone());
+        let read = TestTrace::deserialize_postcard(&trace.serialize_postcard().unwrap()).unwrap();
+        assert_eq!(read.get_focus(), Some(&focus));
+        assert_eq!(read.sub_trace_count(), trace.sub_trace_count());
+        assert_eq!(read.total_steps(), trace.total_steps());
     }
 }

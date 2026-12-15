@@ -564,9 +564,12 @@ where
 {
     #[inline]
     fn mutate(&mut self, state: &mut S, input: &mut Trace<PT>) -> Result<MutationResult, Error> {
-        let nsteps = input.steps.len();
+        // a step of the trace or of one of its prior traces, drawn uniformly (without prior
+        // trace: the index of a step of the trace, as `below_or_zero(steps.len())`)
+        let nsteps = input.total_steps();
         let locked = if self.enabled && nsteps > 0 {
-            Some(state.rand_mut().below_or_zero(nsteps))
+            let index = state.rand_mut().below_or_zero(nsteps);
+            input.numbered_steps().nth(index).map(|(number, _)| number)
         } else {
             None
         };

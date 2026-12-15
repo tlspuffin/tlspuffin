@@ -1120,8 +1120,12 @@ fn make_message_on_sealed_steps_keeps_the_rekey_answered() {
             let mut make_ctx: TraceContext<SshProtocolBehavior> = TraceContext::new(
                 Spawner::new(ssh_registry()).with_mapping(&[(server, desc.clone())]),
             );
-            make_message_term(&mut trace, &(step, vec![]), &mut make_ctx)
-                .unwrap_or_else(|e| panic!("MakeMessage on step {step} on {put}: {e}"));
+            make_message_term(
+                &mut trace,
+                &(seed.main_step_number(step), vec![]),
+                &mut make_ctx,
+            )
+            .unwrap_or_else(|e| panic!("MakeMessage on step {step} on {put}: {e}"));
 
             // Reseeded like the partial execution of `MakeMessage`: the payload holds a packet
             // sealed under the session keys of that execution.

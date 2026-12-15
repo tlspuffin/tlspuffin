@@ -24,7 +24,7 @@ use crate::algebra::{Term, TermType};
 use crate::fuzzer::sanitizer::lsan::LeakWindow;
 use crate::fuzzer::utils::choose_term_filtered_mut;
 use crate::protocol::{ProtocolBehavior, ProtocolTypes};
-use crate::trace::{Action, ConfigTrace, Spawner, Trace, TraceContext};
+use crate::trace::{Action, ConfigTrace, Spawner, StepNumber, Trace, TraceContext};
 
 /* List from: https://docs.rs/libafl/latest/src/libafl/mutators/havoc_mutations.rs.html#60
     BitFlipMutator,
@@ -248,14 +248,16 @@ impl<'a, PB> MakeMessage<'a, PB> {
     }
 }
 
-/// Executes `tr` until step `step_index` (excluded), then the precomputations of that step, so
-/// that its terms can be evaluated in `ctx` as [`InputAction::execute`] would evaluate them.
+/// Executes `tr` until its step `step` (excluded), which may be a step of a prior trace (see
+/// [`Trace::execute_until`]), then the precomputations of that step, so that its terms can be
+/// evaluated in `ctx` as [`InputAction::execute`] would evaluate them.
 ///
-/// The trace that runs is the one [`ProtocolTypes::preprocess_trace`] gives, as in
-/// [`Trace::execute_until_step_wrap`]. It is returned when it differs from `tr` (`None`: `tr`
-/// itself), and the terms of the step must be evaluated in it: in `tr`, a term the preprocessing
-/// rewrites (e.g. an SSH auto counter) still evaluates to its placeholder. The preprocessing keeps
-/// the step count and the term paths, so `path` addresses the same term in both.
+/// Each sub-trace runs as [`ProtocolTypes::preprocess_trace`] gives it, as in
+/// [`Trace::execute_until_wrap`]. The sub-trace of `step`, preprocessed, is returned when it
+/// differs from the one in `tr` (`None`: the one in `tr`), and the terms of the step must be
+/// evaluated in it: in `tr`, a term the preprocessing rewrites (e.g. an SSH auto counter) still
+/// evaluates to its placeholder. The preprocessing keeps the step count and the term paths, so a
+/// path addresses the same term in both, see [`find_step_term`].
 ///
 /// The PUTs are reseeded first, as for a real execution: a payload can hold what a step derives
 /// from their messages (e.g. a packet sealed under the session keys), which must be what the
@@ -264,19 +266,40 @@ impl<'a, PB> MakeMessage<'a, PB> {
 /// [`InputAction::execute`]: crate::trace::InputAction
 fn execute_until_term<PT: ProtocolTypes, PB: ProtocolBehavior<ProtocolTypes = PT>>(
     tr: &Trace<PT>,
-    step_index: usize,
+    step: StepNumber,
     ctx: &mut TraceContext<PB>,
 ) -> Result<Option<Trace<PT>>, crate::error::Error> {
     if ctx.config_trace.with_reseed {
         ctx.determinism_reseed();
     }
-    let preprocessed = PT::preprocess_trace(tr);
-    let effective = preprocessed.as_ref().unwrap_or(tr);
-    effective.execute_until_step(ctx, step_index, &mut 0, true)?;
-    if let Some(Action::Input(input)) = effective.steps.get(step_index).map(|s| &s.action) {
+    tr.execute_until(ctx, step, &mut 0, true)?;
+    let sub_trace = tr
+        .sub_trace(step.trace)
+        .ok_or_else(|| crate::error::Error::Term(format!("no sub-trace for the {step}")))?;
+    let preprocessed = PT::preprocess_trace(sub_trace);
+    let effective = preprocessed.as_ref().unwrap_or(sub_trace);
+    if let Some(Action::Input(input)) = effective.steps.get(step.step).map(|s| &s.action) {
         input.execute_precomputations(ctx)?;
     }
     Ok(preprocessed)
+}
+
+/// The term at `path` in `tr`, evaluated as its execution evaluates it: in the preprocessed
+/// sub-trace `preprocessed` of its step when there is one (see `execute_until_term`), in `tr`
+/// otherwise.
+fn find_step_term<'a, PT: ProtocolTypes>(
+    tr: &'a Trace<PT>,
+    preprocessed: Option<&'a Trace<PT>>,
+    path: &TracePath,
+) -> Option<&'a Term<PT>> {
+    match preprocessed {
+        // the sub-trace alone: its own steps are its last sub-trace
+        Some(sub_trace) => find_term(
+            sub_trace,
+            &(sub_trace.main_step_number(path.0.step), path.1.clone()),
+        ),
+        None => find_term(tr, path),
+    }
 }
 
 /// `MakeMessage` on the term at path `path` in `tr`: the term gets as payload its encoding in
@@ -286,19 +309,19 @@ pub fn make_message_term<PT: ProtocolTypes, PB: ProtocolBehavior<ProtocolTypes =
     path: &TracePath,
     ctx: &mut TraceContext<PB>,
 ) -> Result<(), crate::error::Error> {
-    log::debug!("make_message_term: executing until path.0: {}", path.0);
-    // Only execute shorter trace: trace[0..step_index], then the precomputations of step_index
+    log::debug!("make_message_term: executing until the {}", path.0);
+    // Only execute shorter trace: until the step of the term, then the precomputations of the step
     let preprocessed = execute_until_term(tr, path.0, ctx).map_err(|e| {
         // 20% to 50% MakeMessage mutations fail, so this is a bit costly :(
         // TODO: we could memoize the term evaluation in a Option<ConcreteMessage> and use that here
-        log::debug!("mutation::MakeMessage trace is not executable until step {},\
+        log::debug!("mutation::MakeMessage trace is not executable until the {},\
             could only happen if this mutation is scheduled with other mutations that create a non-executable trace.\
             Error: {e}. Skipped MakeMessage...", path.0);
         log::trace!("{}", &tr);
         e
     })?;
-    let effective = preprocessed.as_ref().unwrap_or(&*tr);
-    let t = find_term(effective, path).expect("make_message_term - Should never happen.");
+    let t = find_step_term(tr, preprocessed.as_ref(), path)
+        .expect("make_message_term - Should never happen.");
     let eval_0 = t.evaluate_symbolic(ctx)?; // we compute the original encoding, without payloads!
 
     let t = find_term_mut(tr, path).expect("make_message_term - Should never happen.");
@@ -324,7 +347,7 @@ where
             .iter()
             .filter(|p| !p.metadata.readable)
             .count();
-        let nb_terms = trace.steps.len();
+        let nb_terms = trace.total_steps();
         let payloads_term_ratio = nb_payloads / std::cmp::max(1, nb_terms);
         let no_more_new_payloads =
             payloads_term_ratio > self.config.term_constraints.threshold_max_payloads_per_term;
@@ -506,18 +529,17 @@ pub fn read_message_term<PT: ProtocolTypes, PB: ProtocolBehavior<ProtocolTypes =
     path: &TracePath,
     ctx: &mut TraceContext<PB>,
 ) -> Result<(), crate::error::Error> {
-    // Only execute shorter trace: trace[0..step_index], then the precomputations of step_index
-    log::debug!("Try eval until path.0: {}", path.0);
+    // Only execute shorter trace: until the step of the term, then the precomputations of the step
+    log::debug!("Try eval until the {}", path.0);
     let preprocessed = execute_until_term(tr, path.0, ctx).map_err(|e| {
-        log::debug!("mutation::ReadMessage trace is not executable until step {}, \
+        log::debug!("mutation::ReadMessage trace is not executable until the {}, \
             could only happen if this mutation is scheduled with other mutations that create a non-executable trace. Skipped ReadMessage\
             Error: {e}. Skipping ReadMessage...", path.0);
         log::trace!("{}", &tr);
         e
     })?;
-    let effective = preprocessed.as_ref().unwrap_or(&*tr);
-
-    let t = find_term(effective, path).expect("read_message_term - Should never happen.");
+    let t = find_step_term(tr, preprocessed.as_ref(), path)
+        .expect("read_message_term - Should never happen.");
     log::debug!(
         "[mutation::ReadMessage] [read_message_term] Mutate ReadMessage on term\n{}\n Trying read for type shape: {} and type id : {:?}",
         t, t.get_type_shape(), t.term.type_id()
@@ -1736,10 +1758,13 @@ mod tests {
     use crate::algebra::test_signature::*;
     use crate::claims::GlobalClaimList;
     use crate::error::Error;
+    use crate::fuzzer::mutations::MutationConfig;
     use crate::put::{Put, PutDescriptor, PutOptions};
     use crate::put_registry::{Factory, PutRegistry};
     use crate::term;
-    use crate::trace::{Action, InputAction, Precomputation, Spawner, Step, Trace, TraceContext};
+    use crate::trace::{
+        Action, InputAction, Precomputation, Spawner, Step, StepNumber, Trace, TraceContext,
+    };
 
     fn context() -> TraceContext<TestProtocolBehavior> {
         fn factory() -> Box<dyn Factory<TestProtocolBehavior>> {
@@ -1778,7 +1803,7 @@ mod tests {
     #[test_log::test]
     fn make_message_runs_the_precomputations_of_its_step() {
         let mut trace = trace_reading_its_precomputation();
-        make_message_term(&mut trace, &(0, vec![]), &mut context())
+        make_message_term(&mut trace, &(StepNumber::new(0, 0), vec![]), &mut context())
             .expect("the label is available once the step's precomputations ran");
         let Action::Input(input) = &trace.steps[0].action else {
             unreachable!()
@@ -1833,12 +1858,12 @@ mod tests {
 
         let mut trace = trace_reading_its_precomputation();
         let mut ctx = TraceContext::new(Spawner::new(registry.clone()));
-        make_message_term(&mut trace, &(0, vec![]), &mut ctx).unwrap();
+        make_message_term(&mut trace, &(StepNumber::new(0, 0), vec![]), &mut ctx).unwrap();
         assert_eq!(reseeds.load(Ordering::SeqCst), 1, "MakeMessage");
 
         let mut trace = trace_reading_its_precomputation();
         let mut ctx = TraceContext::new(Spawner::new(registry));
-        let _ = read_message_term(&mut trace, &(0, vec![]), &mut ctx); // no reader: codec error
+        let _ = read_message_term(&mut trace, &(StepNumber::new(0, 0), vec![]), &mut ctx); // no reader: codec error
         assert_eq!(reseeds.load(Ordering::SeqCst), 2, "ReadMessage");
     }
 
@@ -1847,8 +1872,139 @@ mod tests {
     #[test_log::test]
     fn read_message_runs_the_precomputations_of_its_step() {
         let mut trace = trace_reading_its_precomputation();
-        let err = read_message_term(&mut trace, &(0, vec![]), &mut context())
+        let err = read_message_term(&mut trace, &(StepNumber::new(0, 0), vec![]), &mut context())
             .expect_err("the test protocol has no reader");
         assert!(matches!(err, Error::Codec(_)), "unexpected error: {err}");
+    }
+
+    /// `MakeMessage` on a term of a prior trace: the sub-traces before it run (none here), then
+    /// the precomputations of its step, and the term of the prior trace gets its payload.
+    #[test_log::test]
+    fn make_message_on_a_step_of_a_prior_trace() {
+        let mut trace = Trace {
+            prior_traces: vec![trace_reading_its_precomputation()],
+            ..trace_reading_its_precomputation()
+        };
+        make_message_term(&mut trace, &(StepNumber::new(0, 0), vec![]), &mut context())
+            .expect("nothing runs before the first step of the first sub-trace");
+        let recipe = |trace: &TestTrace| match &trace.steps[0].action {
+            Action::Input(input) => input.recipe.clone(),
+            Action::Output(_) => unreachable!(),
+        };
+        assert!(recipe(&trace.prior_traces[0]).payloads.is_some());
+        assert!(
+            recipe(&trace).payloads.is_none(),
+            "the trace itself is unchanged"
+        );
+    }
+
+    /// `setup_simple_trace` with a prior trace: the root of the first recipe of the prior trace
+    /// is the only term with a payload (40 bytes, from `first_byte`).
+    fn payload_only_in_a_prior_trace(first_byte: u8) -> TestTrace {
+        let mut prior = setup_simple_trace();
+        if let Action::Input(input) = &mut prior.steps[0].action {
+            input
+                .recipe
+                .add_payload((0..40u8).map(|b| b.wrapping_add(first_byte)).collect());
+        }
+        Trace {
+            prior_traces: vec![prior],
+            ..setup_simple_trace()
+        }
+    }
+
+    /// Every havoc, crossover and splice mutation reaches a payload of a prior trace.
+    #[test_log::test]
+    fn bit_mutations_reach_the_payloads_of_the_prior_traces() {
+        use libafl::corpus::{Corpus, InMemoryCorpus, Testcase};
+        use libafl::mutators::{MutationResult, MutatorsTuple};
+        use libafl::state::StdState;
+        use libafl_bolts::rands::StdRand;
+        use libafl_bolts::tuples::NamedTuple;
+        use libafl_bolts::HasLen;
+
+        type State =
+            StdState<InMemoryCorpus<TestTrace>, TestTrace, StdRand, InMemoryCorpus<TestTrace>>;
+        let state = |seed: u64| -> State {
+            let mut corpus = InMemoryCorpus::new();
+            for first_byte in [100, 200] {
+                corpus
+                    .add(Testcase::new(payload_only_in_a_prior_trace(first_byte)))
+                    .unwrap();
+            }
+            StdState::new(
+                StdRand::with_seed(seed),
+                corpus,
+                InMemoryCorpus::new(),
+                &mut (),
+                &mut (),
+            )
+            .unwrap()
+        };
+        let payload = |trace: &TestTrace| trace.all_payloads()[0].payload.clone();
+        // structural: a clone draws new ids for its symbols, which the hash ignores
+        let main_steps = |trace: &TestTrace| {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            trace.steps.hash(&mut hasher);
+            hasher.finish()
+        };
+
+        let original = payload_only_in_a_prior_trace(0);
+        assert_eq!(original.all_payloads().len(), 1, "test fixture");
+        let mut mutations = super::havoc_mutations_dy::<State, TestProtocolTypes>(
+            MutationConfig::default_with_bit(),
+        );
+        let names = mutations.names();
+        for idx in 0..mutations.len() {
+            let mut reached = false;
+            for seed in 0..200 {
+                let mut trace = original.clone();
+                let result = mutations
+                    .get_and_mutate(idx.into(), &mut state(seed), &mut trace)
+                    .unwrap();
+                if result == MutationResult::Mutated {
+                    assert_eq!(main_steps(&trace), main_steps(&original), "{}", names[idx]);
+                    reached |= payload(&trace) != payload(&original);
+                }
+                if reached {
+                    break;
+                }
+            }
+            assert!(reached, "{} never changed the prior trace", names[idx]);
+        }
+    }
+
+    /// The payloads, the size, the length and the display of a trace include its prior traces.
+    #[test_log::test]
+    fn payloads_size_length_and_display_include_the_prior_traces() {
+        use libafl_bolts::HasLen;
+
+        let trace = payload_only_in_a_prior_trace(0);
+        let alone = setup_simple_trace();
+        assert!(!trace.is_symbolic());
+        assert!(alone.is_symbolic());
+        assert_eq!(trace.all_payloads().len(), 1);
+        let mut mutable = trace.clone();
+        assert_eq!(mutable.all_payloads_mut().len(), 1);
+        // a term with a payload counts as one node
+        assert_eq!(trace.size(), alone.size() + trace.prior_traces[0].size());
+        assert!(trace.prior_traces[0].size() > alone.steps.len());
+        assert_eq!(trace.len(), 2 * alone.steps.len());
+        assert_eq!(alone.len(), alone.steps.len());
+
+        let display = format!("{trace}");
+        assert!(
+            display.starts_with("Trace:\nPrior trace #0:\n  "),
+            "{display}"
+        );
+        assert!(display.contains("\nSteps:\n"), "{display}");
+        // without prior trace, as before: one line per step
+        let display_alone = format!("{alone}");
+        let mut expected = String::from("Trace:");
+        for step in &alone.steps {
+            expected.push_str(&format!("\n{} -> {}", step.agent, step.action));
+        }
+        assert_eq!(display_alone, expected);
     }
 }

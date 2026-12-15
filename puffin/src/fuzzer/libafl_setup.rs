@@ -332,7 +332,7 @@ where
                     let error_ok;
                     match current_input.execute_until_step_wrap(
                         &mut ctx,
-                        current_input.len(),
+                        current_input.steps.len(),
                         &mut 0,
                         true,
                     ) {
@@ -356,7 +356,7 @@ where
                     if error_ok {
                         // If it failed because of the PUT or the security claim, we only consider
                         // the testcase to be "minimal" if it failed at the very last step
-                        if ctx.executed_until == current_input.len() - 1 {
+                        if ctx.executed_until == current_input.steps.len() - 1 {
                             CORPUS_EXEC_MINIMAL.increment();
                             return Ok(());
                         }

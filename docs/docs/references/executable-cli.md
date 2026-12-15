@@ -91,6 +91,11 @@ only.
 
 :::
 
+The mutations change the prior traces of a trace too, see
+[Traces, prior traces and mutations](../developer/mutations.md). `--with-trunc` truncates the trace
+itself after the step its execution failed at; when a prior trace fails, the trace itself ran no
+step and keeps its first one.
+
 `execute` and `display-execute` evaluate the payloads of bit-level mutations unless `--wo-bit`, so that an objective of
 a bit-level campaign replays as it was found.
 
@@ -201,7 +206,8 @@ executions).
 | `--timeout <s>`    | With `--outcome`: the time an execution may take before it is a timeout (default: 30, `0`: none). |
 | `--time`           | Print, per trace, the time spent in the PUTs and in the whole execution: `vendor=<x>ms total=<y>ms <file>` (not with `--outcome`). |
 
-Each execution logs how far the trace ran (`the trace ran to step <n> of <m>`) and the final state of each agent: whether
+Each execution logs how far the trace ran (`the trace ran to step <n> of <m>`, the steps of the trace itself: `0` when
+a prior trace failed) and the final state of each agent: whether
 its PUT counts it as successful, the PUT's state, and what it did where its protocol can tell (for SSH: whether a
 USERAUTH_SUCCESS was sent or received, and its last messages). An execution that crashes or times out first says so.
 
@@ -234,6 +240,9 @@ Executes a trace and displays information about its execution.
 | `-C, --disable_security_oracle`        | Disable the protocol security oracle.                                              |
 | `-u, --uniformise`                     | Apply the differential PUT-config uniformisation first, as `differential-execute` does. |
 | `--wo-bit`                             | Do not evaluate the payloads of bit-level mutations (evaluated by default).        |
+
+The display and the JSON export show each prior trace before the trace, with the same information: its agents, how
+far it ran, and its steps.
 
 The exit code is `0` if the execution succeeded, `1` otherwise.
 
@@ -356,11 +365,12 @@ Plots a trace stored in a file using Graphviz.
 | `--tree`          | Use tree mode in the combined view.                           |
 
 The combined view is written to `<output_prefix>_all.<format>`, and each additional view to
-`<output_prefix>_<i>.<format>`.
+`<output_prefix>_<i>.<format>`. The steps of the prior traces come first, in the order they execute.
 
 ### `binary-attack`
 
-Serializes the input steps of a trace as much as possible and writes the raw bytes to a file.
+Serializes the input steps of a trace as much as possible and writes the raw bytes to a file, those of its prior traces
+first, in the order they execute.
 
 ```man
 `tlspuffin binary-attack <INPUT> <OUTPUT>`

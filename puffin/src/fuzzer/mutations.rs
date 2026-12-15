@@ -15,7 +15,7 @@ use crate::algebra::{DYTerm, Subterms, Term, TermType};
 use crate::fuzzer::term_zoo::TermZoo;
 use crate::protocol::{ProtocolBehavior, ProtocolTypes};
 use crate::put_registry::PutRegistry;
-use crate::trace::{Action, Spawner, Trace, TraceContext};
+use crate::trace::{Action, Spawner, StepNumber, Trace, TraceContext};
 
 #[derive(Clone, Copy, Debug)]
 pub struct MutationConfig {
@@ -101,10 +101,11 @@ impl ScopeWeights {
 /// Scope over which a chosen replacement is applied, see [`apply_scoped_mutation`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MutationScope {
-    /// Replace *every* occurrence structurally equal to the chosen term, in the whole trace,
-    /// including the recipes of the precomputations.
+    /// Replace *every* occurrence structurally equal to the chosen term, in the whole trace: its
+    /// steps and those of its prior traces, including the recipes of the precomputations.
     Global,
-    /// Replace every such occurrence, but only within the step of the chosen term.
+    /// Replace every such occurrence, but only within the step of the chosen term (which may be a
+    /// step of a prior trace).
     Step,
     /// Replace only the single chosen occurrence.
     Individual,
@@ -202,12 +203,13 @@ fn replacement_within_caps<PT: ProtocolTypes>(
     let delta = new_size - representative_size;
 
     // Per-affected-step check: count targets per step, only recompute those steps' sizes.
-    let mut per_step: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-    for (step_index, _) in targets {
-        *per_step.entry(*step_index).or_insert(0) += 1;
+    let mut per_step: std::collections::HashMap<StepNumber, usize> =
+        std::collections::HashMap::new();
+    for (step_number, _) in targets {
+        *per_step.entry(*step_number).or_insert(0) += 1;
     }
-    for (step_index, count) in &per_step {
-        let cur = match trace.steps.get(*step_index).map(|s| &s.action) {
+    for (step_number, count) in &per_step {
+        let cur = match trace.step(step_number).map(|s| &s.action) {
             Some(Action::Input(input)) => input.recipe.size(),
             _ => 0,
         };
@@ -249,12 +251,13 @@ fn payloads_within_caps<PT: ProtocolTypes>(
     // Per-affected-step check: count targets per step, only inspect those steps' recipes. `cur`
     // already includes the payloads of the occurrences about to be replaced, so the projected
     // recipe payload count is `cur + count * delta`.
-    let mut per_step: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-    for (step_index, _) in targets {
-        *per_step.entry(*step_index).or_insert(0) += 1;
+    let mut per_step: std::collections::HashMap<StepNumber, usize> =
+        std::collections::HashMap::new();
+    for (step_number, _) in targets {
+        *per_step.entry(*step_number).or_insert(0) += 1;
     }
-    for (step_index, count) in &per_step {
-        let cur = match trace.steps.get(*step_index).map(|s| &s.action) {
+    for (step_number, count) in &per_step {
+        let cur = match trace.step(step_number).map(|s| &s.action) {
             Some(Action::Input(input)) => input.recipe.count_payloads(),
             _ => 0,
         };
@@ -281,15 +284,15 @@ fn precomputations_within_caps<PT: ProtocolTypes>(
     }
     let delta = new_size - representative_size;
 
-    let mut per_recipe: std::collections::HashMap<(usize, usize), usize> =
+    let mut per_recipe: std::collections::HashMap<(StepNumber, usize), usize> =
         std::collections::HashMap::new();
-    for (step_index, precomputation_index, _) in targets {
+    for (step_number, precomputation_index, _) in targets {
         *per_recipe
-            .entry((*step_index, *precomputation_index))
+            .entry((*step_number, *precomputation_index))
             .or_insert(0) += 1;
     }
-    per_recipe.iter().all(|(&(step_index, index), count)| {
-        let cur = match trace.steps.get(step_index).map(|s| &s.action) {
+    per_recipe.iter().all(|(&(step_number, index), count)| {
+        let cur = match trace.step(&step_number).map(|s| &s.action) {
             Some(Action::Input(input)) => input
                 .precomputations
                 .get(index)
@@ -432,7 +435,7 @@ pub fn scoped_targets<PT: ProtocolTypes, R: Rand>(
         // no search needed, the chosen occurrence is added below
         MutationScope::Individual => vec![],
         // only the recipe of the chosen step is explored, rather than filtering the whole trace
-        MutationScope::Step => match trace.steps.get(*chosen_step).map(|step| &step.action) {
+        MutationScope::Step => match trace.step(chosen_step).map(|step| &step.action) {
             Some(Action::Input(input)) => {
                 find_all_sub_term_filtered(&input.recipe, filter, &constraints)
                     .into_iter()
@@ -569,14 +572,15 @@ where
                 &self.constraints,
                 rand,
             ) {
-                let step_a_size = match &trace.steps[trace_path_a.0].action {
-                    crate::trace::Action::Input(input) => input.recipe.size(),
-                    crate::trace::Action::Output(_) => 0,
+                let step_size = |trace: &Trace<PT>, step_number: &StepNumber| match trace
+                    .step(step_number)
+                    .map(|step| &step.action)
+                {
+                    Some(Action::Input(input)) => input.recipe.size(),
+                    Some(Action::Output(_)) | None => 0,
                 };
-                let step_b_size = match &trace.steps[trace_path_b.0].action {
-                    crate::trace::Action::Input(input) => input.recipe.size(),
-                    crate::trace::Action::Output(_) => 0,
-                };
+                let step_a_size = step_size(trace, &trace_path_a.0);
+                let step_b_size = step_size(trace, &trace_path_b.0);
 
                 let term_a_cloned = term_a.clone();
                 let term_a_size = term_a.size();
@@ -933,7 +937,10 @@ where
     }
 }
 
-/// SKIP:  Removes an input step
+/// SKIP: Removes a step of the trace or of one of its prior traces.
+///
+/// The step is drawn uniformly among the steps of the sub-traces that have more than
+/// `min_trace_length` steps: each sub-trace keeps at least that many.
 pub struct SkipMutator<S>
 where
     S: HasRand,
@@ -965,20 +972,35 @@ where
         if !self.with_dy {
             return Ok(MutationResult::Skipped);
         }
-        let steps = &mut trace.steps;
-        let length = steps.len();
-        if length <= self.min_trace_length {
-            log::debug!("       Skipped {}", self.name());
-            return Ok(MutationResult::Skipped);
-        }
+        // the sub-traces that may lose a step, with their number of steps
+        let candidates: Vec<(usize, usize)> = trace
+            .sub_traces()
+            .iter()
+            .enumerate()
+            .map(|(number, sub_trace)| (number, sub_trace.steps.len()))
+            .filter(|(_, length)| *length > self.min_trace_length)
+            .collect();
+        let length: usize = candidates.iter().map(|(_, length)| length).sum();
         if length == 0 {
             log::debug!("       Skipped {}", self.name());
             return Ok(MutationResult::Skipped);
         }
-        let remove_index = state.rand_mut().between(0, length - 1);
-        log::debug!("[Mutation] Mutate SkipMutator on step {remove_index}");
-        steps.remove(remove_index);
-        Ok(MutationResult::Mutated)
+        // without prior trace: the index of a step of the trace, as before
+        let mut remove_index = state.rand_mut().between(0, length - 1);
+        for (number, sub_trace_length) in candidates {
+            if remove_index < sub_trace_length {
+                let step = StepNumber::new(number, remove_index);
+                log::debug!("[Mutation] Mutate SkipMutator on the {step}");
+                let Some(sub_trace) = trace.sub_trace_mut(number) else {
+                    break;
+                };
+                sub_trace.steps.remove(remove_index);
+                return Ok(MutationResult::Mutated);
+            }
+            remove_index -= sub_trace_length;
+        }
+        log::debug!("       Skipped {}", self.name());
+        Ok(MutationResult::Skipped)
     }
 
     fn post_exec(&mut self, _state: &mut S, _new_corpus_id: Option<CorpusId>) -> Result<(), Error> {
@@ -994,7 +1016,13 @@ where
     }
 }
 
-/// REPEAT: Repeats an input which is already part of the trace
+/// REPEAT: Repeats a step which is already part of the trace or of one of its prior traces, in the
+/// same (sub-)trace: a step of one session copied into another would address agents that are not
+/// there yet.
+///
+/// The position of the copy is drawn uniformly among the positions of every sub-trace, then the
+/// step to copy among the steps of that sub-trace. `max_result_trace_length` bounds the steps of
+/// the trace and of its prior traces together, which all run in every execution.
 pub struct RepeatMutator<S>
 where
     S: HasRand,
@@ -1026,8 +1054,7 @@ where
         if !self.with_dy {
             return Ok(MutationResult::Skipped);
         }
-        let steps = &trace.steps;
-        let length = steps.len();
+        let length = trace.total_steps();
         if length >= self.max_result_trace_length {
             log::debug!("       Skipped {}", self.name());
             return Ok(MutationResult::Skipped);
@@ -1036,13 +1063,33 @@ where
             log::debug!("       Skipped {}", self.name());
             return Ok(MutationResult::Skipped);
         }
-        let insert_index = state.rand_mut().between(0, length);
-        let Some(step) = state.rand_mut().choose(steps) else {
+        // a sub-trace of n steps has n + 1 positions; without prior trace the draw is the position
+        // in the trace, as before
+        let lengths: Vec<usize> = trace
+            .sub_traces()
+            .iter()
+            .map(|sub_trace| sub_trace.steps.len())
+            .collect();
+        let positions: usize = lengths.iter().map(|length| length + 1).sum();
+        let mut insert_index = state.rand_mut().between(0, positions - 1);
+        let mut number = 0;
+        while insert_index > lengths[number] {
+            insert_index -= lengths[number] + 1;
+            number += 1;
+        }
+        let Some(sub_trace) = trace.sub_trace_mut(number) else {
+            return Ok(MutationResult::Skipped);
+        };
+        let Some(step) = state.rand_mut().choose(&sub_trace.steps) else {
+            log::debug!("       Skipped {}", self.name());
             return Ok(MutationResult::Skipped);
         };
         let step = step.clone();
-        log::debug!("[Mutation] Mutate RepeatMutator on step {insert_index}");
-        trace.steps.insert(insert_index, step);
+        log::debug!(
+            "[Mutation] Mutate RepeatMutator on the {}",
+            StepNumber::new(number, insert_index)
+        );
+        sub_trace.steps.insert(insert_index, step);
         Ok(MutationResult::Mutated)
     }
 
@@ -1314,7 +1361,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let chosen_path: TracePath = (0, vec![1]); // outermost duplicated term of step 0
+        let chosen_path: TracePath = (StepNumber::new(0, 0), vec![1]); // outermost duplicated term of step 0
         let sanity = build_trace();
         assert_eq!(remaining(&sanity), vec![3, 2], "test fixture");
 
@@ -1426,7 +1473,7 @@ mod tests {
             let mut trace = trace_with_shared_term_in_precomputations();
             let targets = scoped_targets(
                 &trace,
-                &(0, vec![1]),
+                &(StepNumber::new(0, 0), vec![1]),
                 &shared,
                 &MutationConfig {
                     scope_weights: weights,
@@ -1447,7 +1494,7 @@ mod tests {
                 "{label}"
             );
             assert_eq!(
-                find_term(&trace, &(0, vec![1])),
+                find_term(&trace, &(StepNumber::new(0, 0), vec![1])),
                 Some(&replacement),
                 "{label}: the chosen occurrence is replaced"
             );
@@ -1467,7 +1514,7 @@ mod tests {
         let mut trace = trace_with_shared_term_in_precomputations();
         let targets = ScopedTargets {
             recipes: vec![],
-            precomputations: vec![(0, 0, vec![1])],
+            precomputations: vec![(StepNumber::new(0, 0), 0, vec![1])],
         };
         assert_eq!(
             apply_to_targets(
@@ -1497,7 +1544,7 @@ mod tests {
         let mut trace = trace_with_shared_term_in_precomputations();
         let targets = scoped_targets(
             &trace,
-            &(0, vec![1]),
+            &(StepNumber::new(0, 0), vec![1]),
             &shared,
             &MutationConfig {
                 scope_weights: ScopeWeights::new(1, 0, 0),
@@ -1517,7 +1564,10 @@ mod tests {
             },
         );
         assert_eq!(result, MutationResult::Skipped);
-        assert_eq!(find_term(&trace, &(0, vec![1])), Some(&shared));
+        assert_eq!(
+            find_term(&trace, &(StepNumber::new(0, 0), vec![1])),
+            Some(&shared)
+        );
         assert_eq!(
             occurrences_in_precomputations(&trace, fn_signature_algorithm_extension.name()),
             vec![2, 2]
@@ -1535,7 +1585,7 @@ mod tests {
         let mut trace = trace_with_shared_term_in_precomputations();
         let targets = scoped_targets(
             &trace,
-            &(0, vec![1]),
+            &(StepNumber::new(0, 0), vec![1]),
             &shared,
             &MutationConfig {
                 scope_weights: ScopeWeights::new(1, 0, 0),
@@ -1552,7 +1602,10 @@ mod tests {
             &TermConstraints::no_constraint(),
         );
         assert_eq!(result, MutationResult::Mutated);
-        assert_eq!(find_term(&trace, &(0, vec![1])), Some(&replacement));
+        assert_eq!(
+            find_term(&trace, &(StepNumber::new(0, 0), vec![1])),
+            Some(&replacement)
+        );
         assert_eq!(
             occurrences_in_precomputations(&trace, fn_ec_point_formats_extension.name()),
             vec![2, 2]
@@ -1590,8 +1643,10 @@ mod tests {
         };
 
         // one growing replacement (+1 payload) for each of four occurrences, all in ONE recipe
-        let concentrated: Vec<TracePath> = (0..4).map(|i| (step, vec![i])).collect();
-        let single: Vec<TracePath> = vec![(step, vec![0])];
+        let concentrated: Vec<TracePath> = (0..4)
+            .map(|i| (StepNumber::new(0, step), vec![i]))
+            .collect();
+        let single: Vec<TracePath> = vec![(StepNumber::new(0, step), vec![0])];
         // budget leaves room for +3 payloads in a single recipe
         let constraints = TermConstraints {
             threshold_max_payloads_per_term: base + 3,
@@ -1669,7 +1724,7 @@ mod tests {
             Action::Input(input) => input.recipe.size(),
             Action::Output(_) => unreachable!(),
         };
-        let targets: Vec<TracePath> = vec![(step, vec![0])]; // one target in this step
+        let targets: Vec<TracePath> = vec![(StepNumber::new(0, step), vec![0])]; // one target in this step
 
         // representative_size/new_size only fix the delta (+5 here); `cur` is read from the recipe.
         let (repr, new) = (1, 6);
@@ -2021,5 +2076,370 @@ mod tests {
 
         assert!(std_dev < 30.0);
         assert_eq!(term_size, stats.len());
+    }
+
+    /// A trace whose recipes all hold `fn_signature_algorithm_extension`: the trace (2 steps), its
+    /// prior trace (1 step, with a precomputation that holds it too) and the prior trace of that
+    /// one (1 step). They execute as: innermost prior (0), prior (1), trace (2).
+    fn trace_with_shared_term_in_prior_traces() -> TestTrace {
+        let step = |recipe: TestTerm, precomputations: Vec<Precomputation<_>>| Step {
+            agent: AgentName::first(),
+            action: Action::Input(InputAction {
+                precomputations,
+                recipe,
+            }),
+        };
+        let twice: TestTerm = term! {
+            fn_client_extensions_append(
+                (fn_client_extensions_append(
+                    fn_client_extensions_new,
+                    fn_signature_algorithm_extension
+                )),
+                fn_signature_algorithm_extension
+            )
+        };
+        let once: TestTerm = term! {
+            fn_client_extensions_append(
+                fn_client_extensions_new,
+                fn_signature_algorithm_extension
+            )
+        };
+        let innermost = Trace {
+            steps: vec![step(once.clone(), vec![])],
+            ..Default::default()
+        };
+        let prior = Trace {
+            steps: vec![step(
+                twice.clone(),
+                vec![Precomputation {
+                    label: Some("extensions".into()),
+                    recipe: once.clone(),
+                }],
+            )],
+            prior_traces: vec![innermost],
+            ..Default::default()
+        };
+        Trace {
+            steps: vec![step(twice, vec![]), step(once, vec![])],
+            prior_traces: vec![prior],
+            ..Default::default()
+        }
+    }
+
+    /// The occurrences of `fn_signature_algorithm_extension` left in each recipe, in the order the
+    /// steps execute, and in the precomputation of the prior trace.
+    fn remaining_in_sub_traces(trace: &TestTrace) -> (Vec<usize>, usize) {
+        let count = |term: &TestTerm| {
+            term.into_iter()
+                .filter(|t| **t == term! { fn_signature_algorithm_extension })
+                .count()
+        };
+        let recipes = trace
+            .numbered_steps()
+            .map(|(_, step)| match &step.action {
+                Action::Input(input) => count(&input.recipe),
+                Action::Output(_) => 0,
+            })
+            .collect();
+        let precomputation = match &trace.step(&StepNumber::new(1, 0)).unwrap().action {
+            Action::Input(input) => count(&input.precomputations[0].recipe),
+            Action::Output(_) => 0,
+        };
+        (recipes, precomputation)
+    }
+
+    /// The scopes over prior traces: `Global` rewrites every occurrence of the trace and of its
+    /// prior traces, their precomputations included, wherever the chosen occurrence is; `Step`
+    /// only the step of the chosen occurrence, even in a prior trace; `Individual` only it.
+    #[test_log::test]
+    fn test_scope_extent_over_prior_traces() {
+        let mut rand = StdRand::with_seed(11);
+        let duplicated: TestTerm = term! { fn_signature_algorithm_extension };
+        let replacement: TestTerm = term! { fn_ec_point_formats_extension };
+        let fixture = trace_with_shared_term_in_prior_traces();
+        assert_eq!(
+            remaining_in_sub_traces(&fixture),
+            (vec![1, 2, 2, 1], 1),
+            "test fixture"
+        );
+
+        let in_trace: TracePath = (StepNumber::new(2, 0), vec![1]);
+        let in_prior: TracePath = (StepNumber::new(1, 0), vec![1]);
+        for (weights, chosen, expected, label) in [
+            (
+                ScopeWeights::new(0, 0, 1),
+                &in_prior,
+                (vec![1, 1, 2, 1], 1),
+                "individual in the prior trace",
+            ),
+            (
+                ScopeWeights::new(0, 1, 0),
+                &in_prior,
+                (vec![1, 0, 2, 1], 1),
+                "step in the prior trace",
+            ),
+            (
+                ScopeWeights::new(1, 0, 0),
+                &in_trace,
+                (vec![0, 0, 0, 0], 0),
+                "global from the trace",
+            ),
+            (
+                ScopeWeights::new(1, 0, 0),
+                &in_prior,
+                (vec![0, 0, 0, 0], 0),
+                "global from the prior trace",
+            ),
+        ] {
+            let mut trace = trace_with_shared_term_in_prior_traces();
+            assert_eq!(find_term(&trace, chosen), Some(&duplicated), "{label}");
+            let targets = scoped_targets(
+                &trace,
+                chosen,
+                &duplicated,
+                &MutationConfig {
+                    scope_weights: weights,
+                    ..MutationConfig::default()
+                },
+                &mut rand,
+            );
+            assert_eq!(
+                apply_to_targets(
+                    &mut trace,
+                    &targets,
+                    &replacement,
+                    &duplicated,
+                    true,
+                    &TermConstraints::no_constraint(),
+                ),
+                MutationResult::Mutated,
+                "{label}: should have mutated"
+            );
+            assert_eq!(remaining_in_sub_traces(&trace), expected, "{label}");
+        }
+    }
+
+    /// A recipe of a prior trace is bounded like a recipe of the trace: a growth beyond
+    /// `max_result_term_size` in it rejects the whole replacement.
+    #[test_log::test]
+    fn test_prior_trace_recipe_is_bounded() {
+        let mut trace = trace_with_shared_term_in_prior_traces();
+        let in_prior: TracePath = (StepNumber::new(1, 0), vec![1]);
+        let representative: TestTerm = term! { fn_signature_algorithm_extension };
+        let replacement = trace_with_shared_term_in_prior_traces()
+            .step(&StepNumber::new(2, 0))
+            .map(|step| match &step.action {
+                Action::Input(input) => input.recipe.clone(),
+                Action::Output(_) => unreachable!(),
+            })
+            .unwrap();
+        let prior_recipe_size = match &trace.step(&in_prior.0).unwrap().action {
+            Action::Input(input) => input.recipe.size(),
+            Action::Output(_) => unreachable!(),
+        };
+        let growth = replacement.size() - 1;
+        let targets = ScopedTargets {
+            recipes: vec![in_prior.clone()],
+            precomputations: vec![],
+        };
+        let cap = |max| TermConstraints {
+            max_result_term_size: max,
+            ..TermConstraints::no_constraint()
+        };
+
+        assert_eq!(
+            apply_to_targets(
+                &mut trace,
+                &targets,
+                &replacement,
+                &representative,
+                false,
+                &cap(prior_recipe_size + growth - 1),
+            ),
+            MutationResult::Skipped,
+            "one node over the cap"
+        );
+        assert_eq!(find_term(&trace, &in_prior), Some(&representative));
+        assert_eq!(
+            apply_to_targets(
+                &mut trace,
+                &targets,
+                &replacement,
+                &representative,
+                false,
+                &cap(prior_recipe_size + growth),
+            ),
+            MutationResult::Mutated,
+            "at the cap"
+        );
+    }
+
+    /// Each DY mutator that rewrites terms reaches the prior traces: among many draws, some change
+    /// a prior trace (and some the trace itself).
+    #[test_log::test]
+    fn test_dy_mutators_reach_the_prior_traces() {
+        fn with_prior_traces() -> TestTrace {
+            let mut prior = setup_simple_trace();
+            prior.prior_traces = vec![setup_simple_trace()];
+            let mut trace = setup_simple_trace();
+            trace.prior_traces = vec![prior];
+            trace
+        }
+        // structural: a clone draws new ids for its symbols, which the hash ignores
+        fn fingerprint(value: &impl std::hash::Hash) -> u64 {
+            use std::hash::Hasher;
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        let mut state = create_state();
+        let config = MutationConfig::default();
+        let mut mutators: Vec<(&str, Box<dyn Mutator<TestTrace, _>>)> = vec![
+            (
+                "ReplaceMatch",
+                Box::new(ReplaceMatchMutator::new(config, &TEST_SIGNATURE)),
+            ),
+            ("ReplaceReuse", Box::new(ReplaceReuseMutator::new(config))),
+            (
+                "RemoveAndLift",
+                Box::new(RemoveAndLiftMutator::new(config.term_constraints, true)),
+            ),
+            (
+                "Swap",
+                Box::new(SwapMutator::new(config.term_constraints, true)),
+            ),
+        ];
+        for (name, mutator) in &mut mutators {
+            let original = with_prior_traces();
+            let (mut in_prior, mut in_trace) = (false, false);
+            for _ in 0..2000 {
+                let mut trace = with_prior_traces();
+                if mutator.mutate(&mut state, &mut trace).unwrap() == MutationResult::Mutated {
+                    in_prior |=
+                        fingerprint(&trace.prior_traces) != fingerprint(&original.prior_traces);
+                    in_trace |= fingerprint(&trace.steps) != fingerprint(&original.steps);
+                }
+                if in_prior && in_trace {
+                    break;
+                }
+            }
+            assert!(in_prior, "{name} never changed a prior trace");
+            assert!(in_trace, "{name} never changed the trace itself");
+        }
+    }
+
+    /// `steps` input steps for the agent `agent` (each `fn_seq_0`), with the given prior traces.
+    fn trace_of_agent(agent: AgentName, steps: usize, prior_traces: Vec<TestTrace>) -> TestTrace {
+        let mut trace = crate::trace::sub_traces::trace_with(steps, prior_traces);
+        for step in &mut trace.steps {
+            step.agent = agent;
+        }
+        trace
+    }
+
+    /// Repeat copies a step within its own sub-trace, into the trace or into a prior trace.
+    #[test_log::test]
+    fn test_repeat_mutator_on_prior_traces() {
+        let (a, b, c) = (
+            AgentName::first(),
+            AgentName::first().next(),
+            AgentName::first().next().next(),
+        );
+        // execution order: c (1 step), b (2 steps), a (3 steps)
+        let fixture = || {
+            trace_of_agent(
+                a,
+                3,
+                vec![trace_of_agent(b, 2, vec![trace_of_agent(c, 1, vec![])])],
+            )
+        };
+        let mut state = create_state();
+        let mut mutator = RepeatMutator::new(15, true);
+        let mut grown = HashSet::new();
+        for _ in 0..500 {
+            let mut trace = fixture();
+            assert_eq!(
+                mutator.mutate(&mut state, &mut trace).unwrap(),
+                MutationResult::Mutated
+            );
+            assert_eq!(trace.total_steps(), 7);
+            let lengths: Vec<usize> = trace.sub_traces().iter().map(|t| t.steps.len()).collect();
+            grown.insert(
+                lengths
+                    .iter()
+                    .zip([1, 2, 3])
+                    .position(|(l, before)| *l > before),
+            );
+            // each sub-trace still has only the steps of its own agent
+            for (sub_trace, agent) in trace.sub_traces().iter().zip([c, b, a]) {
+                assert!(sub_trace.steps.iter().all(|step| step.agent == agent));
+            }
+        }
+        assert_eq!(grown.len(), 3, "each sub-trace gets copies: {grown:?}");
+    }
+
+    /// `max_result_trace_length` bounds the steps of the trace and of its prior traces together.
+    #[test_log::test]
+    fn test_repeat_mutator_bounds_all_the_steps() {
+        let fixture = || {
+            trace_of_agent(
+                AgentName::first(),
+                2,
+                vec![trace_of_agent(AgentName::first(), 2, vec![])],
+            )
+        };
+        let mut state = create_state();
+        assert_eq!(
+            RepeatMutator::new(4, true)
+                .mutate(&mut state, &mut fixture())
+                .unwrap(),
+            MutationResult::Skipped
+        );
+        assert_eq!(
+            RepeatMutator::new(5, true)
+                .mutate(&mut state, &mut fixture())
+                .unwrap(),
+            MutationResult::Mutated
+        );
+    }
+
+    /// Skip removes steps of the prior traces too, and keeps `min_trace_length` steps in each
+    /// sub-trace.
+    #[test_log::test]
+    fn test_skip_mutator_on_prior_traces() {
+        let mut state = create_state();
+        let mut mutator = SkipMutator::new(2, true);
+        // the prior trace has 4 steps, the trace 2: only the prior trace can lose some
+        let mut trace = trace_of_agent(
+            AgentName::first(),
+            2,
+            vec![trace_of_agent(AgentName::first(), 4, vec![])],
+        );
+        for expected_prior_length in [3, 2] {
+            assert_eq!(
+                mutator.mutate(&mut state, &mut trace).unwrap(),
+                MutationResult::Mutated
+            );
+            assert_eq!(trace.prior_traces[0].steps.len(), expected_prior_length);
+            assert_eq!(trace.steps.len(), 2);
+        }
+        assert_eq!(
+            mutator.mutate(&mut state, &mut trace).unwrap(),
+            MutationResult::Skipped
+        );
+
+        // both can lose steps
+        let mut removed = HashSet::new();
+        for _ in 0..200 {
+            let mut trace = trace_of_agent(
+                AgentName::first(),
+                3,
+                vec![trace_of_agent(AgentName::first(), 3, vec![])],
+            );
+            mutator.mutate(&mut state, &mut trace).unwrap();
+            removed.insert((trace.prior_traces[0].steps.len(), trace.steps.len()));
+        }
+        assert_eq!(removed, HashSet::from([(2, 3), (3, 2)]));
     }
 }
