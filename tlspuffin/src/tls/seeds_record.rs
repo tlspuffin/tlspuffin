@@ -29,7 +29,7 @@ type T = Term<TLSProtocolTypes>;
 // ----
 
 /// The arguments of `term`, an application of the symbol `name`.
-fn args(term: &T, name: &str) -> Vec<T> {
+pub(crate) fn args(term: &T, name: &str) -> Vec<T> {
     match &term.term {
         DYTerm::Application(function, args)
             if function.name().rsplit("::").next() == Some(name) =>
@@ -41,7 +41,7 @@ fn args(term: &T, name: &str) -> Vec<T> {
 }
 
 /// The recipe of the input step `index`.
-fn recipe(trace: &Trace<TLSProtocolTypes>, index: usize) -> T {
+pub(crate) fn recipe(trace: &Trace<TLSProtocolTypes>, index: usize) -> T {
     match &trace.steps[index].action {
         Action::Input(input) => input.recipe.clone(),
         Action::Output(_) => panic!("the seed changed: step {index} is an output"),
@@ -49,14 +49,14 @@ fn recipe(trace: &Trace<TLSProtocolTypes>, index: usize) -> T {
 }
 
 /// Replaces the recipe of the input step `index`.
-fn set_recipe(trace: &mut Trace<TLSProtocolTypes>, index: usize, new: T) {
+pub(crate) fn set_recipe(trace: &mut Trace<TLSProtocolTypes>, index: usize, new: T) {
     match &mut trace.steps[index].action {
         Action::Input(input) => input.recipe = new,
         Action::Output(_) => panic!("the seed changed: step {index} is an output"),
     }
 }
 
-fn input(agent: AgentName, recipe: T) -> Step<TLSProtocolTypes> {
+pub(crate) fn input(agent: AgentName, recipe: T) -> Step<TLSProtocolTypes> {
     InputAction::new_step(agent, recipe)
 }
 
@@ -75,7 +75,7 @@ fn replace(term: &T, from: &T, to: &T) -> T {
 }
 
 /// The trace with every sub-term equal to `from` replaced by `to`, in every recipe.
-fn replace_everywhere(trace: &mut Trace<TLSProtocolTypes>, from: &T, to: &T) {
+pub(crate) fn replace_everywhere(trace: &mut Trace<TLSProtocolTypes>, from: &T, to: &T) {
     for step in &mut trace.steps {
         if let Action::Input(input) = &mut step.action {
             input.recipe = replace(&input.recipe, from, to);
@@ -100,7 +100,7 @@ fn warning_alert() -> T {
     term! { fn_opaque_message((fn_alert(fn_alert_level_warning, fn_alert_description_user_canceled))) }
 }
 
-fn flight(records: &[T]) -> T {
+pub(crate) fn flight(records: &[T]) -> T {
     records
         .iter()
         .fold(term! { fn_new_opaque_flight }, |flight, record| {
@@ -1033,7 +1033,7 @@ pub fn kept_off(put: &dyn Factory<TLSProtocolBehavior>, seed: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use puffin::agent::AgentName;
     use puffin::execution::TraceRunner;
     use puffin::trace::{Source, TraceContext};
@@ -1188,6 +1188,9 @@ mod tests {
                 "server_attacker12_records",
                 "successful12_records",
                 "client_attacker12_mfl",
+                // seeds_alert: a plaintext warning after the suite is chosen
+                "client_attacker12_alerts",
+                "successful12_alerts",
             ],
             Versions {
                 library: "wolfssl",
@@ -1220,7 +1223,7 @@ mod tests {
 
     /// [`succeeds`], for a valid seed; on the versions of [`REFUSALS`] that refuse it, the
     /// handshake fails with the error of the refusal instead.
-    fn succeeds_unless_refused(
+    pub(crate) fn succeeds_unless_refused(
         put: &str,
         name: &str,
         trace: Trace<TLSProtocolTypes>,
