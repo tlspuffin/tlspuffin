@@ -202,23 +202,22 @@ fn cbc_round_trips_and_failures() {
 #[test]
 fn x25519_x448_rfc7748() {
     // RFC 7748 §5.2, first X25519 vector and second X448 vector
-    let out = kx::x25519_raw(
-        h("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
-            .try_into()
-            .unwrap(),
-        h("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
-            .try_into()
-            .unwrap(),
-    );
+    let out = KxAlg::X25519
+        .dh_agree_of(
+            &h("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"),
+            &h("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"),
+        )
+        .unwrap();
     assert_eq!(
         out,
         h("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
     );
-    let out = kx::x448_raw(
-        h("203d494428b8399352665ddca42f9de8fef600908e0d461cb021f8c538345dd77c3e4806e25f46d3315c44e0a5b4371282dd2c8d5be3095f").try_into().unwrap(),
-        h("0fbcc2f993cd56d3305b0b7d9e55d4c1a8fb5dbb52f8e9a1e9b6201b165d015894e56c4d3570bee52fe205e28a78b91cdfbde71ce8d157db").try_into().unwrap(),
-    )
-    .unwrap();
+    let out = KxAlg::X448
+        .dh_agree_of(
+            &h("203d494428b8399352665ddca42f9de8fef600908e0d461cb021f8c538345dd77c3e4806e25f46d3315c44e0a5b4371282dd2c8d5be3095f"),
+            &h("0fbcc2f993cd56d3305b0b7d9e55d4c1a8fb5dbb52f8e9a1e9b6201b165d015894e56c4d3570bee52fe205e28a78b91cdfbde71ce8d157db"),
+        )
+        .unwrap();
     assert_eq!(
         out,
         h("884a02576239ff7a2f2f63b2db6a9ff37047ac13568e1e30fe63c4a7ad1b3ee3a5700df34321d62077e63633c575c1c954514e99da7c179d")
@@ -258,22 +257,22 @@ fn brainpool_rfc7027() {
     ];
     for (curve, da, qa, db, qb, z) in vectors {
         assert_eq!(
-            kx::ec_public_of_scalar(curve, &h(da)).unwrap(),
+            KxAlg::Ecdh(curve).dh_public_of(&h(da)).unwrap(),
             h(qa),
             "{curve:?} qA"
         );
         assert_eq!(
-            kx::ec_public_of_scalar(curve, &h(db)).unwrap(),
+            KxAlg::Ecdh(curve).dh_public_of(&h(db)).unwrap(),
             h(qb),
             "{curve:?} qB"
         );
         assert_eq!(
-            kx::ecdh_with_scalar(curve, &h(da), &h(qb)).unwrap(),
+            KxAlg::Ecdh(curve).dh_agree_of(&h(da), &h(qb)).unwrap(),
             h(z),
             "{curve:?} A"
         );
         assert_eq!(
-            kx::ecdh_with_scalar(curve, &h(db), &h(qa)).unwrap(),
+            KxAlg::Ecdh(curve).dh_agree_of(&h(db), &h(qa)).unwrap(),
             h(z),
             "{curve:?} B"
         );
@@ -309,6 +308,13 @@ fn key_exchanges_agree() {
         assert!(!client_secret.is_empty(), "{alg:?}");
         if !alg.is_kem() {
             assert_eq!(alg.dh_public(b"server").unwrap(), server, "{alg:?}");
+            let private = alg.dh_private(b"server").unwrap();
+            assert_eq!(alg.dh_public_of(&private).unwrap(), server, "{alg:?}");
+            assert_eq!(
+                alg.dh_agree_of(&private, &client).unwrap(),
+                server_secret,
+                "{alg:?}"
+            );
         }
     }
 }
@@ -670,6 +676,8 @@ fn no_panic_on_adversarial_input() {
             adversarial_inputs(&[alg.client_share(b"x").unwrap().len()])
         };
         for input in inputs {
+            let _ = alg.dh_public_of(&input);
+            let _ = alg.dh_agree_of(&input, &input);
             let _ = alg.server_share(b"seed", &input);
             let _ = alg.client_secret(b"seed", &input);
             let _ = alg.dh_agree(b"seed", &input);

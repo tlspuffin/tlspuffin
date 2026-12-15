@@ -1,23 +1,34 @@
-//! The attacker's key exchanges: its ephemeral key pairs are those of
-//! [`ATTACKER_KX_SEED`](crate::tls::crypto_tables::ATTACKER_KX_SEED), one per algorithm, so that a
-//! share sent in one term and the secret computed in another agree.
+//! The attacker's key exchanges: one ephemeral key pair per algorithm
+//! ([`attacker_dh_private`], [`ATTACKER_KX_SEED`] for a KEM), so that a share sent in one term and
+//! the secret computed in another agree.
 
 use puffin::algebra::error::FnError;
 
-use crate::tls::crypto_tables::{kx_alg, SuiteParams, ATTACKER_KX_SEED};
+use crate::tls::crypto_tables::{attacker_dh_private, kx_alg, SuiteParams, ATTACKER_KX_SEED};
 use crate::tls::rustls::conn::ConnectionRandoms;
 use crate::tls::rustls::msgs::enums::NamedGroup;
 use crate::tls::rustls::msgs::handshake::Random;
 use crate::tls::rustls::tls12::ConnectionSecrets;
 
-/// The attacker's key share for `group`.
+/// The attacker's key share for `group`: its public key, or its encapsulation key for a KEM.
 pub fn deterministic_key_share(group: &NamedGroup) -> Result<Vec<u8>, FnError> {
-    Ok(kx_alg(group)?.client_share(ATTACKER_KX_SEED)?)
+    let alg = kx_alg(group)?;
+    if alg.is_kem() {
+        Ok(alg.client_share(ATTACKER_KX_SEED)?)
+    } else {
+        Ok(alg.dh_public_of(&attacker_dh_private(alg)?)?)
+    }
 }
 
-/// The secret the attacker shares with the peer whose key share is `peer_key_share`.
+/// The secret the attacker shares with the peer whose key share is `peer_key_share` (for a KEM,
+/// the attacker is the client and `peer_key_share` the server's ciphertext).
 pub fn tls13_key_exchange(peer_key_share: &[u8], group: &NamedGroup) -> Result<Vec<u8>, FnError> {
-    Ok(kx_alg(group)?.dh_agree(ATTACKER_KX_SEED, peer_key_share)?)
+    let alg = kx_alg(group)?;
+    if alg.is_kem() {
+        Ok(alg.client_secret(ATTACKER_KX_SEED, peer_key_share)?)
+    } else {
+        Ok(alg.dh_agree_of(&attacker_dh_private(alg)?, peer_key_share)?)
+    }
 }
 
 /// The attacker's ECDHE public key for `group` (TLS 1.2).
@@ -55,5 +66,21 @@ mod tests {
         let b = deterministic_key_share(&NamedGroup::secp384r1).unwrap();
 
         assert_eq!(a, b)
+    }
+
+    /// The attacker keeps the keys of the former ring-based mapper, whose fixed RNG drew the
+    /// bytes 0x2a: the X25519 public key of the scalar 0x2a..2a, and the P-384 point that the
+    /// existing seed tests (tests/terms.rs) hard-code in their expected ClientHello.
+    #[test_log::test]
+    fn test_attacker_keeps_its_keys() {
+        assert_eq!(
+            deterministic_key_share(&NamedGroup::X25519).unwrap(),
+            crate::tls::crypto::kx::KxAlg::X25519
+                .dh_public_of(&[0x2a; 32])
+                .unwrap()
+        );
+        let p384 = deterministic_key_share(&NamedGroup::secp384r1).unwrap();
+        assert_eq!(p384.len(), 97);
+        assert_eq!(&p384[..8], &[4, 83, 62, 229, 191, 64, 236, 45]);
     }
 }

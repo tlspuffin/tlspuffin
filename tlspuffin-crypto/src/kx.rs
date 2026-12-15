@@ -206,38 +206,62 @@ impl KxAlg {
 
     /// Diffie-Hellman only: the public key of `seed`.
     pub fn dh_public(self, seed: &[u8]) -> CryptoResult<Vec<u8>> {
+        self.dh_public_of(&self.dh_private(seed)?)
+    }
+
+    /// Diffie-Hellman only: the secret shared by the key of `seed` and the public key `peer`, after
+    /// validating `peer` (on the curve, 1 < y < p-1, a non-zero X25519/X448 result).
+    pub fn dh_agree(self, seed: &[u8], peer: &[u8]) -> CryptoResult<Vec<u8>> {
+        self.dh_agree_of(&self.dh_private(seed)?, peer)
+    }
+
+    /// Diffie-Hellman only: the private key of `seed`, as [`KxAlg::dh_public_of`] and
+    /// [`KxAlg::dh_agree_of`] take it: an X25519 or X448 scalar (32 or 56 bytes, clamped when it is
+    /// used, RFC 7748 §5), an EC scalar (big-endian, the length of the field), an FFDHE exponent
+    /// (64 bytes, more than twice the security of the largest group, RFC 7919 §5.2).
+    pub fn dh_private(self, seed: &[u8]) -> CryptoResult<Vec<u8>> {
+        match self {
+            KxAlg::X25519 => Ok(seed_bytes::<32>(self, seed).to_vec()),
+            KxAlg::X448 => Ok(seed_bytes::<56>(self, seed).to_vec()),
+            KxAlg::Ecdh(curve) => {
+                with_curve!(curve, C => Ok(ec_secret::<C>(self, seed).to_bytes().to_vec()))
+            }
+            KxAlg::Ffdhe(_) => Ok(seed_bytes::<64>(self, seed).to_vec()),
+            KxAlg::MlKem(_) => Err(CryptoError::new(format!("{self:?} is a KEM"))),
+        }
+    }
+
+    /// Diffie-Hellman only: the public key of the private key `private` (encoded as
+    /// [`KxAlg::dh_private`] gives it).
+    pub fn dh_public_of(self, private: &[u8]) -> CryptoResult<Vec<u8>> {
         match self {
             KxAlg::X25519 => {
-                let secret = x25519_dalek::StaticSecret::from(seed_bytes::<32>(self, seed));
+                let secret = x25519_dalek::StaticSecret::from(fixed::<32>(self, private)?);
                 Ok(x25519_dalek::PublicKey::from(&secret).as_bytes().to_vec())
             }
-            KxAlg::X448 => x448_mul(seed_bytes::<56>(self, seed), x448_base()),
+            KxAlg::X448 => x448_mul(fixed::<56>(self, private)?, x448_base()),
             KxAlg::Ecdh(curve) => with_curve!(curve, C => {
-                let secret = ec_secret::<C>(self, seed);
-                Ok(secret
+                Ok(ec_secret_of::<C>(curve, private)?
                     .public_key()
                     .as_affine()
                     .to_sec1_point(false)
                     .as_bytes()
                     .to_vec())
             }),
-            KxAlg::Ffdhe(group) => {
-                let p = group.prime();
-                ff_public(&p, &[2], &ff_exponent(self, seed))
-            }
+            KxAlg::Ffdhe(group) => ff_public(&group.prime(), &[2], private),
             KxAlg::MlKem(_) => Err(CryptoError::new(format!("{self:?} is a KEM"))),
         }
     }
 
-    /// Diffie-Hellman only: the secret shared by the key of `seed` and the public key `peer`, after
-    /// validating `peer` (on the curve, 1 < y < p-1, a non-zero X25519/X448 result).
-    pub fn dh_agree(self, seed: &[u8], peer: &[u8]) -> CryptoResult<Vec<u8>> {
+    /// Diffie-Hellman only: the secret shared by the private key `private` and the public key
+    /// `peer`, after validating `peer` (on the curve, 1 < y < p-1, a non-zero X25519/X448 result).
+    pub fn dh_agree_of(self, private: &[u8], peer: &[u8]) -> CryptoResult<Vec<u8>> {
         match self {
             KxAlg::X25519 => {
                 let peer: [u8; 32] = peer.try_into().map_err(|_| {
                     CryptoError::new(format!("X25519: a public key of {} bytes", peer.len()))
                 })?;
-                let secret = x25519_dalek::StaticSecret::from(seed_bytes::<32>(self, seed));
+                let secret = x25519_dalek::StaticSecret::from(fixed::<32>(self, private)?);
                 let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(peer));
                 if !shared.was_contributory() {
                     return Err(CryptoError::new("X25519: a low-order public key"));
@@ -248,18 +272,34 @@ impl KxAlg {
                 let peer: [u8; 56] = peer.try_into().map_err(|_| {
                     CryptoError::new(format!("X448: a public key of {} bytes", peer.len()))
                 })?;
-                x448_mul(seed_bytes::<56>(self, seed), peer)
+                x448_mul(fixed::<56>(self, private)?, peer)
             }
             KxAlg::Ecdh(curve) => with_curve!(curve, C => {
-                ecdh::<C>(curve, &ec_secret::<C>(self, seed), peer)
+                ecdh::<C>(curve, &ec_secret_of::<C>(curve, private)?, peer)
             }),
-            KxAlg::Ffdhe(group) => {
-                let p = group.prime();
-                ff_agree(&p, &ff_exponent(self, seed), peer)
-            }
+            KxAlg::Ffdhe(group) => ff_agree(&group.prime(), private, peer),
             KxAlg::MlKem(_) => Err(CryptoError::new(format!("{self:?} is a KEM"))),
         }
     }
+}
+
+/// `private` as an array of `N` bytes.
+fn fixed<const N: usize>(alg: KxAlg, private: &[u8]) -> CryptoResult<[u8; N]> {
+    private.try_into().map_err(|_| {
+        CryptoError::new(format!(
+            "{alg:?}: a private key of {} bytes (expected {N})",
+            private.len()
+        ))
+    })
+}
+
+/// The EC private key of the big-endian scalar `private`.
+fn ec_secret_of<C>(curve: Curve, private: &[u8]) -> CryptoResult<elliptic_curve::SecretKey<C>>
+where
+    C: elliptic_curve::CurveArithmetic,
+{
+    elliptic_curve::SecretKey::<C>::from_slice(private)
+        .map_err(|_| CryptoError::new(format!("{curve:?}: an invalid private scalar")))
 }
 
 /// `N` bytes of the private value of `alg` named by `seed`.
@@ -301,39 +341,6 @@ where
     Ok(shared.raw_secret_bytes().to_vec())
 }
 
-#[cfg(test)]
-/// ECDH with the private scalar given in big-endian bytes and the peer's SEC1 point: the
-/// operation of [`KxAlg::dh_agree`] once the scalar is derived, for known-answer tests.
-pub(crate) fn ecdh_with_scalar(curve: Curve, scalar: &[u8], peer: &[u8]) -> CryptoResult<Vec<u8>> {
-    with_curve!(curve, C => {
-        let secret = elliptic_curve::SecretKey::<C>::from_slice(scalar)
-            .map_err(|_| CryptoError::new(format!("{curve:?}: an invalid scalar")))?;
-        ecdh::<C>(curve, &secret, peer)
-    })
-}
-
-#[cfg(test)]
-/// The uncompressed SEC1 public point of the private scalar `scalar`, for known-answer tests.
-pub(crate) fn ec_public_of_scalar(curve: Curve, scalar: &[u8]) -> CryptoResult<Vec<u8>> {
-    with_curve!(curve, C => {
-        let secret = elliptic_curve::SecretKey::<C>::from_slice(scalar)
-            .map_err(|_| CryptoError::new(format!("{curve:?}: an invalid scalar")))?;
-        Ok(secret.public_key().as_affine().to_sec1_point(false).as_bytes().to_vec())
-    })
-}
-
-#[cfg(test)]
-/// X25519 with a raw scalar and u-coordinate (RFC 7748 §5), for known-answer tests.
-pub(crate) fn x25519_raw(scalar: [u8; 32], u: [u8; 32]) -> Vec<u8> {
-    x25519_dalek::x25519(scalar, u).to_vec()
-}
-
-#[cfg(test)]
-/// X448 with a raw scalar and u-coordinate (RFC 7748 §5), for known-answer tests.
-pub(crate) fn x448_raw(scalar: [u8; 56], u: [u8; 56]) -> CryptoResult<Vec<u8>> {
-    x448_mul(scalar, u)
-}
-
 fn x448_base() -> [u8; 56] {
     let mut base = [0u8; 56];
     base[0] = 5;
@@ -351,12 +358,6 @@ fn x448_mul(scalar: [u8; 56], point: [u8; 56]) -> CryptoResult<Vec<u8>> {
 /// The largest prime accepted by [`dh_custom`], to bound the cost of an exponentiation.
 pub const MAX_DH_PRIME_BITS: usize = 8192;
 
-/// The private exponent of `alg` named by `seed`: 512 bits, more than twice the security of the
-/// largest group (RFC 7919 §5.2).
-fn ff_exponent(alg: KxAlg, seed: &[u8]) -> Vec<u8> {
-    seed_bytes::<64>(alg, seed).to_vec()
-}
-
 /// The modulus `p` as Montgomery parameters, after the checks every finite-field operation needs:
 /// odd, at least 3 and at most [`MAX_DH_PRIME_BITS`] bits.
 fn ff_params(p: &[u8]) -> CryptoResult<(BoxedUint, BoxedMontyParams, u32)> {
@@ -367,7 +368,7 @@ fn ff_params(p: &[u8]) -> CryptoResult<(BoxedUint, BoxedMontyParams, u32)> {
             "DH: a modulus of {bits} bits (2 to {MAX_DH_PRIME_BITS})"
         )));
     }
-    let precision = bits.next_multiple_of(64);
+    let precision = (bits + 63) / 64 * 64;
     let p_int = p_int.resize(precision);
     let odd = Option::<Odd<BoxedUint>>::from(Odd::new(p_int.clone()))
         .ok_or_else(|| CryptoError::new("DH: an even modulus"))?;

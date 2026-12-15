@@ -184,6 +184,17 @@ pub fn sig_alg(scheme: &SignatureScheme) -> Result<SigAlg, FnError> {
         .ok_or_else(|| FnError::Crypto(format!("Unknown signature scheme {scheme:?}")))
 }
 
-/// The seed of the attacker's ephemeral key pairs: one key pair per key-exchange algorithm, as
-/// the fixed RNG of the former `ring`-based mapper gave.
+/// The seed of the attacker's ephemeral key pairs: one key pair per key-exchange algorithm.
 pub const ATTACKER_KX_SEED: &[u8] = b"tlspuffin attacker ephemeral key";
+
+/// The attacker's Diffie-Hellman private key for `alg`. For X25519, secp256r1 and secp384r1, the
+/// bytes 0x2a..2a, the key the fixed RNG of the former `ring`-based mapper drew (a valid scalar of
+/// both curves): the seeds, traces and tests keep their exact bytes. For any other algorithm, the
+/// key of [`ATTACKER_KX_SEED`].
+pub fn attacker_dh_private(alg: KxAlg) -> Result<Vec<u8>, FnError> {
+    match alg {
+        KxAlg::X25519 | KxAlg::Ecdh(Curve::P256) => Ok(vec![0x2a; 32]),
+        KxAlg::Ecdh(Curve::P384) => Ok(vec![0x2a; 48]),
+        _ => Ok(alg.dh_private(ATTACKER_KX_SEED)?),
+    }
+}
