@@ -1277,7 +1277,7 @@ pub fn seed_client_attacker_auth(server: AgentName) -> Trace<TLSProtocolTypes> {
     let extensions = term! {
         fn_decrypt_handshake_flight(
             ((server, 0)/MessageFlight), // The first flight of messages sent by the server
-            (fn_server_hello_transcript(((server, 0)))),
+            (fn_claimed_transcript(((server, 0)), fn_transcript_point_server_hello)),
             (fn_get_server_key_share(((server, 0)[Some(TlsQueryMatcher::Handshake(Some(HandshakeType::ServerHello)))]))),
             fn_no_psk,
             fn_named_group_secp384r1,
@@ -1314,7 +1314,7 @@ pub fn seed_client_attacker_auth(server: AgentName) -> Trace<TLSProtocolTypes> {
             fn_rsa_pss_signature_algorithm,
             (fn_payload_u16(
                 (fn_rsa_sign_client(
-                    (fn_certificate_transcript(((server, 0)))),
+                    (fn_claimed_transcript(((server, 0)), fn_transcript_point_certificate)),
                     fn_bob_key,
                     fn_rsa_pss_signature_algorithm
                 ))
@@ -1325,8 +1325,8 @@ pub fn seed_client_attacker_auth(server: AgentName) -> Trace<TLSProtocolTypes> {
     let client_finished = term! {
         fn_finished(
             (fn_verify_data(
-                (fn_server_finished_transcript(((server, 0)))),
-                (fn_server_hello_transcript(((server, 0)))),
+                (fn_claimed_transcript(((server, 0)), fn_transcript_point_certificate_verify)), // the client's CertificateVerify
+                (fn_claimed_transcript(((server, 0)), fn_transcript_point_server_hello)),
                 (fn_get_server_key_share(((server, 0)))),
                 fn_no_psk,
                 fn_named_group_secp384r1,
@@ -1360,7 +1360,7 @@ pub fn seed_client_attacker_auth(server: AgentName) -> Trace<TLSProtocolTypes> {
                 action: Action::Input(input_action! { term! {
                         fn_encrypt_handshake(
                             (@certificate),
-                            (fn_server_hello_transcript(((server, 0)))),
+                            (fn_claimed_transcript(((server, 0)), fn_transcript_point_server_hello)),
                             (fn_get_server_key_share(((server, 0)))),
                             fn_no_psk,
                             fn_named_group_secp384r1,
@@ -1377,7 +1377,7 @@ pub fn seed_client_attacker_auth(server: AgentName) -> Trace<TLSProtocolTypes> {
                 action: Action::Input(input_action! { term! {
                          fn_encrypt_handshake(
                             (@certificate_verify),
-                            (fn_server_hello_transcript(((server, 0)))),
+                            (fn_claimed_transcript(((server, 0)), fn_transcript_point_server_hello)),
                             (fn_get_server_key_share(((server, 0)))),
                             fn_no_psk,
                             fn_named_group_secp384r1,
@@ -1394,7 +1394,7 @@ pub fn seed_client_attacker_auth(server: AgentName) -> Trace<TLSProtocolTypes> {
                 action: Action::Input(input_action! { term! {
                         fn_encrypt_handshake(
                             (@client_finished),
-                            (fn_server_hello_transcript(((server, 0)))),
+                            (fn_claimed_transcript(((server, 0)), fn_transcript_point_server_hello)),
                             (fn_get_server_key_share(((server, 0)))),
                             fn_no_psk,
                             fn_named_group_secp384r1,
@@ -1464,8 +1464,8 @@ pub fn seed_client_attacker(server: AgentName) -> Trace<TLSProtocolTypes> {
     let client_finished = term! {
         fn_finished(
             (fn_verify_data(
-                (fn_server_finished_transcript(((server, 0)))),
-                (fn_server_hello_transcript(((server, 0)))),
+                (fn_claimed_transcript(((server, 0)), fn_transcript_point_server_finished)),
+                (fn_claimed_transcript(((server, 0)), fn_transcript_point_server_hello)),
                 (fn_get_server_key_share(((server, 0)))),
                 fn_no_psk,
                 fn_named_group_secp384r1,
@@ -1491,7 +1491,7 @@ pub fn seed_client_attacker(server: AgentName) -> Trace<TLSProtocolTypes> {
                 action: Action::Input(input_action! { term! {
                         fn_encrypt_handshake(
                             (@client_finished),
-                            (fn_server_hello_transcript(((server, 0)))),
+                            (fn_claimed_transcript(((server, 0)), fn_transcript_point_server_hello)),
                             (fn_get_server_key_share(((server, 0)))),
                             fn_no_psk,
                             fn_named_group_secp384r1,
@@ -1857,8 +1857,8 @@ pub fn seed_session_resumption_dhe(
     let extensions = term! {
         fn_decrypt_application_flight(
             ((initial_server, 1)/MessageFlight), // The first flight of messages sent by the server
-            (fn_server_hello_transcript(((initial_server, 0)))),
-            (fn_server_finished_transcript(((initial_server, 0)))),
+            (fn_claimed_transcript(((initial_server, 0)), fn_transcript_point_server_hello)),
+            (fn_claimed_transcript(((initial_server, 0)), fn_transcript_point_server_finished)),
             (fn_get_server_key_share(((initial_server, 0)))),
             fn_no_psk,
             fn_named_group_secp384r1,
@@ -1929,9 +1929,9 @@ pub fn seed_session_resumption_dhe(
 
     let psk = term! {
         fn_derive_psk(
-            (fn_server_hello_transcript(((initial_server, 0)))),
-            (fn_server_finished_transcript(((initial_server, 0)))),
-            (fn_client_finished_transcript(((initial_server, 0)))),
+            (fn_claimed_transcript(((initial_server, 0)), fn_transcript_point_server_hello)),
+            (fn_claimed_transcript(((initial_server, 0)), fn_transcript_point_server_finished)),
+            (fn_claimed_transcript(((initial_server, 0)), fn_transcript_point_client_finished)),
             (fn_get_server_key_share(((initial_server, 0)[Some(TlsQueryMatcher::Handshake(Some(HandshakeType::ServerHello)))]))),
             (fn_get_ticket_nonce((@new_ticket_message))),
             fn_named_group_secp384r1,
@@ -1958,8 +1958,8 @@ pub fn seed_session_resumption_dhe(
     let resumption_client_finished = term! {
         fn_finished(
             (fn_verify_data(
-                (fn_server_finished_transcript(((server, 0)))),
-                (fn_server_hello_transcript(((server, 0)))),
+                (fn_claimed_transcript(((server, 0)), fn_transcript_point_server_finished)),
+                (fn_claimed_transcript(((server, 0)), fn_transcript_point_server_hello)),
                 (fn_get_server_key_share(((server, 0)[Some(TlsQueryMatcher::Handshake(Some(HandshakeType::ServerHello)))]))),
                 (fn_psk((@psk))),
                 fn_named_group_secp384r1,
@@ -1985,7 +1985,7 @@ pub fn seed_session_resumption_dhe(
                 action: Action::Input(input_action! { term! {
                         fn_encrypt_handshake(
                             (@resumption_client_finished),
-                            (fn_server_hello_transcript(((server, 0)))),
+                            (fn_claimed_transcript(((server, 0)), fn_transcript_point_server_hello)),
                             (fn_get_server_key_share(((server, 0)[Some(TlsQueryMatcher::Handshake(Some(HandshakeType::ServerHello)))]))),
                             (fn_psk((@psk))),
                             fn_named_group_secp384r1,
@@ -2013,8 +2013,8 @@ pub fn seed_session_resumption_ke(
     let extensions = term! {
         fn_decrypt_application_flight(
             ((initial_server, 1)/MessageFlight), // The first flight of messages sent by the server
-            (fn_server_hello_transcript(((initial_server, 0)))),
-            (fn_server_finished_transcript(((initial_server, 0)))),
+            (fn_claimed_transcript(((initial_server, 0)), fn_transcript_point_server_hello)),
+            (fn_claimed_transcript(((initial_server, 0)), fn_transcript_point_server_finished)),
             (fn_get_server_key_share(((initial_server, 0)))),
             fn_no_psk,
             fn_named_group_secp384r1,
@@ -2086,9 +2086,9 @@ pub fn seed_session_resumption_ke(
 
     let psk = term! {
         fn_derive_psk(
-            (fn_server_hello_transcript(((initial_server, 0)))),
-            (fn_server_finished_transcript(((initial_server, 0)))),
-            (fn_client_finished_transcript(((initial_server, 0)))),
+            (fn_claimed_transcript(((initial_server, 0)), fn_transcript_point_server_hello)),
+            (fn_claimed_transcript(((initial_server, 0)), fn_transcript_point_server_finished)),
+            (fn_claimed_transcript(((initial_server, 0)), fn_transcript_point_client_finished)),
             (fn_get_server_key_share(((initial_server, 0)[Some(TlsQueryMatcher::Handshake(Some(HandshakeType::ServerHello)))]))),
             (fn_get_ticket_nonce((@new_ticket_message))),
             fn_named_group_secp384r1,
@@ -2115,8 +2115,8 @@ pub fn seed_session_resumption_ke(
     let resumption_client_finished = term! {
         fn_finished(
             (fn_verify_data(
-                (fn_server_finished_transcript(((server, 0)))),
-                (fn_server_hello_transcript(((server, 0)))),
+                (fn_claimed_transcript(((server, 0)), fn_transcript_point_server_finished)),
+                (fn_claimed_transcript(((server, 0)), fn_transcript_point_server_hello)),
                 fn_no_key_share,
                 (fn_psk((@psk))),
                 fn_named_group_secp384r1,
@@ -2142,7 +2142,7 @@ pub fn seed_session_resumption_ke(
                 action: Action::Input(input_action! { term! {
                         fn_encrypt_handshake(
                             (@resumption_client_finished),
-                            (fn_server_hello_transcript(((server, 0)))),
+                            (fn_claimed_transcript(((server, 0)), fn_transcript_point_server_hello)),
                             fn_no_key_share,
                             (fn_psk((@psk))),
                             fn_named_group_secp384r1,
@@ -2803,7 +2803,7 @@ fn decrypt_handshake_from_claims() -> Term<TLSProtocolTypes> {
     term! {
             fn_decrypt_handshake_flight(
                 ((server, 0)/MessageFlight),
-                (fn_server_hello_transcript(((server,0)))),
+                (fn_claimed_transcript(((server, 0)), fn_transcript_point_server_hello)),
                 (fn_get_server_key_share(((server, 0)[Some(TlsQueryMatcher::Handshake(Some(HandshakeType::ServerHello)))]))),
                 fn_no_psk,
                 fn_named_group_secp384r1,
