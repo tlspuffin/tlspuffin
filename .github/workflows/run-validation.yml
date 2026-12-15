@@ -193,6 +193,38 @@ jobs:
             || { echo "::error::sshpuffin tests ran on '$puts', not libssh0122 and wolfssh160"; exit 1; }
           .github/scripts/check_sshpuffin_put_tests.sh sshpuffin-tests.log
 
+  # sshpuffin's OpenSSH PUT (sshpuffin/harness/openssh): the real sshd of OpenSSH's latest release,
+  # run as processes. Its tests (sshpuffin/tests/openssh.rs) only compile when an OpenSSH build is in
+  # the vendor directory: the job checks that they ran.
+  unit-tests-sshpuffin-openssh:
+    needs: [configure]
+    if: ${{ contains(fromJson(needs.configure.outputs.checks), 'unit') }}
+    name: unit tests (sshpuffin, OpenSSH)
+    runs-on: ubuntu-22.04
+    env:
+      SSHPUFFIN_ONLY_VENDOR: openssh
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: setup
+        uses: ./.github/actions/setup
+      - name: build openssh106p2 vendor
+        uses: ./.github/actions/mk_vendor
+        with:
+          vendor: "openssh"
+          preset: "openssh106p2"
+          name: "openssh106p2"
+      - name: unit test the OpenSSH PUT
+        run: |
+          set -o pipefail
+          just test sshpuffin x86_64-unknown-linux-gnu "" "--test openssh" 2>&1 | tee sshpuffin-openssh-tests.log
+          for t in the_client_attacker_seeds_reach_their_verdict the_wire_tap_decrypts_openssh two_runs_send_the_same_bytes; do
+            grep -q "^test ${t} ... ok$" sshpuffin-openssh-tests.log \
+              || { echo "::error::sshpuffin/tests/openssh.rs: ${t} did not run"; exit 1; }
+          done
+
   cli-tlspuffin:
     needs: [configure]
     if: ${{ contains(fromJson(needs.configure.outputs.checks), 'cli') }}
