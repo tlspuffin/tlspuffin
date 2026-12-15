@@ -14,6 +14,7 @@ pub mod fuzzer;
 pub mod graphviz;
 pub mod harness;
 pub mod log;
+pub mod options;
 pub mod outcome;
 pub mod protocol;
 pub mod put;

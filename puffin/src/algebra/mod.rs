@@ -616,12 +616,138 @@ pub mod test_signature {
         }
     }
 
-    #[derive(Default, Clone, Debug, Hash, Serialize, Deserialize)]
-    pub struct TestPUTConfig;
+    /// The configuration of the test protocol: a role, and one option of each kind, of the term
+    /// type `u32` (the type of the constants `fn_seq_0` and `fn_seq_1`), for the tests of the
+    /// configuration mutations.
+    #[derive(Default, Clone, Debug, Hash, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct TestPUTConfig {
+        pub client: bool,
+        /// A choice.
+        pub flag: bool,
+        /// A list; `None`: the default, `[0, 1]`.
+        pub seqs: Option<Vec<u32>>,
+        /// A single value; a client option only.
+        pub one: Option<u32>,
+        /// Whether a later trace may reuse the agent.
+        pub reuse: bool,
+    }
+
+    /// The values the test options may take.
+    pub const TEST_DOMAIN: [u32; 4] = [0, 1, 2, 3];
+
+    fn encode(value: u32) -> Vec<u8> {
+        CodecP::get_encoding(&value)
+    }
+
+    fn decode(bytes: &[u8]) -> Option<u32> {
+        let mut reader = Reader::init(bytes);
+        let value = <u32 as codec::Codec>::read(&mut reader)?;
+        (!reader.any_left()).then_some(value)
+    }
+
+    struct FlagOption<'a>(&'a mut bool);
+    impl crate::options::ChoiceOption for FlagOption<'_> {
+        fn cardinality(&self) -> usize {
+            2
+        }
+
+        fn index(&self) -> usize {
+            usize::from(*self.0)
+        }
+
+        fn set_index(&mut self, index: usize) {
+            if index < 2 {
+                *self.0 = index == 1;
+            }
+        }
+    }
+
+    struct SeqsOption<'a>(&'a mut Option<Vec<u32>>);
+    impl crate::options::ListOption for SeqsOption<'_> {
+        fn value_type(&self) -> TypeId {
+            TypeId::of::<u32>()
+        }
+
+        fn values(&self) -> Option<Vec<Vec<u8>>> {
+            self.0
+                .as_ref()
+                .map(|v| v.iter().copied().map(encode).collect())
+        }
+
+        fn default_values(&self) -> Vec<Vec<u8>> {
+            vec![encode(0), encode(1)]
+        }
+
+        fn set_values(&mut self, values: Option<Vec<Vec<u8>>>) {
+            *self.0 = values.map(|v| v.iter().filter_map(|b| decode(b)).collect());
+        }
+
+        fn domain(&self) -> Vec<Vec<u8>> {
+            TEST_DOMAIN.iter().copied().map(encode).collect()
+        }
+    }
+
+    struct OneOption<'a>(&'a mut Option<u32>);
+    impl crate::options::ValueOption for OneOption<'_> {
+        fn value_type(&self) -> TypeId {
+            TypeId::of::<u32>()
+        }
+
+        fn value(&self) -> Option<Vec<u8>> {
+            self.0.map(encode)
+        }
+
+        fn set_value(&mut self, value: Option<Vec<u8>>) {
+            match value {
+                None => *self.0 = None,
+                Some(bytes) => {
+                    if let Some(v) = decode(&bytes) {
+                        *self.0 = Some(v);
+                    }
+                }
+            }
+        }
+
+        fn domain(&self) -> Vec<Vec<u8>> {
+            TEST_DOMAIN.iter().copied().map(encode).collect()
+        }
+    }
 
     impl ProtocolDescriptorConfig for TestPUTConfig {
-        fn is_reusable_with(&self, _other: &Self) -> bool {
-            false
+        fn is_reusable_with(&self, other: &Self) -> bool {
+            self.client == other.client
+                && self.flag == other.flag
+                && self.seqs == other.seqs
+                && (!self.client || self.one == other.one)
+        }
+
+        fn allows_reuse(&self) -> bool {
+            self.reuse
+        }
+
+        fn is_peer_of(&self, other: &Self) -> bool {
+            self.client != other.client
+        }
+
+        fn options_mut(&mut self) -> Vec<crate::options::ConfigOption<'_>> {
+            use crate::options::{ConfigOption, OptionKind};
+            let mut options = vec![
+                ConfigOption {
+                    name: "flag",
+                    kind: OptionKind::Choice(Box::new(FlagOption(&mut self.flag))),
+                },
+                ConfigOption {
+                    name: "seqs",
+                    kind: OptionKind::List(Box::new(SeqsOption(&mut self.seqs))),
+                },
+            ];
+            if self.client {
+                options.push(ConfigOption {
+                    name: "one",
+                    kind: OptionKind::Value(Box::new(OneOption(&mut self.one))),
+                });
+            }
+            options
         }
     }
 

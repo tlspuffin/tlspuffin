@@ -1347,22 +1347,53 @@ impl<PT: ProtocolTypes> Trace<PT> {
         result
     }
 
+    /// Gives an agent to each descriptor of this trace (not of its prior traces), in `ctx`, where
+    /// the agents of the sub-traces executed before live.
+    ///
+    /// A descriptor takes over an agent of an earlier sub-trace when its configuration allows it
+    /// ([`ProtocolDescriptorConfig::allows_reuse`]) and the agent is reusable with it; an agent is
+    /// taken over once at most. Otherwise the descriptor gets a new agent. An agent of an earlier
+    /// sub-trace that no descriptor took over and that has the name of one of this trace's agents
+    /// is removed: a step names one agent only.
+    ///
+    /// [`ProtocolDescriptorConfig::allows_reuse`]: crate::agent::ProtocolDescriptorConfig::allows_reuse
     pub fn spawn_agents<PB: ProtocolBehavior<ProtocolTypes = PT>>(
         &self,
         ctx: &mut TraceContext<PB>,
     ) -> Result<(), Error> {
+        use crate::agent::ProtocolDescriptorConfig;
+
+        let mut taken = vec![false; ctx.agents.len()];
         for descriptor in &self.descriptors {
-            if let Some(reusable) = ctx
-                .agents
-                .iter_mut()
-                .find(|existing| existing.is_reusable_with(descriptor))
-            {
-                // rename if it already exists and we want to reuse
-                crate::vendor_time::time(|| reusable.reset(descriptor.name))?;
+            let reusable = if descriptor.protocol_config.allows_reuse() {
+                (0..ctx.agents.len())
+                    .find(|&i| !taken[i] && ctx.agents[i].is_reusable_with(descriptor))
             } else {
-                // only spawn completely new if not yet existing
-                crate::vendor_time::time(|| ctx.spawn(descriptor))?;
+                None
             };
+            let index = if let Some(index) = reusable {
+                crate::vendor_time::time(|| ctx.agents[index].reset(descriptor))?;
+                index
+            } else {
+                crate::vendor_time::time(|| ctx.spawn(descriptor))?;
+                taken.push(false);
+                ctx.agents.len() - 1
+            };
+            taken[index] = true;
+
+            let mut i = 0;
+            while i < ctx.agents.len() {
+                if !taken[i] && ctx.agents[i].name() == descriptor.name {
+                    log::debug!(
+                        "agent {} of an earlier sub-trace replaced by a new one",
+                        descriptor.name
+                    );
+                    ctx.agents.remove(i);
+                    taken.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
         }
 
         Ok(())
@@ -2323,5 +2354,226 @@ pub(crate) mod sub_traces {
         assert_eq!(read.get_focus(), Some(&focus));
         assert_eq!(read.sub_trace_count(), trace.sub_trace_count());
         assert_eq!(read.total_steps(), trace.total_steps());
+    }
+}
+
+/// Which agent [`Trace::spawn_agents`] gives to each descriptor.
+#[cfg(test)]
+mod spawn_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::agent::{AgentDescriptor, AgentName};
+    use crate::algebra::test_signature::{
+        TestClaim, TestOpaqueMessageFlight, TestPUTConfig, TestProtocolBehavior, TestProtocolTypes,
+    };
+    use crate::claims::GlobalClaimList;
+    use crate::put::{Put, PutDescriptor, PutOptions};
+    use crate::put_registry::{Factory, PutRegistry};
+    use crate::stream::Stream;
+
+    /// A PUT that knows the order in which it was created.
+    struct NumberedPut {
+        serial: usize,
+        descriptor: AgentDescriptor<TestPUTConfig>,
+    }
+
+    impl Stream<TestProtocolBehavior> for NumberedPut {
+        fn add_to_inbound(&mut self, _message: &crate::algebra::ConcreteMessage) {}
+
+        fn take_message_from_outbound(
+            &mut self,
+            _output_flight: &mut Option<TestOpaqueMessageFlight>,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    impl Put<TestProtocolBehavior> for NumberedPut {
+        fn progress(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn reset(&mut self, new_name: AgentName) -> Result<(), Error> {
+            self.descriptor.name = new_name;
+            Ok(())
+        }
+
+        fn descriptor(&self) -> &AgentDescriptor<TestPUTConfig> {
+            &self.descriptor
+        }
+
+        fn describe_state(&self) -> String {
+            self.serial.to_string()
+        }
+
+        fn is_state_successful(&self) -> bool {
+            true
+        }
+
+        fn shutdown(&mut self) -> String {
+            String::new()
+        }
+
+        fn version() -> String {
+            String::new()
+        }
+    }
+
+    #[derive(Clone)]
+    struct NumberedFactory(Arc<AtomicUsize>);
+
+    impl Factory<TestProtocolBehavior> for NumberedFactory {
+        fn create(
+            &self,
+            descriptor: &AgentDescriptor<TestPUTConfig>,
+            _claims: &GlobalClaimList<TestClaim>,
+            _options: &PutOptions,
+        ) -> Result<Box<dyn Put<TestProtocolBehavior>>, Error> {
+            Ok(Box::new(NumberedPut {
+                serial: self.0.fetch_add(1, Ordering::SeqCst),
+                descriptor: descriptor.clone(),
+            }))
+        }
+
+        fn name(&self) -> String {
+            "numbered".into()
+        }
+
+        fn versions(&self) -> Vec<(String, String)> {
+            vec![]
+        }
+
+        fn supports(&self, _capability: &str) -> bool {
+            false
+        }
+
+        fn clone_factory(&self) -> Box<dyn Factory<TestProtocolBehavior>> {
+            Box::new(self.clone())
+        }
+    }
+
+    fn context() -> TraceContext<TestProtocolBehavior> {
+        let registry = PutRegistry::<TestProtocolBehavior>::new(
+            [(
+                "numbered",
+                Box::new(NumberedFactory(Arc::new(AtomicUsize::new(0))))
+                    as Box<dyn Factory<TestProtocolBehavior>>,
+            )],
+            PutDescriptor::new("numbered", PutOptions::empty()),
+        );
+        TraceContext::new(Spawner::new(registry))
+    }
+
+    fn descriptor(name: u8, config: TestPUTConfig) -> AgentDescriptor<TestPUTConfig> {
+        let mut agent = AgentName::first();
+        for _ in 0..name {
+            agent = agent.next();
+        }
+        AgentDescriptor::from_config(agent, config)
+    }
+
+    fn trace(descriptors: Vec<AgentDescriptor<TestPUTConfig>>) -> Trace<TestProtocolTypes> {
+        Trace {
+            descriptors,
+            steps: vec![],
+            prior_traces: vec![],
+            metadata_trace: MetadataTrace::default(),
+        }
+    }
+
+    /// The creation number of the agent named `name`.
+    fn serial(ctx: &TraceContext<TestProtocolBehavior>, name: u8) -> String {
+        ctx.find_agent(descriptor(name, TestPUTConfig::default()).name)
+            .unwrap()
+            .describe_state()
+    }
+
+    fn reusing() -> TestPUTConfig {
+        TestPUTConfig {
+            reuse: true,
+            ..TestPUTConfig::default()
+        }
+    }
+
+    /// Two descriptors of a later trace reusable with one earlier agent: the first takes it over,
+    /// the second gets a new agent (before, both renamed the same agent and the first name was
+    /// lost).
+    #[test_log::test]
+    fn an_agent_is_taken_over_once() {
+        let mut ctx = context();
+        trace(vec![descriptor(0, reusing())])
+            .spawn_agents(&mut ctx)
+            .unwrap();
+        trace(vec![descriptor(1, reusing()), descriptor(2, reusing())])
+            .spawn_agents(&mut ctx)
+            .unwrap();
+        assert_eq!(serial(&ctx, 1), "0");
+        assert_eq!(serial(&ctx, 2), "1");
+        assert_eq!(ctx.agents.len(), 2);
+    }
+
+    /// A descriptor whose configuration forbids reuse gets a new agent, which replaces the earlier
+    /// agent of the same name (before, the earlier one shadowed it).
+    #[test_log::test]
+    fn a_new_agent_replaces_its_namesake() {
+        let mut ctx = context();
+        trace(vec![descriptor(0, reusing())])
+            .spawn_agents(&mut ctx)
+            .unwrap();
+        trace(vec![descriptor(0, TestPUTConfig::default())])
+            .spawn_agents(&mut ctx)
+            .unwrap();
+        assert_eq!(serial(&ctx, 0), "1");
+        assert_eq!(ctx.agents.len(), 1);
+    }
+
+    /// An agent is taken over only by a descriptor it is reusable with; the agent takes the
+    /// descriptor's configuration; an earlier agent renamed by a take-over replaces its namesake.
+    #[test_log::test]
+    fn reuse_follows_the_configuration() {
+        let mut ctx = context();
+        let flagged = TestPUTConfig {
+            flag: true,
+            ..reusing()
+        };
+        trace(vec![
+            descriptor(0, reusing()),
+            descriptor(1, flagged.clone()),
+        ])
+        .spawn_agents(&mut ctx)
+        .unwrap();
+        // agent 1 (flagged) is taken over by name 0: the earlier agent 0 is removed
+        trace(vec![descriptor(0, flagged.clone())])
+            .spawn_agents(&mut ctx)
+            .unwrap();
+        assert_eq!(serial(&ctx, 0), "1");
+        assert_eq!(ctx.agents.len(), 1);
+        // a configuration no agent is reusable with: a new agent
+        trace(vec![descriptor(0, reusing())])
+            .spawn_agents(&mut ctx)
+            .unwrap();
+        assert_eq!(serial(&ctx, 0), "2");
+        let mut again = flagged;
+        again.seqs = Some(vec![3]);
+        trace(vec![descriptor(0, again.clone())])
+            .spawn_agents(&mut ctx)
+            .unwrap();
+        let agent = ctx.find_agent(descriptor(0, again.clone()).name).unwrap();
+        assert_eq!(agent.describe_state(), "3");
+        // a take-over: the agent holds the descriptor's configuration
+        let over = TestPUTConfig {
+            reuse: true,
+            ..again.clone()
+        };
+        trace(vec![descriptor(5, over.clone())])
+            .spawn_agents(&mut ctx)
+            .unwrap();
+        assert_eq!(serial(&ctx, 5), "3");
+        assert!(ctx
+            .find_agent(descriptor(5, over.clone()).name)
+            .unwrap()
+            .is_reusable_with(&descriptor(5, over)));
     }
 }
