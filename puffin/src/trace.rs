@@ -485,8 +485,12 @@ pub struct TraceContext<PB: ProtocolBehavior> {
     spawner: Spawner<PB>,
 
     phantom: PhantomData<PB>,
-    /// The number of steps that have been successfully executed
+    /// The number of steps of the trace itself (not of its prior traces) that have been
+    /// successfully executed: 0 when a prior trace fails.
     pub executed_until: usize,
+    /// The number of steps of each sub-trace that have been successfully executed, indexed by the
+    /// number of the sub-trace (see [`StepNumber`]); a sub-trace that has not started has none.
+    pub executed_steps: Vec<usize>,
     /// When set, a variable resolved on the claims sees only the claims of the steps before this
     /// one: a term evaluated after the trace reads the claims it read when its step ran.
     claims_before: Option<StepNumber>,
@@ -542,6 +546,7 @@ impl<PB: ProtocolBehavior> TraceContext<PB> {
             spawner,
             phantom: Default::default(),
             executed_until: 0,
+            executed_steps: Vec::new(),
             claims_before: None,
         }
     }
@@ -1314,17 +1319,8 @@ impl<PT: ProtocolTypes> Trace<PT> {
         Ok(())
     }
 
-    /// Whole-trace preprocessing funnel (see [`ProtocolTypes::preprocess_trace`]). EVERY
-    /// execution passes through here — the fuzz loop and its introspection stage
-    /// (`crate::fuzzer::libafl_setup`), prior-trace sub-executions (the loop in the inner body
-    /// re-enters this method per prior trace), and every CLI / unit-test replay — so a trace
-    /// reproduces the SAME way however it is reached.
-    ///
-    /// Default is a no-op for every protocol (returns `None` => `effective` borrows `self`, no
-    /// clone), keeping the hot path allocation-free. A protocol returning `Some(rewritten)` runs
-    /// that throwaway copy for this call while the stored testcase stays pristine. The rewrite
-    /// preserves the step count, so `stop_at_step` (an index into the same step list) stays valid,
-    /// and it is idempotent (a second pass finds nothing to rewrite and returns `None`).
+    /// Executes the trace until its step `stop_at_step` (excluded), after its prior traces, see
+    /// [`Self::execute_until_wrap`].
     pub fn execute_until_step_wrap<PB>(
         &self,
         ctx: &mut TraceContext<PB>,
@@ -1335,60 +1331,119 @@ impl<PT: ProtocolTypes> Trace<PT> {
     where
         PB: ProtocolBehavior<ProtocolTypes = PT>,
     {
-        let preprocessed = PT::preprocess_trace(self);
-        let effective = preprocessed.as_ref().unwrap_or(self);
-        effective.execute_until_step_wrap_inner(
-            ctx,
-            stop_at_step,
-            trace_number,
-            check_security_violation,
-        )
+        let stop = StepNumber::new(*trace_number + self.main_trace_number(), stop_at_step);
+        self.execute_until_wrap(ctx, stop, trace_number, check_security_violation)
     }
 
-    fn execute_until_step_wrap_inner<PB>(
+    /// Executes the sub-traces of the trace in order (see [`Trace::sub_traces`]) until the step
+    /// `stop` (excluded), which may be a step of a prior trace: the sub-traces before the one of
+    /// `stop` run in full, the ones after it do not run. `trace_number` is the number of the first
+    /// sub-trace (0 for a whole execution); it ends past the last sub-trace that ran.
+    ///
+    /// Whole-trace preprocessing funnel (see [`ProtocolTypes::preprocess_trace`]). EVERY
+    /// execution passes through here — the fuzz loop and its introspection stage
+    /// (`crate::fuzzer::libafl_setup`), prior-trace sub-executions (each sub-trace is preprocessed
+    /// before it runs), and every CLI / unit-test replay — so a trace reproduces the SAME way
+    /// however it is reached.
+    ///
+    /// Default is a no-op for every protocol (returns `None` => `effective` borrows `self`, no
+    /// clone), keeping the hot path allocation-free. A protocol returning `Some(rewritten)` runs
+    /// that throwaway copy for this call while the stored testcase stays pristine. The rewrite
+    /// preserves the step count, so `stop` (an index into the same step list) stays valid, and it
+    /// is idempotent (a second pass finds nothing to rewrite and returns `None`).
+    ///
+    /// [`TraceContext::executed_until`] counts the steps of the trace itself that ran, and
+    /// [`TraceContext::executed_steps`] those of each sub-trace.
+    pub fn execute_until_wrap<PB>(
         &self,
         ctx: &mut TraceContext<PB>,
-        stop_at_step: usize,
+        stop: StepNumber,
         trace_number: &mut usize,
         check_security_violation: bool,
     ) -> Result<(), Error>
     where
         PB: ProtocolBehavior<ProtocolTypes = PT>,
     {
+        let main = *trace_number + self.main_trace_number();
+        ctx.executed_until = 0;
+        self.execute_sub_traces(ctx, stop, main, trace_number, check_security_violation)
+            .map(|_stopped| ())
+    }
+
+    /// Preprocesses the trace and executes its sub-traces, see [`Self::execute_until_wrap`]
+    /// (`main` is the number of the trace the whole execution was asked for). Returns whether the
+    /// execution reached `stop`, in which case nothing after it runs.
+    fn execute_sub_traces<PB>(
+        &self,
+        ctx: &mut TraceContext<PB>,
+        stop: StepNumber,
+        main: usize,
+        trace_number: &mut usize,
+        check_security_violation: bool,
+    ) -> Result<bool, Error>
+    where
+        PB: ProtocolBehavior<ProtocolTypes = PT>,
+    {
+        let preprocessed = PT::preprocess_trace(self);
+        let effective = preprocessed.as_ref().unwrap_or(self);
+        effective.execute_sub_traces_inner(ctx, stop, main, trace_number, check_security_violation)
+    }
+
+    fn execute_sub_traces_inner<PB>(
+        &self,
+        ctx: &mut TraceContext<PB>,
+        stop: StepNumber,
+        main: usize,
+        trace_number: &mut usize,
+        check_security_violation: bool,
+    ) -> Result<bool, Error>
+    where
+        PB: ProtocolBehavior<ProtocolTypes = PT>,
+    {
         for trace in &self.prior_traces {
-            // Call wrap function to avoid counting these sub-executions in ALL_EXEC and
-            // ALL_EXEC_SUCCESS counters
-            trace
-                .execute_until_step_wrap(
-                    ctx,
-                    trace.steps.len(),
-                    trace_number,
-                    check_security_violation,
-                )
+            let stopped = trace
+                .execute_sub_traces(ctx, stop, main, trace_number, check_security_violation)
                 .map_err(|e| {
-                    log::warn!("[execute_until_step_wrap] fail executing prior traces {trace}");
+                    log::warn!("[execute_until_wrap] fail executing prior traces {trace}");
                     e
                 })?;
+            if stopped {
+                return Ok(true);
+            }
         }
 
+        let number = *trace_number;
         self.spawn_agents(ctx)?;
-        let steps = &self.steps[0..stop_at_step];
-        ctx.executed_until = 0;
+        let end = if stop.trace == number {
+            stop.step
+        } else {
+            self.steps.len()
+        };
+        let steps = &self.steps[0..end];
+        if ctx.executed_steps.len() <= number {
+            ctx.executed_steps.resize(number + 1, 0);
+        }
+        ctx.executed_steps[number] = 0;
         for (i, step) in steps.iter().enumerate() {
-            log::debug!("Executing step #{}", i);
-            step.execute(StepNumber::new(*trace_number, i), ctx)?;
+            log::debug!("Executing step #{} (sub-trace {})", i, number);
+            step.execute(StepNumber::new(number, i), ctx)?;
 
             if check_security_violation {
                 ctx.verify_security_violations()?;
             }
-            ctx.executed_until = i + 1;
+            ctx.executed_steps[number] = i + 1;
+            if number == main {
+                ctx.executed_until = i + 1;
+            }
         }
 
         *trace_number += 1;
 
-        Ok(())
+        Ok(stop.trace == number)
     }
 
+    /// Executes the trace until its step `stop_at_step` (excluded), after its prior traces, and
+    /// counts the execution in the fuzzer's statistics, see [`Self::execute_until`].
     pub fn execute_until_step<PB>(
         &self,
         ctx: &mut TraceContext<PB>,
@@ -1399,14 +1454,28 @@ impl<PT: ProtocolTypes> Trace<PT> {
     where
         PB: ProtocolBehavior<ProtocolTypes = PT>,
     {
+        let stop = StepNumber::new(*trace_number + self.main_trace_number(), stop_at_step);
+        self.execute_until(ctx, stop, trace_number, check_security_violation)
+    }
+
+    /// [`Self::execute_until_wrap`], counted in the fuzzer's statistics (`ALL_EXEC`, the errors).
+    pub fn execute_until<PB>(
+        &self,
+        ctx: &mut TraceContext<PB>,
+        stop: StepNumber,
+        trace_number: &mut usize,
+        check_security_violation: bool,
+    ) -> Result<(), Error>
+    where
+        PB: ProtocolBehavior<ProtocolTypes = PT>,
+    {
         ALL_EXEC.increment();
 
-        // `execute_until_step_wrap` applies the whole-trace preprocessing hook
+        // `execute_until_wrap` applies the whole-trace preprocessing hook
         // (`ProtocolTypes::preprocess_trace`) itself, so prior-trace sub-executions and the
         // fuzzer's introspection stage get the SAME rewrite as this top-level call (previously
         // they bypassed it). This method keeps only the ALL_EXEC accounting around that call.
-        let res =
-            self.execute_until_step_wrap(ctx, stop_at_step, trace_number, check_security_violation);
+        let res = self.execute_until_wrap(ctx, stop, trace_number, check_security_violation);
 
         if let Err(e) = res {
             match &e {
