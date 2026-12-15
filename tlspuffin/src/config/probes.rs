@@ -20,7 +20,9 @@ use security_claims::ClaimTLSVersion;
 use crate::claims::{Finished, HandshakeDone};
 use crate::protocol::{AgentType, TLSProtocolBehavior, TLSProtocolTypes};
 use crate::query::TlsQueryMatcher;
-use crate::tls::rustls::msgs::enums::{CipherSuite, HandshakeType, NamedGroup, SignatureScheme};
+use crate::tls::rustls::msgs::enums::{
+    CipherSuite, HandshakeType, MaxFragmentLength, NamedGroup, SignatureScheme,
+};
 use crate::tls::rustls::msgs::handshake::{
     KeyExchangeAlgorithm, ServerExtension, ServerKeyExchangePayload,
 };
@@ -78,8 +80,22 @@ pub fn session_probe(option: &str) -> Option<SessionProbe> {
             scope: Scope::Peer,
             violation: "Signature scheme not offered by the peer",
         }),
+        "max_fragment_length" => probe(
+            max_fragment_length,
+            "Negotiated max fragment length was not requested by the agent",
+        ),
         _ => None,
     }
+}
+
+/// The maximum fragment length of the session, if one applies: a client negotiates only the one
+/// it requested (RFC 6066 §4: it aborts on another).
+fn max_fragment_length(done: &HandshakeDone, _role: AgentType) -> Vec<Encoded> {
+    done.max_fragment_length
+        .filter(|m| *m != 0)
+        .map(|m| MaxFragmentLength::from(m).get_encoding())
+        .into_iter()
+        .collect()
 }
 
 fn cipher_suite_of(done: &HandshakeDone, version: ClaimTLSVersion) -> Vec<Encoded> {
@@ -131,6 +147,7 @@ pub fn probe(option: &str) -> Option<Probe> {
         "cipher_suites_tls13" | "cipher_suites_tls12" => Some(cipher_suite),
         "groups" => Some(group),
         "signature_schemes" => Some(signature_scheme),
+        "max_fragment_length" => Some(max_fragment_length_of),
         _ => None,
     }
 }
@@ -239,4 +256,15 @@ pub fn group(
                 _ => None,
             },
         )
+}
+
+/// The maximum fragment length of the last handshake of the agent, as its claim of the end tells
+/// it (none if 0).
+pub fn max_fragment_length_of(
+    ctx: &TraceContext<TLSProtocolBehavior>,
+    agent: AgentName,
+    _role: AgentType,
+) -> Option<Encoded> {
+    let mfl = handshake_done(ctx, agent)?.max_fragment_length?;
+    (mfl != 0).then(|| MaxFragmentLength::from(mfl).get_encoding())
 }

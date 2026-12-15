@@ -73,6 +73,10 @@ typedef enum ClaimType
  * - The secrets, zero-padded to CLAIM_MAX_SECRET_SIZE: TLS 1.3 ones as the key schedule derived
  *   them in this handshake (the application traffic secrets before any KeyUpdate); TLS 1.2's
  *   `master_secret_12`.
+ * - MAX_FRAGMENT_LENGTH: `max_fragment_length`, the code of the maximum fragment length (RFC 6066
+ *   §4, 1 to 4 for 2^9 to 2^12; wolfSSL also knows 5 and 6) that applies to the session, 0 if none.
+ *   A library that implements no maximum fragment length (BoringSSL, LibreSSL) tells 0: it never
+ *   negotiates one.
  */
 typedef enum ClaimField
 {
@@ -92,6 +96,7 @@ typedef enum ClaimField
     CLAIM_FIELD_EXPORTER_SECRET = 13,
     CLAIM_FIELD_RESUMPTION_SECRET = 14,
     CLAIM_FIELD_MASTER_SECRET_12 = 15,
+    CLAIM_FIELD_MAX_FRAGMENT_LENGTH = 16,
 } ClaimField;
 
 #define CLAIM_FIELD_BIT(field) (((uint64_t)1) << (field))
@@ -221,6 +226,7 @@ typedef struct Claim
     // go at the end of the structure.
     uint64_t present;
     uint8_t resumed;
+    uint8_t max_fragment_length;
 } Claim;
 
 typedef void (*claim_t)(Claim claim, void *ctx);

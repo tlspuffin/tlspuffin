@@ -60,6 +60,8 @@ impl Expectations {
                     let values = list.values().unwrap_or_else(|| list.default_values());
                     (!values.is_empty()).then_some((name, values))
                 }
+                // a single value: the agent may negotiate it, and only it (none if unset)
+                OptionKind::Value(value) => Some((name, value.value().into_iter().collect())),
                 _ => None,
             })
             .collect();
@@ -428,6 +430,11 @@ pub const AGREEMENT: &[Agreement] = &[
         values: |c, s| done_field(c, s, |d| d.resumption_secret.clone()),
     },
     Agreement {
+        name: "max fragment length",
+        violation: "Mismatching max fragment lengths",
+        values: |c, s| done_field(c, s, |d| d.max_fragment_length.map(|m| [m])),
+    },
+    Agreement {
         name: "certificate of the server",
         violation: "Mismatching peer identity",
         values: |c, s| {
@@ -621,6 +628,7 @@ mod tests {
             exporter_secret: secret(6),
             resumption_secret: secret(7),
             master_secret_12: None,
+            max_fragment_length: Some(0),
         }
     }
 

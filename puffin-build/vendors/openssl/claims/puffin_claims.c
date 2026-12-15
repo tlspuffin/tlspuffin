@@ -318,6 +318,15 @@ void puffin_fill_done_claim(SSL *s, Claim *claim)
 
     claim->resumed = resumed ? 1 : 0;
 
+    // the maximum fragment length of the session (RFC 6066 §4), from 1.1.1 on; none before
+    claim->max_fragment_length = 0;
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L
+    if (sc->session != NULL &&
+        sc->session->ext.max_fragment_len_mode != TLSEXT_max_fragment_length_UNSPECIFIED)
+        claim->max_fragment_length = sc->session->ext.max_fragment_len_mode;
+#endif
+    present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MAX_FRAGMENT_LENGTH);
+
     // the group of the key exchange of this handshake, 0 if it performed none
     claim->tmp_skey_group_id = 0;
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L

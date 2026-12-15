@@ -406,6 +406,7 @@ fn fields(done: &HandshakeDone) -> BTreeSet<&'static str> {
     add(done.exporter_secret.is_some(), "exporter");
     add(done.resumption_secret.is_some(), "resumption");
     add(done.master_secret_12.is_some(), "master_12");
+    add(done.max_fragment_length.is_some(), "max_fragment_length");
     fields
 }
 
@@ -435,6 +436,8 @@ fn expected_fields(put: &str, tls13: bool, role: AgentType) -> BTreeSet<&'static
         "peer_sigalg",
         "peer_cert",
         "resumed",
+        // every harness tells it: BoringSSL and LibreSSL 0, they implement none
+        "max_fragment_length",
     ]
     .into();
     if tls13 {
@@ -609,7 +612,48 @@ const ALL: &[&str] = &[
 
 const BOTH: &[&str] = &["seed_successful_both_versions"];
 
+/// Another maximum fragment length than the one told: none for one, 2^9 for none.
+fn other_max_fragment_length(d: &mut HandshakeDone) -> bool {
+    match &mut d.max_fragment_length {
+        Some(m) => {
+            *m = if *m == 0 { 1 } else { 0 };
+            true
+        }
+        None => false,
+    }
+}
+
 const CHANGES: &[Change] = &[
+    Change {
+        name: "max fragment length of the server",
+        agent: 1,
+        seeds: ALL,
+        change: other_max_fragment_length,
+        violation: "Mismatching max fragment lengths",
+        unless: None,
+        other_tells: None,
+    },
+    Change {
+        name: "max fragment length of the client, not requested",
+        agent: 0,
+        seeds: ALL,
+        change: |d| match d.max_fragment_length {
+            Some(0) => {
+                d.max_fragment_length = Some(1);
+                true
+            }
+            _ => false,
+        },
+        violation: "Negotiated max fragment length was not requested by the agent",
+        // a PUT that cannot request one: nothing expected of its configuration, then the server
+        // disagrees
+        unless: Some((
+            "max_fragment_length",
+            "max_fragment_length",
+            "Mismatching max fragment lengths",
+        )),
+        other_tells: None,
+    },
     Change {
         name: "version, both allowed",
         agent: 1,

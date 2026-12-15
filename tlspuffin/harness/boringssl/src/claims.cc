@@ -428,6 +428,10 @@ extern "C" void boringssl_fill_done_claim(void *agent_opaque, Claim *claim)
         present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MASTER_SECRET_12);
     }
 
+    // BoringSSL implements no max_fragment_length (RFC 6066 §4): it never negotiates one
+    claim->max_fragment_length = 0;
+    present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MAX_FRAGMENT_LENGTH);
+
     claim->present = present;
 }
 

@@ -760,6 +760,36 @@ static void fill_done_claim(AGENT agent, struct Claim *claim)
         present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MASTER_SECRET_12);
     }
 
+    // the maximum fragment length that applies (RFC 6066 §4; wolfSSL also knows 2^8 and 2^13),
+    // none without HAVE_MAX_FRAGMENT
+    claim->max_fragment_length = 0;
+#ifdef HAVE_MAX_FRAGMENT
+    switch (ssl->max_fragment)
+    {
+    case 256:
+        claim->max_fragment_length = 6;
+        break;
+    case 512:
+        claim->max_fragment_length = 1;
+        break;
+    case 1024:
+        claim->max_fragment_length = 2;
+        break;
+    case 2048:
+        claim->max_fragment_length = 3;
+        break;
+    case 4096:
+        claim->max_fragment_length = 4;
+        break;
+    case 8192:
+        claim->max_fragment_length = 5;
+        break;
+    default:
+        break;
+    }
+#endif
+    present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MAX_FRAGMENT_LENGTH);
+
     claim->present = present;
 }
 
