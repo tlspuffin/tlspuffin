@@ -97,7 +97,8 @@ pub fn fn_eve_pkcs1_signature() -> Result<Vec<u8>, FnError> {
 /// PKCS#1 for RSA, SEC1 for EC) in the scheme `scheme`, for every scheme the mapper computes
 /// ([`crate::tls::crypto_tables::SCHEMES`]). Deterministic: the same signature wherever a trace
 /// refers to it. What is signed depends on the message ([`fn_certificate_verify_content13`],
-/// [`fn_server_key_exchange_signed_content12`]), not on this function.
+/// [`fn_server_key_exchange_signed_content12`](super::fn_server_key_exchange_signed_content12)),
+/// not on this function.
 pub fn fn_sign(
     scheme: &SignatureScheme,
     key: &Vec<u8>,
