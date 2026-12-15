@@ -144,6 +144,8 @@ jobs:
         run: just test puffin-build x86_64-unknown-linux-gnu "" ""
       - name: unit test `security-claims`
         run: just test security-claims x86_64-unknown-linux-gnu "" ""
+      - name: unit test `tlspuffin-crypto`
+        run: just test tlspuffin-crypto x86_64-unknown-linux-gnu "" ""
       - name: unit test `tlspuffin`
         run: just test tlspuffin x86_64-unknown-linux-gnu "" "--no-default-features"
       - name: unit test `sshpuffin`
