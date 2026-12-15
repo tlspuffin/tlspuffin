@@ -1537,11 +1537,12 @@ impl<PT: ProtocolTypes> Trace<PT> {
         postcard::from_bytes::<Self>(slice)
     }
 
+    /// The payloads of the recipes of the trace and of its prior traces, in the order the steps
+    /// execute.
     #[must_use]
     pub fn all_payloads(&self) -> Vec<&Payloads> {
-        self.steps
-            .iter()
-            .filter_map(|e| match &e.action {
+        self.numbered_steps()
+            .filter_map(|(_, e)| match &e.action {
                 Input(r) => Some(&r.recipe),
                 _ => None,
             })
@@ -1549,9 +1550,11 @@ impl<PT: ProtocolTypes> Trace<PT> {
             .collect()
     }
 
+    /// The payloads of the recipes of the trace and of its prior traces, in the order the steps
+    /// execute.
     pub fn all_payloads_mut(&mut self) -> Vec<&mut Payloads> {
-        self.steps
-            .iter_mut()
+        self.all_steps_mut()
+            .into_iter()
             .filter_map(|e| match &mut e.action {
                 Input(r) => Some(&mut r.recipe),
                 _ => None,
@@ -1560,26 +1563,28 @@ impl<PT: ProtocolTypes> Trace<PT> {
             .collect()
     }
 
+    /// Whether no recipe of the trace and of its prior traces has a payload.
     #[must_use]
     pub fn is_symbolic(&self) -> bool {
-        self.steps.iter().all(|e| match &e.action {
+        self.numbered_steps().all(|(_, e)| match &e.action {
             Input(r) => r.recipe.is_symbolic(),
             _ => true,
         })
     }
 
-    /// Remove the steps after (excluding) `after_step`
+    /// Remove the steps of the trace itself after (excluding) `after_step`
     pub fn truncate_at_step(&mut self, after_step: usize) {
         log::debug!("Truncating trace at step {after_step}");
         self.steps.truncate(after_step);
     }
 
-    /// Size of trace (summing all input sizes, counting one for output)
+    /// Size of trace and of its prior traces (summing all input sizes, counting one for output)
     pub fn size(&self) -> usize {
-        self.steps.iter().fold(0, |acc, s| match &s.action {
-            Action::Input(inp) => acc + inp.recipe.size(),
-            Action::Output(_) => acc + 1,
-        })
+        self.numbered_steps()
+            .fold(0, |acc, (_, s)| match &s.action {
+                Action::Input(inp) => acc + inp.recipe.size(),
+                Action::Output(_) => acc + 1,
+            })
     }
 
     /// Sets in the metadata the focus of the trace to a specific [`TracePath`].
@@ -1620,8 +1625,23 @@ impl<PT: ProtocolTypes> fmt::Debug for Trace<PT> {
 impl<PT: ProtocolTypes> fmt::Display for Trace<PT> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "Trace:")?;
+        self.fmt_steps(f, 0)
+    }
+}
+
+impl<PT: ProtocolTypes> Trace<PT> {
+    /// The prior traces (indented one level deeper), then the steps of the trace, one per line.
+    fn fmt_steps(&self, f: &mut fmt::Formatter, depth: usize) -> fmt::Result {
+        let indent = "  ".repeat(depth);
+        for (index, prior) in self.prior_traces.iter().enumerate() {
+            write!(f, "\n{indent}Prior trace #{index}:")?;
+            prior.fmt_steps(f, depth + 1)?;
+        }
+        if !self.prior_traces.is_empty() {
+            write!(f, "\n{indent}Steps:")?;
+        }
         for step in &self.steps {
-            write!(f, "\n{} -> {}", step.agent, step.action)?;
+            write!(f, "\n{indent}{} -> {}", step.agent, step.action)?;
         }
         Ok(())
     }

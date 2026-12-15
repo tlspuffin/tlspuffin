@@ -347,7 +347,7 @@ where
             .iter()
             .filter(|p| !p.metadata.readable)
             .count();
-        let nb_terms = trace.steps.len();
+        let nb_terms = trace.total_steps();
         let payloads_term_ratio = nb_payloads / std::cmp::max(1, nb_terms);
         let no_more_new_payloads =
             payloads_term_ratio > self.config.term_constraints.threshold_max_payloads_per_term;
@@ -1758,6 +1758,7 @@ mod tests {
     use crate::algebra::test_signature::*;
     use crate::claims::GlobalClaimList;
     use crate::error::Error;
+    use crate::fuzzer::mutations::MutationConfig;
     use crate::put::{Put, PutDescriptor, PutOptions};
     use crate::put_registry::{Factory, PutRegistry};
     use crate::term;
@@ -1874,5 +1875,136 @@ mod tests {
         let err = read_message_term(&mut trace, &(StepNumber::new(0, 0), vec![]), &mut context())
             .expect_err("the test protocol has no reader");
         assert!(matches!(err, Error::Codec(_)), "unexpected error: {err}");
+    }
+
+    /// `MakeMessage` on a term of a prior trace: the sub-traces before it run (none here), then
+    /// the precomputations of its step, and the term of the prior trace gets its payload.
+    #[test_log::test]
+    fn make_message_on_a_step_of_a_prior_trace() {
+        let mut trace = Trace {
+            prior_traces: vec![trace_reading_its_precomputation()],
+            ..trace_reading_its_precomputation()
+        };
+        make_message_term(&mut trace, &(StepNumber::new(0, 0), vec![]), &mut context())
+            .expect("nothing runs before the first step of the first sub-trace");
+        let recipe = |trace: &TestTrace| match &trace.steps[0].action {
+            Action::Input(input) => input.recipe.clone(),
+            Action::Output(_) => unreachable!(),
+        };
+        assert!(recipe(&trace.prior_traces[0]).payloads.is_some());
+        assert!(
+            recipe(&trace).payloads.is_none(),
+            "the trace itself is unchanged"
+        );
+    }
+
+    /// `setup_simple_trace` with a prior trace: the root of the first recipe of the prior trace
+    /// is the only term with a payload (40 bytes, from `first_byte`).
+    fn payload_only_in_a_prior_trace(first_byte: u8) -> TestTrace {
+        let mut prior = setup_simple_trace();
+        if let Action::Input(input) = &mut prior.steps[0].action {
+            input
+                .recipe
+                .add_payload((0..40u8).map(|b| b.wrapping_add(first_byte)).collect());
+        }
+        Trace {
+            prior_traces: vec![prior],
+            ..setup_simple_trace()
+        }
+    }
+
+    /// Every havoc, crossover and splice mutation reaches a payload of a prior trace.
+    #[test_log::test]
+    fn bit_mutations_reach_the_payloads_of_the_prior_traces() {
+        use libafl::corpus::{Corpus, InMemoryCorpus, Testcase};
+        use libafl::mutators::{MutationResult, MutatorsTuple};
+        use libafl::state::StdState;
+        use libafl_bolts::rands::StdRand;
+        use libafl_bolts::tuples::NamedTuple;
+        use libafl_bolts::HasLen;
+
+        type State =
+            StdState<InMemoryCorpus<TestTrace>, TestTrace, StdRand, InMemoryCorpus<TestTrace>>;
+        let state = |seed: u64| -> State {
+            let mut corpus = InMemoryCorpus::new();
+            for first_byte in [100, 200] {
+                corpus
+                    .add(Testcase::new(payload_only_in_a_prior_trace(first_byte)))
+                    .unwrap();
+            }
+            StdState::new(
+                StdRand::with_seed(seed),
+                corpus,
+                InMemoryCorpus::new(),
+                &mut (),
+                &mut (),
+            )
+            .unwrap()
+        };
+        let payload = |trace: &TestTrace| trace.all_payloads()[0].payload.clone();
+        // structural: a clone draws new ids for its symbols, which the hash ignores
+        let main_steps = |trace: &TestTrace| {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            trace.steps.hash(&mut hasher);
+            hasher.finish()
+        };
+
+        let original = payload_only_in_a_prior_trace(0);
+        assert_eq!(original.all_payloads().len(), 1, "test fixture");
+        let mut mutations = super::havoc_mutations_dy::<State, TestProtocolTypes>(
+            MutationConfig::default_with_bit(),
+        );
+        let names = mutations.names();
+        for idx in 0..mutations.len() {
+            let mut reached = false;
+            for seed in 0..200 {
+                let mut trace = original.clone();
+                let result = mutations
+                    .get_and_mutate(idx.into(), &mut state(seed), &mut trace)
+                    .unwrap();
+                if result == MutationResult::Mutated {
+                    assert_eq!(main_steps(&trace), main_steps(&original), "{}", names[idx]);
+                    reached |= payload(&trace) != payload(&original);
+                }
+                if reached {
+                    break;
+                }
+            }
+            assert!(reached, "{} never changed the prior trace", names[idx]);
+        }
+    }
+
+    /// The payloads, the size, the length and the display of a trace include its prior traces.
+    #[test_log::test]
+    fn payloads_size_length_and_display_include_the_prior_traces() {
+        use libafl_bolts::HasLen;
+
+        let trace = payload_only_in_a_prior_trace(0);
+        let alone = setup_simple_trace();
+        assert!(!trace.is_symbolic());
+        assert!(alone.is_symbolic());
+        assert_eq!(trace.all_payloads().len(), 1);
+        let mut mutable = trace.clone();
+        assert_eq!(mutable.all_payloads_mut().len(), 1);
+        // a term with a payload counts as one node
+        assert_eq!(trace.size(), alone.size() + trace.prior_traces[0].size());
+        assert!(trace.prior_traces[0].size() > alone.steps.len());
+        assert_eq!(trace.len(), 2 * alone.steps.len());
+        assert_eq!(alone.len(), alone.steps.len());
+
+        let display = format!("{trace}");
+        assert!(
+            display.starts_with("Trace:\nPrior trace #0:\n  "),
+            "{display}"
+        );
+        assert!(display.contains("\nSteps:\n"), "{display}");
+        // without prior trace, as before: one line per step
+        let display_alone = format!("{alone}");
+        let mut expected = String::from("Trace:");
+        for step in &alone.steps {
+            expected.push_str(&format!("\n{} -> {}", step.agent, step.action));
+        }
+        assert_eq!(display_alone, expected);
     }
 }

@@ -17,7 +17,7 @@ use crate::fuzzer::term_zoo;
 use crate::fuzzer::utils::TermConstraints;
 use crate::put::PutDescriptor;
 use crate::put_registry::{Factory, PutRegistry};
-use crate::trace::{Action, Knowledge, Source, Trace};
+use crate::trace::{Action, Knowledge, Source, StepNumber, Trace};
 
 pub trait AsAny {
     fn as_any(&self) -> &dyn Any;
@@ -347,16 +347,14 @@ pub fn build_corpus<PB: ProtocolBehavior>(
     build_corpus_with(&PB::corpus_registry(), put_registry, puts, corpus_list)
 }
 
-/// First input step of `trace` whose recipe reaches `max_result_term_size` nodes, as
-/// `(step index, size)`.
+/// First input step of `trace` or of its prior traces whose recipe reaches
+/// `max_result_term_size` nodes, as `(step, size)`.
 fn oversized_step<PT: ProtocolTypes>(
     trace: &Trace<PT>,
     max_result_term_size: usize,
-) -> Option<(usize, usize)> {
+) -> Option<(StepNumber, usize)> {
     trace
-        .steps
-        .iter()
-        .enumerate()
+        .numbered_steps()
         .find_map(|(i, step)| match &step.action {
             Action::Input(input) => {
                 let size = input.recipe.size();
@@ -417,7 +415,7 @@ fn build_corpus_with<PB: ProtocolBehavior>(
                     // Warn that we are generating a seed that has a step that exceeds the max term
                     // size
                     log::warn!(
-                        "seed '{seed_name}' is above the max term size: step {step} has {size} \
+                        "seed '{seed_name}' is above the max term size: the {step} has {size} \
                          nodes (max_result_term_size = {max_result_term_size})"
                     );
                 }

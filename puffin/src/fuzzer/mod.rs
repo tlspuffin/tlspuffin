@@ -40,8 +40,10 @@ impl<PT: ProtocolTypes> Input for Trace<PT> {
     }
 }
 
+/// The number of steps of the trace and of its prior traces, which every execution runs (LibAFL
+/// reads it in the length-time score of its minimizer schedulers).
 impl<PT: ProtocolTypes> HasLen for Trace<PT> {
     fn len(&self) -> usize {
-        self.steps.len()
+        self.total_steps()
     }
 }
