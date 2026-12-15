@@ -95,6 +95,12 @@ struct AGENT_TYPE
     uint8_t client_app_traffic_secret[SECRET_LEN];
     uint8_t server_app_traffic_secret[SECRET_LEN];
     uint8_t exporter_secret[SECRET_LEN];
+    /* while the harness reads after the handshake (outside wolfSSL_connect_ex/accept_ex, which
+     * leave the message callback off), the callback is on for the claims of the alerts only */
+    bool alerts_only;
+    /* an alert read, claimed once wolfSSL checked its length (claim_received_alert) */
+    bool rx_alert_pending;
+    bool rx_alert_handshake_done;
     /* the randoms of the last handshake whose end was claimed, if any */
     bool done_claimed;
     uint8_t done_randoms[2 * RAN_LEN];
@@ -139,6 +145,7 @@ static void forget_handshake(AGENT agent)
     memset(agent->server_app_traffic_secret, 0, sizeof(agent->server_app_traffic_secret));
     memset(agent->exporter_secret, 0, sizeof(agent->exporter_secret));
     agent->done_claimed = false;
+    agent->rx_alert_pending = false;
 }
 
 void CheckServerClaimFinished(AGENT agent, bool outbound);
@@ -1137,6 +1144,77 @@ static void claim_tls13_transcripts(AGENT agent)
     }
 }
 
+static void notify_alert(AGENT agent,
+                         WOLFSSL *ssl,
+                         int write_p,
+                         int level,
+                         int description,
+                         bool handshake_done)
+{
+    if (level < 0 || description < 0 || agent->claimer.notify == NULL)
+    {
+        return;
+    }
+    struct Claim claim = {};
+    claim.typ = CLAIM_ALERT;
+    claim.write = write_p;
+    claim.server = agent->descriptor.role == SERVER;
+    const char *tls_version = wolfSSL_get_version(ssl);
+    claim.version.data = strcmp(tls_version, "TLSv1.3") == 0   ? CLAIM_TLS_VERSION_V1_3
+                         : strcmp(tls_version, "TLSv1.2") == 0 ? CLAIM_TLS_VERSION_V1_2
+                                                               : CLAIM_TLS_VERSION_UNDEFINED;
+    claim.alert_level = (uint8_t)level;
+    claim.alert_description = (uint8_t)description;
+    claim.handshake_done = handshake_done ? 1 : 0;
+    agent->claimer.notify(agent->claimer.context, &claim);
+}
+
+// Claims the alert read last if wolfSSL took it: DoAlert records an alert in
+// `alert_history.last_rx` once its record passed its length check (which differs by version), and
+// the callback emptied that record before.
+static void claim_received_alert(AGENT agent)
+{
+    if (!agent->rx_alert_pending)
+    {
+        return;
+    }
+    agent->rx_alert_pending = false;
+    WOLFSSL *ssl = agent->ssl;
+    if (ssl->alert_history.last_rx.code < 0)
+    {
+        return;
+    }
+    notify_alert(agent,
+                 ssl,
+                 0,
+                 ssl->alert_history.last_rx.level,
+                 ssl->alert_history.last_rx.code,
+                 agent->rx_alert_handshake_done);
+}
+
+// Claims an alert wolfSSL read or wrote (CLAIM_ALERT). A written alert reaches the callback as the
+// record on the wire (encrypted once encryption is on): its level and description are those of
+// `alert_history.last_tx`, set before the write. A read alert reaches it before wolfSSL checks the
+// length of its record: it waits for the check (claim_received_alert, at the next callback and
+// after each call into wolfSSL).
+static void claim_alert(AGENT agent, WOLFSSL *ssl, int write_p)
+{
+    if (write_p)
+    {
+        notify_alert(agent,
+                     ssl,
+                     1,
+                     ssl->alert_history.last_tx.level,
+                     ssl->alert_history.last_tx.code,
+                     wolfSSL_is_init_finished(ssl));
+        return;
+    }
+    ssl->alert_history.last_rx.code = -1;
+    ssl->alert_history.last_rx.level = -1;
+    agent->rx_alert_pending = true;
+    agent->rx_alert_handshake_done = wolfSSL_is_init_finished(ssl);
+}
+
 static void wolfssl_message_callback(int write_p,
                                      int version,
                                      int content_type,
@@ -1147,6 +1225,17 @@ static void wolfssl_message_callback(int write_p,
 {
     AGENT agent = (AGENT)arg;
     if (agent == NULL)
+    {
+        return;
+    }
+
+    // an alert read before this callback, once wolfSSL checked it
+    claim_received_alert(agent);
+    if (content_type == 21)
+    {
+        claim_alert(agent, ssl, write_p);
+    }
+    if (agent->alerts_only)
     {
         return;
     }
@@ -1394,6 +1483,32 @@ static int MyTimeoutCallBack(TimeoutInfo *ti)
     return 0;
 }
 
+// wolfSSL_read with the message callback on for the alerts only: wolfSSL_connect_ex/accept_ex
+// turn it off when they return (`toInfoOn`). Nothing is recorded in the timeout information (its
+// count of packets held at its maximum): wolfSSL frees what it records there only at the end of
+// wolfSSL_connect_ex/accept_ex.
+static int read_with_alert_claims(AGENT agent, uint8_t *buf, int length)
+{
+    WOLFSSL *ssl = agent->ssl;
+    int to_info_on = ssl->toInfoOn;
+#ifdef WOLFSSL_CALLBACKS
+    int packets = ssl->timeoutInfo.numberPackets;
+    ssl->timeoutInfo.numberPackets = MAX_PACKETS_HANDSHAKE - 1;
+#endif
+    ssl->toInfoOn = 1;
+    agent->alerts_only = true;
+
+    int ret = wolfSSL_read(ssl, buf, length);
+    claim_received_alert(agent);
+
+    agent->alerts_only = false;
+    ssl->toInfoOn = to_info_on;
+#ifdef WOLFSSL_CALLBACKS
+    ssl->timeoutInfo.numberPackets = packets;
+#endif
+    return ret;
+}
+
 static RESULT wolfssl_progress(AGENT agent)
 {
     RESULT_CODE result_code = RESULT_ERROR_OTHER;
@@ -1405,7 +1520,7 @@ static RESULT wolfssl_progress(AGENT agent)
     {
         // trigger another read
         uint8_t buf[128];
-        int ret = wolfSSL_read(agent->ssl, &buf, 128);
+        int ret = read_with_alert_claims(agent, buf, sizeof(buf));
         if (ret > 0)
         {
             result = PUFFIN.make_result(RESULT_OK, NULL);
@@ -1435,6 +1550,7 @@ static RESULT wolfssl_progress(AGENT agent)
         {
             ret = wolfSSL_connect_ex(agent->ssl, NULL, MyTimeoutCallBack, wi);
         }
+        claim_received_alert(agent);
         if (ret == WOLFSSL_SUCCESS)
         {
             agent->handshake_done = true;
