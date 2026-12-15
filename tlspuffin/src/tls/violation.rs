@@ -10,9 +10,9 @@
 //!    and a receiver may accept a scheme it did not offer).
 //! 2. **Agreement**: two handshakes of a client and a server with the same randoms and the same key
 //!    exchange talked to each other (the attacker only relayed their messages): they agree on every
-//!    field of [`AGREEMENT`] and on their transcripts at every point both claimed. With the same
-//!    randoms but another key exchange, the attacker was the peer of both: legitimate only if it
-//!    could authenticate as the peer each of them required.
+//!    field of [`AGREEMENT`](crate::tls::conversation::AGREEMENT) and on their transcripts at every
+//!    point both claimed. With the same randoms but another key exchange, the attacker was the peer
+//!    of both: legitimate only if it could authenticate as the peer each of them required.
 //! 3. **Authentication**: a completed handshake whose agent requires its peer to authenticate holds
 //!    a certificate it trusts; and if the attacker cannot sign as that identity (no symbol of the
 //!    trace gives its key, see [`TlsFacts`]), a partner holding that identity talked to it.
