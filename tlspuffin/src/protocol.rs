@@ -17,7 +17,7 @@ use puffin::{atom_extract_knowledge, codec, dummy_codec, dummy_extract_knowledge
 use serde::{Deserialize, Serialize};
 
 use crate::claims::{
-    ClaimedTranscripts, TlsClaim, TranscriptCertificate, TranscriptClientFinished,
+    ClaimedTranscripts, HandshakeDone, TlsClaim, TranscriptCertificate, TranscriptClientFinished,
     TranscriptClientHello, TranscriptPartialClientHello, TranscriptPoint, TranscriptServerFinished,
     TranscriptServerHello,
 };
@@ -393,6 +393,9 @@ impl ProtocolTypes for TLSProtocolTypes {
 
     fn differential_fuzzing_claims_blacklist() -> Option<Vec<TypeId>> {
         Some(vec![
+            // the end of a handshake carries what the matching-conversation oracle compares, not
+            // what two libraries must agree on (the secrets differ, some fields one tells only)
+            TypeId::of::<HandshakeDone>(),
             TypeId::of::<TranscriptCertificate>(),
             TypeId::of::<TranscriptClientFinished>(),
             TypeId::of::<TranscriptClientHello>(),

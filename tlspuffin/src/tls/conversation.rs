@@ -1,0 +1,860 @@
+//! The matching-conversation oracle's view of the claims of an execution: the handshakes of each
+//! agent ([`Session`]), which of them talked to each other ([`Relation`]), what two partners must
+//! agree on ([`AGREEMENT`]) and what an agent expects of its handshakes ([`Expectations`]).
+//!
+//! The policy itself is [`crate::tls::violation`]. See
+//! `docs/docs/developer/matching-conversation.md` for the semantics and the recipe to add a checked
+//! parameter.
+
+use std::collections::HashMap;
+
+use puffin::agent::AgentName;
+use puffin::options::{ConfigOption, Encoded, OptionKind};
+use security_claims::ClaimTLSVersion;
+
+use crate::claims::{
+    ClaimData, ClaimDataMessage, ClaimedTranscript, Finished, HandshakeDone, TlsClaim,
+    TranscriptPoint,
+};
+use crate::config::probes::session_probe;
+use crate::config::Declared;
+use crate::identities;
+use crate::protocol::{AgentType, TLSDescriptorConfig, TLSVersion};
+
+/// What an agent expects of its handshakes, from the configuration it runs with: every claim of
+/// the agent carries it (see `TlsClaim::expectations`), for the security policy.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Expectations {
+    /// The configuration of the agent.
+    pub config: TLSDescriptorConfig,
+    /// For each option with a session probe (`config::probes::session_probe`) that applies to the
+    /// role and that the PUT applies (its capability): the values the agent may negotiate, encoded
+    /// as the option encodes them. An option whose list is the library's own default is absent.
+    pub negotiable: Vec<(&'static str, Vec<Encoded>)>,
+    /// Whether the agent requires its peer to authenticate.
+    pub authenticates_peer: bool,
+    /// The certificate the agent presents (DER).
+    pub own_certificate: &'static [u8],
+    /// The certificates the agent trusts (DER).
+    pub trusted_certificates: Vec<&'static [u8]>,
+}
+
+impl Expectations {
+    /// The expectations of an agent of configuration `config` on a PUT whose capabilities are
+    /// those `supports` accepts: an option the PUT cannot apply leaves the library's default,
+    /// which tells no expectation.
+    #[must_use]
+    pub fn of(config: &TLSDescriptorConfig, supports: impl Fn(&str) -> bool) -> Self {
+        let not_applied: Vec<&str> = TLSDescriptorConfig::options_not_applicable(&supports)
+            .iter()
+            .map(|o| o.name)
+            .collect();
+        let mut view = config.clone();
+        let negotiable = view
+            .mutable_options()
+            .into_iter()
+            .filter(|option| session_probe(option.name).is_some())
+            .filter(|option| !not_applied.contains(&option.name))
+            .filter_map(|ConfigOption { name, kind }| match kind {
+                OptionKind::List(list) => {
+                    let values = list.values().unwrap_or_else(|| list.default_values());
+                    (!values.is_empty()).then_some((name, values))
+                }
+                _ => None,
+            })
+            .collect();
+        Self {
+            config: config.clone(),
+            negotiable,
+            authenticates_peer: identities::authenticates_peer(config),
+            own_certificate: identities::own_certificate(config).1,
+            trusted_certificates: identities::trusted_certificates(config)
+                .iter()
+                .map(|cert| cert.1)
+                .collect(),
+        }
+    }
+
+    /// The values the agent may negotiate for the option `name`, if the configuration tells them.
+    #[must_use]
+    pub fn negotiable(&self, name: &str) -> Option<&[Encoded]> {
+        self.negotiable
+            .iter()
+            .find(|(option, _)| *option == name)
+            .map(|(_, values)| values.as_slice())
+    }
+
+    /// Whether the agent accepts to negotiate `version`.
+    #[must_use]
+    pub fn allows_version(&self, version: ClaimTLSVersion) -> bool {
+        match (self.config.tls_version, version) {
+            (TLSVersion::Both, _) => version != ClaimTLSVersion::CLAIM_TLS_VERSION_UNDEFINED,
+            (TLSVersion::V1_3, v) => v == ClaimTLSVersion::CLAIM_TLS_VERSION_V1_3,
+            (TLSVersion::V1_2, v) => v == ClaimTLSVersion::CLAIM_TLS_VERSION_V1_2,
+        }
+    }
+}
+
+/// A handshake of an agent, from its claims: those after the end of its previous handshake, up to
+/// the claim of its end ([`HandshakeDone`]) if it completed it.
+#[derive(Debug)]
+pub struct Session<'a> {
+    pub agent: AgentName,
+    pub role: AgentType,
+    pub expectations: &'a Expectations,
+    /// The positions of its first and last claims in the claims of the execution.
+    pub span: (usize, usize),
+    /// The transcripts it claimed, in order.
+    pub transcripts: Vec<(TranscriptPoint, Vec<u8>)>,
+    /// Its last `Finished` claim: what an agent that has not completed its handshake tells.
+    pub last_finished: Option<&'a Finished>,
+    /// The end of the handshake, if the agent completed it: it accepted its peer.
+    pub done: Option<&'a HandshakeDone>,
+}
+
+/// The handshakes of each agent, in the order of their first claims.
+#[must_use]
+pub fn sessions(claims: &[TlsClaim]) -> Vec<Session<'_>> {
+    let mut sessions: Vec<Session> = vec![];
+    let mut open: HashMap<AgentName, usize> = HashMap::new();
+    for (position, claim) in claims.iter().enumerate() {
+        let index = *open.entry(claim.agent_name).or_insert_with(|| {
+            sessions.push(Session {
+                agent: claim.agent_name,
+                role: claim.origin,
+                expectations: &claim.expectations,
+                span: (position, position),
+                transcripts: vec![],
+                last_finished: None,
+                done: None,
+            });
+            sessions.len() - 1
+        });
+        let session = &mut sessions[index];
+        session.span.1 = position;
+        if let Some(transcript) = ClaimedTranscript::of(claim) {
+            session
+                .transcripts
+                .push((transcript.point, transcript.as_slice().to_vec()));
+        }
+        match &claim.data {
+            ClaimData::Message(ClaimDataMessage::Finished(finished)) => {
+                session.last_finished = Some(finished);
+            }
+            ClaimData::Message(ClaimDataMessage::HandshakeDone(done)) => {
+                session.done = Some(done);
+                open.remove(&claim.agent_name);
+            }
+            _ => {}
+        }
+    }
+    sessions
+}
+
+fn non_zero(bytes: &[u8]) -> bool {
+    bytes.iter().any(|b| *b != 0)
+}
+
+impl Session<'_> {
+    /// Whether the agent completed the handshake: it accepted its peer.
+    #[must_use]
+    pub fn accepted(&self) -> bool {
+        self.done.is_some()
+    }
+
+    /// The randoms of the handshake, `(client, server)`: from its end, else from its last
+    /// `Finished` claim; `None` if unknown.
+    #[must_use]
+    pub fn randoms(&self) -> Option<([u8; 32], [u8; 32])> {
+        if let Some(done) = self.done {
+            return done.client_random.zip(done.server_random);
+        }
+        let finished = self.last_finished?;
+        let client: [u8; 32] = finished.client_random.as_slice().try_into().ok()?;
+        let server: [u8; 32] = finished.server_random.as_slice().try_into().ok()?;
+        (non_zero(&client) && non_zero(&server)).then_some((client, server))
+    }
+
+    /// The version of the handshake.
+    #[must_use]
+    pub fn version(&self) -> Option<ClaimTLSVersion> {
+        match self.done {
+            Some(done) => done.version,
+            None => self.last_finished.map(|f| f.tls_version),
+        }
+    }
+
+    /// The cipher suite of the handshake.
+    #[must_use]
+    pub fn cipher(&self) -> Option<u16> {
+        match self.done {
+            Some(done) => done.cipher,
+            None => self
+                .last_finished
+                .map(|f| f.chosen_cipher)
+                .filter(|c| *c != 0),
+        }
+    }
+
+    /// The TLS 1.2 master secret of the handshake.
+    #[must_use]
+    pub fn master_secret_12(&self) -> Option<Vec<u8>> {
+        match self.done {
+            Some(done) => done.master_secret_12.clone(),
+            None => {
+                let finished = self.last_finished?;
+                (finished.tls_version == ClaimTLSVersion::CLAIM_TLS_VERSION_V1_2
+                    && non_zero(&finished.master_secret))
+                .then(|| pad(&finished.master_secret))
+            }
+        }
+    }
+
+    /// The last transcript the agent claimed at `point` in this handshake.
+    #[must_use]
+    pub fn transcript_at(&self, point: TranscriptPoint) -> Option<&[u8]> {
+        self.transcripts
+            .iter()
+            .rev()
+            .find(|(p, _)| *p == point)
+            .map(|(_, t)| t.as_slice())
+    }
+
+    /// Whether the claims of the two handshakes interleave.
+    #[must_use]
+    pub fn concurrent_with(&self, other: &Session) -> bool {
+        self.span.0 <= other.span.1 && other.span.0 <= self.span.1
+    }
+}
+
+fn pad(secret: &[u8]) -> Vec<u8> {
+    let mut padded = secret.to_vec();
+    padded.resize(64, 0);
+    padded
+}
+
+/// How a client handshake and a server handshake are related.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relation {
+    /// The same randoms and the same key exchange: they talked to each other (the attacker could
+    /// only relay their messages, it holds none of their keys). They must agree on everything.
+    Partners,
+    /// The same randoms, another key exchange: the attacker ran a key exchange with each of them
+    /// (it is the peer of both).
+    OtherKeyExchange,
+}
+
+/// How the handshakes `client` and `server` are related, `None` if they are not (another
+/// conversation, unknown randoms, the same agent, or not a client and a server).
+///
+/// TLS 1.3: the transcript up to the ServerHello holds both randoms and both key shares, so two
+/// handshakes that claimed the same are partners, whatever else they claimed so far (a server that
+/// sent its Finished has claimed no randoms with some harnesses); the same randoms with another
+/// transcript, another key exchange. TLS 1.2: the same randoms, and partners if their master
+/// secrets do not differ.
+#[must_use]
+pub fn relation(client: &Session, server: &Session) -> Option<Relation> {
+    if client.role != AgentType::Client
+        || server.role != AgentType::Server
+        || client.agent == server.agent
+    {
+        return None;
+    }
+    let same = |a: Option<&[u8]>, b: Option<&[u8]>| match (a, b) {
+        (Some(a), Some(b)) => Some(a == b),
+        _ => None,
+    };
+    let randoms = match (client.randoms(), server.randoms()) {
+        (Some(c), Some(s)) => Some(c == s),
+        _ => None,
+    };
+    match client.version().or(server.version()) {
+        Some(ClaimTLSVersion::CLAIM_TLS_VERSION_V1_3) => {
+            let ch_sh = same(
+                client.transcript_at(TranscriptPoint::ServerHello),
+                server.transcript_at(TranscriptPoint::ServerHello),
+            );
+            match (ch_sh, randoms) {
+                (Some(true), _) => Some(Relation::Partners),
+                (Some(false), Some(true)) => Some(Relation::OtherKeyExchange),
+                (None, Some(true)) => {
+                    // no transcript to tell: their handshake secrets, if they tell them
+                    let hs = |s: &Session| s.done.and_then(|d| d.handshake_secret.clone());
+                    match same(hs(client).as_deref(), hs(server).as_deref()) {
+                        Some(false) => Some(Relation::OtherKeyExchange),
+                        _ => Some(Relation::Partners),
+                    }
+                }
+                _ => None,
+            }
+        }
+        Some(ClaimTLSVersion::CLAIM_TLS_VERSION_V1_2) => {
+            if randoms != Some(true) {
+                return None;
+            }
+            match same(
+                client.master_secret_12().as_deref(),
+                server.master_secret_12().as_deref(),
+            ) {
+                Some(false) => Some(Relation::OtherKeyExchange),
+                _ => Some(Relation::Partners),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A field of the end of a handshake that two partners must agree on. Two fields compared when
+/// both agents tell them; the TLS 1.3 transcripts at every point both claimed.
+pub struct Agreement {
+    pub name: &'static str,
+    /// The violation the policy reports when the two disagree.
+    pub violation: &'static str,
+    /// What the client and the server tell, `None` if one of them does not.
+    pub values: fn(&Session, &Session) -> Option<(Vec<u8>, Vec<u8>)>,
+}
+
+fn both<T: AsRef<[u8]>>(client: Option<T>, server: Option<T>) -> Option<(Vec<u8>, Vec<u8>)> {
+    Some((client?.as_ref().to_vec(), server?.as_ref().to_vec()))
+}
+
+fn done_field<T, F>(client: &Session, server: &Session, field: F) -> Option<(Vec<u8>, Vec<u8>)>
+where
+    F: Fn(&HandshakeDone) -> Option<T>,
+    T: AsRef<[u8]>,
+{
+    both(client.done.and_then(&field), server.done.and_then(&field))
+}
+
+fn u16_bytes(value: u16) -> [u8; 2] {
+    value.to_be_bytes()
+}
+
+/// The fields two partners must agree on, in the order the policy checks them: the checks of the
+/// former policy first, with its messages. Adding a checked parameter adds a line here (see the
+/// recipe in `matching-conversation.md`).
+pub const AGREEMENT: &[Agreement] = &[
+    Agreement {
+        name: "version",
+        violation: "Mismatching versions",
+        values: |c, s| {
+            let v = |s: &Session| s.version().map(|v| [v as u8]);
+            both(v(c), v(s))
+        },
+    },
+    Agreement {
+        name: "master secret",
+        violation: "Mismatching master secrets",
+        values: |c, s| done_field(c, s, |d| d.master_secret.clone()),
+    },
+    Agreement {
+        name: "master secret (TLS 1.2)",
+        violation: "Mismatching master secrets",
+        values: |c, s| done_field(c, s, |d| d.master_secret_12.clone()),
+    },
+    Agreement {
+        name: "server random",
+        violation: "Mismatching server random",
+        values: |c, s| both(c.randoms().map(|r| r.1), s.randoms().map(|r| r.1)),
+    },
+    Agreement {
+        name: "client random",
+        violation: "Mismatching client random",
+        values: |c, s| both(c.randoms().map(|r| r.0), s.randoms().map(|r| r.0)),
+    },
+    Agreement {
+        name: "cipher suite",
+        violation: "Mismatching ciphers",
+        values: |c, s| both(c.cipher().map(u16_bytes), s.cipher().map(u16_bytes)),
+    },
+    Agreement {
+        name: "signature scheme of the server",
+        violation: "mismatching signature algorithms",
+        values: |c, s| {
+            both(
+                c.done.and_then(|d| d.peer_signature_scheme).map(u16_bytes),
+                s.done.and_then(|d| d.signature_scheme).map(u16_bytes),
+            )
+        },
+    },
+    Agreement {
+        name: "signature scheme of the client",
+        violation: "mismatching signature algorithms",
+        values: |c, s| {
+            both(
+                c.done.and_then(|d| d.signature_scheme).map(u16_bytes),
+                s.done.and_then(|d| d.peer_signature_scheme).map(u16_bytes),
+            )
+        },
+    },
+    Agreement {
+        name: "group",
+        violation: "Mismatching groups",
+        values: |c, s| done_field(c, s, |d| d.group.map(u16_bytes)),
+    },
+    Agreement {
+        name: "resumption",
+        violation: "Mismatching resumption status",
+        values: |c, s| done_field(c, s, |d| d.resumed.map(|r| [u8::from(r)])),
+    },
+    Agreement {
+        name: "early secret",
+        violation: "Mismatching early secrets",
+        values: |c, s| done_field(c, s, |d| d.early_secret.clone()),
+    },
+    Agreement {
+        name: "handshake secret",
+        violation: "Mismatching handshake secrets",
+        values: |c, s| done_field(c, s, |d| d.handshake_secret.clone()),
+    },
+    Agreement {
+        name: "client application traffic secret",
+        violation: "Mismatching traffic secrets",
+        values: |c, s| done_field(c, s, |d| d.client_app_traffic_secret.clone()),
+    },
+    Agreement {
+        name: "server application traffic secret",
+        violation: "Mismatching traffic secrets",
+        values: |c, s| done_field(c, s, |d| d.server_app_traffic_secret.clone()),
+    },
+    Agreement {
+        name: "exporter secret",
+        violation: "Mismatching exporter secrets",
+        values: |c, s| done_field(c, s, |d| d.exporter_secret.clone()),
+    },
+    Agreement {
+        name: "resumption secret",
+        violation: "Mismatching resumption secrets",
+        values: |c, s| done_field(c, s, |d| d.resumption_secret.clone()),
+    },
+    Agreement {
+        name: "certificate of the server",
+        violation: "Mismatching peer identity",
+        values: |c, s| {
+            // what the client holds, against what the server presents
+            let held = c.done.and_then(|d| d.peer_certificate.clone());
+            both(
+                held.filter(|cert| !cert.is_empty()),
+                Some(s.expectations.own_certificate.to_vec()),
+            )
+        },
+    },
+    Agreement {
+        name: "certificate of the client",
+        violation: "Mismatching peer identity",
+        values: |c, s| {
+            let held = s.done.and_then(|d| d.peer_certificate.clone());
+            both(
+                Some(c.expectations.own_certificate.to_vec()),
+                held.filter(|cert| !cert.is_empty()),
+            )
+        },
+    },
+];
+
+/// The transcript points two partners compare, in the order of a handshake: those that name one
+/// message whoever claims them. `Certificate` and `CertificateVerify` are left out: with client
+/// authentication, a client claims them for the server's messages and a server for the client's.
+pub const TRANSCRIPT_POINTS: &[TranscriptPoint] = &[
+    TranscriptPoint::ClientHello,
+    TranscriptPoint::PartialClientHello,
+    TranscriptPoint::ServerHello,
+    TranscriptPoint::ServerFinished,
+    TranscriptPoint::ClientFinished,
+];
+
+/// The violation of the transcripts.
+pub const MISMATCHING_TRANSCRIPTS: &str = "Mismatching transcripts";
+
+/// The first field on which two related handshakes disagree, as the violation and the name of the
+/// field. A handshake that is not completed compares what it tells (version, randoms, suite,
+/// transcripts). The transcripts are compared in TLS 1.3 only.
+#[must_use]
+pub fn first_disagreement(client: &Session, server: &Session) -> Option<(&'static str, String)> {
+    for check in AGREEMENT {
+        if let Some((c, s)) = (check.values)(client, server) {
+            if c != s {
+                return Some((check.violation, check.name.to_string()));
+            }
+        }
+    }
+    // TLS 1.3 only: the harnesses claim TLS 1.2 transcripts at points that mean other messages on
+    // the two sides
+    let tls13 = |s: &Session| s.version() == Some(ClaimTLSVersion::CLAIM_TLS_VERSION_V1_3);
+    if !tls13(client) || !tls13(server) {
+        return None;
+    }
+    for point in TRANSCRIPT_POINTS {
+        if let (Some(c), Some(s)) = (client.transcript_at(*point), server.transcript_at(*point)) {
+            if c != s {
+                return Some((MISMATCHING_TRANSCRIPTS, format!("transcript at {point:?}")));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use smallvec::SmallVec;
+
+    use super::*;
+    use crate::claims::{
+        ClaimDataTranscript, TlsTranscript, TranscriptServerFinished, TranscriptServerHello,
+    };
+    use crate::config::ListSetting;
+    use crate::protocol::TLSVersion;
+    use crate::static_certs::{ALICE_CERT, BOB_CERT, EVE_CERT};
+    use crate::tls::rustls::msgs::enums::NamedGroup;
+    use crate::tls::violation::{check, TlsFacts};
+
+    const V13: ClaimTLSVersion = ClaimTLSVersion::CLAIM_TLS_VERSION_V1_3;
+
+    fn config(role: AgentType) -> TLSDescriptorConfig {
+        TLSDescriptorConfig {
+            typ: role,
+            tls_version: TLSVersion::V1_3,
+            ..Default::default()
+        }
+    }
+
+    fn expectations(config: &TLSDescriptorConfig) -> Rc<Expectations> {
+        Rc::new(Expectations::of(config, |_| true))
+    }
+
+    struct Agent {
+        name: AgentName,
+        role: AgentType,
+        expectations: Rc<Expectations>,
+    }
+
+    impl Agent {
+        fn new(name: AgentName, role: AgentType) -> Self {
+            Self::with(name, config(role))
+        }
+
+        fn with(name: AgentName, config: TLSDescriptorConfig) -> Self {
+            Self {
+                name,
+                role: config.typ,
+                expectations: expectations(&config),
+            }
+        }
+
+        fn claim(&self, data: ClaimData) -> TlsClaim {
+            TlsClaim {
+                agent_name: self.name,
+                origin: self.role,
+                config_version: TLSVersion::V1_3,
+                data,
+                step: None,
+                expectations: self.expectations.clone(),
+            }
+        }
+
+        fn transcript_sh(&self, byte: u8) -> TlsClaim {
+            self.claim(ClaimData::Transcript(ClaimDataTranscript::ServerHello(
+                TranscriptServerHello(hash(byte)),
+            )))
+        }
+
+        fn transcript_sf(&self, byte: u8) -> TlsClaim {
+            self.claim(ClaimData::Transcript(ClaimDataTranscript::ServerFinished(
+                TranscriptServerFinished(hash(byte)),
+            )))
+        }
+
+        fn finished(&self, randoms: u8, cipher: u16) -> TlsClaim {
+            self.claim(ClaimData::Message(ClaimDataMessage::Finished(Finished {
+                outbound: true,
+                client_random: SmallVec::from([randoms; 32]),
+                server_random: SmallVec::from([randoms.wrapping_add(1); 32]),
+                session_id: SmallVec::new(),
+                authenticate_peer: false,
+                peer_certificate: SmallVec::new(),
+                early_secret: SmallVec::new(),
+                handshake_secret: SmallVec::new(),
+                master_secret: SmallVec::new(),
+                tls_version: V13,
+                chosen_cipher: cipher,
+                available_ciphers: SmallVec::new(),
+                signature_algorithm: 0,
+                peer_signature_algorithm: 0,
+            })))
+        }
+
+        fn done(&self, done: HandshakeDone) -> TlsClaim {
+            self.claim(ClaimData::Message(ClaimDataMessage::HandshakeDone(done)))
+        }
+    }
+
+    fn hash(byte: u8) -> TlsTranscript {
+        let mut data = [0u8; 64];
+        data[..32].fill(byte);
+        TlsTranscript(data, 32)
+    }
+
+    /// What a client (`role`) and the server it talked to claim at the end of a TLS 1.3 handshake
+    /// of randoms `randoms`.
+    fn done(role: AgentType, randoms: u8) -> HandshakeDone {
+        let secret = |b: u8| Some(vec![b; 64]);
+        HandshakeDone {
+            version: Some(V13),
+            client_random: Some([randoms; 32]),
+            server_random: Some([randoms.wrapping_add(1); 32]),
+            cipher: Some(0x1301),
+            group: Some(0x001d),
+            signature_scheme: Some(if role == AgentType::Server { 0x0804 } else { 0 }),
+            peer_signature_scheme: Some(if role == AgentType::Client { 0x0804 } else { 0 }),
+            peer_certificate: Some(match role {
+                AgentType::Client => ALICE_CERT.1.to_vec(),
+                AgentType::Server => vec![],
+            }),
+            resumed: Some(false),
+            early_secret: secret(1),
+            handshake_secret: secret(2),
+            master_secret: secret(3),
+            client_app_traffic_secret: secret(4),
+            server_app_traffic_secret: secret(5),
+            exporter_secret: secret(6),
+            resumption_secret: secret(7),
+            master_secret_12: None,
+        }
+    }
+
+    /// A client and a server that talked to each other (randoms 10), as their claims interleave.
+    fn handshake(client: &Agent, server: &Agent, randoms: u8) -> Vec<TlsClaim> {
+        vec![
+            server.transcript_sh(randoms),
+            server.finished(randoms, 0x1301),
+            client.transcript_sh(randoms),
+            server.transcript_sf(randoms),
+            client.transcript_sf(randoms),
+            client.finished(randoms, 0x1301),
+            client.done(done(AgentType::Client, randoms)),
+            server.done(done(AgentType::Server, randoms)),
+        ]
+    }
+
+    fn agents() -> (Agent, Agent) {
+        let client = AgentName::first();
+        (
+            Agent::new(client, AgentType::Client),
+            Agent::new(client.next(), AgentType::Server),
+        )
+    }
+
+    #[test]
+    fn a_session_ends_with_the_claim_of_its_end() {
+        let (client, server) = agents();
+        let mut claims = handshake(&client, &server, 10);
+        claims.extend(handshake(&client, &server, 20));
+        claims.push(server.transcript_sh(30));
+        let sessions = sessions(&claims);
+        let of = |agent: AgentName| -> Vec<&Session> {
+            sessions.iter().filter(|s| s.agent == agent).collect()
+        };
+        assert_eq!(of(client.name).len(), 2);
+        assert_eq!(of(server.name).len(), 3, "two completed, one started");
+        assert!(of(server.name)[..2].iter().all(|s| s.accepted()));
+        assert!(!of(server.name)[2].accepted());
+        assert_eq!(
+            of(client.name)[1].transcript_at(TranscriptPoint::ServerHello),
+            Some(&hash(20).0[..32])
+        );
+        assert_eq!(of(client.name)[1].randoms().unwrap().0, [20; 32]);
+    }
+
+    #[test]
+    fn handshakes_are_related_by_their_randoms_and_key_exchange() {
+        let (client, server) = agents();
+        let mut claims = handshake(&client, &server, 10);
+        // the server of another handshake, and a client whose ServerHello transcript differs
+        claims.extend(vec![
+            server.transcript_sh(40),
+            server.done(done(AgentType::Server, 40)),
+            client.transcript_sh(41),
+            client.done(done(AgentType::Client, 40)),
+        ]);
+        let sessions = sessions(&claims);
+        let (c1, s1, s2, c2) = (&sessions[1], &sessions[0], &sessions[2], &sessions[3]);
+        assert_eq!(relation(c1, s1), Some(Relation::Partners));
+        assert_eq!(relation(c1, s2), None, "other randoms");
+        assert_eq!(relation(c2, s2), Some(Relation::OtherKeyExchange));
+        assert_eq!(relation(s1, c1), None, "a server is not a client");
+    }
+
+    #[test]
+    fn partners_agree_and_a_changed_field_is_the_first_disagreement() {
+        let (client, server) = agents();
+        let claims = handshake(&client, &server, 10);
+        let sessions = sessions(&claims);
+        assert_eq!(first_disagreement(&sessions[1], &sessions[0]), None);
+        assert_eq!(check(&claims, &TlsFacts::default()), None);
+
+        let mut changed = claims.clone();
+        let last = changed.len() - 1;
+        if let ClaimData::Message(ClaimDataMessage::HandshakeDone(d)) = &mut changed[last].data {
+            d.group = Some(0x0017);
+            d.exporter_secret = Some(vec![9; 64]);
+        }
+        // the table order: the group comes before the exporter secret
+        assert_eq!(
+            check(&changed, &TlsFacts::default()),
+            Some("Mismatching groups")
+        );
+    }
+
+    #[test]
+    fn a_partner_not_completed_compares_what_it_tells() {
+        let (client, server) = agents();
+        let mut claims = handshake(&client, &server, 10);
+        claims.pop(); // the server did not complete (no Finished of the client read)
+        assert_eq!(check(&claims, &TlsFacts::default()), None);
+
+        // its ServerFinished transcript differs from the one the client accepted
+        let mut changed = claims.clone();
+        changed[3] = server.transcript_sf(99);
+        assert_eq!(
+            check(&changed, &TlsFacts::default()),
+            Some(MISMATCHING_TRANSCRIPTS)
+        );
+        // its suite differs
+        let mut changed = claims.clone();
+        changed[1] = server.finished(10, 0x1302);
+        assert_eq!(
+            check(&changed, &TlsFacts::default()),
+            Some("Mismatching ciphers")
+        );
+    }
+
+    #[test]
+    fn a_client_needs_a_partner_unless_the_attacker_can_be_its_peer() {
+        let (client, server) = agents();
+        // the client alone: the attacker played the server
+        let alone = vec![
+            client.transcript_sh(10),
+            client.done(done(AgentType::Client, 10)),
+        ];
+        assert_eq!(
+            check(&alone, &TlsFacts::default()),
+            Some("Authentication bypass"),
+            "Alice's key not used"
+        );
+        assert_eq!(
+            check(
+                &alone,
+                &TlsFacts {
+                    corrupted: vec![ALICE_CERT.1]
+                }
+            ),
+            None
+        );
+        // with its partner, Alice not corrupted
+        assert_eq!(
+            check(&handshake(&client, &server, 10), &TlsFacts::default()),
+            None
+        );
+        // Eve: trusted, but the attacker cannot sign as Eve and no agent holds Eve
+        let mut eve = done(AgentType::Client, 10);
+        eve.peer_certificate = Some(EVE_CERT.1.to_vec());
+        let claims = vec![client.done(eve)];
+        assert_eq!(
+            check(&claims, &TlsFacts::unknown_trace()),
+            Some("Authentication bypass")
+        );
+        // Bob: the attacker has Bob's key, but the client does not trust Bob
+        let mut bob = done(AgentType::Client, 10);
+        bob.peer_certificate = Some(BOB_CERT.1.to_vec());
+        let claims = vec![client.done(bob)];
+        assert_eq!(
+            check(&claims, &TlsFacts::unknown_trace()),
+            Some("Authentication bypass")
+        );
+    }
+
+    #[test]
+    fn the_attacker_as_the_peer_of_both_needs_their_authentications() {
+        let (client, server) = agents();
+        // the same randoms, two key exchanges: the attacker ran one with each
+        let claims = vec![
+            server.transcript_sh(10),
+            server.done(done(AgentType::Server, 10)),
+            client.transcript_sh(11),
+            {
+                let mut d = done(AgentType::Client, 10);
+                d.master_secret = Some(vec![8; 64]);
+                client.done(d)
+            },
+        ];
+        let alice = TlsFacts {
+            corrupted: vec![ALICE_CERT.1],
+        };
+        assert_eq!(check(&claims, &alice), None, "it can sign as Alice");
+        assert_eq!(
+            check(&claims, &TlsFacts::default()),
+            Some("Mismatching master secrets")
+        );
+    }
+
+    #[test]
+    fn a_signer_uses_a_scheme_its_partner_offered() {
+        use crate::tls::rustls::msgs::enums::SignatureScheme;
+        let name = AgentName::first();
+        let mut config = config(AgentType::Client);
+        config.signature_schemes = ListSetting::Explicit(vec![SignatureScheme::RSA_PSS_SHA384]);
+        let client = Agent::with(name, config);
+        let server = Agent::new(name.next(), AgentType::Server);
+        // the server signs with RSA-PSS-SHA256, which the client did not offer
+        let claims = handshake(&client, &server, 10);
+        assert_eq!(
+            check(&claims, &TlsFacts::default()),
+            Some("Signature scheme not offered by the peer")
+        );
+        // the attacker as the server: the client may accept a scheme it did not offer (the MUST is
+        // on the signer), and the attacker can be Alice
+        let alone = vec![
+            client.transcript_sh(10),
+            client.done(done(AgentType::Client, 10)),
+        ];
+        let alice = TlsFacts {
+            corrupted: vec![ALICE_CERT.1],
+        };
+        assert_eq!(check(&alone, &alice), None);
+    }
+
+    #[test]
+    fn a_completed_handshake_conforms_to_its_configuration() {
+        let name = AgentName::first();
+        let mut config = config(AgentType::Server);
+        config.groups = ListSetting::Explicit(vec![NamedGroup::secp384r1]);
+        let server = Agent::with(name, config.clone());
+        let claims = vec![server.done(done(AgentType::Server, 10))];
+        assert_eq!(
+            check(&claims, &TlsFacts::default()),
+            Some("Negotiated group is not in agent's configured groups list")
+        );
+        // a PUT that cannot set the groups... every PUT can; a list option it cannot set: none
+        let unsettable = Expectations::of(&config, |_| false);
+        assert!(
+            unsettable.negotiable("groups").is_some(),
+            "groups need no capability"
+        );
+        assert!(unsettable.negotiable("signature_schemes").is_none());
+        // the default lists of the suites are tlspuffin's: they are expected
+        assert!(unsettable.negotiable("cipher_suites_tls13").is_none());
+        assert!(Expectations::of(&config, |_| true)
+            .negotiable("cipher_suites_tls13")
+            .is_some());
+
+        let mut tls12 = done(AgentType::Server, 10);
+        tls12.version = Some(ClaimTLSVersion::CLAIM_TLS_VERSION_V1_2);
+        let server = Agent::new(name, AgentType::Server);
+        assert_eq!(
+            check(&[server.done(tls12)], &TlsFacts::default()),
+            Some("Negotiated version is not allowed by the agent's configuration")
+        );
+    }
+}

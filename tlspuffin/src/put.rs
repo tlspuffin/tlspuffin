@@ -28,6 +28,7 @@ use crate::put_registry::bindings::{
     AGENT, CLAIMER_CB, PEM, TLS_AGENT_DESCRIPTOR, TLS_AGENT_ROLE, TLS_CODEPOINT,
     TLS_CODEPOINT_LIST, TLS_PUT_INTERFACE, TLS_VERSION,
 };
+use crate::tls::conversation::Expectations;
 use crate::tls::rustls::msgs::deframer::MessageDeframer;
 
 /// Static configuration for creating a new agent state for the PUT
@@ -150,6 +151,8 @@ impl Factory<TLSProtocolBehavior> for CPut {
 pub struct CAgent {
     put: CPut,
     config: TlsPutConfig,
+    /// What the agent expects of its handshakes, carried by its claims (the security policy).
+    expectations: Rc<Expectations>,
     deframer: MessageDeframer,
     c_agent: AGENT,
 }
@@ -189,7 +192,7 @@ macro_rules! r_ccall {
 
 impl CAgent {
     fn new(put: &CPut, config: TlsPutConfig) -> Result<Self, Error> {
-        // the identity and the trust store the configuration gives
+        // the identity and the trust store the configuration gives, those the policy expects
         let protocol_config = &config.descriptor.protocol_config;
         let cert = pem!(identities::own_certificate(protocol_config));
         let pkey = pem!(identities::own_private_key(protocol_config));
@@ -199,6 +202,7 @@ impl CAgent {
             .collect();
         let store: Vec<*const PEM> = trusted.iter().map(|c| c as *const _).collect();
         let lists = CodePointLists::of(protocol_config);
+        let expectations = Rc::new(Expectations::of(protocol_config, |c| put.supports(c)));
 
         let descriptor = make_descriptor(&config, &cert, &pkey, &store, &lists);
 
@@ -210,6 +214,7 @@ impl CAgent {
         let mut agent = Self {
             put: put.clone(),
             config,
+            expectations,
             deframer: MessageDeframer::new(),
             c_agent,
         };
@@ -227,6 +232,7 @@ impl CAgent {
             let config_version = self.config.descriptor.protocol_config.tls_version;
             let origin = self.config.descriptor.protocol_config.typ;
             let agent_name = self.config.descriptor.name;
+            let expectations = self.expectations.clone();
 
             let claimer = make_claimer(move |claim: Claim| {
                 if let Some(data) = claims_helpers::to_claim_data(claim) {
@@ -236,6 +242,7 @@ impl CAgent {
                         config_version,
                         data,
                         step: None,
+                        expectations: expectations.clone(),
                     })
                 }
             });
