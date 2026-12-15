@@ -17,9 +17,9 @@ use puffin::{atom_extract_knowledge, codec, dummy_codec, dummy_extract_knowledge
 use serde::{Deserialize, Serialize};
 
 use crate::claims::{
-    ClaimedTranscripts, HandshakeDone, TlsClaim, TranscriptCertificate, TranscriptClientFinished,
-    TranscriptClientHello, TranscriptPartialClientHello, TranscriptPoint, TranscriptServerFinished,
-    TranscriptServerHello,
+    AlertClaim, ClaimedTranscripts, HandshakeDone, TlsClaim, TranscriptCertificate,
+    TranscriptClientFinished, TranscriptClientHello, TranscriptPartialClientHello, TranscriptPoint,
+    TranscriptServerFinished, TranscriptServerHello,
 };
 use crate::debug::{debug_message_with_info, debug_opaque_message_with_info};
 use crate::query::TlsQueryMatcher;
@@ -453,6 +453,9 @@ impl ProtocolTypes for TLSProtocolTypes {
             // the end of a handshake carries what the matching-conversation oracle compares, not
             // what two libraries must agree on (the secrets differ, some fields one tells only)
             TypeId::of::<HandshakeDone>(),
+            // the alerts the PUTs send are compared through the knowledge already
+            // (AlertMessagePayload); the alerts they receive come from the same trace
+            TypeId::of::<AlertClaim>(),
             TypeId::of::<TranscriptCertificate>(),
             TypeId::of::<TranscriptClientFinished>(),
             TypeId::of::<TranscriptClientHello>(),

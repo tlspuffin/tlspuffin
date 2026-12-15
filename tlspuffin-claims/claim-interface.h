@@ -53,6 +53,11 @@ typedef enum ClaimType
     // library says its handshake is finished), with the fields that `present` names. New types go
     // after it: the values of the others never change.
     CLAIM_HANDSHAKE_DONE,
+
+    // An alert the agent sent (`write` = 1) or received (`write` = 0), once its library has read
+    // or written its two bytes: `alert_level`, `alert_description`, `handshake_done`, and
+    // `version` (the negotiated version, or CLAIM_TLS_VERSION_UNDEFINED if not known yet).
+    CLAIM_ALERT,
 } ClaimType;
 
 /*
@@ -227,6 +232,12 @@ typedef struct Claim
     uint64_t present;
     uint8_t resumed;
     uint8_t max_fragment_length;
+
+    // CLAIM_ALERT: the level and the description of the alert, as on the wire, and whether the
+    // handshake of the connection was complete when the library read or wrote it (1) or not (0).
+    uint8_t alert_level;
+    uint8_t alert_description;
+    uint8_t handshake_done;
 } Claim;
 
 typedef void (*claim_t)(Claim claim, void *ctx);
