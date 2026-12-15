@@ -3,7 +3,7 @@ use std::fmt::Debug;
 use comparable::Comparable;
 use puffin::agent::AgentName;
 use puffin::algebra::dynamic_function::TypeShape;
-use puffin::claims::Claim;
+use puffin::claims::{last_claim, Claim};
 use puffin::error::Error;
 use puffin::protocol::{EvaluatedTerm, Extractable, ProtocolTypes};
 use puffin::trace::{Knowledge, Source, StepNumber};
@@ -18,8 +18,8 @@ pub struct TlsTranscript(pub [u8; 64], pub i32);
 
 impl codec::Codec for TlsTranscript {
     fn encode(&self, b: &mut Vec<u8>) {
-        if self.1 > 64 {
-            // We should never encode transcripts of size != 64
+        if !(0..=64).contains(&self.1) {
+            // a length the C claim got wrong: nothing to encode
             return;
         }
 
@@ -41,12 +41,19 @@ impl codec::Codec for TlsTranscript {
 }
 dummy_extract_knowledge!(TLSProtocolTypes, TlsTranscript);
 
+impl TlsTranscript {
+    /// The hash, its first `length` bytes: none for a negative length, at most 64 (the C claim's
+    /// length is not checked).
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0[..self.1.clamp(0, 64) as usize]
+    }
+}
+
 #[derive(Debug, Clone, Comparable, PartialEq)]
 pub struct TranscriptClientHello(#[comparable_ignore] pub TlsTranscript);
 impl Transcript for TranscriptClientHello {
     fn as_slice(&self) -> &[u8] {
-        let transcript = &self.0;
-        &transcript.0[..transcript.1 as usize]
+        self.0.as_slice()
     }
 }
 
@@ -67,8 +74,7 @@ pub struct TranscriptPartialClientHello(#[comparable_ignore] pub TlsTranscript);
 
 impl Transcript for TranscriptPartialClientHello {
     fn as_slice(&self) -> &[u8] {
-        let transcript = &self.0;
-        &transcript.0[..transcript.1 as usize]
+        self.0.as_slice()
     }
 }
 
@@ -90,8 +96,7 @@ pub struct TranscriptServerHello(#[comparable_ignore] pub TlsTranscript);
 impl Transcript for TranscriptServerHello {
     fn as_slice(&self) -> &[u8] {
         log::debug!("TranscriptServerHello.as_slice: {self:?}");
-        let transcript = &self.0;
-        &transcript.0[..transcript.1 as usize]
+        self.0.as_slice()
     }
 }
 
@@ -112,8 +117,7 @@ pub struct TranscriptServerFinished(#[comparable_ignore] pub TlsTranscript);
 
 impl Transcript for TranscriptServerFinished {
     fn as_slice(&self) -> &[u8] {
-        let transcript = &self.0;
-        &transcript.0[..transcript.1 as usize]
+        self.0.as_slice()
     }
 }
 
@@ -134,8 +138,7 @@ pub struct TranscriptClientFinished(#[comparable_ignore] pub TlsTranscript);
 
 impl Transcript for TranscriptClientFinished {
     fn as_slice(&self) -> &[u8] {
-        let transcript = &self.0;
-        &transcript.0[..transcript.1 as usize]
+        self.0.as_slice()
     }
 }
 
@@ -155,8 +158,7 @@ dummy_extract_knowledge!(TLSProtocolTypes, TranscriptClientFinished);
 pub struct TranscriptCertificate(#[comparable_ignore] pub TlsTranscript);
 impl Transcript for TranscriptCertificate {
     fn as_slice(&self) -> &[u8] {
-        let transcript = &self.0;
-        &transcript.0[..transcript.1 as usize]
+        self.0.as_slice()
     }
 }
 dummy_extract_knowledge!(TLSProtocolTypes, TranscriptCertificate);
@@ -173,6 +175,164 @@ impl codec::Codec for TranscriptCertificate {
 
 pub trait Transcript {
     fn as_slice(&self) -> &[u8];
+}
+
+/// A point of the handshake transcript: the transcript hash up to and including that message, as
+/// an agent claims it (whichever peer sent the message). `Latest` stands for the last transcript
+/// the agent claimed, whatever its point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Comparable)]
+pub enum TranscriptPoint {
+    Latest,
+    /// ClientHello (`CLAIM_TRANSCRIPT_CH`): no PUT claims it yet, no constant offers it.
+    ClientHello,
+    /// ClientHello up to its PSK binders (`CLAIM_TRANSCRIPT_PARTIAL_CH`): no PUT claims it yet, no
+    /// constant offers it.
+    PartialClientHello,
+    ServerHello,
+    /// A Certificate, the server's or, with client authentication, the client's.
+    Certificate,
+    /// A CertificateVerify, the server's or, with client authentication, the client's.
+    CertificateVerify,
+    ServerFinished,
+    ClientFinished,
+    Unknown(u8),
+}
+
+impl TranscriptPoint {
+    fn get_u8(self) -> u8 {
+        match self {
+            Self::Latest => 0,
+            Self::ClientHello => 1,
+            Self::PartialClientHello => 2,
+            Self::ServerHello => 3,
+            Self::Certificate => 4,
+            Self::CertificateVerify => 5,
+            Self::ServerFinished => 6,
+            Self::ClientFinished => 7,
+            Self::Unknown(x) => x,
+        }
+    }
+}
+
+impl From<u8> for TranscriptPoint {
+    fn from(x: u8) -> Self {
+        match x {
+            0 => Self::Latest,
+            1 => Self::ClientHello,
+            2 => Self::PartialClientHello,
+            3 => Self::ServerHello,
+            4 => Self::Certificate,
+            5 => Self::CertificateVerify,
+            6 => Self::ServerFinished,
+            7 => Self::ClientFinished,
+            x => Self::Unknown(x),
+        }
+    }
+}
+
+impl codec::Codec for TranscriptPoint {
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        self.get_u8().encode(bytes);
+    }
+
+    fn read(r: &mut codec::Reader) -> Option<Self> {
+        u8::read(r).map(Self::from)
+    }
+}
+
+/// A transcript an agent claimed, and its point.
+#[derive(Debug, Clone, PartialEq, Comparable)]
+pub struct ClaimedTranscript {
+    pub point: TranscriptPoint,
+    pub transcript: TlsTranscript,
+}
+
+impl ClaimedTranscript {
+    /// The transcript `claim` carries, if it is a transcript claim.
+    fn of(claim: &TlsClaim) -> Option<Self> {
+        type T = ClaimDataTranscript;
+        let ClaimData::Transcript(data) = &claim.data else {
+            return None;
+        };
+        let (point, transcript) = match data {
+            T::ClientHello(t) => (TranscriptPoint::ClientHello, &t.0),
+            T::PartialClientHello(t) => (TranscriptPoint::PartialClientHello, &t.0),
+            T::ServerHello(t) => (TranscriptPoint::ServerHello, &t.0),
+            T::Certificate(t) => (TranscriptPoint::Certificate, &t.0),
+            T::CertificateVerify(t) => (TranscriptPoint::CertificateVerify, &t.0),
+            T::ServerFinished(t) => (TranscriptPoint::ServerFinished, &t.0),
+            T::ClientFinished(t) => (TranscriptPoint::ClientFinished, &t.0),
+        };
+        Some(Self {
+            point,
+            transcript: transcript.clone(),
+        })
+    }
+
+    /// The transcript hash, the bytes the PUT claimed.
+    pub fn as_slice(&self) -> &[u8] {
+        self.transcript.as_slice()
+    }
+}
+
+/// The transcripts an agent claimed so far, oldest first: the value of a variable of this type
+/// whose source is an agent (see [`TlsClaim::resolve`]). A term reads them when it is evaluated,
+/// so a term of a step sees the transcripts the agent claimed in the steps before it. The
+/// transcripts are hashes: they cannot be extended with a message.
+#[derive(Debug, Clone, PartialEq, Comparable)]
+pub struct ClaimedTranscripts(pub Vec<ClaimedTranscript>);
+
+impl ClaimedTranscripts {
+    /// The transcripts `agent` claimed among `claims`, in order.
+    pub fn of(claims: &[TlsClaim], agent: AgentName) -> Self {
+        Self(
+            claims
+                .iter()
+                .filter(|claim| claim.agent_name == agent)
+                .filter_map(ClaimedTranscript::of)
+                .collect(),
+        )
+    }
+
+    /// The last transcript claimed at `point`, or the last one at all for
+    /// [`TranscriptPoint::Latest`].
+    pub fn last_at(&self, point: TranscriptPoint) -> Option<&ClaimedTranscript> {
+        self.0
+            .iter()
+            .rev()
+            .find(|t| point == TranscriptPoint::Latest || t.point == point)
+    }
+}
+
+impl codec::Codec for ClaimedTranscripts {
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        (self.0.len().min(u16::MAX as usize) as u16).encode(bytes);
+        for t in self.0.iter().take(u16::MAX as usize) {
+            t.point.encode(bytes);
+            let transcript = t.as_slice();
+            (transcript.len() as u8).encode(bytes);
+            bytes.extend_from_slice(transcript);
+        }
+    }
+
+    fn read(r: &mut codec::Reader) -> Option<Self> {
+        let count = u16::read(r)?;
+        let mut transcripts = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let point = TranscriptPoint::read(r)?;
+            let length = u8::read(r)? as usize;
+            if length > 64 {
+                return None;
+            }
+            let mut data = [0u8; 64];
+            data[..length].copy_from_slice(r.take(length)?);
+            transcripts.push(ClaimedTranscript {
+                point,
+                transcript: TlsTranscript(data, length as i32),
+            });
+        }
+        Some(Self(transcripts))
+    }
 }
 
 #[derive(Debug, Clone, Comparable, PartialEq)]
@@ -271,6 +431,11 @@ pub enum ClaimDataTranscript {
     Certificate(TranscriptCertificate),
     ServerFinished(TranscriptServerFinished),
     ClientFinished(TranscriptClientFinished),
+    /// The transcript up to a CertificateVerify (`CLAIM_CERTIFICATE_VERIFY`). A variable reads it
+    /// as a [`TranscriptServerFinished`], as before this variant (the transcript of the next
+    /// Finished); [`ClaimedTranscripts`] tells it apart, as
+    /// [`TranscriptPoint::CertificateVerify`].
+    CertificateVerify(TranscriptServerFinished),
 }
 
 #[derive(Debug, Clone, Comparable, PartialEq)]
@@ -326,6 +491,7 @@ impl Claim for TlsClaim {
                 Transcript::ServerFinished(_) => Type::of::<TranscriptServerFinished>(),
                 Transcript::ClientFinished(_) => Type::of::<TranscriptClientFinished>(),
                 Transcript::Certificate(_) => Type::of::<TranscriptCertificate>(),
+                Transcript::CertificateVerify(_) => Type::of::<TranscriptServerFinished>(),
             },
         }
     }
@@ -348,6 +514,7 @@ impl Claim for TlsClaim {
                 Transcript::ServerFinished(claim) => claim.boxed(),
                 Transcript::ClientFinished(claim) => claim.boxed(),
                 Transcript::Certificate(claim) => claim.boxed(),
+                Transcript::CertificateVerify(claim) => claim.boxed(),
             },
         }
     }
@@ -358,6 +525,20 @@ impl Claim for TlsClaim {
 
     fn get_step(&self) -> Option<StepNumber> {
         self.step.clone()
+    }
+
+    /// A [`ClaimedTranscripts`] gathers every transcript the agent claimed so far, in order;
+    /// `None` when it claimed none. Any other type: the agent's last claim of that type.
+    fn resolve(
+        claims: &[Self],
+        agent: AgentName,
+        shape: &TypeShape<TLSProtocolTypes>,
+    ) -> Option<Box<dyn EvaluatedTerm<TLSProtocolTypes>>> {
+        if *shape == TypeShape::of::<ClaimedTranscripts>() {
+            let transcripts = ClaimedTranscripts::of(claims, agent);
+            return (!transcripts.0.is_empty()).then(|| transcripts.boxed());
+        }
+        last_claim(claims, agent, shape).map(Claim::inner)
     }
 }
 
@@ -474,7 +655,7 @@ pub mod claims_helpers {
             security_claims::ClaimType::CLAIM_CERTIFICATE => None,
             security_claims::ClaimType::CLAIM_KEY_EXCHANGE => None,
             security_claims::ClaimType::CLAIM_CERTIFICATE_VERIFY => Some(ClaimData::Transcript(
-                ClaimDataTranscript::ServerFinished(TranscriptServerFinished(TlsTranscript(
+                ClaimDataTranscript::CertificateVerify(TranscriptServerFinished(TlsTranscript(
                     claim.transcript.data,
                     claim.transcript.length,
                 ))),
