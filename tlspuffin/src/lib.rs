@@ -135,6 +135,7 @@
 pub mod claims;
 pub mod config;
 pub mod debug;
+pub mod identities;
 pub mod protocol;
 pub mod put;
 pub mod put_registry;

@@ -19,6 +19,7 @@ use crate::config::options::{effective_list, CodePoint};
 use crate::config::{
     CipherSuites12, CipherSuites13, Groups, ListSetting, ListSpec, SignatureSchemes,
 };
+use crate::identities;
 use crate::protocol::{
     AgentType, OpaqueMessageFlight, TLSDescriptorConfig, TLSProtocolBehavior, TLSProtocolTypes,
     TLSVersion,
@@ -27,7 +28,6 @@ use crate::put_registry::bindings::{
     AGENT, CLAIMER_CB, PEM, TLS_AGENT_DESCRIPTOR, TLS_AGENT_ROLE, TLS_CODEPOINT,
     TLS_CODEPOINT_LIST, TLS_PUT_INTERFACE, TLS_VERSION,
 };
-use crate::static_certs::{ALICE_CERT, ALICE_PRIVATE_KEY, BOB_CERT, BOB_PRIVATE_KEY, EVE_CERT};
 use crate::tls::rustls::msgs::deframer::MessageDeframer;
 
 /// Static configuration for creating a new agent state for the PUT
@@ -189,25 +189,18 @@ macro_rules! r_ccall {
 
 impl CAgent {
     fn new(put: &CPut, config: TlsPutConfig) -> Result<Self, Error> {
-        let server_cert = pem!(ALICE_CERT);
-        let server_pkey = pem!(ALICE_PRIVATE_KEY);
-        let client_cert = pem!(BOB_CERT);
-        let client_pkey = pem!(BOB_PRIVATE_KEY);
-        let other_cert = pem!(EVE_CERT);
-
-        let server_store = [&client_cert as *const _, &other_cert];
-        let client_store = [&server_cert as *const _, &other_cert];
+        // the identity and the trust store the configuration gives
         let protocol_config = &config.descriptor.protocol_config;
+        let cert = pem!(identities::own_certificate(protocol_config));
+        let pkey = pem!(identities::own_private_key(protocol_config));
+        let trusted: Vec<PEM> = identities::trusted_certificates(protocol_config)
+            .into_iter()
+            .map(|c| pem!(c))
+            .collect();
+        let store: Vec<*const PEM> = trusted.iter().map(|c| c as *const _).collect();
         let lists = CodePointLists::of(protocol_config);
 
-        let descriptor = match config.descriptor.protocol_config.typ {
-            AgentType::Server => {
-                make_descriptor(&config, &server_cert, &server_pkey, &server_store, &lists)
-            }
-            AgentType::Client => {
-                make_descriptor(&config, &client_cert, &client_pkey, &client_store, &lists)
-            }
-        };
+        let descriptor = make_descriptor(&config, &cert, &pkey, &store, &lists);
 
         let c_agent = unsafe { (put.interface.create.unwrap())(&descriptor as *const _) };
         if c_agent.is_null() {
