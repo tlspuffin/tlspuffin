@@ -34,6 +34,10 @@
 #define __END_HIDDEN_DECLS
 #endif
 #include <libressl_internal/ssl_local.h>
+#include <libressl_internal/ssl_sigalgs.h>
+#if LIBRESSL_VERSION_NUMBER >= 0x40000000L
+#include <libressl_internal/tls_internal.h>
+#endif
 
 // The handshake state moved from s3->internal->hs (3.x) to s3->hs (4.x).
 #if LIBRESSL_VERSION_NUMBER < 0x40000000L
@@ -65,8 +69,9 @@ struct AGENT_TYPE
 
     const CLAIMER_CB *claimer;
 
-// Queue of pending claims for deferred emission
-#define CLAIM_QUEUE_SIZE 8
+// Queue of pending claims for deferred emission. A handshake enqueues 6 claims at most (TLS 1.3
+// with client authentication); a flight that holds more is logged as an error when it is full.
+#define CLAIM_QUEUE_SIZE 32
 
     struct
     {
@@ -82,6 +87,10 @@ struct AGENT_TYPE
     unsigned char cached_client_random[SSL3_RANDOM_SIZE];
     bool has_cached_server_random;
     bool has_cached_client_random;
+
+    // the randoms of the last handshake whose end was claimed (CLAIM_HANDSHAKE_DONE), if any
+    bool done_claimed;
+    unsigned char done_randoms[2 * SSL3_RANDOM_SIZE];
 };
 
 AGENT openssl_create(const TLS_AGENT_DESCRIPTOR *descriptor);
@@ -526,6 +535,12 @@ static void fill_claim(AGENT agent, struct Claim *claim)
                        secrets->early_exporter_master.data,
                        MIN(secrets->early_exporter_master.len, CLAIM_MAX_SECRET_SIZE));
             }
+            if (secrets->resumption_master.data != NULL)
+            {
+                memcpy(claim->resumption_master_secret.secret,
+                       secrets->resumption_master.data,
+                       MIN(secrets->resumption_master.len, CLAIM_MAX_SECRET_SIZE));
+            }
             if (secrets->client_handshake_traffic.data != NULL)
             {
                 memcpy(claim->handshake_traffic_hash.secret,
@@ -565,6 +580,128 @@ static void fill_claim(AGENT agent, struct Claim *claim)
     // Transcript hash
     claim->transcript.length =
         extract_transcript_hash(agent, claim->transcript.data, CLAIM_MAX_SECRET_SIZE);
+}
+
+// Whether the secret was derived (it has a value).
+static bool secret_derived(const struct tls13_secret *secret)
+{
+    return secret->data != NULL && secret->len > 0;
+}
+
+// The claim of the end of a handshake (CLAIM_HANDSHAKE_DONE): fill_claim, plus the fields it does
+// not fill, and the bits of the fields it holds (claim-interface.h).
+static void fill_done_claim(AGENT agent, struct Claim *claim)
+{
+    fill_claim(agent, claim);
+    claim->typ = CLAIM_HANDSHAKE_DONE;
+    claim->write = 0;
+    claim->present = 0;
+    if (claim->version.data == CLAIM_TLS_VERSION_UNDEFINED)
+    {
+        return;
+    }
+
+    SSL *ssl = agent->ssl;
+    uint64_t present = CLAIM_FIELD_BIT(CLAIM_FIELD_VERSION) | CLAIM_FIELD_BIT(CLAIM_FIELD_RANDOMS) |
+                       CLAIM_FIELD_BIT(CLAIM_FIELD_CIPHER) | CLAIM_FIELD_BIT(CLAIM_FIELD_RESUMED);
+    bool resumed = SSL_session_reused(ssl);
+    claim->resumed = resumed ? 1 : 0;
+
+#if LIBRESSL_VERSION_NUMBER >= 0x40000000L
+    SSL_HANDSHAKE *hs = &PUT_SSL_HS(ssl);
+
+    // the signatures of this handshake: a resumed one has none
+    claim->signature_algorithm =
+        (!resumed && hs->our_sigalg != NULL) ? (int)hs->our_sigalg->value : 0;
+    claim->peer_signature_algorithm =
+        (!resumed && hs->peer_sigalg != NULL) ? (int)hs->peer_sigalg->value : 0;
+    present |= CLAIM_FIELD_BIT(CLAIM_FIELD_SIGALG) | CLAIM_FIELD_BIT(CLAIM_FIELD_PEER_SIGALG);
+
+    // the group of the key exchange of this handshake: none for an abbreviated TLS 1.2 handshake
+    // or a key exchange without (EC)DHE (a client keeps the key share of its ClientHello); a DHE
+    // key share with explicit parameters has no group
+    bool ephemeral = hs->cipher != NULL && (hs->cipher->algorithm_mkey & (SSL_kECDHE | SSL_kDHE));
+    if (claim->version.data == CLAIM_TLS_VERSION_V1_2 && (resumed || !ephemeral))
+    {
+        claim->tmp_skey_group_id = 0;
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_GROUP);
+    }
+    else if (hs->key_share == NULL)
+    {
+        claim->tmp_skey_group_id = 0;
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_GROUP);
+    }
+    else if (tls_key_share_group(hs->key_share) != 0)
+    {
+        claim->tmp_skey_group_id = tls_key_share_group(hs->key_share);
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_GROUP);
+    }
+#endif
+
+    // fill_claim took the DER of the certificate of the peer, if the claim can hold it
+    {
+        X509 *peer_cert = SSL_get_peer_certificate(ssl);
+        int length = peer_cert != NULL ? i2d_X509(peer_cert, NULL) : 0;
+        if (peer_cert == NULL || (length > 0 && length <= CLAIM_MAX_CERTIFICATE_LENGTH))
+        {
+            present |= CLAIM_FIELD_BIT(CLAIM_FIELD_PEER_CERT);
+        }
+        X509_free(peer_cert);
+    }
+
+    if (claim->version.data == CLAIM_TLS_VERSION_V1_3)
+    {
+        struct tls13_secrets *secrets = PUT_SSL_HS(ssl).tls13.secrets;
+        if (secrets != NULL)
+        {
+            if (secret_derived(&secrets->extracted_early))
+                present |= CLAIM_FIELD_BIT(CLAIM_FIELD_EARLY_SECRET);
+            if (secret_derived(&secrets->extracted_handshake))
+                present |= CLAIM_FIELD_BIT(CLAIM_FIELD_HANDSHAKE_SECRET);
+            if (secret_derived(&secrets->extracted_master))
+                present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MASTER_SECRET);
+            if (secret_derived(&secrets->client_application_traffic))
+                present |= CLAIM_FIELD_BIT(CLAIM_FIELD_CLIENT_APP_TRAFFIC_SECRET);
+            if (secret_derived(&secrets->server_application_traffic))
+                present |= CLAIM_FIELD_BIT(CLAIM_FIELD_SERVER_APP_TRAFFIC_SECRET);
+            if (secret_derived(&secrets->exporter_master))
+                present |= CLAIM_FIELD_BIT(CLAIM_FIELD_EXPORTER_SECRET);
+            if (secret_derived(&secrets->resumption_master))
+                present |= CLAIM_FIELD_BIT(CLAIM_FIELD_RESUMPTION_SECRET);
+        }
+    }
+    else if (claim->version.data == CLAIM_TLS_VERSION_V1_2 && SSL_get_session(ssl) != NULL)
+    {
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MASTER_SECRET_12);
+    }
+
+    claim->present = present;
+}
+
+// Claims the end of the handshake (CLAIM_HANDSHAKE_DONE) once, when the library says it is
+// finished: a handshake is told apart from the previous one by its randoms (a renegotiation).
+static void claim_handshake_done(AGENT agent)
+{
+    if (!SSL_is_init_finished(agent->ssl) || agent->claimer == NULL ||
+        agent->claimer->notify == NULL)
+    {
+        return;
+    }
+
+    // the randoms as fill_claim reads them (s3, or the messages for a TLS 1.3 client)
+    struct Claim claim = {};
+    fill_done_claim(agent, &claim);
+    unsigned char randoms[sizeof(agent->done_randoms)];
+    memcpy(randoms, claim.client_random.data, SSL3_RANDOM_SIZE);
+    memcpy(randoms + SSL3_RANDOM_SIZE, claim.server_random.data, SSL3_RANDOM_SIZE);
+    if (agent->done_claimed && memcmp(randoms, agent->done_randoms, sizeof(randoms)) == 0)
+    {
+        return;
+    }
+    memcpy(agent->done_randoms, randoms, sizeof(randoms));
+    agent->done_claimed = true;
+
+    agent->claimer->notify(agent->claimer->context, &claim);
 }
 
 static void default_claimer_notify(void *context, Claim *claim)
@@ -644,6 +781,10 @@ static void libressl_msg_callback(int write_p,
                                         (agent)->claimQueue[_idx].transcript,                      \
                                         sizeof((agent)->claimQueue[_idx].transcript));             \
         }                                                                                          \
+        else                                                                                       \
+        {                                                                                          \
+            _log(PUFFIN.error, "claim queue full: the claim %d is lost", (int)(ctype));            \
+        }                                                                                          \
     } while (0)
 
 // Variant for the CLIENT receiving ServerHello: the transcript buffer is
@@ -664,6 +805,10 @@ static void libressl_msg_callback(int write_p,
                                            (msg_len),                                              \
                                            (msg_buf),                                              \
                                            (msg_len));                                             \
+        }                                                                                          \
+        else                                                                                       \
+        {                                                                                          \
+            _log(PUFFIN.error, "claim queue full: the claim %d is lost", (int)(ctype));            \
         }                                                                                          \
     } while (0)
 
@@ -698,6 +843,10 @@ static void libressl_msg_callback(int write_p,
                                            0,                                                      \
                                            (msg_buf),                                              \
                                            (msg_len));                                             \
+        }                                                                                          \
+        else                                                                                       \
+        {                                                                                          \
+            _log(PUFFIN.error, "claim queue full: the claim %d is lost", (int)(ctype));            \
         }                                                                                          \
     } while (0)
 
@@ -931,6 +1080,9 @@ RESULT openssl_progress(AGENT agent)
         agent->claimQueueLen = 0;
     }
 
+    // after the claims of the messages: the end of the handshake comes last
+    claim_handshake_done(agent);
+
     return result;
 }
 
@@ -972,6 +1124,7 @@ static bool recreate_ssl_from_agent_ctx(AGENT agent)
     agent->has_cached_client_random = false;
     memset(agent->cached_server_random, 0, SSL3_RANDOM_SIZE);
     memset(agent->cached_client_random, 0, SSL3_RANDOM_SIZE);
+    agent->done_claimed = false;
     setup_msg_callback(agent);
 
     if (agent->descriptor.role == CLIENT)
@@ -1002,6 +1155,7 @@ RESULT openssl_reset(AGENT agent, uint8_t new_name, uint8_t use_clear)
         agent->has_cached_client_random = false;
         memset(agent->cached_server_random, 0, SSL3_RANDOM_SIZE);
         memset(agent->cached_client_random, 0, SSL3_RANDOM_SIZE);
+        agent->done_claimed = false;
         int ret = SSL_clear(agent->ssl);
         setup_msg_callback(agent);
         if (ret == 0)
@@ -1264,6 +1418,7 @@ static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor
     agent->has_cached_client_random = false;
     memset(agent->cached_server_random, 0, SSL3_RANDOM_SIZE);
     memset(agent->cached_client_random, 0, SSL3_RANDOM_SIZE);
+    agent->done_claimed = false;
 
     SSL_set_bio(agent->ssl, agent->in, agent->out);
     keep_descriptor(agent, descriptor);
