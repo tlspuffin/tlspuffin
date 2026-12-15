@@ -15,6 +15,7 @@
 #include "claim-interface.h"
 
 void fill_claim(SSL *s, Claim *claim);
+void puffin_fill_done_claim(SSL *s, Claim *claim);
 
 /* Fields added to the connection structure (struct ssl_st before 3.2, struct ssl_connection_st
  * after). */

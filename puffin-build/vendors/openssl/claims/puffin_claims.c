@@ -22,13 +22,11 @@
 #endif
 
 /*
- * The claimed signature algorithm is the TLS code point since OpenSSL 3.4, the NID before.
+ * The claimed signature algorithm is the TLS code point (SignatureScheme), which SIGALG_LOOKUP
+ * holds in `sigalg` in every instrumented version (1.1.1 and later); `sig` is the NID of the
+ * signature algorithm alone.
  */
-#if OPENSSL_VERSION_NUMBER >= 0x30400000L
 #define PUFFIN_SIGALG(lu) ((lu)->sigalg)
-#else
-#define PUFFIN_SIGALG(lu) ((lu)->sig)
-#endif
 
 void register_claimer(const void *tls_like, void (*claim)(Claim claim, void *ctx), void *claim_ctx)
 {
@@ -135,10 +133,13 @@ void fill_claim(SSL *s, Claim *claim)
     {
     case TLS1_2_VERSION:
         claim->version.data = CLAIM_TLS_VERSION_V1_2;
+        break;
     case TLS1_3_VERSION:
         claim->version.data = CLAIM_TLS_VERSION_V1_3;
+        break;
     default:
         claim->version.data = CLAIM_TLS_VERSION_UNDEFINED;
+        break;
     }
 
     claim->server = sc->server;
@@ -277,6 +278,108 @@ void fill_claim(SSL *s, Claim *claim)
         create_handshake_hash(s, claim->transcript.data, EVP_MAX_MD_SIZE, &hashlen);
         claim->transcript.length = hashlen;
     }
+}
+
+/*
+ * The claim of the end of a handshake (CLAIM_HANDSHAKE_DONE): fill_claim, plus the fields it does
+ * not fill, and the bits of the fields it holds (claim-interface.h). Called by the harness when
+ * SSL_is_init_finished becomes true.
+ */
+void puffin_fill_done_claim(SSL *s, Claim *claim)
+{
+    PUFFIN_CONN_T *sc = PUFFIN_CONN(s);
+    if (sc == NULL)
+        return;
+
+    fill_claim(s, claim);
+    claim->typ = CLAIM_HANDSHAKE_DONE;
+    claim->write = 0;
+
+    uint64_t present = CLAIM_FIELD_BIT(CLAIM_FIELD_VERSION) | CLAIM_FIELD_BIT(CLAIM_FIELD_RANDOMS) |
+                       CLAIM_FIELD_BIT(CLAIM_FIELD_CIPHER) | CLAIM_FIELD_BIT(CLAIM_FIELD_SIGALG) |
+                       CLAIM_FIELD_BIT(CLAIM_FIELD_PEER_SIGALG) |
+                       CLAIM_FIELD_BIT(CLAIM_FIELD_PEER_CERT) |
+                       CLAIM_FIELD_BIT(CLAIM_FIELD_RESUMED);
+
+    // the signatures made and verified in this handshake. A TLS 1.2 server chooses a scheme for its
+    // certificate whatever the key exchange, and signs only an (EC)DHE one; a resumed handshake
+    // signs nothing.
+    claim->signature_algorithm = 0;
+    claim->peer_signature_algorithm = 0;
+    const SSL_CIPHER *cipher = PUFFIN_S3(sc).tmp.new_cipher;
+    int signs_kex = cipher != NULL && (cipher->algorithm_mkey & (SSL_kECDHE | SSL_kDHE)) != 0 &&
+                    (cipher->algorithm_auth & SSL_aNULL) == 0;
+    int resumed = SSL_session_reused(s);
+    if (!resumed && PUFFIN_S3(sc).tmp.sigalg != NULL &&
+        (sc->version == TLS1_3_VERSION || !sc->server || signs_kex))
+        claim->signature_algorithm = PUFFIN_SIGALG(PUFFIN_S3(sc).tmp.sigalg);
+    if (!resumed && PUFFIN_S3(sc).tmp.peer_sigalg != NULL)
+        claim->peer_signature_algorithm = PUFFIN_SIGALG(PUFFIN_S3(sc).tmp.peer_sigalg);
+
+    claim->resumed = resumed ? 1 : 0;
+
+    // the group of the key exchange of this handshake, 0 if it performed none
+    claim->tmp_skey_group_id = 0;
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    if (sc->version == TLS1_3_VERSION)
+    {
+        if (PUFFIN_S3(sc).did_kex)
+            claim->tmp_skey_group_id = PUFFIN_S3(sc).group_id;
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_GROUP);
+    }
+    else if (sc->session != NULL)
+    {
+        if (!claim->resumed)
+            claim->tmp_skey_group_id = sc->session->kex_group;
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_GROUP);
+    }
+#else
+    // 1.1.1 keeps the group of a TLS 1.3 key share only (and nothing tells a psk_ke handshake)
+    if (sc->version == TLS1_3_VERSION && !claim->resumed)
+    {
+        claim->tmp_skey_group_id = PUFFIN_S3(sc).group_id;
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_GROUP);
+    }
+#endif
+
+    // the certificate of the peer, in DER: a new reference, freed here
+    claim->peer_authentication = 0;
+    claim->peer_cert.data_length = 0;
+    X509 *peer_cert = SSL_get_peer_certificate(s);
+    if (peer_cert != NULL)
+    {
+        int length = i2d_X509(peer_cert, NULL);
+        if (length > 0 && length <= CLAIM_MAX_CERTIFICATE_LENGTH)
+        {
+            unsigned char *out = claim->peer_cert.data;
+            i2d_X509(peer_cert, &out);
+            claim->peer_cert.data_length = length;
+            claim->peer_authentication = 1;
+        }
+        else
+        {
+            // a certificate the claim cannot hold: the field is unknown
+            present &= ~CLAIM_FIELD_BIT(CLAIM_FIELD_PEER_CERT);
+        }
+        X509_free(peer_cert);
+    }
+
+    if (sc->version == TLS1_3_VERSION)
+    {
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_EARLY_SECRET) |
+                   CLAIM_FIELD_BIT(CLAIM_FIELD_HANDSHAKE_SECRET) |
+                   CLAIM_FIELD_BIT(CLAIM_FIELD_MASTER_SECRET) |
+                   CLAIM_FIELD_BIT(CLAIM_FIELD_CLIENT_APP_TRAFFIC_SECRET) |
+                   CLAIM_FIELD_BIT(CLAIM_FIELD_SERVER_APP_TRAFFIC_SECRET) |
+                   CLAIM_FIELD_BIT(CLAIM_FIELD_EXPORTER_SECRET) |
+                   CLAIM_FIELD_BIT(CLAIM_FIELD_RESUMPTION_SECRET);
+    }
+    else if (sc->version == TLS1_2_VERSION && sc->session != NULL)
+    {
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MASTER_SECRET_12);
+    }
+
+    claim->present = present;
 }
 
 /* TLS state to claim type, used by the PUFFIN_CLAIM_READ / PUFFIN_CLAIM_WRITE hooks. */
