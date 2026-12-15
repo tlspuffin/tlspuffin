@@ -37,6 +37,9 @@ fn main() {
     // inside the copy.
     println!("cargo:rerun-if-env-changed=VENDOR_DIR");
     println!("cargo:rerun-if-env-changed=SSHPUFFIN_ONLY_VENDOR");
+    // ...and a build added to the vendor directory or removed from it, which changes the PUTs to
+    // link
+    vendor_dir::from_env().print_rerun_if_changed();
     // `sort_by_preference` reads each vendor's `[library] latest`.
     for vendor in ["libssh", "wolfssh"] {
         let presets = catalogue::vendors_dir().join(vendor).join("presets.toml");

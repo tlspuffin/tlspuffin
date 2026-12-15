@@ -3066,10 +3066,12 @@ pub mod tests {
 
     /// Verify that cipher and sigalgs configuration actually takes effect.
     /// This catches silent failures like BoringSSL ignoring unrecognised IANA cipher names.
-    /// For openssl we only test versions 3.4.x as they are the only ones that have the right claims
-    /// added by our claims instrumentation.
-    #[apply(test_puts, filter = all(tls13, any(not(openssl), openssl340, openssl341), not(libressl))
-    )]
+    /// It runs on the PUTs whose harness sets the sigalgs (`allow_setting_sigalgs`: not LibreSSL,
+    /// nor wolfSSL before 5.1.0). OpenSSL before 3.4 is left out: its claims give the signature
+    /// algorithm as a NID, not as the TLS code point (`PUFFIN_SIGALG` of the OpenSSL claims
+    /// instrumentation); a newer OpenSSL is covered without a change here.
+    #[apply(test_puts, filter = all(tls13, allow_setting_sigalgs,
+        not(any(openssl111j, openssl111k, openssl111u, openssl312, openssl320))))]
     fn test_cipher_config_takes_effect(put: &str) {
         use crate::claims::Finished;
 
@@ -3688,5 +3690,25 @@ pub mod tests {
     )]
     fn test_differential_openssl340_vs_boringssl20260508() {
         assert_no_differential_differences("openssl340", "boringssl20260508");
+    }
+
+    // The latest releases (presets.toml `latest`) against each other
+    #[apply(test_differential_puts, first = "openssl411", second = "wolfssl594")]
+    fn test_differential_openssl411_vs_wolfssl594() {
+        assert_no_differential_differences("openssl411", "wolfssl594");
+    }
+
+    #[apply(test_differential_puts, first = "openssl411", second = "libressl441")]
+    fn test_differential_openssl411_vs_libressl441() {
+        assert_no_differential_differences("openssl411", "libressl441");
+    }
+
+    #[apply(
+        test_differential_puts,
+        first = "openssl411",
+        second = "boringssl20261208"
+    )]
+    fn test_differential_openssl411_vs_boringssl20261208() {
+        assert_no_differential_differences("openssl411", "boringssl20261208");
     }
 }

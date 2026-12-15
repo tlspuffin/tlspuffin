@@ -1201,9 +1201,12 @@ static int myCryptoCb_Func(int devId, wc_CryptoInfo *info, void *ctx)
 }
 #endif
 
-#if LIBWOLFSSL_VERSION_HEX < 0x05000000
-// wolfSSL_CTX_set1_groups_list appeared in 4.4 and does not behave like in 5.x.
-// It stores the curve NIDs (e.g. 415 for P-256) as TLS group ids
+#if LIBWOLFSSL_VERSION_HEX < 0x05007002
+// The groups of a colon-separated list, by the harness's own names, with wolfSSL_CTX_set_groups.
+// - Before 5.0, wolfSSL_CTX_set1_groups_list (from 4.4) does not behave like in 5.x: it stores the
+//   curve NIDs (e.g. 415 for P-256) as TLS group ids. It is not used.
+// - From 5.0 to 5.7.0, it knows the NIST curves by name only (kNistCurves), not X25519 nor X448,
+//   which 5.7.2 added: a list it refuses is set here.
 static int wolfssl_set_groups_list(WOLFSSL_CTX *ctx, const char *list)
 {
     static const struct
@@ -1351,6 +1354,12 @@ static AGENT wolfssl_create_agent(TLS_AGENT_DESCRIPTOR const *descriptor,
     {
 #if LIBWOLFSSL_VERSION_HEX >= 0x05000000
         int_retval = wolfSSL_CTX_set1_groups_list(agent->ctx, (char *)(descriptor->group_list));
+#if LIBWOLFSSL_VERSION_HEX < 0x05007002
+        if (int_retval != WOLFSSL_SUCCESS) // e.g. a list with X25519 (see wolfssl_set_groups_list)
+        {
+            int_retval = wolfssl_set_groups_list(agent->ctx, descriptor->group_list);
+        }
+#endif
 #else
         int_retval = wolfssl_set_groups_list(agent->ctx, descriptor->group_list);
 #endif

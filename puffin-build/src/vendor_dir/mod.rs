@@ -48,6 +48,23 @@ impl VendorDir {
         self.path.as_path()
     }
 
+    /// Makes a build script that lists this directory run again when a build is added to it or
+    /// removed from it (`cargo:rerun-if-changed` on the directory). Without it, cargo replays the
+    /// script's previous output and links the previous list of PUTs: a build added to the
+    /// directory is not linked, without a word.
+    ///
+    /// Cargo compares the newest modification time under the directory, the directory included,
+    /// with the script's last run: adding, removing or renaming an entry changes the directory's.
+    /// It walks the whole tree, as it already does for each build (its `rerun-if-changed`); what
+    /// changes under the directory must then be only what changes a build: the lock files are not
+    /// rewritten when a lock is taken (see `VendorDir::lock`), or every run would make the next
+    /// one rerun. The directory is created if missing: a missing path would make every run stale.
+    pub fn print_rerun_if_changed(&self) {
+        if fs::create_dir_all(&self.path).is_ok() {
+            println!("cargo:rerun-if-changed={}", self.path.display());
+        }
+    }
+
     pub fn all(&self) -> Vec<Library> {
         let Ok(dir_entry) = self.path.read_dir() else {
             return vec![];
@@ -85,21 +102,29 @@ impl VendorDir {
             reason: e,
         })?;
 
-        nix::fcntl::Flock::lock(
-            File::create(&lock_file).map_err(|e| Error::VendorDirUnavailable {
+        // opened without truncation: taking a lock leaves the file's modification time as it was,
+        // so that listing the directory (which locks each build) does not look like a
+        // change to it (print_rerun_if_changed)
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_file)
+            .map_err(|e| Error::VendorDirUnavailable {
                 dir: self.clone(),
                 reason: e,
-            })?,
-            nix::fcntl::FlockArg::LockExclusiveNonblock,
-        )
-        .or_else(|(f, _)| {
-            log::info!("waiting for lock on vendor config '{}'", name.as_ref());
-            nix::fcntl::Flock::lock(f, nix::fcntl::FlockArg::LockExclusive)
-        })
-        .map_err(|(_, e)| Error::VendorDirUnavailable {
-            dir: self.clone(),
-            reason: io::Error::other(e),
-        })
+            })?;
+
+        nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock)
+            .or_else(|(f, _)| {
+                log::info!("waiting for lock on vendor config '{}'", name.as_ref());
+                nix::fcntl::Flock::lock(f, nix::fcntl::FlockArg::LockExclusive)
+            })
+            .map_err(|(_, e)| Error::VendorDirUnavailable {
+                dir: self.clone(),
+                reason: io::Error::other(e),
+            })
     }
 }
 

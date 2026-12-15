@@ -8,8 +8,9 @@ patch(FIRST_OF ${CMAKE_CURRENT_LIST_DIR}/patches/reset_drbg.patch
                ${CMAKE_CURRENT_LIST_DIR}/patches/reset_drbg-since-20261208.patch)
 patch(FILE ${CMAKE_CURRENT_LIST_DIR}/patches/per_message_records.patch)
 
-# Swap TLS 1.3 cipher preference: AES-256-GCM first (matching OpenSSL default).
-list(APPEND PATCH_COMMANDS COMMAND ${CMAKE_COMMAND} -DFILE=<SOURCE_DIR>/ssl/handshake_client.cc -P "${CMAKE_CURRENT_LIST_DIR}/patch_cipher_order.cmake")
+# Swap TLS 1.3 cipher preference: AES-256-GCM first (matching OpenSSL default), in the file that has
+# the default table (it moved in 0.20260903.0).
+list(APPEND PATCH_COMMANDS COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=<SOURCE_DIR> -P "${CMAKE_CURRENT_LIST_DIR}/patch_cipher_order.cmake")
 
 # Relax session ID validation: allow echoed synthetic session IDs (for fuzzing).
 list(APPEND PATCH_COMMANDS COMMAND ${CMAKE_COMMAND} -DFILE=<SOURCE_DIR>/ssl/handshake_client.cc -P "${CMAKE_CURRENT_LIST_DIR}/patch_session_id.cmake")
@@ -89,7 +90,14 @@ set(tls13_session_resumption yes)
 set(transcript_extraction yes)
 set(client_authentication_transcript_extraction yes)
 set(allow_setting_tls12_ciphers yes)
-set(allow_setting_tls13_ciphers no)
+# the harness sets the TLS 1.3 suites with SSL_CTX_set1_tls13_ciphers, which 0.20260903.0 introduced
+# (main, 999999, has it too); the 1.1.1g+git.… commits are older than every 0.2026….0 release
+if((VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "0.20260903.0" AND VENDOR_VERSION_ORDER VERSION_LESS "1")
+   OR VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "999999")
+  set(allow_setting_tls13_ciphers yes)
+else()
+  set(allow_setting_tls13_ciphers no)
+endif()
 set(allow_setting_sigalgs yes)
 
 list(APPEND INSTALL_COMMANDS COMMAND ${CMAKE_COMMAND} -E make_directory "<INSTALL_DIR>/${CMAKE_INSTALL_LIBDIR}/")

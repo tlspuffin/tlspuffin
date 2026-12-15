@@ -556,6 +556,102 @@ static void map_tls12_iana_cipher_list(const char *input, char *output, size_t o
     }
 }
 
+#ifdef SSL_CIPHER_FLAG_EQUAL_PREFERENCE_WITH_NEXT
+// TLS 1.3 suites can be chosen from BoringSSL 0.20260903.0 on (SSL_CTX_set1_tls13_ciphers, which
+// came with SSL_CIPHER_FLAG_EQUAL_PREFERENCE_WITH_NEXT; BORINGSSL_API_VERSION did not change).
+// Before, BoringSSL used its default list only, and its builder does not declare
+// allow_setting_tls13_ciphers.
+
+// The protocol ID of a TLS 1.3 suite named as in cipher_string_tls13 (IANA name or OpenSSL's TLS13-
+// alias), 0 for any other name: the TLS 1.2 suites of a mixed list, the suites BoringSSL lacks
+// (CCM).
+static uint16_t tls13_cipher_id(const char *name)
+{
+    static const struct
+    {
+        const char *iana;
+        const char *alias;
+        uint16_t id;
+    } TLS13_CIPHERS[] = {
+        {"TLS_AES_128_GCM_SHA256", "TLS13-AES-128-GCM-SHA256", SSL_CIPHER_AES_128_GCM_SHA256},
+        {"TLS_AES_256_GCM_SHA384", "TLS13-AES-256-GCM-SHA384", SSL_CIPHER_AES_256_GCM_SHA384},
+        {"TLS_CHACHA20_POLY1305_SHA256",
+         "TLS13-CHACHA20-POLY1305-SHA256",
+         SSL_CIPHER_CHACHA20_POLY1305_SHA256},
+    };
+
+    for (size_t i = 0; i < sizeof(TLS13_CIPHERS) / sizeof(TLS13_CIPHERS[0]); ++i)
+    {
+        if (strcmp(name, TLS13_CIPHERS[i].iana) == 0 || strcmp(name, TLS13_CIPHERS[i].alias) == 0)
+        {
+            return TLS13_CIPHERS[i].id;
+        }
+    }
+    return 0;
+}
+
+// Sets the TLS 1.3 suites of <ssl_ctx> to those of the descriptor's cipher_string_tls13, in its
+// order, each once. A client offers them in that order. A server puts them all in one
+// equal-preference group: it accepts any of them and follows the client's order, as OpenSSL's
+// server does by default (and BoringSSL's default list for AES-128 and AES-256); without the flags
+// it would impose its own order. A list without any TLS 1.3 suite keeps BoringSSL's default list
+// (patched at build time: AES-256-GCM first). Returns false when the list is too long or BoringSSL
+// refuses it.
+static bool boringssl_set_tls13_ciphers(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    const char *list = descriptor->cipher_string_tls13;
+    if (list == NULL)
+    {
+        return true;
+    }
+
+    char list_copy[CIPHER_LIST_MAX] = {0};
+    size_t list_len = strlen(list);
+    if (list_len >= sizeof(list_copy))
+    {
+        _log(PUFFIN.error, "TLS 1.3 cipher list too long (%zu bytes)", list_len);
+        return false;
+    }
+    memcpy(list_copy, list, list_len);
+
+    uint16_t ids[8] = {0};
+    uint32_t flags[8] = {0};
+    size_t count = 0;
+    char *saveptr = NULL;
+    for (char *tok = strtok_r(list_copy, ":", &saveptr); tok != NULL;
+         tok = strtok_r(NULL, ":", &saveptr))
+    {
+        uint16_t id = tls13_cipher_id(tok);
+        bool seen = false;
+        for (size_t i = 0; i < count; ++i)
+        {
+            seen = seen || ids[i] == id;
+        }
+        if (id == 0 || seen || count == sizeof(ids) / sizeof(ids[0]))
+        {
+            continue;
+        }
+        ids[count] = id;
+        flags[count] = descriptor->role == SERVER ? SSL_CIPHER_FLAG_EQUAL_PREFERENCE_WITH_NEXT : 0;
+        count++;
+    }
+
+    if (count == 0)
+    {
+        _log(PUFFIN.debug, "no TLS 1.3 suite in '%s': BoringSSL's default list", list);
+        return true;
+    }
+    flags[count - 1] = 0; // the last suite ends the group
+
+    if (!SSL_CTX_set1_tls13_ciphers(ssl_ctx, ids, descriptor->role == SERVER ? flags : NULL, count))
+    {
+        _log(PUFFIN.error, "SSL_CTX_set1_tls13_ciphers failed for '%s'", list);
+        return false;
+    }
+    return true;
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // Agent creation
 // ---------------------------------------------------------------------------
@@ -609,6 +705,14 @@ static SSL_CTX *configure_common(const TLS_AGENT_DESCRIPTOR *descriptor)
                                    sizeof(mapped_cipher_list));
         SSL_CTX_set_cipher_list(ssl_ctx, mapped_cipher_list);
     }
+
+#ifdef SSL_CIPHER_FLAG_EQUAL_PREFERENCE_WITH_NEXT
+    if (!boringssl_set_tls13_ciphers(ssl_ctx, descriptor))
+    {
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
+    }
+#endif
 
     // Groups / curves
     if (descriptor->group_list != NULL)

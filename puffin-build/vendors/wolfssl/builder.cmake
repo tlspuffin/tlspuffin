@@ -96,6 +96,10 @@ if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "5.0")
 endif()
 set(allow_setting_tls12_ciphers yes)
 set(allow_setting_tls13_ciphers yes)
+# the harness sets an agent's sigalgs (wolfSSL_CTX_set1_sigalgs_list) from 5.1.0 on only
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "5.1.0")
+  set(allow_setting_sigalgs yes)
+endif()
 
 if(NOT postauth)
   set(disable_postauth yes)

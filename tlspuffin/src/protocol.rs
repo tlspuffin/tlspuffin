@@ -732,7 +732,11 @@ impl ProtocolTypes for TLSProtocolTypes {
             agent.protocol_config.set_cipher_string_13(String::from(
                 "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256",
             ));
-            agent.protocol_config.groups = Some(String::from("P-256:P-384"));
+            // P-256 first: every agent key-shares it and agrees on it. X25519 second: a client that
+            // predicts a second key share (LibreSSL >= 4.4) predicts X25519, not P-384, which is
+            // the group seed_server_attacker_with_hello_retry_request asks for: an HRR for a group
+            // the client already key-shared is illegal (RFC 9846 §4.3.8, illegal_parameter).
+            agent.protocol_config.groups = Some(String::from("P-256:X25519:P-384"));
             // Align signature algorithms so implementations agree on CertificateVerify scheme.
             // LibreSSL 4.2.1 does not support SSL_CTX_set1_sigalgs_list at runtime, so
             // its preference order is patched at build time (see patch_sigalgs.cmake) to

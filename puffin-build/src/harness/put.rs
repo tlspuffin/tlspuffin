@@ -75,13 +75,8 @@ impl Put {
         println!("cargo:rerun-if-changed={}", self.library.path().display());
         // Check for harness files
         println!("cargo:rerun-if-changed={}", self.harness.path.display());
-        // Check for added or removed vendors: slow, adds a few seconds before each run
-        // but can be useful when switching often, building new ones etc...
-        #[cfg(feature = "watch-vendor")]
-        println!(
-            "cargo:rerun-if-changed={}",
-            self.library.path().join("..").display()
-        );
+        // a build added to the vendor directory or removed from it:
+        // VendorDir::print_rerun_if_changed, in the build script
 
         for instrumentation_type in self.library.metadata().instrumentation.iter() {
             println!(

@@ -52,11 +52,24 @@ target_include_directories(${PUT} PRIVATE "${PUFFIN_PROJECT_PATH}/${PROTOCOL}puf
 target_include_directories(${PUT} PRIVATE "${PUFFIN_PROJECT_PATH}/puffin/include")
 target_include_directories(${PUT} PRIVATE "${PUFFIN_PROJECT_PATH}/tlspuffin-claims")
 
+# A PUT whose harness has C++ sources (BoringSSL) leaves its partial link without section groups.
+# The inline functions and templates of a C++ library are COMDAT groups, named after their symbols:
+# two builds of the library (boringssl20260508 and boringssl20261208) have groups of the same names,
+# the final link keeps one of each, and the other PUT's references (local after `objcopy -G`) point
+# into a discarded section ("defined in discarded section"): no binary could have both. With
+# --force-group-allocation, the partial link places the group members as plain sections, as a final
+# link would, and nothing is shared between PUTs any more. The PUTs of C libraries keep their groups
+# (those of SanitizerCoverage, which tie a function's __sancov_guards to it): they are unchanged.
+set(PARTIAL_LINK_FLAGS "")
+if(HARNESS_SOURCES MATCHES "\\.cc(;|$)")
+  list(APPEND PARTIAL_LINK_FLAGS -Wl,--force-group-allocation)
+endif()
+
 set(PARTIAL_RELOCATION_COMMANDS "")
 if(APPLE)
   list(APPEND PARTIAL_RELOCATION_COMMANDS COMMAND clang -o ${CMAKE_BINARY_DIR}/${PUT}.o "${CMAKE_C_FLAGS}" -flto -nostdlib -nodefaultlibs -nostartfiles -Wl,-no_pie -Wl,-exported_symbol,_${PUT_ID} -Wl,-r $<TARGET_OBJECTS:${PUT}> ${LINK_LIBRARIES})
 else()
-  list(APPEND PARTIAL_RELOCATION_COMMANDS COMMAND clang -o ${CMAKE_BINARY_DIR}/${PUT}.o "${CMAKE_C_FLAGS}" -flto -nostdlib -nodefaultlibs -nostartfiles -Wl,-no-pie -Wl,-whole-archive -Wl,-r $<TARGET_OBJECTS:${PUT}> ${LINK_LIBRARIES})
+  list(APPEND PARTIAL_RELOCATION_COMMANDS COMMAND clang -o ${CMAKE_BINARY_DIR}/${PUT}.o "${CMAKE_C_FLAGS}" -flto -nostdlib -nodefaultlibs -nostartfiles -Wl,-no-pie -Wl,-whole-archive -Wl,-r ${PARTIAL_LINK_FLAGS} $<TARGET_OBJECTS:${PUT}> ${LINK_LIBRARIES})
   list(APPEND PARTIAL_RELOCATION_COMMANDS COMMAND objcopy -G "${PUT_ID}" "${CMAKE_BINARY_DIR}/${PUT}.o")
 endif()
 

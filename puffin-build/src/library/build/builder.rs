@@ -154,3 +154,61 @@ pub fn catalogue_plan(
         .plan(version, &options.booleans(), &options.fix())
         .map(Some)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use crate::catalogue;
+
+    /// The capabilities a builder.cmake sets: its `set(<name> yes|no)` lines.
+    fn builder_capabilities(content: &str) -> BTreeSet<String> {
+        let re = regex::Regex::new(r"(?m)^\s*set\(\s*([A-Za-z_][A-Za-z0-9_]*)\s+(?:yes|no)\s*\)")
+            .expect("invalid regex");
+        re.captures_iter(content)
+            .map(|c| c[1].to_string())
+            .collect()
+    }
+
+    #[test]
+    fn builder_capabilities_are_the_set_yes_no_lines() {
+        let content = "set(tls12 yes)\nif(X)\n  set(tls13 no)\nendif()\n\
+                       set(v440_or_later \"$<VERSION_GREATER_EQUAL:${V},4.4.0>\")\n";
+        assert_eq!(
+            builder_capabilities(content),
+            BTreeSet::from(["tls12".to_string(), "tls13".to_string()])
+        );
+    }
+
+    /// A capability is in a PUT's metadata only if vendorinfo.sh.in lists it: one a builder sets
+    /// and the list lacks is dropped without a word (allow_setting_sigalgs was, from BoringSSL).
+    #[test]
+    fn every_capability_a_builder_sets_is_in_the_whitelist() {
+        let vendorinfo = catalogue::build_dir().join("cmake/builder/cmake/vendorinfo.sh.in");
+        let whitelist = catalogue::parse_capabilities(
+            &std::fs::read_to_string(&vendorinfo).expect("vendorinfo.sh.in is readable"),
+        );
+        assert!(
+            !whitelist.is_empty(),
+            "no capability in {}",
+            vendorinfo.display()
+        );
+
+        let mut checked = 0;
+        for vendor in catalogue::vendors() {
+            let path = catalogue::vendors_dir().join(&vendor).join("builder.cmake");
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for capability in builder_capabilities(&content) {
+                assert!(
+                    whitelist.contains(&capability),
+                    "{vendor}: builder.cmake sets the capability '{capability}', which \
+                     vendorinfo.sh.in does not list: it never reaches the PUT's metadata"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "no builder.cmake sets a capability");
+    }
+}
