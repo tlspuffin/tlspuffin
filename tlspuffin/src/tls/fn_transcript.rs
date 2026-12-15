@@ -7,6 +7,7 @@ use crate::claims::{
     ClaimedTranscripts, Finished, Transcript, TranscriptCertificate, TranscriptClientFinished,
     TranscriptPoint, TranscriptServerFinished, TranscriptServerHello,
 };
+use crate::tls::crypto::hash::HashAlg;
 use crate::tls::rustls::hash_hs::HandshakeHash;
 use crate::tls::rustls::msgs::enums::CipherSuite;
 use crate::tls::rustls::msgs::handshake::Random;
@@ -32,22 +33,17 @@ pub fn fn_certificate_transcript(claim: &TranscriptCertificate) -> Result<Handsh
 }
 
 fn _fn_transcript<T: Transcript>(claim: &T) -> Result<HandshakeHash, FnError> {
-    let transcript = claim.as_slice();
-    // the hash of the claim's length, SHA-256 for any other length (as these symbols always did)
-    let algorithm = transcript_hash_algorithm(transcript).unwrap_or(&ring::digest::SHA256);
-
-    Ok(HandshakeHash::new_override(
-        Vec::from(transcript),
-        algorithm,
-    ))
+    // a final digest, which names the hash of its length (SHA-256 for any other length, as these
+    // symbols always did)
+    Ok(HandshakeHash::new_override(Vec::from(claim.as_slice())))
 }
 
 /// The hash function of a transcript hash of TLS 1.2 or 1.3, from its length: SHA-256 or SHA-384,
 /// the two of the cipher suites (RFC 8446 §B.4, RFC 5246 §7.4.9).
-fn transcript_hash_algorithm(transcript: &[u8]) -> Option<&'static ring::digest::Algorithm> {
-    [&ring::digest::SHA256, &ring::digest::SHA384]
+fn transcript_hash_algorithm(transcript: &[u8]) -> Option<HashAlg> {
+    [HashAlg::Sha256, HashAlg::Sha384]
         .into_iter()
-        .find(|algorithm| algorithm.output_len == transcript.len())
+        .find(|algorithm| algorithm.output_len() == transcript.len())
 }
 
 // ----
@@ -75,17 +71,15 @@ pub fn fn_claimed_transcript(
         ))
     })?;
     let transcript = claimed.as_slice();
-    let algorithm = transcript_hash_algorithm(transcript).ok_or_else(|| {
+    transcript_hash_algorithm(transcript).ok_or_else(|| {
         FnError::Malformed(format!(
             "[fn_claimed_transcript] the agent claimed at {:?} a transcript hash of {} bytes",
             claimed.point,
             transcript.len()
         ))
     })?;
-    Ok(HandshakeHash::new_override(
-        Vec::from(transcript),
-        algorithm,
-    ))
+    // a final digest, which names the hash of its length
+    Ok(HandshakeHash::new_override(Vec::from(transcript)))
 }
 
 pub fn fn_transcript_point_latest() -> Result<TranscriptPoint, FnError> {

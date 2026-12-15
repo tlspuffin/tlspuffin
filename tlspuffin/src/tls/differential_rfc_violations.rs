@@ -114,12 +114,16 @@ pub fn rfc_violation_alert_unsupported_cipher_suite(
 
     let certificate_verify = term! {
         fn_certificate_verify(
-            fn_rsa_pss_signature_algorithm,
+            fn_sig_scheme_rsa_pss_sha256,
             (fn_payload_u16(
-                (fn_rsa_sign_server(
-                    (@certificate_transcript),
+                (fn_sign(
+                    fn_sig_scheme_rsa_pss_sha256,
                     fn_alice_key,
-                    fn_rsa_pss_signature_algorithm
+                    (fn_certificate_verify_content13(
+                        (@certificate_transcript),
+                        fn_cipher_suite13_aes_128_gcm_sha256,
+                        fn_false
+                    ))
                 ))
             ))
         )
@@ -491,12 +495,16 @@ pub fn rfc_violation_missing_alert_out_of_order_encrypted(
 
     let certificate_verify = term! {
         fn_certificate_verify(
-            fn_rsa_pss_signature_algorithm,
+            fn_sig_scheme_rsa_pss_sha256,
             (fn_payload_u16(
-                (fn_rsa_sign_server(
-                    (@certificate_transcript),
+                (fn_sign(
+                    fn_sig_scheme_rsa_pss_sha256,
                     fn_alice_key,
-                    fn_rsa_pss_signature_algorithm
+                    (fn_certificate_verify_content13(
+                        (@certificate_transcript),
+                        fn_cipher_suite13_aes_128_gcm_sha256,
+                        fn_false
+                    ))
                 ))
             ))
         )

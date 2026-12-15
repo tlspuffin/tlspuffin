@@ -1,278 +1,231 @@
-use std::{fmt, mem};
+//! The transcript of a handshake (RFC 9846 §4.1), hashed with the algorithm of the term that uses
+//! it.
+//!
+//! A transcript keeps the encodings of the messages added to it, and computes its hash only when a
+//! term asks for it, with the hash of that term's cipher suite: changing the suite of a trace
+//! everywhere changes the hash of every transcript with it, and changing it in one term only makes
+//! that term disagree with the peer. As RFC 9846 §4.1 puts it, an implementation keeps "a running
+//! transcript hash value based on the negotiated hash, once the hash has been selected in the
+//! ServerHello"; the mapper selects it in each term.
+//!
+//! A transcript can also be a final digest (an "override"), read from a claim or from bytes: the
+//! digest it gives for any hash, and adding a message changes nothing.
+
+use std::fmt;
 
 use comparable::Comparable;
 use puffin::codec;
-use puffin::codec::{Codec, Reader};
-use ring::digest;
+use puffin::codec::Reader;
 
-use crate::tls::rustls::msgs::handshake::HandshakeMessagePayload;
+use crate::tls::crypto::hash::HashAlg;
+use crate::tls::crypto_tables::SuiteParams;
+use crate::tls::rustls::msgs::handshake::HandshakePayload;
 use crate::tls::rustls::msgs::message::{Message, MessagePayload};
 
-/// Early stage buffering of handshake payloads.
-///
-/// Before we know the hash algorithm to use to verify the handshake, we just buffer the messages.
-/// During the handshake, we may restart the transcript due to a HelloRetryRequest, reverting
-/// from the `HandshakeHash` to a `HandshakeHashBuffer` again.
-#[derive(Default, Clone)]
-pub struct HandshakeHashBuffer {
-    buffer: Vec<u8>,
-    client_auth_enabled: bool,
+/// The type of the synthetic `message_hash` handshake message (RFC 9846 §4.1)
+const MESSAGE_HASH: u8 = 254;
+
+/// A piece of a transcript.
+#[derive(Clone, Debug, PartialEq, Comparable)]
+pub enum TranscriptPart {
+    /// The encoding of a handshake message, header included
+    Message(Vec<u8>),
+    /// The transcript before a HelloRetryRequest, which the transcript replaces by the synthetic
+    /// message `message_hash || 00 00 Hash.length || Hash(parts)` (RFC 9846 §4.1)
+    HrrRollup(Vec<TranscriptPart>),
 }
 
-impl HandshakeHashBuffer {
-    pub fn new() -> Self {
-        Self {
-            buffer: Vec::new(),
-            client_auth_enabled: false,
-        }
-    }
-
-    /// We might be doing client auth, so need to keep a full
-    /// log of the handshake.
-    pub fn set_client_auth_enabled(&mut self) {
-        self.client_auth_enabled = true;
-    }
-
-    /// Hash/buffer a handshake message.
-    pub fn add_message(&mut self, m: &Message) {
-        if let MessagePayload::Handshake(hs) = &m.payload {
-            self.buffer.extend_from_slice(&hs.get_encoding());
-        }
-    }
-
-    /// Hash or buffer a byte slice.
-    #[cfg(test)]
-    fn update_raw(&mut self, buf: &[u8]) {
-        self.buffer.extend_from_slice(buf);
-    }
-
-    /// Get the hash value if we were to hash `extra` too.
-    pub fn get_hash_given(&self, hash: &'static digest::Algorithm, extra: &[u8]) -> digest::Digest {
-        let mut ctx = digest::Context::new(hash);
-        ctx.update(&self.buffer);
-        ctx.update(extra);
-        ctx.finish()
-    }
-
-    /// We now know what hash function the verify_data will use.
-    pub fn start_hash(self, alg: &'static digest::Algorithm) -> HandshakeHash {
-        let mut ctx = digest::Context::new(alg);
-        ctx.update(&self.buffer);
-        HandshakeHash {
-            ctx,
-            client_auth: match self.client_auth_enabled {
-                true => Some(self.buffer),
-                false => None,
-            },
-            override_buffer: None,
-        }
-    }
-}
-
-/// This deals with keeping a running hash of the handshake
-/// payloads.  This is computed by buffering initially.  Once
-/// we know what hash function we need to use we switch to
-/// incremental hashing.
-///
-/// For client auth, we also need to buffer all the messages.
-/// This is disabled in cases where client auth is not possible.
+/// The transcript of a handshake.
 #[derive(Clone, Comparable)]
 pub struct HandshakeHash {
-    /// None before we know what hash function we're using
-    #[comparable_ignore]
-    ctx: digest::Context,
+    parts: Vec<TranscriptPart>,
 
-    /// buffer for client-auth.
-    client_auth: Option<Vec<u8>>,
-
+    /// A final digest (read from a claim or from bytes), given whatever the hash
     override_buffer: Option<Vec<u8>>,
+
+    /// The hash the transcript names when no term chooses one: that of the cipher suite of the
+    /// last ServerHello or HelloRetryRequest added, or that of the length of an override digest
+    #[comparable_ignore]
+    hint: Option<HashAlg>,
 }
 
 impl fmt::Debug for HandshakeHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "HandshakeHash: {:?}", codec::Codec::get_encoding(self))
+        writeln!(f, "HandshakeHash: {:?}", self.current_hash())
     }
 }
 
 impl codec::Codec for HandshakeHash {
     fn encode(&self, bytes: &mut Vec<u8>) {
-        // TODO-bitlevel: not sure this is the way this should be encoded!! (to test!)
-        let mut hash = self.get_current_hash_raw();
-        bytes.append(&mut hash)
+        // the digest with the hash the transcript names (`hint`)
+        bytes.extend_from_slice(&self.current_hash())
     }
 
     fn read(r: &mut Reader) -> Option<Self> {
-        Some(HandshakeHash::new_override(
-            r.rest().to_vec(),
-            &ring::digest::SHA256,
-        ))
+        Some(HandshakeHash::new_override(r.rest().to_vec()))
+    }
+}
+
+impl Default for HandshakeHash {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 impl HandshakeHash {
-    pub fn new(alg: &'static digest::Algorithm) -> HandshakeHash {
-        let ctx = digest::Context::new(alg);
+    /// An empty transcript.
+    pub fn new() -> HandshakeHash {
         HandshakeHash {
-            ctx,
-            client_auth: None,
+            parts: vec![],
             override_buffer: None,
+            hint: None,
         }
     }
 
-    /// Creates a Handshake hash which return the same override hash always
-    pub fn new_override(static_buffer: Vec<u8>, alg: &'static digest::Algorithm) -> HandshakeHash {
-        let ctx = digest::Context::new(alg);
+    /// The final digest `digest`: the transcript gives it for any hash, and names the SHA-2 hash of
+    /// its length.
+    pub fn new_override(digest: Vec<u8>) -> HandshakeHash {
         HandshakeHash {
-            ctx,
-            client_auth: None,
-            override_buffer: Some(static_buffer),
+            parts: vec![],
+            hint: HashAlg::of_output_len(digest.len()),
+            override_buffer: Some(digest),
         }
     }
 
-    /// We decided not to do client auth after all, so discard
-    /// the transcript.
-    pub fn abandon_client_auth(&mut self) {
-        self.client_auth = None;
+    /// Whether the transcript is a final digest.
+    pub fn is_override(&self) -> bool {
+        self.override_buffer.is_some()
     }
 
-    /// Hash/buffer a handshake message.
+    /// Add a handshake message; anything else is ignored, as is any message added to a final
+    /// digest. A ServerHello or a HelloRetryRequest makes the transcript name the hash of its
+    /// cipher suite, if the mapper knows the suite.
     pub fn add_message(&mut self, m: &Message) -> &mut Self {
+        if self.override_buffer.is_some() {
+            return self;
+        }
         if let MessagePayload::Handshake(hs) = &m.payload {
-            let buf = hs.get_encoding();
-            self.update_raw(&buf);
+            self.parts
+                .push(TranscriptPart::Message(codec::Codec::get_encoding(hs)));
+            let suite = match &hs.payload {
+                HandshakePayload::ServerHello(sh) => Some(sh.cipher_suite),
+                HandshakePayload::HelloRetryRequest(hrr) => Some(hrr.cipher_suite),
+                _ => None,
+            };
+            if let Some(params) = suite.and_then(|suite| SuiteParams::of(&suite).ok()) {
+                self.hint = Some(params.hash);
+            }
         }
         self
     }
 
-    /// Hash or buffer a byte slice.
-    fn update_raw(&mut self, buf: &[u8]) -> &mut Self {
-        self.ctx.update(buf);
-
-        if let Some(buffer) = &mut self.client_auth {
-            buffer.extend_from_slice(buf);
+    /// Add raw bytes, as the encoding of a message.
+    pub fn add_raw(&mut self, bytes: &[u8]) -> &mut Self {
+        if self.override_buffer.is_none() {
+            self.parts.push(TranscriptPart::Message(bytes.to_vec()));
         }
-
         self
     }
 
-    /// Get the hash value if we were to hash `extra` too,
-    /// using hash function `hash`.
-    pub fn get_hash_given(&self, extra: &[u8]) -> digest::Digest {
-        let mut ctx = self.ctx.clone();
-        ctx.update(extra);
-        ctx.finish()
-    }
-
-    pub fn into_hrr_buffer(self) -> HandshakeHashBuffer {
-        let old_hash = self.ctx.finish();
-        let old_handshake_hash_msg =
-            HandshakeMessagePayload::build_handshake_hash(old_hash.as_ref());
-
-        HandshakeHashBuffer {
-            client_auth_enabled: self.client_auth.is_some(),
-            buffer: old_handshake_hash_msg.get_encoding(),
-        }
-    }
-
-    /// Take the current hash value, and encapsulate it in a
-    /// 'handshake_hash' handshake message.  Start this hash
-    /// again, with that message at the front.
+    /// Replace the transcript so far (ClientHello1) by its `message_hash`, after a
+    /// HelloRetryRequest (RFC 9846 §4.1). The hash is chosen when the transcript is used.
     pub fn rollup_for_hrr(&mut self) {
-        let ctx = &mut self.ctx;
-
-        let old_ctx = mem::replace(ctx, digest::Context::new(ctx.algorithm()));
-        let old_hash = old_ctx.finish();
-        let old_handshake_hash_msg =
-            HandshakeMessagePayload::build_handshake_hash(old_hash.as_ref());
-
-        self.update_raw(&old_handshake_hash_msg.get_encoding());
-    }
-
-    /// Get the current hash value.
-    pub fn get_current_hash(&self) -> digest::Digest {
-        self.ctx.clone().finish()
-    }
-
-    pub fn get_current_hash_raw(&self) -> Vec<u8> {
-        if let Some(static_buffer) = &self.override_buffer {
-            (*static_buffer).clone()
-        } else {
-            Vec::from(self.get_current_hash().as_ref())
+        if self.override_buffer.is_none() {
+            let before = std::mem::take(&mut self.parts);
+            self.parts.push(TranscriptPart::HrrRollup(before));
         }
     }
 
-    /// Takes this object's buffer containing all handshake messages
-    /// so far.  This method only works once; it resets the buffer
-    /// to empty.
-    pub fn take_handshake_buf(&mut self) -> Option<Vec<u8>> {
-        self.client_auth.take()
+    /// The transcript hash with `hash`: `Hash(M1 || ... || Mn)`, or the final digest.
+    pub fn hash(&self, hash: HashAlg) -> Vec<u8> {
+        match &self.override_buffer {
+            Some(digest) => digest.clone(),
+            None => hash.digest(&Self::concatenation(hash, &self.parts)),
+        }
     }
 
-    /// The digest algorithm
-    pub fn algorithm(&self) -> &'static digest::Algorithm {
-        self.ctx.algorithm()
+    /// The hash the transcript names when no term chooses one (see `hint`), SHA-256 by default.
+    pub fn hint(&self) -> HashAlg {
+        self.hint.unwrap_or(HashAlg::Sha256)
+    }
+
+    /// The transcript hash with the hash the transcript names.
+    pub fn current_hash(&self) -> Vec<u8> {
+        self.hash(self.hint())
+    }
+
+    /// The messages of the transcript, a `message_hash` computed with `hash` in place of the
+    /// messages before a HelloRetryRequest (what a TLS 1.2 CertificateVerify signs).
+    pub fn messages(&self, hash: HashAlg) -> Vec<u8> {
+        Self::concatenation(hash, &self.parts)
+    }
+
+    fn concatenation(hash: HashAlg, parts: &[TranscriptPart]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in parts {
+            match part {
+                TranscriptPart::Message(bytes) => out.extend_from_slice(bytes),
+                TranscriptPart::HrrRollup(before) => {
+                    let digest = hash.digest(&Self::concatenation(hash, before));
+                    out.push(MESSAGE_HASH);
+                    out.extend_from_slice(&(digest.len() as u32).to_be_bytes()[1..]);
+                    out.extend_from_slice(&digest);
+                }
+            }
+        }
+        out
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use ring::digest;
-
-    use super::HandshakeHashBuffer;
+    use super::HandshakeHash;
+    use crate::tls::crypto::hash::HashAlg;
+    use crate::tls::rustls::msgs::handshake::HandshakeMessagePayload;
 
     #[test_log::test]
     fn hashes_correctly() {
-        let mut hhb = HandshakeHashBuffer::new();
-        hhb.update_raw(b"hello");
-        assert_eq!(hhb.buffer.len(), 5);
-        let mut hh = hhb.start_hash(&digest::SHA256);
-        assert!(hh.client_auth.is_none());
-        hh.update_raw(b"world");
-        let h = hh.get_current_hash();
-        let h = h.as_ref();
-        assert_eq!(h[0], 0x93);
-        assert_eq!(h[1], 0x6a);
-        assert_eq!(h[2], 0x18);
-        assert_eq!(h[3], 0x5c);
+        let mut hh = HandshakeHash::new();
+        hh.add_raw(b"hello");
+        hh.add_raw(b"world");
+        let h = hh.hash(HashAlg::Sha256);
+        assert_eq!(&h[..4], &[0x93, 0x6a, 0x18, 0x5c]);
+        assert_eq!(h, HashAlg::Sha256.digest(b"helloworld"));
+        assert_eq!(
+            hh.hash(HashAlg::Sha384),
+            HashAlg::Sha384.digest(b"helloworld")
+        );
+        assert_eq!(hh.current_hash(), h);
+    }
+
+    /// RFC 9846 §4.1: after a HelloRetryRequest, ClientHello1 becomes `message_hash` with the hash
+    /// the transcript is used with, as the former running hash computed it in SHA-256.
+    #[test_log::test]
+    fn hrr_rollup_follows_the_hash() {
+        let mut hh = HandshakeHash::new();
+        hh.add_raw(b"client hello 1");
+        hh.rollup_for_hrr();
+        hh.add_raw(b"hello retry request");
+        for hash in [HashAlg::Sha256, HashAlg::Sha384] {
+            let message_hash =
+                HandshakeMessagePayload::build_handshake_hash(&hash.digest(b"client hello 1"));
+            let mut expected = puffin::codec::Codec::get_encoding(&message_hash);
+            expected.extend_from_slice(b"hello retry request");
+            assert_eq!(hh.hash(hash), hash.digest(&expected), "{hash:?}");
+        }
     }
 
     #[test_log::test]
-    fn buffers_correctly() {
-        let mut hhb = HandshakeHashBuffer::new();
-        hhb.set_client_auth_enabled();
-        hhb.update_raw(b"hello");
-        assert_eq!(hhb.buffer.len(), 5);
-        let mut hh = hhb.start_hash(&digest::SHA256);
-        assert_eq!(hh.client_auth.as_ref().map(|buf| buf.len()), Some(5));
-        hh.update_raw(b"world");
-        assert_eq!(hh.client_auth.as_ref().map(|buf| buf.len()), Some(10));
-        let h = hh.get_current_hash();
-        let h = h.as_ref();
-        assert_eq!(h[0], 0x93);
-        assert_eq!(h[1], 0x6a);
-        assert_eq!(h[2], 0x18);
-        assert_eq!(h[3], 0x5c);
-        let buf = hh.take_handshake_buf();
-        assert_eq!(Some(b"helloworld".to_vec()), buf);
-    }
-
-    #[test_log::test]
-    fn abandon() {
-        let mut hhb = HandshakeHashBuffer::new();
-        hhb.set_client_auth_enabled();
-        hhb.update_raw(b"hello");
-        assert_eq!(hhb.buffer.len(), 5);
-        let mut hh = hhb.start_hash(&digest::SHA256);
-        assert_eq!(hh.client_auth.as_ref().map(|buf| buf.len()), Some(5));
-        hh.abandon_client_auth();
-        assert_eq!(hh.client_auth, None);
-        hh.update_raw(b"world");
-        assert_eq!(hh.client_auth, None);
-        let h = hh.get_current_hash();
-        let h = h.as_ref();
-        assert_eq!(h[0], 0x93);
-        assert_eq!(h[1], 0x6a);
-        assert_eq!(h[2], 0x18);
-        assert_eq!(h[3], 0x5c);
+    fn override_is_final() {
+        let mut hh = HandshakeHash::new_override(vec![7; 48]);
+        hh.add_raw(b"ignored");
+        hh.rollup_for_hrr();
+        assert_eq!(hh.hash(HashAlg::Sha256), vec![7; 48]);
+        assert_eq!(hh.hint(), HashAlg::Sha384);
+        assert!(hh.is_override());
+        assert_eq!(
+            HandshakeHash::new_override(vec![1; 5]).hint(),
+            HashAlg::Sha256
+        );
     }
 }

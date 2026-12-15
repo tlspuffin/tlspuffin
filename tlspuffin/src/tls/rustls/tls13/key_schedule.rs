@@ -1,17 +1,16 @@
 #![allow(dead_code)]
 
-/// Key schedule maintenance for TLS1.3
-use ring::{
-    aead,
-    digest::{self, Digest},
-    hkdf::{self, KeyType as _, Prk},
-    hmac,
-};
+//! The TLS 1.3 key schedule (RFC 9846 §7.1), with the hash of the cipher suite.
+//!
+//! Secrets are plain bytes; HKDF and HMAC come from the provider ([`crate::tls::crypto::hash`]).
+//! The `client_random` the derivations take only labels the secrets a [`KeyLog`] records: it never
+//! enters a computation.
 
-use crate::tls::rustls::cipher::{Iv, IvLen};
-use crate::tls::rustls::error::Error;
+use crate::tls::crypto::aead::AeadAlg;
+use crate::tls::crypto::hash::HashAlg;
+use crate::tls::crypto::CryptoResult;
+use crate::tls::rustls::cipher::Iv;
 use crate::tls::rustls::key_log::KeyLog;
-use crate::tls::rustls::msgs::base::PayloadU8;
 
 /// The kinds of secret we can extract from `KeySchedule`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,19 +58,17 @@ impl SecretKind {
     }
 }
 
-/// This is the TLS1.3 key schedule.  It stores the current secret and
-/// the type of hash.  This isn't used directly; but only through the
-/// typestates.
+/// This is the TLS1.3 key schedule. It stores the current secret and the hash of the suite. It is
+/// not used directly, but through the typestates below.
 pub struct KeySchedule {
-    current: hkdf::Prk,
-    algorithm: ring::hkdf::Algorithm,
+    current: Vec<u8>,
+    hash: HashAlg,
 }
 
-// We express the state of a contained KeySchedule using these
-// typestates.  This means we can write code that cannot accidentally
-// (e.g.) encrypt application data using a KeySchedule solely constructed
-// with an empty or trivial secret, or extract the wrong kind of secrets
-// at a given point.
+// We express the state of a contained KeySchedule using these typestates. This means we can write
+// code that cannot accidentally (e.g.) encrypt application data using a KeySchedule solely
+// constructed with an empty or trivial secret, or extract the wrong kind of secrets at a given
+// point.
 
 /// KeySchedule for early data stage.
 pub struct KeyScheduleEarly {
@@ -79,54 +76,58 @@ pub struct KeyScheduleEarly {
 }
 
 impl KeyScheduleEarly {
-    pub fn new(algorithm: hkdf::Algorithm, secret: &[u8]) -> Self {
+    pub fn new(hash: HashAlg, secret: &[u8]) -> Self {
         Self {
-            ks: KeySchedule::new(algorithm, secret),
+            ks: KeySchedule::new(hash, secret),
         }
     }
 
     pub fn client_early_traffic_secret(
         &self,
-        hs_hash: &Digest,
+        hs_hash: &[u8],
         key_log: &dyn KeyLog,
         client_random: &[u8; 32],
-    ) -> hkdf::Prk {
+    ) -> CryptoResult<Vec<u8>> {
         self.ks.derive_logged_secret(
             SecretKind::ClientEarlyTrafficSecret,
-            hs_hash.as_ref(),
+            hs_hash,
             key_log,
             client_random,
         )
     }
 
-    pub fn resumption_psk_binder_key_and_sign_verify_data(&self, hs_hash: &Digest) -> hmac::Tag {
+    /// The binder of a resumption PSK over the transcript hash `hs_hash` (RFC 9846 §4.3.11.2)
+    pub fn resumption_psk_binder_key_and_sign_verify_data(
+        &self,
+        hs_hash: &[u8],
+    ) -> CryptoResult<Vec<u8>> {
         let resumption_psk_binder_key = self
             .ks
-            .derive_for_empty_hash(SecretKind::ResumptionPskBinderKey);
+            .derive_for_empty_hash(SecretKind::ResumptionPskBinderKey)?;
         self.ks
-            .sign_verify_data_raw(&resumption_psk_binder_key, hs_hash.as_ref())
+            .sign_verify_data_raw(&resumption_psk_binder_key, hs_hash)
     }
 }
 
 /// Pre-handshake key schedule
 ///
-/// The inner `KeySchedule` is either constructed without any secrets based on ths HKDF algorithm
-/// or is extracted from a `KeyScheduleEarly`. This can then be used to derive the
+/// The inner `KeySchedule` is either constructed without any secrets based on the hash or is
+/// extracted from a `KeyScheduleEarly`. This can then be used to derive the
 /// `KeyScheduleHandshakeStart`.
 pub struct KeySchedulePreHandshake {
     ks: KeySchedule,
 }
 
 impl KeySchedulePreHandshake {
-    pub fn new(algorithm: hkdf::Algorithm) -> Self {
+    pub fn new(hash: HashAlg) -> Self {
         Self {
-            ks: KeySchedule::new_with_empty_secret(algorithm),
+            ks: KeySchedule::new_with_empty_secret(hash),
         }
     }
 
-    pub fn into_handshake(mut self, secret: &[u8]) -> KeyScheduleHandshakeStart {
-        self.ks.input_secret(secret);
-        KeyScheduleHandshakeStart { ks: self.ks }
+    pub fn into_handshake(mut self, secret: &[u8]) -> CryptoResult<KeyScheduleHandshakeStart> {
+        self.ks.input_secret(secret)?;
+        Ok(KeyScheduleHandshakeStart { ks: self.ks })
     }
 }
 
@@ -142,13 +143,13 @@ pub struct KeyScheduleHandshakeStart {
 }
 
 impl KeyScheduleHandshakeStart {
-    /// Create a new KeyScheduleHandshakeStart and skip the secret derivation
-    pub fn new_with_secret(algorithm: hkdf::Algorithm, secret: &[u8]) -> Self {
-        let key = Prk::new_less_safe(algorithm, secret);
+    /// Create a new KeyScheduleHandshakeStart from the handshake secret itself (read from a
+    /// claim), skipping its derivation
+    pub fn new_with_secret(hash: HashAlg, secret: &[u8]) -> Self {
         Self {
             ks: KeySchedule {
-                current: key,
-                algorithm,
+                current: secret.to_vec(),
+                hash,
             },
         }
     }
@@ -158,21 +159,20 @@ impl KeyScheduleHandshakeStart {
         hs_hash: &[u8],
         key_log: &dyn KeyLog,
         client_random: &[u8; 32],
-    ) -> (KeyScheduleHandshake, hkdf::Prk, hkdf::Prk) {
-        // Use an empty handshake hash for the initial handshake.
+    ) -> CryptoResult<(KeyScheduleHandshake, Vec<u8>, Vec<u8>)> {
         let client_secret = self.ks.derive_logged_secret(
             SecretKind::ClientHandshakeTrafficSecret,
             hs_hash,
             key_log,
             client_random,
-        );
+        )?;
 
         let server_secret = self.ks.derive_logged_secret(
             SecretKind::ServerHandshakeTrafficSecret,
             hs_hash,
             key_log,
             client_random,
-        );
+        )?;
 
         let new = KeyScheduleHandshake {
             ks: self.ks,
@@ -180,41 +180,25 @@ impl KeyScheduleHandshakeStart {
             server_handshake_traffic_secret: server_secret.clone(),
         };
 
-        (new, client_secret, server_secret)
+        Ok((new, client_secret, server_secret))
     }
 }
 
 pub struct KeyScheduleHandshake {
     ks: KeySchedule,
-    client_handshake_traffic_secret: hkdf::Prk,
-    server_handshake_traffic_secret: hkdf::Prk,
+    client_handshake_traffic_secret: Vec<u8>,
+    server_handshake_traffic_secret: Vec<u8>,
 }
 
 impl KeyScheduleHandshake {
-    pub fn sign_server_finish(&self, hs_hash: &Digest) -> hmac::Tag {
-        self.sign_server_finish_raw(hs_hash.as_ref())
-    }
-
-    pub fn sign_server_finish_raw(&self, hs_hash: &[u8]) -> hmac::Tag {
+    /// The server's Finished over the transcript hash `hs_hash` (RFC 9846 §4.5.3)
+    pub fn sign_server_finish_raw(&self, hs_hash: &[u8]) -> CryptoResult<Vec<u8>> {
         self.ks
-            .sign_finish_raw(&self.server_handshake_traffic_secret, hs_hash)
+            .sign_verify_data_raw(&self.server_handshake_traffic_secret, hs_hash)
     }
 
-    pub fn client_key(&self) -> &hkdf::Prk {
+    pub fn client_key(&self) -> &[u8] {
         &self.client_handshake_traffic_secret
-    }
-
-    pub fn into_traffic_with_client_finished_pending(
-        self,
-        hs_hash: Digest,
-        key_log: &dyn KeyLog,
-        client_random: &[u8; 32],
-    ) -> (
-        KeyScheduleTrafficWithClientFinishedPending,
-        hkdf::Prk,
-        hkdf::Prk,
-    ) {
-        self.into_traffic_with_client_finished_pending_raw(hs_hash.as_ref(), key_log, client_random)
     }
 
     pub fn into_traffic_with_client_finished_pending_raw(
@@ -222,12 +206,12 @@ impl KeyScheduleHandshake {
         hs_hash: &[u8],
         key_log: &dyn KeyLog,
         client_random: &[u8; 32],
-    ) -> (
+    ) -> CryptoResult<(
         KeyScheduleTrafficWithClientFinishedPending,
-        hkdf::Prk,
-        hkdf::Prk,
-    ) {
-        let traffic = KeyScheduleTraffic::new(self.ks, hs_hash, key_log, client_random);
+        Vec<u8>,
+        Vec<u8>,
+    )> {
+        let traffic = KeyScheduleTraffic::new(self.ks, hs_hash, key_log, client_random)?;
 
         let client_secret = traffic.current_client_traffic_secret.clone();
         let server_secret = traffic.current_server_traffic_secret.clone();
@@ -237,7 +221,7 @@ impl KeyScheduleHandshake {
             traffic,
         };
 
-        (new, client_secret, server_secret)
+        Ok((new, client_secret, server_secret))
     }
 }
 
@@ -246,44 +230,38 @@ impl KeyScheduleHandshake {
 /// Note: Retains the ability to calculate the client's finished verify_data. The traffic stage key
 /// schedule can be extracted from it through signing the client finished hash.
 pub struct KeyScheduleTrafficWithClientFinishedPending {
-    handshake_client_traffic_secret: hkdf::Prk,
+    handshake_client_traffic_secret: Vec<u8>,
     traffic: KeyScheduleTraffic,
 }
 
 impl KeyScheduleTrafficWithClientFinishedPending {
-    pub fn client_key(&self) -> &hkdf::Prk {
+    pub fn client_key(&self) -> &[u8] {
         &self.handshake_client_traffic_secret
     }
 
-    pub fn sign_client_finish(
-        self,
-        hs_hash: &Digest,
-    ) -> (KeyScheduleTraffic, hmac::Tag, hkdf::Prk) {
-        self.sign_client_finish_raw(hs_hash.as_ref())
-    }
-
+    /// The client's Finished over the transcript hash `hs_hash`, with the traffic key schedule and
+    /// the client's application traffic secret
     pub fn sign_client_finish_raw(
         self,
         hs_hash: &[u8],
-    ) -> (KeyScheduleTraffic, hmac::Tag, hkdf::Prk) {
+    ) -> CryptoResult<(KeyScheduleTraffic, Vec<u8>, Vec<u8>)> {
         let tag = self
             .traffic
             .ks
-            .sign_finish_raw(&self.handshake_client_traffic_secret, hs_hash);
+            .sign_verify_data_raw(&self.handshake_client_traffic_secret, hs_hash)?;
 
         let client_secret = self.traffic.current_client_traffic_secret.clone();
 
-        (self.traffic, tag, client_secret)
+        Ok((self.traffic, tag, client_secret))
     }
 }
 
-/// KeySchedule during traffic stage.  All traffic & exporter keys are guaranteed
-/// to be available.
+/// KeySchedule during traffic stage. All traffic & exporter keys are guaranteed to be available.
 pub struct KeyScheduleTraffic {
     ks: KeySchedule,
-    current_client_traffic_secret: hkdf::Prk,
-    current_server_traffic_secret: hkdf::Prk,
-    current_exporter_secret: hkdf::Prk,
+    current_client_traffic_secret: Vec<u8>,
+    current_server_traffic_secret: Vec<u8>,
+    current_exporter_secret: Vec<u8>,
 }
 
 impl KeyScheduleTraffic {
@@ -292,69 +270,67 @@ impl KeyScheduleTraffic {
         hs_hash: &[u8],
         key_log: &dyn KeyLog,
         client_random: &[u8; 32],
-    ) -> Self {
-        ks.input_empty();
+    ) -> CryptoResult<Self> {
+        ks.input_empty()?;
 
         let current_client_traffic_secret = ks.derive_logged_secret(
             SecretKind::ClientApplicationTrafficSecret,
             hs_hash,
             key_log,
             client_random,
-        );
+        )?;
 
         let current_server_traffic_secret = ks.derive_logged_secret(
             SecretKind::ServerApplicationTrafficSecret,
             hs_hash,
             key_log,
             client_random,
-        );
+        )?;
 
         let current_exporter_secret = ks.derive_logged_secret(
             SecretKind::ExporterMasterSecret,
             hs_hash,
             key_log,
             client_random,
-        );
+        )?;
 
-        Self {
+        Ok(Self {
             ks,
             current_client_traffic_secret,
             current_server_traffic_secret,
             current_exporter_secret,
-        }
+        })
     }
 
-    pub fn next_server_application_traffic_secret(&mut self) -> hkdf::Prk {
-        let secret = self.ks.derive_next(&self.current_server_traffic_secret);
+    pub fn next_server_application_traffic_secret(&mut self) -> CryptoResult<Vec<u8>> {
+        let secret = self.ks.derive_next(&self.current_server_traffic_secret)?;
         self.current_server_traffic_secret = secret.clone();
-        secret
+        Ok(secret)
     }
 
-    pub fn next_client_application_traffic_secret(&mut self) -> hkdf::Prk {
-        let secret = self.ks.derive_next(&self.current_client_traffic_secret);
+    pub fn next_client_application_traffic_secret(&mut self) -> CryptoResult<Vec<u8>> {
+        let secret = self.ks.derive_next(&self.current_client_traffic_secret)?;
         self.current_client_traffic_secret = secret.clone();
-        secret
+        Ok(secret)
     }
 
-    pub fn resumption_master_secret_and_derive_ticket_psk(
-        &self,
-        hs_hash: &Digest,
-        nonce: &[u8],
-    ) -> Vec<u8> {
-        self.resumption_master_secret_and_derive_ticket_psk_raw(hs_hash.as_ref(), nonce)
-    }
-
+    /// The PSK of a ticket (RFC 9846 §4.7.1), from the transcript hash up to the client's Finished
     pub fn resumption_master_secret_and_derive_ticket_psk_raw(
         &self,
         hs_hash: &[u8],
         nonce: &[u8],
-    ) -> Vec<u8> {
+    ) -> CryptoResult<Vec<u8>> {
         let resumption_master_secret = self.ks.derive(
-            self.ks.algorithm(),
             SecretKind::ResumptionMasterSecret,
             hs_hash,
-        );
-        self.ks.derive_ticket_psk(&resumption_master_secret, nonce)
+            self.ks.hash.output_len(),
+        )?;
+        self.ks.hash.hkdf_expand_label(
+            &resumption_master_secret,
+            b"resumption",
+            nonce,
+            self.ks.hash.output_len(),
+        )
     }
 
     pub fn export_keying_material(
@@ -362,51 +338,49 @@ impl KeyScheduleTraffic {
         out: &mut [u8],
         label: &[u8],
         context: Option<&[u8]>,
-    ) -> Result<(), Error> {
-        self.ks
-            .export_keying_material(&self.current_exporter_secret, out, label, context)
+    ) -> CryptoResult<()> {
+        let hash = self.ks.hash;
+        let secret = hash.derive_secret(&self.current_exporter_secret, label, &hash.digest(&[]))?;
+        let exported = hash.hkdf_expand_label(
+            &secret,
+            b"exporter",
+            &hash.digest(context.unwrap_or(&[])),
+            out.len(),
+        )?;
+        out.copy_from_slice(&exported);
+        Ok(())
     }
 }
 
 impl KeySchedule {
-    fn new(algorithm: hkdf::Algorithm, secret: &[u8]) -> Self {
-        let zeroes = [0u8; digest::MAX_OUTPUT_LEN];
-        let salt = hkdf::Salt::new(algorithm, &zeroes[..algorithm.len()]);
+    fn new(hash: HashAlg, secret: &[u8]) -> Self {
         Self {
-            current: salt.extract(secret),
-            algorithm,
+            // the salt of the early secret is a string of HashLen zeros (RFC 9846 §7.1)
+            current: hash.hkdf_extract(&vec![0; hash.output_len()], secret),
+            hash,
         }
     }
 
-    #[inline]
-    fn algorithm(&self) -> hkdf::Algorithm {
-        self.algorithm
-    }
-
-    fn new_with_empty_secret(algorithm: hkdf::Algorithm) -> Self {
-        let zeroes = [0u8; digest::MAX_OUTPUT_LEN];
-        Self::new(algorithm, &zeroes[..algorithm.len()])
+    fn new_with_empty_secret(hash: HashAlg) -> Self {
+        Self::new(hash, &vec![0; hash.output_len()])
     }
 
     /// Input the empty secret.
-    fn input_empty(&mut self) {
-        let zeroes = [0u8; digest::MAX_OUTPUT_LEN];
-        self.input_secret(&zeroes[..self.algorithm.len()]);
+    fn input_empty(&mut self) -> CryptoResult<()> {
+        self.input_secret(&vec![0; self.hash.output_len()])
     }
 
     /// Input the given secret.
-    fn input_secret(&mut self, secret: &[u8]) {
-        let salt: hkdf::Salt = self.derive_for_empty_hash(SecretKind::DerivedSecret);
-        self.current = salt.extract(secret);
+    fn input_secret(&mut self, secret: &[u8]) -> CryptoResult<()> {
+        let salt = self.derive_for_empty_hash(SecretKind::DerivedSecret)?;
+        self.current = self.hash.hkdf_extract(&salt, secret);
+        Ok(())
     }
 
-    /// Derive a secret of given `kind`, using current handshake hash `hs_hash`.
-    fn derive<T, L>(&self, key_type: L, kind: SecretKind, hs_hash: &[u8]) -> T
-    where
-        T: for<'a> From<hkdf::Okm<'a, L>>,
-        L: hkdf::KeyType,
-    {
-        hkdf_expand(&self.current, key_type, kind.to_bytes(), hs_hash)
+    /// Derive a secret of given `kind` and length, using current handshake hash `hs_hash`.
+    fn derive(&self, kind: SecretKind, hs_hash: &[u8], len: usize) -> CryptoResult<Vec<u8>> {
+        self.hash
+            .hkdf_expand_label(&self.current, kind.to_bytes(), hs_hash, len)
     }
 
     fn derive_logged_secret(
@@ -415,169 +389,59 @@ impl KeySchedule {
         hs_hash: &[u8],
         key_log: &dyn KeyLog,
         client_random: &[u8; 32],
-    ) -> hkdf::Prk {
-        let log_label = kind.log_label().expect("not a loggable secret");
-        if key_log.will_log(log_label) {
-            let secret = self
-                .derive::<PayloadU8, _>(PayloadU8Len(self.algorithm.len()), kind, hs_hash)
-                .into_inner();
-            key_log.log(log_label, client_random, &secret);
+    ) -> CryptoResult<Vec<u8>> {
+        let secret = self.derive(kind, hs_hash, self.hash.output_len())?;
+        if let Some(log_label) = kind.log_label() {
+            if key_log.will_log(log_label) {
+                key_log.log(log_label, client_random, &secret);
+            }
         }
-        self.derive(self.algorithm, kind, hs_hash)
+        Ok(secret)
     }
 
-    /// Derive a secret of given `kind` using the hash of the empty string
-    /// for the handshake hash.  Useful only for
-    /// `SecretKind::ResumptionPSKBinderKey` and
-    /// `SecretKind::DerivedSecret`.
-    fn derive_for_empty_hash<T>(&self, kind: SecretKind) -> T
-    where
-        T: for<'a> From<hkdf::Okm<'a, hkdf::Algorithm>>,
-    {
-        let digest_alg = self.algorithm.hmac_algorithm().digest_algorithm();
-        let empty_hash = digest::digest(digest_alg, &[]);
-        self.derive(self.algorithm, kind, empty_hash.as_ref())
+    /// Derive a secret of given `kind` using the hash of the empty string for the handshake hash.
+    /// Useful only for `SecretKind::ResumptionPSKBinderKey` and `SecretKind::DerivedSecret`.
+    fn derive_for_empty_hash(&self, kind: SecretKind) -> CryptoResult<Vec<u8>> {
+        let empty_hash = self.hash.digest(&[]);
+        self.derive(kind, &empty_hash, self.hash.output_len())
     }
 
-    /// Sign the finished message consisting of `hs_hash` using a current
-    /// traffic secret.
-    fn sign_finish(&self, base_key: &hkdf::Prk, hs_hash: &Digest) -> hmac::Tag {
-        self.sign_finish_raw(base_key, hs_hash.as_ref())
+    /// The verify_data of a Finished, or a binder: HMAC(finished_key, hs_hash) with
+    /// finished_key = HKDF-Expand-Label(base_key, "finished", "", HashLen) (RFC 9846 §4.5.3)
+    fn sign_verify_data_raw(&self, base_key: &[u8], hs_hash: &[u8]) -> CryptoResult<Vec<u8>> {
+        let finished_key =
+            self.hash
+                .hkdf_expand_label(base_key, b"finished", &[], self.hash.output_len())?;
+        Ok(self.hash.hmac(&finished_key, &[hs_hash]))
     }
 
-    fn sign_finish_raw(&self, base_key: &hkdf::Prk, hs_hash: &[u8]) -> hmac::Tag {
-        self.sign_verify_data_raw(base_key, hs_hash)
-    }
-
-    /// Sign the finished message consisting of `hs_hash` using the key material
-    /// `base_key`.
-    fn sign_verify_data(&self, base_key: &hkdf::Prk, hs_hash: &Digest) -> hmac::Tag {
-        self.sign_verify_data_raw(base_key, hs_hash.as_ref())
-    }
-
-    fn sign_verify_data_raw(&self, base_key: &hkdf::Prk, hs_hash: &[u8]) -> hmac::Tag {
-        let hmac_alg = self.algorithm.hmac_algorithm();
-        let hmac_key = hkdf_expand(base_key, hmac_alg, b"finished", &[]);
-        hmac::sign(&hmac_key, hs_hash)
-    }
-
-    /// Derive the next application traffic secret, returning it.
-    fn derive_next(&self, base_key: &hkdf::Prk) -> hkdf::Prk {
-        hkdf_expand(base_key, self.algorithm, b"traffic upd", &[])
-    }
-
-    /// Derive the PSK to use given a resumption_master_secret and
-    /// ticket_nonce.
-    fn derive_ticket_psk(&self, rms: &hkdf::Prk, nonce: &[u8]) -> Vec<u8> {
-        let payload: PayloadU8 = hkdf_expand(
-            rms,
-            PayloadU8Len(self.algorithm.len()),
-            b"resumption",
-            nonce,
-        );
-        payload.into_inner()
-    }
-
-    fn export_keying_material(
-        &self,
-        current_exporter_secret: &hkdf::Prk,
-        out: &mut [u8],
-        label: &[u8],
-        context: Option<&[u8]>,
-    ) -> Result<(), Error> {
-        let digest_alg = self.algorithm.hmac_algorithm().digest_algorithm();
-
-        let h_empty = digest::digest(digest_alg, &[]);
-        let secret: hkdf::Prk = hkdf_expand(
-            current_exporter_secret,
-            self.algorithm,
-            label,
-            h_empty.as_ref(),
-        );
-
-        let h_context = digest::digest(digest_alg, context.unwrap_or(&[]));
-
-        // TODO: Test what happens when this fails
-        hkdf_expand_info(
-            &secret,
-            PayloadU8Len(out.len()),
-            b"exporter",
-            h_context.as_ref(),
-            |okm| okm.fill(out),
-        )
-        .map_err(|_| Error::General("exporting too much".to_string()))
+    /// Derive the next application traffic secret, returning it (RFC 9846 §7.2).
+    fn derive_next(&self, base_key: &[u8]) -> CryptoResult<Vec<u8>> {
+        self.hash
+            .hkdf_expand_label(base_key, b"traffic upd", &[], self.hash.output_len())
     }
 }
 
-pub fn hkdf_expand<T, L>(secret: &hkdf::Prk, key_type: L, label: &[u8], context: &[u8]) -> T
-where
-    T: for<'a> From<hkdf::Okm<'a, L>>,
-    L: hkdf::KeyType,
-{
-    hkdf_expand_info(secret, key_type, label, context, |okm| okm.into())
+/// The traffic key of `secret` for `aead` (RFC 9846 §7.3)
+pub fn derive_traffic_key(hash: HashAlg, secret: &[u8], aead: AeadAlg) -> CryptoResult<Vec<u8>> {
+    hash.hkdf_expand_label(secret, b"key", &[], aead.key_len())
 }
 
-fn hkdf_expand_info<F, T, L>(
-    secret: &hkdf::Prk,
-    key_type: L,
-    label: &[u8],
-    context: &[u8],
-    f: F,
-) -> T
-where
-    F: for<'b> FnOnce(hkdf::Okm<'b, L>) -> T,
-    L: hkdf::KeyType,
-{
-    const LABEL_PREFIX: &[u8] = b"tls13 ";
-
-    let output_len = u16::to_be_bytes(key_type.len() as u16);
-    let label_len = u8::to_be_bytes((LABEL_PREFIX.len() + label.len()) as u8);
-    let context_len = u8::to_be_bytes(context.len() as u8);
-
-    let info = &[
-        &output_len[..],
-        &label_len[..],
-        LABEL_PREFIX,
-        label,
-        &context_len[..],
-        context,
-    ];
-    let okm = secret.expand(info, key_type).unwrap();
-
-    f(okm)
-}
-
-pub struct PayloadU8Len(pub usize);
-impl hkdf::KeyType for PayloadU8Len {
-    fn len(&self) -> usize {
-        self.0
-    }
-}
-
-impl From<hkdf::Okm<'_, PayloadU8Len>> for PayloadU8 {
-    fn from(okm: hkdf::Okm<PayloadU8Len>) -> Self {
-        let mut r = vec![0u8; okm.len().0];
-        okm.fill(&mut r[..]).unwrap();
-        Self::new(r)
-    }
-}
-
-pub fn derive_traffic_key(
-    secret: &hkdf::Prk,
-    aead_algorithm: &'static aead::Algorithm,
-) -> aead::UnboundKey {
-    hkdf_expand(secret, aead_algorithm, b"key", &[])
-}
-
-pub fn derive_traffic_iv(secret: &hkdf::Prk) -> Iv {
-    hkdf_expand(secret, IvLen, b"iv", &[])
+/// The traffic IV of `secret` for `aead` (RFC 9846 §7.3)
+pub fn derive_traffic_iv(hash: HashAlg, secret: &[u8], aead: AeadAlg) -> CryptoResult<Iv> {
+    Ok(Iv::copy(&hash.hkdf_expand_label(
+        secret,
+        b"iv",
+        &[],
+        aead.nonce_len(),
+    )?))
 }
 
 #[cfg(test)]
 mod tests {
-    use ring::{aead, hkdf};
-
     use super::{derive_traffic_iv, derive_traffic_key, KeySchedule, SecretKind};
+    use crate::tls::crypto::aead::AeadAlg;
+    use crate::tls::crypto::hash::HashAlg;
     use crate::tls::rustls::key_log::KeyLog;
 
     #[test_log::test]
@@ -661,9 +525,8 @@ mod tests {
             0x0d, 0xb2, 0x8f, 0x98, 0x85, 0x86, 0xa1, 0xb7, 0xe4, 0xd5, 0xc6, 0x9c,
         ];
 
-        let hkdf = hkdf::HKDF_SHA256;
-        let mut ks = KeySchedule::new_with_empty_secret(hkdf);
-        ks.input_secret(&ecdhe_secret);
+        let mut ks = KeySchedule::new_with_empty_secret(HashAlg::Sha256);
+        ks.input_secret(&ecdhe_secret).unwrap();
 
         assert_traffic_secret(
             &ks,
@@ -683,7 +546,7 @@ mod tests {
             &server_hts_iv,
         );
 
-        ks.input_empty();
+        ks.input_empty().unwrap();
 
         assert_traffic_secret(
             &ks,
@@ -719,30 +582,13 @@ mod tests {
             }
         }
         let log = Log(expected_traffic_secret);
-        let traffic_secret = ks.derive_logged_secret(kind, hash, &log, &[0; 32]);
+        let traffic_secret = ks.derive_logged_secret(kind, hash, &log, &[0; 32]).unwrap();
+        assert_eq!(traffic_secret, expected_traffic_secret);
 
-        // Since we can't test key equality, we test the output of sealing with the key instead.
-        let aead_alg = &aead::AES_128_GCM;
-        let key = derive_traffic_key(&traffic_secret, aead_alg);
-        let seal_output = seal_zeroes(key);
-        let expected_key = aead::UnboundKey::new(aead_alg, expected_key).unwrap();
-        let expected_seal_output = seal_zeroes(expected_key);
-        assert_eq!(seal_output, expected_seal_output);
-        assert!(seal_output.len() >= 48); // Sanity check.
+        let key = derive_traffic_key(HashAlg::Sha256, &traffic_secret, AeadAlg::Aes128Gcm).unwrap();
+        assert_eq!(key, expected_key);
 
-        let iv = derive_traffic_iv(&traffic_secret);
+        let iv = derive_traffic_iv(HashAlg::Sha256, &traffic_secret, AeadAlg::Aes128Gcm).unwrap();
         assert_eq!(iv.value(), expected_iv);
-    }
-
-    fn seal_zeroes(key: aead::UnboundKey) -> Vec<u8> {
-        let key = aead::LessSafeKey::new(key);
-        let mut seal_output = vec![0; 32];
-        key.seal_in_place_append_tag(
-            aead::Nonce::assume_unique_for_key([0; aead::NONCE_LEN]),
-            aead::Aad::empty(),
-            &mut seal_output,
-        )
-        .unwrap();
-        seal_output
     }
 }

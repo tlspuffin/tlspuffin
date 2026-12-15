@@ -6,37 +6,28 @@ use puffin::codec::{Codec, Reader};
 use puffin::protocol::{OpaqueProtocolMessageFlight, ProtocolMessageFlight};
 
 use crate::protocol::{MessageFlight, OpaqueMessageFlight};
-use crate::tls::key_exchange::{tls12_key_exchange, tls12_new_secrets};
+use crate::tls::crypto_tables::SuiteParams;
+use crate::tls::key_exchange::{tls12_new_secrets, tls12_public_key};
 use crate::tls::key_schedule::*;
 use crate::tls::rustls::conn::Side;
 use crate::tls::rustls::hash_hs::HandshakeHash;
 use crate::tls::rustls::key::Certificate;
-use crate::tls::rustls::msgs::base::{Payload, PayloadU8};
+use crate::tls::rustls::msgs::base::{Payload, PayloadU16, PayloadU8};
 use crate::tls::rustls::msgs::enums::{CipherSuite, HandshakeType, NamedGroup, SignatureScheme};
 use crate::tls::rustls::msgs::handshake::{
     CertificateEntries, CertificateEntry, ClientECDHParams, DigitallySignedStruct,
-    ECDHEServerKeyExchange, HandshakeMessagePayload, HandshakePayload, Random, ServerECDHParams,
+    HandshakeMessagePayload, HandshakePayload, Random, ServerECDHParams,
 };
 use crate::tls::rustls::msgs::message::{Message, MessagePayload, OpaqueMessage, PlainMessage};
-use crate::tls::rustls::suites::SupportedCipherSuite;
-use crate::tls::rustls::tls12::{
-    self, TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-    TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-};
+use crate::tls::rustls::tls13;
 use crate::tls::rustls::tls13::key_schedule::KeyScheduleEarly;
-use crate::tls::rustls::tls13::{
-    TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256,
-};
-use crate::tls::sign::rsa_sign;
 
 // ----
 // seed_client_attacker()
 // ----
 
 pub fn fn_new_transcript() -> Result<HandshakeHash, FnError> {
-    let suite = &crate::tls::rustls::tls13::TLS13_AES_128_GCM_SHA256;
-
-    let transcript = HandshakeHash::new(suite.hash_algorithm());
+    let transcript = HandshakeHash::new();
     Ok(transcript)
 }
 
@@ -50,9 +41,7 @@ pub fn fn_append_transcript(
 }
 
 pub fn fn_new_hrr_transcript(original_client_hello: &Message) -> Result<HandshakeHash, FnError> {
-    let suite = &crate::tls::rustls::tls13::TLS13_AES_128_GCM_SHA256;
-
-    let mut transcript = HandshakeHash::new(suite.hash_algorithm());
+    let mut transcript = HandshakeHash::new();
     transcript.add_message(original_client_hello);
     transcript.rollup_for_hrr();
     Ok(transcript)
@@ -132,24 +121,6 @@ pub fn fn_append_opaque_flight(
     let mut new_flight = flight.clone();
     new_flight.messages.push(msg.clone());
     Ok(new_flight)
-}
-
-pub fn suite_as_supported_suite(suite: &CipherSuite) -> Result<SupportedCipherSuite, FnError> {
-    match suite {
-        CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 => {
-            Ok(TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
-        }
-        CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => {
-            Ok(TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384)
-        }
-        CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => {
-            Ok(TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256)
-        }
-        CipherSuite::TLS13_AES_128_GCM_SHA256 => Ok(TLS13_AES_128_GCM_SHA256),
-        CipherSuite::TLS13_AES_256_GCM_SHA384 => Ok(TLS13_AES_256_GCM_SHA384),
-        CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => Ok(TLS13_CHACHA20_POLY1305_SHA256),
-        _ => Err(FnError::Crypto("Unsupported ciphersuite".into())),
-    }
 }
 
 /// Decrypt encrypted handshake messages from a `MessageFlight` and return a Flight of decrypted
@@ -248,7 +219,7 @@ pub fn fn_decrypt_multiple_handshake_messages(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<Vec<Message>, FnError> {
-    let supported_suite = suite_as_supported_suite(suite)?;
+    let params = SuiteParams::tls13(suite)?;
 
     let (key, _) = tls13_handshake_traffic_secret(
         server_hello_transcript,
@@ -257,13 +228,10 @@ pub fn fn_decrypt_multiple_handshake_messages(
         !*client,
         group,
         client_random,
-        &supported_suite,
+        &params,
     )?;
 
-    let decrypter = supported_suite
-        .tls13()
-        .ok_or_else(|| FnError::Crypto("No tls 1.3 suite".to_owned()))?
-        .derive_decrypter(&key);
+    let decrypter = tls13::derive_decrypter(&params, &key)?;
     let message = decrypter
         .decrypt(
             PlainMessage::from(application_data.clone()).into_unencrypted_opaque(),
@@ -296,20 +264,17 @@ pub fn fn_decrypt_multiple_handshake_messages_with_secret(
     suite: &CipherSuite,
     extracted_shared_secret: &Vec<u8>,
 ) -> Result<Vec<Message>, FnError> {
-    let supported_suite = suite_as_supported_suite(suite)?;
+    let params = SuiteParams::tls13(suite)?;
 
     let (key, _) = tls13_handshake_traffic_secret_from_shared_secret(
         server_hello_transcript,
         client_random,
         !*client,
-        &supported_suite,
+        &params,
         extracted_shared_secret,
     )?;
 
-    let decrypter = supported_suite
-        .tls13()
-        .ok_or_else(|| FnError::Crypto("No tls 1.3 suite".to_owned()))?
-        .derive_decrypter(&key);
+    let decrypter = tls13::derive_decrypter(&params, &key)?;
     let message = decrypter
         .decrypt(
             PlainMessage::from(application_data.clone()).into_unencrypted_opaque(),
@@ -457,7 +422,7 @@ pub fn fn_decrypt_application(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<Message, FnError> {
-    let supported_suite = suite_as_supported_suite(suite)?;
+    let params = SuiteParams::tls13(suite)?;
 
     let (key, _) = tls13_application_traffic_secret(
         server_hello_transcript,
@@ -467,12 +432,9 @@ pub fn fn_decrypt_application(
         group,
         !*client,
         client_random,
-        &supported_suite,
+        &params,
     )?;
-    let decrypter = supported_suite
-        .tls13()
-        .ok_or_else(|| FnError::Crypto("No tls 1.3 suite".to_owned()))?
-        .derive_decrypter(&key);
+    let decrypter = tls13::derive_decrypter(&params, &key)?;
     let message = decrypter
         .decrypt(
             PlainMessage::from(application_data.clone()).into_unencrypted_opaque(),
@@ -497,7 +459,7 @@ pub fn fn_encrypt_handshake(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<OpaqueMessage, FnError> {
-    let supported_suite = suite_as_supported_suite(suite)?;
+    let params = SuiteParams::tls13(suite)?;
 
     let (key, _) = tls13_handshake_traffic_secret(
         server_hello,
@@ -506,12 +468,9 @@ pub fn fn_encrypt_handshake(
         *client,
         group,
         client_random,
-        &supported_suite,
+        &params,
     )?;
-    let encrypter = supported_suite
-        .tls13()
-        .ok_or_else(|| FnError::Crypto("No tls 1.3 suite".to_owned()))?
-        .derive_encrypter(&key);
+    let encrypter = tls13::derive_encrypter(&params, &key)?;
     let application_data = encrypter
         .encrypt(PlainMessage::from(some_message.clone()).borrow(), *sequence)
         .map_err(|_err| FnError::Crypto("Failed to encrypt it fn_encrypt_handshake".to_string()))?;
@@ -537,7 +496,7 @@ pub fn fn_encrypt_handshake_opaque(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<OpaqueMessage, FnError> {
-    let supported_suite = suite_as_supported_suite(suite)?;
+    let params = SuiteParams::tls13(suite)?;
 
     let (key, _) = tls13_handshake_traffic_secret(
         server_hello,
@@ -546,12 +505,9 @@ pub fn fn_encrypt_handshake_opaque(
         *client,
         group,
         client_random,
-        &supported_suite,
+        &params,
     )?;
-    let encrypter = supported_suite
-        .tls13()
-        .ok_or_else(|| FnError::Crypto("No tls 1.3 suite".to_owned()))?
-        .derive_encrypter(&key);
+    let encrypter = tls13::derive_encrypter(&params, &key)?;
     let application_data = encrypter
         .encrypt(
             some_message.clone().into_plain_message().borrow(),
@@ -574,7 +530,7 @@ pub fn fn_encrypt_application(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<OpaqueMessage, FnError> {
-    let supported_suite = suite_as_supported_suite(suite)?;
+    let params = SuiteParams::tls13(suite)?;
 
     let (key, _) = tls13_application_traffic_secret(
         server_hello_transcript,
@@ -584,12 +540,9 @@ pub fn fn_encrypt_application(
         group,
         true,
         client_random,
-        &supported_suite,
+        &params,
     )?;
-    let encrypter = supported_suite
-        .tls13()
-        .ok_or_else(|| FnError::Crypto("No tls 1.3 suite".to_owned()))?
-        .derive_encrypter(&key);
+    let encrypter = tls13::derive_encrypter(&params, &key)?;
     let application_data = encrypter
         .encrypt(PlainMessage::from(some_message.clone()).borrow(), *sequence)
         .map_err(|_err| {
@@ -608,7 +561,7 @@ pub fn fn_derive_psk(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<Vec<u8>, FnError> {
-    let supported_suite = suite_as_supported_suite(suite)?;
+    let params = SuiteParams::tls13(suite)?;
     let psk = tls13_derive_psk(
         server_hello,
         server_finished,
@@ -617,7 +570,7 @@ pub fn fn_derive_psk(
         new_ticket_nonce,
         group,
         client_random,
-        &supported_suite,
+        &params,
     )?;
 
     Ok(psk)
@@ -628,7 +581,8 @@ pub fn fn_derive_binder(
     psk: &Vec<u8>,
     suite: &CipherSuite,
 ) -> Result<Vec<u8>, FnError> {
-    let client_hello_payload: HandshakeMessagePayload = match full_client_hello.payload.clone() {
+    let mut client_hello_payload: HandshakeMessagePayload = match full_client_hello.payload.clone()
+    {
         MessagePayload::Handshake(payload) => Some(payload),
         _ => None,
     }
@@ -636,27 +590,26 @@ pub fn fn_derive_binder(
         FnError::Malformed("Only can fill binder in HandshakeMessagePayload".to_owned())
     })?;
 
-    let supported_suite = suite_as_supported_suite(suite)?;
-    let hkdf_alg = supported_suite
-        .tls13()
-        .ok_or_else(|| FnError::Crypto("No tls 1.3 suite".to_owned()))?
-        .hkdf_algorithm;
-    let suite_hash = supported_suite.hash_algorithm();
+    let params = SuiteParams::tls13(suite)?;
 
-    let transcript = HandshakeHash::new(suite_hash);
+    // The lengths of the truncated ClientHello are "set as if binders of the correct lengths were
+    // present" (RFC 9846 §4.3.11.2): a binder of the suite's hash length, as fn_fill_binder puts
+    // in, whatever the placeholder of the ClientHello (fn_preshared_keys_extension_empty_binder
+    // gives a SHA-256 one).
+    if let HandshakePayload::ClientHello(ch) = &mut client_hello_payload.payload {
+        ch.set_psk_binder(vec![0u8; params.hash.output_len()]);
+    }
 
     // RFC: The "pre_shared_key" extension MUST be the last extension in the ClientHello
     // The binder is calculated over the clienthello, but doesn't include itself or its
     // length, or the length of its container.
     let binder_plaintext = client_hello_payload.get_encoding_for_binder_signing();
-    let handshake_hash = transcript.get_hash_given(&binder_plaintext);
+    let handshake_hash = params.hash.digest(&binder_plaintext);
 
     // Run a fake key_schedule to simulate what the server will do if it chooses
     // to resume.
-    let key_schedule = KeyScheduleEarly::new(hkdf_alg, psk);
-    let real_binder = key_schedule.resumption_psk_binder_key_and_sign_verify_data(&handshake_hash);
-
-    Ok(Vec::from(real_binder.as_ref()))
+    let key_schedule = KeyScheduleEarly::new(params.hash, psk);
+    Ok(key_schedule.resumption_psk_binder_key_and_sign_verify_data(&handshake_hash)?)
 }
 
 pub fn fn_fill_binder(full_client_hello: &Message, binder: &Vec<u8>) -> Result<Message, FnError> {
@@ -724,9 +677,7 @@ pub fn fn_get_ticket_nonce(new_ticket: &Message) -> Result<Vec<u8>, FnError> {
 // ----
 
 pub fn fn_new_transcript12() -> Result<HandshakeHash, FnError> {
-    let suite = &tls12::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
-
-    let transcript = HandshakeHash::new(suite.hash_algorithm());
+    let transcript = HandshakeHash::new();
     Ok(transcript)
 }
 
@@ -744,36 +695,63 @@ pub fn fn_decode_client_ecdh_pubkey(data: &Vec<u8>) -> Result<Vec<u8>, FnError> 
     Ok(params.public.0)
 }
 
+/// The ServerECDHParams of a named curve (RFC 8422 §5.4): curve type `named_curve`, the group,
+/// and the point `public`.
+pub fn fn_ecdh_params12(group: &NamedGroup, public: &Vec<u8>) -> Result<Vec<u8>, FnError> {
+    let mut buf = Vec::new();
+    ServerECDHParams::new(*group, public).encode(&mut buf);
+    Ok(buf)
+}
+
+/// What the signature of a TLS 1.2 ServerKeyExchange signs (RFC 5246 §7.4.3, RFC 8422 §5.4):
+/// `client_random || server_random || params`.
+pub fn fn_server_key_exchange_signed_content12(
+    client_random: &Random,
+    server_random: &Random,
+    params: &Vec<u8>,
+) -> Result<Vec<u8>, FnError> {
+    let mut content = Vec::with_capacity(64 + params.len());
+    content.extend_from_slice(&client_random.0);
+    content.extend_from_slice(&server_random.0);
+    content.extend_from_slice(params);
+    Ok(content)
+}
+
+/// The body of a TLS 1.2 ServerKeyExchange: the key-exchange parameters, then the signature
+/// with its scheme (`DigitallySigned`, RFC 5246 §4.7).
+pub fn fn_server_key_exchange_body12(
+    params: &Vec<u8>,
+    scheme: &SignatureScheme,
+    signature: &PayloadU16,
+) -> Result<Vec<u8>, FnError> {
+    let mut body = params.clone();
+    DigitallySignedStruct {
+        scheme: *scheme,
+        sig: signature.clone(),
+    }
+    .encode(&mut body);
+    Ok(body)
+}
+
+/// Deprecated, kept to read the traces and witnesses that use it (`[no_mutate]`): the body of
+/// the ServerKeyExchange of the attacker's key for `group`, signed in `rsa_pkcs1_sha256`, which
+/// fn_ecdh_params12, fn_server_key_exchange_signed_content12, fn_sign and
+/// fn_server_key_exchange_body12 build with any group and scheme.
 pub fn fn_sign_rsa_ecdhe_server_key_exchange12(
     group: &NamedGroup,
     client_random: &Random,
     server_random: &Random,
     private_key: &Vec<u8>,
 ) -> Result<Vec<u8>, FnError> {
-    let kx = tls12_key_exchange(group)?;
-    let params = ServerECDHParams::new(*group, kx.pubkey.as_ref());
-
-    // Assemble the TLS 1.2 signed data: client_random || server_random || ServerECDHParams
-    let mut params_bytes = Vec::new();
-    params.encode(&mut params_bytes);
-    let mut message = Vec::new();
-    message.extend_from_slice(&client_random.0);
-    message.extend_from_slice(&server_random.0);
-    message.extend_from_slice(&params_bytes);
-
+    let params = fn_ecdh_params12(group, &tls12_public_key(group)?)?;
     let scheme = SignatureScheme::RSA_PKCS1_SHA256;
-    let sig = rsa_sign(&message, private_key, &scheme)?;
-
-    let dss = DigitallySignedStruct::new(scheme, sig);
-    let ske = ECDHEServerKeyExchange { params, dss };
-    let mut buf = Vec::new();
-    ske.encode(&mut buf);
-    Ok(buf)
+    let content = fn_server_key_exchange_signed_content12(client_random, server_random, &params)?;
+    let signature = crate::tls::fn_impl::fn_sign(&scheme, private_key, &content)?;
+    fn_server_key_exchange_body12(&params, &scheme, &PayloadU16::new(signature))
 }
 
 pub fn fn_new_pubkey12(group: &NamedGroup) -> Result<Vec<u8>, FnError> {
-    let kx = tls12_key_exchange(group)?;
-    Ok(Vec::from(kx.pubkey.as_ref()))
+    tls12_public_key(group)
 }
 
 pub fn fn_encode_ec_pubkey12(pubkey: &PayloadU8) -> Result<Vec<u8>, FnError> {
@@ -794,14 +772,14 @@ pub fn fn_encrypt12(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<OpaqueMessage, FnError> {
-    let supported_suite = suite_as_supported_suite(suite)?;
+    let params = SuiteParams::tls12(suite)?;
 
     let secrets = tls12_new_secrets(
         server_random,
         peer_ecdh_pubkey,
         group,
         client_random,
-        supported_suite,
+        params,
     )?;
 
     let (_decrypter, encrypter) = secrets.make_cipher_pair(match *client {
@@ -824,14 +802,14 @@ pub fn fn_decrypt12(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<Message, FnError> {
-    let supported_suite = suite_as_supported_suite(suite)?;
+    let params = SuiteParams::tls12(suite)?;
 
     let secrets = tls12_new_secrets(
         server_random,
         peer_ecdh_pubkey,
         group,
         client_random,
-        supported_suite,
+        params,
     )?;
 
     let (decrypter, _encrypter) = secrets.make_cipher_pair(match *client {

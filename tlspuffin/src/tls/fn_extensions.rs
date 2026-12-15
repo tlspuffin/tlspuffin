@@ -289,6 +289,26 @@ pub fn fn_sig_scheme_rsa_pss_sha256() -> Result<SignatureScheme, FnError> {
     Ok(SignatureScheme::RSA_PSS_SHA256)
 }
 
+pub fn fn_sig_scheme_rsa_pkcs1_sha384() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::RSA_PKCS1_SHA384)
+}
+
+pub fn fn_sig_scheme_rsa_pkcs1_sha512() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::RSA_PKCS1_SHA512)
+}
+
+pub fn fn_sig_scheme_rsa_pss_sha384() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::RSA_PSS_SHA384)
+}
+
+pub fn fn_sig_scheme_rsa_pss_sha512() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::RSA_PSS_SHA512)
+}
+
+pub fn fn_sig_scheme_ecdsa_secp256r1_sha256() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::ECDSA_NISTP256_SHA256)
+}
+
 nyi_fn! {
     /// UseSRTP => 0x000e,
 }
@@ -448,8 +468,8 @@ pub fn fn_preshared_keys_extension_empty_binder(
     let ticket_age_millis: u32 = 100; // 100ms since receiving NewSessionTicket
     let obfuscated_ticket_age = ticket_age_millis.wrapping_add(age_add as u32);
 
-    let resuming_suite = &crate::tls::rustls::tls13::TLS13_AES_128_GCM_SHA256; // todo allow other cipher suites
-    let binder_len = resuming_suite.hash_algorithm().output_len;
+    // a SHA-256 placeholder: fn_derive_binder and fn_fill_binder give the binder its length
+    let binder_len = crate::tls::crypto::hash::HashAlg::Sha256.output_len();
     let binder = vec![0u8; binder_len];
 
     let psk_identity = PresharedKeyIdentity::new(ticket, obfuscated_ticket_age);

@@ -1,284 +1,70 @@
-use std::fmt;
+//! TLS 1.2 keys (RFC 5246 §6.3, §8.1) and AEAD record protection (RFC 5246 §6.2.3.3), with the
+//! PRF hash and AEAD of the cipher suite.
 
-use ring::aead;
-use ring::digest::Digest;
+use puffin::codec;
 
-use crate::tls::rustls::cipher::{MessageDecrypter, MessageEncrypter};
-use crate::tls::rustls::conn::ConnectionRandoms;
-use crate::tls::rustls::kx;
-use crate::tls::rustls::msgs::enums::{CipherSuite, SignatureScheme};
-use crate::tls::rustls::msgs::handshake::KeyExchangeAlgorithm;
-use crate::tls::rustls::suites::{BulkAlgorithm, CipherSuiteCommon, SupportedCipherSuite};
-
-mod cipher;
-pub use cipher::{AesGcm, ChaCha20Poly1305, Tls12AeadAlgorithm};
-use puffin::codec::Codec;
-
-use crate::tls::rustls::conn::Side;
+use crate::tls::crypto::aead::AeadAlg;
+use crate::tls::crypto::CryptoResult;
+use crate::tls::crypto_tables::SuiteParams;
+use crate::tls::rustls::cipher::{make_nonce, Iv, MessageDecrypter, MessageEncrypter, NONCE_LEN};
+use crate::tls::rustls::conn::{ConnectionRandoms, Side};
 use crate::tls::rustls::error::Error;
-
-pub mod prf;
-
-/// The TLS1.2 ciphersuite TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256.
-pub static TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256: SupportedCipherSuite =
-    SupportedCipherSuite::Tls12(&Tls12CipherSuite {
-        common: CipherSuiteCommon {
-            suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-            bulk: BulkAlgorithm::Chacha20Poly1305,
-            aead_algorithm: &ring::aead::CHACHA20_POLY1305,
-        },
-        kx: KeyExchangeAlgorithm::ECDHE,
-        sign: TLS12_ECDSA_SCHEMES,
-        fixed_iv_len: 12,
-        explicit_nonce_len: 0,
-        aead_alg: &ChaCha20Poly1305,
-        hmac_algorithm: ring::hmac::HMAC_SHA256,
-    });
-
-/// The TLS1.2 ciphersuite TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
-pub static TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256: SupportedCipherSuite =
-    SupportedCipherSuite::Tls12(&Tls12CipherSuite {
-        common: CipherSuiteCommon {
-            suite: CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-            bulk: BulkAlgorithm::Chacha20Poly1305,
-            aead_algorithm: &ring::aead::CHACHA20_POLY1305,
-        },
-        kx: KeyExchangeAlgorithm::ECDHE,
-        sign: TLS12_RSA_SCHEMES,
-        fixed_iv_len: 12,
-        explicit_nonce_len: 0,
-        aead_alg: &ChaCha20Poly1305,
-        hmac_algorithm: ring::hmac::HMAC_SHA256,
-    });
-
-/// The TLS1.2 ciphersuite TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-pub static TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256: SupportedCipherSuite =
-    SupportedCipherSuite::Tls12(&Tls12CipherSuite {
-        common: CipherSuiteCommon {
-            suite: CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-            bulk: BulkAlgorithm::Aes128Gcm,
-            aead_algorithm: &ring::aead::AES_128_GCM,
-        },
-        kx: KeyExchangeAlgorithm::ECDHE,
-        sign: TLS12_RSA_SCHEMES,
-        fixed_iv_len: 4,
-        explicit_nonce_len: 8,
-        aead_alg: &AesGcm,
-        hmac_algorithm: ring::hmac::HMAC_SHA256,
-    });
-
-/// The TLS1.2 ciphersuite TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
-pub static TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384: SupportedCipherSuite =
-    SupportedCipherSuite::Tls12(&Tls12CipherSuite {
-        common: CipherSuiteCommon {
-            suite: CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-            bulk: BulkAlgorithm::Aes256Gcm,
-            aead_algorithm: &ring::aead::AES_256_GCM,
-        },
-        kx: KeyExchangeAlgorithm::ECDHE,
-        sign: TLS12_RSA_SCHEMES,
-        fixed_iv_len: 4,
-        explicit_nonce_len: 8,
-        aead_alg: &AesGcm,
-        hmac_algorithm: ring::hmac::HMAC_SHA384,
-    });
-
-/// The TLS1.2 ciphersuite TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-pub static TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: SupportedCipherSuite =
-    SupportedCipherSuite::Tls12(&Tls12CipherSuite {
-        common: CipherSuiteCommon {
-            suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-            bulk: BulkAlgorithm::Aes128Gcm,
-            aead_algorithm: &ring::aead::AES_128_GCM,
-        },
-        kx: KeyExchangeAlgorithm::ECDHE,
-        sign: TLS12_ECDSA_SCHEMES,
-        fixed_iv_len: 4,
-        explicit_nonce_len: 8,
-        aead_alg: &AesGcm,
-        hmac_algorithm: ring::hmac::HMAC_SHA256,
-    });
-
-/// The TLS1.2 ciphersuite TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
-pub static TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384: SupportedCipherSuite =
-    SupportedCipherSuite::Tls12(&Tls12CipherSuite {
-        common: CipherSuiteCommon {
-            suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-            bulk: BulkAlgorithm::Aes256Gcm,
-            aead_algorithm: &ring::aead::AES_256_GCM,
-        },
-        kx: KeyExchangeAlgorithm::ECDHE,
-        sign: TLS12_ECDSA_SCHEMES,
-        fixed_iv_len: 4,
-        explicit_nonce_len: 8,
-        aead_alg: &AesGcm,
-        hmac_algorithm: ring::hmac::HMAC_SHA384,
-    });
-
-static TLS12_ECDSA_SCHEMES: &[SignatureScheme] = &[
-    SignatureScheme::ED25519,
-    SignatureScheme::ECDSA_NISTP521_SHA512,
-    SignatureScheme::ECDSA_NISTP384_SHA384,
-    SignatureScheme::ECDSA_NISTP256_SHA256,
-];
-
-static TLS12_RSA_SCHEMES: &[SignatureScheme] = &[
-    SignatureScheme::RSA_PSS_SHA512,
-    SignatureScheme::RSA_PSS_SHA384,
-    SignatureScheme::RSA_PSS_SHA256,
-    SignatureScheme::RSA_PKCS1_SHA512,
-    SignatureScheme::RSA_PKCS1_SHA384,
-    SignatureScheme::RSA_PKCS1_SHA256,
-];
-
-/// A TLS 1.2 cipher suite supported by rustls.
-pub struct Tls12CipherSuite {
-    /// Common cipher suite fields.
-    pub common: CipherSuiteCommon,
-    pub hmac_algorithm: ring::hmac::Algorithm,
-    /// How to exchange/agree keys.
-    pub kx: KeyExchangeAlgorithm,
-
-    /// How to sign messages for authentication.
-    pub sign: &'static [SignatureScheme],
-
-    /// How long the fixed part of the 'IV' is.
-    ///
-    /// This isn't usually an IV, but we continue the
-    /// terminology misuse to match the standard.
-    pub fixed_iv_len: usize,
-
-    /// This is a non-standard extension which extends the
-    /// key block to provide an initial explicit nonce offset,
-    /// in a deterministic and safe way.  GCM needs this,
-    /// chacha20poly1305 works this way by design.
-    pub explicit_nonce_len: usize,
-
-    pub aead_alg: &'static dyn Tls12AeadAlgorithm,
-}
-
-impl Tls12CipherSuite {
-    /// Resolve the set of supported `SignatureScheme`s from the
-    /// offered `SupportedSignatureSchemes`.  If we return an empty
-    /// set, the handshake terminates.
-    pub fn resolve_sig_schemes(&self, offered: &[SignatureScheme]) -> Vec<SignatureScheme> {
-        self.sign
-            .iter()
-            .filter(|pref| offered.contains(pref))
-            .cloned()
-            .collect()
-    }
-
-    /// Which hash function to use with this suite.
-    pub fn hash_algorithm(&self) -> &'static ring::digest::Algorithm {
-        self.hmac_algorithm.digest_algorithm()
-    }
-}
-
-impl From<&'static Tls12CipherSuite> for SupportedCipherSuite {
-    fn from(s: &'static Tls12CipherSuite) -> Self {
-        Self::Tls12(s)
-    }
-}
-
-impl PartialEq for Tls12CipherSuite {
-    fn eq(&self, other: &Self) -> bool {
-        self.common.suite == other.common.suite
-    }
-}
-
-impl fmt::Debug for Tls12CipherSuite {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Tls12CipherSuite")
-            .field("suite", &self.common.suite)
-            .field("bulk", &self.common.bulk)
-            .finish()
-    }
-}
+use crate::tls::rustls::msgs::base::Payload;
+use crate::tls::rustls::msgs::enums::{ContentType, ProtocolVersion};
+use crate::tls::rustls::msgs::fragmenter::MAX_FRAGMENT_LEN;
+use crate::tls::rustls::msgs::message::{BorrowedPlainMessage, OpaqueMessage, PlainMessage};
 
 /// TLS1.2 per-connection keying material
 pub struct ConnectionSecrets {
     pub randoms: ConnectionRandoms,
-    suite: &'static Tls12CipherSuite,
-    pub master_secret: [u8; 48],
+    params: SuiteParams,
+    pub master_secret: Vec<u8>,
 }
 
 impl ConnectionSecrets {
-    pub fn from_key_exchange(
-        kx: kx::KeyExchange,
-        peer_pub_key: &[u8],
-        ems_seed: Option<Digest>,
+    /// The master secret of the premaster secret `premaster` (RFC 5246 §8.1), or the extended
+    /// master secret given the session hash `ems_seed` (RFC 7627 §4).
+    pub fn from_premaster(
+        premaster: &[u8],
+        ems_seed: Option<&[u8]>,
         randoms: ConnectionRandoms,
-        suite: &'static Tls12CipherSuite,
-    ) -> Result<Self, Error> {
-        let mut ret = Self {
+        params: SuiteParams,
+    ) -> Self {
+        let randoms_seed = join_randoms(&randoms.client, &randoms.server);
+        let (label, seed): (&[u8], &[u8]) = match ems_seed {
+            Some(seed) => (b"extended master secret", seed),
+            None => (b"master secret", &randoms_seed),
+        };
+        let master_secret = params.hash.tls12_prf(premaster, label, seed, 48);
+        Self {
             randoms,
-            suite,
-            master_secret: [0u8; 48],
-        };
-
-        let (label, seed) = match ems_seed {
-            Some(seed) => ("extended master secret", Seed::Ems(seed)),
-            None => (
-                "master secret",
-                Seed::Randoms(join_randoms(&ret.randoms.client, &ret.randoms.server)),
-            ),
-        };
-
-        kx.complete(peer_pub_key, |secret| {
-            prf::prf(
-                &mut ret.master_secret,
-                suite.hmac_algorithm,
-                secret,
-                label.as_bytes(),
-                seed.as_ref(),
-            );
-            Ok(())
-        })?;
-
-        Ok(ret)
+            params,
+            master_secret,
+        }
     }
 
     pub fn new_resume(
         randoms: ConnectionRandoms,
-        suite: &'static Tls12CipherSuite,
+        params: SuiteParams,
         master_secret: &[u8],
     ) -> Self {
-        let mut ret = Self {
+        Self {
             randoms,
-            suite,
-            master_secret: [0u8; 48],
-        };
-        ret.master_secret.copy_from_slice(master_secret);
-        ret
+            params,
+            master_secret: master_secret.to_vec(),
+        }
     }
 
-    /// Make a `MessageCipherPair` based on the given supported ciphersuite `scs`,
-    /// and the session's `secrets`.
+    /// The decrypter and encrypter of `side`, from the key block (RFC 5246 §6.3).
     pub fn make_cipher_pair(&self, side: Side) -> MessageCipherPair {
-        fn split_key<'a>(
-            key_block: &'a [u8],
-            alg: &'static aead::Algorithm,
-        ) -> (aead::LessSafeKey, &'a [u8]) {
-            // Might panic if the key block is too small.
-            let (key, rest) = key_block.split_at(alg.key_len());
-            // Won't panic because its only prerequisite is that `key` is `alg.key_len()` bytes
-            // long.
-            let key = aead::UnboundKey::new(alg, key).unwrap();
-            (aead::LessSafeKey::new(key), rest)
-        }
-
-        // Make a key block, and chop it up.
-        // nb. we don't implement any ciphersuites with nonzero mac_key_len.
+        let params = &self.params;
+        let key_len = params.aead.key_len();
         let key_block = self.make_key_block();
 
-        let suite = self.suite;
-        let scs = &suite.common;
-
-        let (client_write_key, key_block) = split_key(&key_block, scs.aead_algorithm);
-        let (server_write_key, key_block) = split_key(key_block, scs.aead_algorithm);
-        let (client_write_iv, key_block) = key_block.split_at(suite.fixed_iv_len);
-        let (server_write_iv, extra) = key_block.split_at(suite.fixed_iv_len);
+        let (client_write_key, rest) = key_block.split_at(key_len);
+        let (server_write_key, rest) = rest.split_at(key_len);
+        let (client_write_iv, rest) = rest.split_at(params.fixed_iv_len);
+        let (server_write_iv, extra) = rest.split_at(params.fixed_iv_len);
 
         let (write_key, write_iv, read_key, read_iv) = match side {
             Side::Client => (
@@ -295,97 +81,88 @@ impl ConnectionSecrets {
             ),
         };
 
+        let explicit = params.explicit_nonce_len > 0;
         (
-            suite.aead_alg.decrypter(read_key, read_iv),
-            suite.aead_alg.encrypter(write_key, write_iv, extra),
+            Box::new(Tls12MessageDecrypter {
+                aead: params.aead,
+                key: read_key.to_vec(),
+                iv: Iv::copy(read_iv),
+                explicit_nonce: explicit,
+            }),
+            Box::new(Tls12MessageEncrypter {
+                aead: params.aead,
+                key: write_key.to_vec(),
+                // GCM: the 4-byte salt followed by the first explicit nonce, which the extra
+                // bytes of the key block give, as rustls does (any value is valid)
+                iv: if explicit {
+                    let mut iv = Iv::default();
+                    iv.0[..4].copy_from_slice(&write_iv[..4]);
+                    iv.0[4..].copy_from_slice(&extra[..8]);
+                    iv
+                } else {
+                    Iv::copy(write_iv)
+                },
+                explicit_nonce: explicit,
+            }),
         )
     }
 
     fn make_key_block(&self) -> Vec<u8> {
-        let suite = &self.suite;
-        let common = &self.suite.common;
-
-        let len =
-            (common.aead_algorithm.key_len() + suite.fixed_iv_len) * 2 + suite.explicit_nonce_len;
-
-        let mut out = vec![0; len];
-
-        // NOTE: opposite order to above for no good reason.
-        // Don't design security protocols on drugs, kids.
+        let params = &self.params;
+        let len = (params.aead.key_len() + params.fixed_iv_len) * 2 + params.explicit_nonce_len;
+        // NOTE: opposite order to the master secret's
         let randoms = join_randoms(&self.randoms.server, &self.randoms.client);
-        prf::prf(
-            &mut out,
-            self.suite.hmac_algorithm,
-            &self.master_secret,
-            b"key expansion",
-            &randoms,
-        );
-
-        out
+        params
+            .hash
+            .tls12_prf(&self.master_secret, b"key expansion", &randoms, len)
     }
 
-    pub fn suite(&self) -> &'static Tls12CipherSuite {
-        self.suite
+    pub fn params(&self) -> SuiteParams {
+        self.params
     }
 
     pub fn get_master_secret(&self) -> Vec<u8> {
-        let mut ret = Vec::new();
-        ret.extend_from_slice(&self.master_secret);
-        ret
+        self.master_secret.clone()
     }
 
-    fn make_verify_data(&self, handshake_hash: &Digest, label: &[u8]) -> Vec<u8> {
-        let mut out = vec![0; 12];
-
-        prf::prf(
-            &mut out,
-            self.suite.hmac_algorithm,
-            &self.master_secret,
-            label,
-            handshake_hash.as_ref(),
-        );
-        out
+    fn make_verify_data(&self, handshake_hash: &[u8], label: &[u8]) -> Vec<u8> {
+        self.params
+            .hash
+            .tls12_prf(&self.master_secret, label, handshake_hash, 12)
     }
 
-    pub fn client_verify_data(&self, handshake_hash: &Digest) -> Vec<u8> {
+    /// The client's Finished over the transcript hash `handshake_hash` (RFC 5246 §7.4.9)
+    pub fn client_verify_data(&self, handshake_hash: &[u8]) -> Vec<u8> {
         self.make_verify_data(handshake_hash, b"client finished")
     }
 
-    pub fn server_verify_data(&self, handshake_hash: &Digest) -> Vec<u8> {
+    /// The server's Finished over the transcript hash `handshake_hash` (RFC 5246 §7.4.9)
+    pub fn server_verify_data(&self, handshake_hash: &[u8]) -> Vec<u8> {
         self.make_verify_data(handshake_hash, b"server finished")
     }
 
-    pub fn export_keying_material(&self, output: &mut [u8], label: &[u8], context: Option<&[u8]>) {
-        let mut randoms = Vec::new();
-        randoms.extend_from_slice(&self.randoms.client);
-        randoms.extend_from_slice(&self.randoms.server);
+    pub fn export_keying_material(
+        &self,
+        output: &mut [u8],
+        label: &[u8],
+        context: Option<&[u8]>,
+    ) -> CryptoResult<()> {
+        let mut seed = Vec::new();
+        seed.extend_from_slice(&self.randoms.client);
+        seed.extend_from_slice(&self.randoms.server);
         if let Some(context) = context {
-            assert!(context.len() <= 0xffff);
-            (context.len() as u16).encode(&mut randoms);
-            randoms.extend_from_slice(context);
+            let len = u16::try_from(context.len()).map_err(|_| {
+                crate::tls::crypto::CryptoError::new("exporter context longer than 65535 bytes")
+            })?;
+            seed.extend_from_slice(&len.to_be_bytes());
+            seed.extend_from_slice(context);
         }
-
-        prf::prf(
-            output,
-            self.suite.hmac_algorithm,
-            &self.master_secret,
-            label,
-            &randoms,
-        )
-    }
-}
-
-enum Seed {
-    Ems(Digest),
-    Randoms([u8; 64]),
-}
-
-impl AsRef<[u8]> for Seed {
-    fn as_ref(&self) -> &[u8] {
-        match self {
-            Seed::Ems(seed) => seed.as_ref(),
-            Seed::Randoms(randoms) => randoms.as_ref(),
-        }
+        let exported = self
+            .params
+            .hash
+            .tls12_prf(&self.master_secret, label, &seed, output.len());
+        output.copy_from_slice(&exported);
+        Ok(())
     }
 }
 
@@ -396,15 +173,118 @@ fn join_randoms(first: &[u8; 32], second: &[u8; 32]) -> [u8; 64] {
     randoms
 }
 
-type MessageCipherPair = (Box<dyn MessageDecrypter>, Box<dyn MessageEncrypter>);
+pub type MessageCipherPair = (Box<dyn MessageDecrypter>, Box<dyn MessageEncrypter>);
 
 pub const DOWNGRADE_SENTINEL: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01];
 
+const TLS12_AAD_SIZE: usize = 8 + 1 + 2 + 2;
+const EXPLICIT_NONCE_LEN: usize = 8;
+
+/// The additional data of a TLS 1.2 AEAD record (RFC 5246 §6.2.3.3).
+fn make_tls12_aad(
+    seq: u64,
+    typ: ContentType,
+    vers: ProtocolVersion,
+    len: usize,
+) -> [u8; TLS12_AAD_SIZE] {
+    let mut out = [0; TLS12_AAD_SIZE];
+    codec::put_u64(seq, &mut out[0..]);
+    out[8] = typ.get_u8();
+    codec::put_u16(vers.get_u16(), &mut out[9..]);
+    codec::put_u16(len as u16, &mut out[11..]);
+    out
+}
+
+/// AES-GCM records carry an explicit nonce (RFC 5288 §3); ChaCha20-Poly1305 records do not, their
+/// nonce is the IV XORed with the sequence number (RFC 7905 §2).
+struct Tls12MessageEncrypter {
+    aead: AeadAlg,
+    key: Vec<u8>,
+    iv: Iv,
+    explicit_nonce: bool,
+}
+
+struct Tls12MessageDecrypter {
+    aead: AeadAlg,
+    key: Vec<u8>,
+    iv: Iv,
+    explicit_nonce: bool,
+}
+
+impl MessageEncrypter for Tls12MessageEncrypter {
+    fn encrypt(&self, msg: BorrowedPlainMessage, seq: u64) -> Result<OpaqueMessage, Error> {
+        let nonce = make_nonce(&self.iv, seq);
+        let aad = make_tls12_aad(seq, msg.typ, msg.version, msg.payload.len());
+
+        let sealed = self
+            .aead
+            .seal(&self.key, &nonce, &aad, msg.payload)
+            .map_err(|_| Error::General("encrypt failed".to_string()))?;
+        let payload = if self.explicit_nonce {
+            let mut payload = nonce[NONCE_LEN - EXPLICIT_NONCE_LEN..].to_vec();
+            payload.extend_from_slice(&sealed);
+            payload
+        } else {
+            sealed
+        };
+
+        Ok(OpaqueMessage {
+            typ: msg.typ,
+            version: msg.version,
+            payload: Payload::new(payload),
+        })
+    }
+}
+
+impl MessageDecrypter for Tls12MessageDecrypter {
+    fn decrypt(&self, mut msg: OpaqueMessage, seq: u64) -> Result<PlainMessage, Error> {
+        let payload = &msg.payload.0;
+        let explicit_len = if self.explicit_nonce {
+            EXPLICIT_NONCE_LEN
+        } else {
+            0
+        };
+        if payload.len() < explicit_len + self.aead.tag_len() {
+            return Err(Error::DecryptError);
+        }
+
+        let nonce = if self.explicit_nonce {
+            let mut nonce = [0u8; NONCE_LEN];
+            nonce[..4].copy_from_slice(&self.iv.0[..4]);
+            nonce[4..].copy_from_slice(&payload[..EXPLICIT_NONCE_LEN]);
+            nonce
+        } else {
+            make_nonce(&self.iv, seq)
+        };
+
+        let ciphertext = &payload[explicit_len..];
+        let aad = make_tls12_aad(
+            seq,
+            msg.typ,
+            msg.version,
+            ciphertext.len() - self.aead.tag_len(),
+        );
+
+        let plain = self
+            .aead
+            .open(&self.key, &nonce, &aad, ciphertext)
+            .map_err(|_| Error::DecryptError)?;
+
+        if plain.len() > MAX_FRAGMENT_LEN {
+            return Err(Error::PeerSentOversizedRecord);
+        }
+
+        msg.payload = Payload::new(plain);
+        Ok(msg.into_plain_message())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use puffin::codec::Reader;
+    use puffin::codec::{Codec, Reader};
 
-    use super::*;
+    use crate::tls::crypto::kx::KxAlg;
+    use crate::tls::rustls::msgs::enums::NamedGroup;
     use crate::tls::rustls::msgs::handshake::{ClientECDHParams, ServerECDHParams};
 
     fn decode_ecdh_params_<T: Codec>(kx_params: &[u8]) -> Option<T> {
@@ -418,8 +298,8 @@ mod tests {
 
     #[test_log::test]
     fn server_ecdhe_remaining_bytes() {
-        let key = kx::KeyExchange::start(&kx::X25519).unwrap();
-        let server_params = ServerECDHParams::new(key.group(), key.pubkey.as_ref());
+        let public = KxAlg::X25519.client_share(b"test").unwrap();
+        let server_params = ServerECDHParams::new(NamedGroup::X25519, &public);
         let mut server_buf = Vec::new();
         server_params.encode(&mut server_buf);
         server_buf.push(34);

@@ -4,7 +4,7 @@
 use puffin::algebra::error::FnError;
 use puffin::codec::{Codec, Reader};
 
-use super::suite_as_supported_suite;
+use crate::tls::crypto_tables::SuiteParams;
 use crate::tls::key_exchange::tls12_new_secrets;
 use crate::tls::key_schedule::dhe_key_schedule;
 use crate::tls::rustls::hash_hs::HandshakeHash;
@@ -132,26 +132,26 @@ pub fn fn_verify_data(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<Vec<u8>, FnError> {
-    let supported_suite = suite_as_supported_suite(suite)?;
+    let params = SuiteParams::tls13(suite)?;
 
-    let key_schedule = dhe_key_schedule(&supported_suite, group, server_key_share, psk)?;
+    let key_schedule = dhe_key_schedule(&params, group, server_key_share, psk)?;
 
     let (hs, _client_secret, _server_secret) = key_schedule.derive_handshake_secrets(
-        &server_hello.get_current_hash_raw(),
+        &server_hello.hash(params.hash),
         &NoKeyLog,
         &client_random.0,
-    );
+    )?;
 
     let (pending, _client_secret, _server_secret) = hs
         .into_traffic_with_client_finished_pending_raw(
-            &server_hello.get_current_hash_raw(),
+            &server_hello.hash(params.hash),
             &NoKeyLog,
             &client_random.0,
-        );
+        )?;
 
     let (_traffic, tag, _client_secret) =
-        pending.sign_client_finish_raw(&server_finished.get_current_hash_raw());
-    Ok(Vec::from(tag.as_ref()))
+        pending.sign_client_finish_raw(&server_finished.hash(params.hash))?;
+    Ok(tag)
 }
 
 pub fn fn_verify_data_server(
@@ -163,19 +163,17 @@ pub fn fn_verify_data_server(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<Vec<u8>, FnError> {
-    let supported_suite = suite_as_supported_suite(suite)?;
+    let params = SuiteParams::tls13(suite)?;
 
-    let key_schedule = dhe_key_schedule(&supported_suite, group, server_key_share, psk)?;
+    let key_schedule = dhe_key_schedule(&params, group, server_key_share, psk)?;
 
     let (hs, _client_secret, _server_secret) = key_schedule.derive_handshake_secrets(
-        &server_hello.get_current_hash_raw(),
+        &server_hello.hash(params.hash),
         &NoKeyLog,
         &client_random.0,
-    );
+    )?;
 
-    let tag = hs.sign_server_finish_raw(&server_finished.get_current_hash_raw());
-    let vec = Vec::from(tag.as_ref());
-    Ok(vec)
+    Ok(hs.sign_server_finish_raw(&server_finished.hash(params.hash))?)
 }
 
 // ----
@@ -190,18 +188,19 @@ pub fn fn_client_sign_transcript(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<Vec<u8>, FnError> {
-    let supported_suite = suite_as_supported_suite(suite)?;
+    let params = SuiteParams::tls12(suite)?;
 
     let secrets = tls12_new_secrets(
         server_random,
         server_ecdh_pubkey,
         group,
         client_random,
-        supported_suite,
+        params,
     )?;
 
-    let vh = transcript.get_current_hash();
-    Ok(secrets.client_verify_data(&vh))
+    // the transcript hash with the PRF hash of the suite (RFC 5246 §7.4.9), or the digest read
+    // from a claim or a payload
+    Ok(secrets.client_verify_data(&transcript.hash(params.hash)))
 }
 
 pub fn fn_server_sign_transcript(
@@ -212,18 +211,17 @@ pub fn fn_server_sign_transcript(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<Vec<u8>, FnError> {
-    let supported_suite = suite_as_supported_suite(suite)?;
+    let params = SuiteParams::tls12(suite)?;
 
     let secrets = tls12_new_secrets(
         server_random,
         client_ecdh_pubkey,
         group,
         client_random,
-        supported_suite,
+        params,
     )?;
 
-    let vh = transcript.get_current_hash();
-    Ok(secrets.server_verify_data(&vh))
+    Ok(secrets.server_verify_data(&transcript.hash(params.hash)))
 }
 
 // ----
@@ -257,6 +255,10 @@ pub fn fn_cipher_suite12() -> Result<CipherSuite, FnError> {
         CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
         CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256*/
     )
+}
+
+pub fn fn_cipher_suite12_ecdhe_rsa_aes_256_gcm_sha384() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384)
 }
 
 pub fn fn_cipher_suite13_aes_128_gcm_sha256() -> Result<CipherSuite, FnError> {

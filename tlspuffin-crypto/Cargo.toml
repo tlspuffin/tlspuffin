@@ -1,0 +1,60 @@
+[package]
+name = "tlspuffin-crypto"
+description = "The cryptographic provider of the tlspuffin mapper: every algorithm of TLS, deterministic, in pure Rust"
+version.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+# A crate of its own, so that every generic instantiation of the RustCrypto crates happens here and
+# the dev profile can optimize it (workspace Cargo.toml) without optimizing tlspuffin.
+
+[dependencies]
+# FnError, which a CryptoError converts to
+puffin = { path = "../puffin" }
+hex = { workspace = true }
+
+sha1 = { version = "0.11", features = ["oid"] }
+sha2 = { version = "0.11", features = ["oid"] }
+sm3 = "0.5"
+hmac = "0.13"
+aead = "0.6"
+aes = "0.9"
+aes-gcm = "0.11"
+ccm = "0.6"
+chacha20poly1305 = "0.11"
+sm4 = "0.6"
+cipher = { version = "0.5", features = ["alloc", "block-padding"] }
+cbc = { version = "0.2", features = ["alloc"] }
+elliptic-curve = { version = "0.14", features = ["ecdh", "sec1", "pkcs8"] }
+ecdsa = { version = "0.17", features = ["algorithm", "der", "pkcs8"] }
+p256 = { version = "0.14", features = ["ecdh", "ecdsa"] }
+p384 = { version = "0.14", features = ["ecdh", "ecdsa"] }
+p521 = { version = "0.14", features = ["ecdh", "ecdsa"] }
+bp256 = { version = "0.14", features = ["arithmetic", "ecdsa", "sha256"] }
+bp384 = { version = "0.14", features = ["arithmetic", "ecdsa", "sha384"] }
+# brainpoolP512r1 has no crate: src/bp512.rs states it on these two
+primefield = "0.14"
+primeorder = "0.14"
+sm2 = "0.14"
+# BSD-3-Clause, as in sshpuffin
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+ed25519-dalek = { version = "3", features = ["pkcs8"] }
+# X448 and Ed448 exist only as pre-releases of RustCrypto's elliptic-curves: pinned
+ed448-goldilocks = "=0.14.0-pre.15"
+x448 = "=0.14.0-pre.12"
+rsa = { version = "0.10", features = ["sha1", "pkcs1v15"] }
+crypto-bigint = { version = "0.7", features = ["alloc"] }
+ml-kem = { version = "0.3", features = ["hazmat"] }
+ml-dsa = "0.1"
+slh-dsa = "0.2"
+kem = "0.3"
+signature = "3"
+pkcs8 = "0.11"
+rand_core = "0.10"

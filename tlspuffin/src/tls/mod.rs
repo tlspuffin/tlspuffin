@@ -12,9 +12,13 @@ use puffin::error::Error;
 
 use crate::protocol::TLSProtocolTypes;
 
+#[cfg(test)]
+mod agility_tests;
+/// The cryptographic provider ([`tlspuffin_crypto`]), under its former path
+pub use tlspuffin_crypto as crypto;
+pub mod crypto_tables;
 mod key_exchange;
 mod key_schedule;
-mod sign;
 
 pub mod differential_rfc_violations;
 pub mod rustls;
@@ -142,7 +146,12 @@ define_signature!(
     fn_supported_signature_schemes_extension_new
     fn_supported_signature_schemes_extension_append [list]
     fn_sig_scheme_rsa_pkcs1_sha256
+    fn_sig_scheme_rsa_pkcs1_sha384
+    fn_sig_scheme_rsa_pkcs1_sha512
     fn_sig_scheme_rsa_pss_sha256
+    fn_sig_scheme_rsa_pss_sha384
+    fn_sig_scheme_rsa_pss_sha512
+    fn_sig_scheme_ecdsa_secp256r1_sha256
     fn_signature_algorithm_extension
     fn_signature_algorithm_cert_req_extension
     fn_empty_vec_of_vec
@@ -219,6 +228,7 @@ define_signature!(
     fn_new_cipher_suites
     fn_append_cipher_suite [list]
     fn_cipher_suite12
+    fn_cipher_suite12_ecdhe_rsa_aes_256_gcm_sha384
     fn_cipher_suite13_aes_128_gcm_sha256
     fn_cipher_suite13_aes_256_gcm_sha384
     fn_cipher_suite13_aes_128_ccm_sha256
@@ -259,10 +269,13 @@ define_signature!(
     fn_get_ticket [get]
     fn_get_ticket_age_add [get]
     fn_get_ticket_nonce [get]
-    fn_new_transcript12
+    fn_new_transcript12 [no_mutate] // deprecated: the same empty transcript as fn_new_transcript
     fn_decode_server_ecdh_pubkey [opaque]
     fn_decode_client_ecdh_pubkey [opaque]
-    fn_sign_rsa_ecdhe_server_key_exchange12 [opaque]
+    fn_sign_rsa_ecdhe_server_key_exchange12 [opaque] [no_mutate] // deprecated: fn_server_key_exchange_body12 and fn_sign
+    fn_ecdh_params12
+    fn_server_key_exchange_signed_content12
+    fn_server_key_exchange_body12
     fn_encode_ec_pubkey12
     fn_new_pubkey12 [opaque]
     fn_encrypt12 [opaque]
@@ -314,13 +327,18 @@ define_signature!(
     fn_chain_append_certificate_entry [list]
     fn_get_context [get]
     fn_eve_pkcs1_signature
-    fn_rsa_sign_client [opaque]
-    fn_rsa_sign_server [opaque]
-    fn_ecdsa_sign_client [opaque] [no_det] // fn_ecdsa_sign_client has built-in randomness
-    // TODO: replace this with explicit term
-    fn_ecdsa_sign_server [opaque]
-    fn_rsa_pss_signature_algorithm
-    fn_rsa_pkcs1_signature_algorithm
+    // signatures: one function for every scheme and role, deterministic
+    fn_sign [opaque]
+    fn_certificate_verify_content13 [opaque]
+    // deprecated: kept so that the traces and the witnesses that use them still deserialize and
+    // execute, never introduced by the fuzzer (`no_mutate`); fn_sign replaces the four signing
+    // symbols and fn_sig_scheme_* the three scheme constants, which repeat their values
+    fn_rsa_sign_client [opaque] [no_mutate]
+    fn_rsa_sign_server [opaque] [no_mutate]
+    fn_ecdsa_sign_client [opaque] [no_mutate]
+    fn_ecdsa_sign_server [opaque] [no_mutate]
+    fn_rsa_pss_signature_algorithm [no_mutate]
+    fn_rsa_pkcs1_signature_algorithm [no_mutate]
     fn_invalid_signature_algorithm
-    fn_ecdsa_signature_algorithm
+    fn_ecdsa_signature_algorithm [no_mutate]
 );

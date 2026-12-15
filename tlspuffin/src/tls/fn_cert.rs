@@ -6,9 +6,11 @@ use crate::static_certs::{
     ALICE_CERT, ALICE_PRIVATE_KEY, BOB_CERT, BOB_PRIVATE_KEY, EVE_CERT, RANDOM_EC_CERT,
     RANDOM_EC_PRIVATE_KEY_PKCS8,
 };
+use crate::tls::crypto;
+use crate::tls::crypto_tables::{sig_alg, SuiteParams};
 use crate::tls::rustls::hash_hs::HandshakeHash;
 use crate::tls::rustls::key::Certificate;
-use crate::tls::rustls::msgs::enums::SignatureScheme;
+use crate::tls::rustls::msgs::enums::{CipherSuite, SignatureScheme};
 use crate::tls::rustls::msgs::handshake::{
     CertificateEntry, CertificateExtensions, HandshakePayload,
 };
@@ -16,7 +18,6 @@ use crate::tls::rustls::msgs::message::{Message, MessagePayload};
 use crate::tls::rustls::verify::{
     construct_tls13_client_verify_message_raw, construct_tls13_server_verify_message_raw,
 };
-use crate::tls::sign;
 
 pub fn fn_bob_cert() -> Result<Vec<u8>, FnError> {
     Ok(BOB_CERT.1.into())
@@ -87,50 +88,110 @@ pub fn fn_get_context(certificate_request: &Message) -> Result<Vec<u8>, FnError>
 pub fn fn_eve_pkcs1_signature() -> Result<Vec<u8>, FnError> {
     Ok(include_bytes!("../../assets/eve-signature").to_vec())
 }
+
+// ----
+// Signatures: one function for every scheme and every role
+// ----
+
+/// `sign(scheme, key, data)`: the signature of `data` with the private key `key` (DER: PKCS#8,
+/// PKCS#1 for RSA, SEC1 for EC) in the scheme `scheme`, for every scheme the mapper computes
+/// ([`crate::tls::crypto_tables::SCHEMES`]). Deterministic: the same signature wherever a trace
+/// refers to it. What is signed depends on the message ([`fn_certificate_verify_content13`],
+/// [`fn_server_key_exchange_signed_content12`](super::fn_server_key_exchange_signed_content12)),
+/// not on this function.
+pub fn fn_sign(
+    scheme: &SignatureScheme,
+    key: &Vec<u8>,
+    data: &Vec<u8>,
+) -> Result<Vec<u8>, FnError> {
+    Ok(crypto::sign::sign(sig_alg(scheme)?, key, data)?)
+}
+
+/// What a TLS 1.3 CertificateVerify signs (RFC 9846 §4.5.2): 64 spaces, the context string of the
+/// client or the server, a zero byte, and the transcript hash with the hash of `suite`.
+pub fn fn_certificate_verify_content13(
+    transcript: &HandshakeHash,
+    suite: &CipherSuite,
+    client: &bool,
+) -> Result<Vec<u8>, FnError> {
+    let params = SuiteParams::tls13(suite)?;
+    Ok(certificate_verify_content13(
+        &transcript.hash(params.hash),
+        *client,
+    ))
+}
+
+fn certificate_verify_content13(transcript_hash: &[u8], client: bool) -> Vec<u8> {
+    if client {
+        construct_tls13_client_verify_message_raw(transcript_hash)
+    } else {
+        construct_tls13_server_verify_message_raw(transcript_hash)
+    }
+}
+
+// ----
+// Deprecated: kept to read the traces and the witnesses that use them, never generated
+// (`[no_mutate]`); fn_sign and fn_certificate_verify_content13 replace them
+// ----
+
+/// Deprecated: `fn_sign(scheme, key, fn_certificate_verify_content13(transcript, suite, true))`,
+/// the transcript hashed with the hash it names (see [`HandshakeHash::hint`]).
 pub fn fn_rsa_sign_client(
     transcript: &HandshakeHash,
     private_key: &Vec<u8>,
     scheme: &SignatureScheme,
 ) -> Result<Vec<u8>, FnError> {
-    sign::rsa_sign(
-        &construct_tls13_client_verify_message_raw(&transcript.get_current_hash_raw()),
-        private_key,
+    fn_sign(
         scheme,
+        private_key,
+        &certificate_verify_content13(&transcript.current_hash(), true),
     )
 }
 
+/// Deprecated: the server's counterpart of [`fn_rsa_sign_client`].
 pub fn fn_rsa_sign_server(
     transcript: &HandshakeHash,
     private_key: &Vec<u8>,
     scheme: &SignatureScheme,
 ) -> Result<Vec<u8>, FnError> {
-    sign::rsa_sign(
-        &construct_tls13_server_verify_message_raw(&transcript.get_current_hash_raw()),
-        private_key,
+    fn_sign(
         scheme,
+        private_key,
+        &certificate_verify_content13(&transcript.current_hash(), false),
     )
 }
 
+/// Deprecated: [`fn_rsa_sign_client`] with `ecdsa_secp256r1_sha256`.
 pub fn fn_ecdsa_sign_client(
     transcript: &HandshakeHash,
     private_key: &Vec<u8>,
 ) -> Result<Vec<u8>, FnError> {
-    let message = construct_tls13_client_verify_message_raw(&transcript.get_current_hash_raw());
-    sign::ecdsa_sign(&message, private_key)
+    fn_rsa_sign_client(
+        transcript,
+        private_key,
+        &SignatureScheme::ECDSA_NISTP256_SHA256,
+    )
 }
 
+/// Deprecated: [`fn_rsa_sign_server`] with `ecdsa_secp256r1_sha256`.
 pub fn fn_ecdsa_sign_server(
     transcript: &HandshakeHash,
     private_key: &Vec<u8>,
 ) -> Result<Vec<u8>, FnError> {
-    let message = construct_tls13_server_verify_message_raw(&transcript.get_current_hash_raw());
-    sign::ecdsa_sign(&message, private_key)
+    fn_rsa_sign_server(
+        transcript,
+        private_key,
+        &SignatureScheme::ECDSA_NISTP256_SHA256,
+    )
 }
 
+/// Deprecated: the value of [`fn_sig_scheme_rsa_pss_sha256`](super::fn_sig_scheme_rsa_pss_sha256).
 pub fn fn_rsa_pss_signature_algorithm() -> Result<SignatureScheme, FnError> {
     Ok(SignatureScheme::RSA_PSS_SHA256)
 }
 
+/// Deprecated: the value of
+/// [`fn_sig_scheme_rsa_pkcs1_sha256`](super::fn_sig_scheme_rsa_pkcs1_sha256).
 pub fn fn_rsa_pkcs1_signature_algorithm() -> Result<SignatureScheme, FnError> {
     Ok(SignatureScheme::RSA_PKCS1_SHA256)
 }
@@ -139,6 +200,8 @@ pub fn fn_invalid_signature_algorithm() -> Result<SignatureScheme, FnError> {
     Ok(SignatureScheme::Unknown(0x0100))
 }
 
+/// Deprecated: the value of
+/// [`fn_sig_scheme_ecdsa_secp256r1_sha256`](super::fn_sig_scheme_ecdsa_secp256r1_sha256).
 pub fn fn_ecdsa_signature_algorithm() -> Result<SignatureScheme, FnError> {
     Ok(SignatureScheme::ECDSA_NISTP256_SHA256)
 }

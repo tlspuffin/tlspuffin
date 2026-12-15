@@ -10,13 +10,13 @@ use puffin::{atom_extract_knowledge, codec};
 
 use crate::protocol::TLSProtocolTypes;
 use crate::tls::fn_impl::fn_hello_retry_request_random;
+use crate::tls::rustls::key;
 use crate::tls::rustls::msgs::base::{Payload, PayloadU16, PayloadU24, PayloadU8};
 use crate::tls::rustls::msgs::enums::{
     CertificateStatusType, CipherSuite, ClientCertificateType, Compression, ECCurveType,
     ECPointFormat, ExtensionType, HandshakeType, HashAlgorithm, KeyUpdateRequest, NamedGroup,
     PSKKeyExchangeMode, ProtocolVersion, ServerNameType, SignatureAlgorithm, SignatureScheme,
 };
-use crate::tls::rustls::{key, rand};
 
 macro_rules! declare_u8_vec (
   ($name:ident, $itemtype:ty) => {
@@ -154,12 +154,6 @@ impl codec::Codec for Random {
 }
 
 impl Random {
-    pub fn new() -> Result<Self, rand::GetRandomFailed> {
-        let mut data = [0u8; 32];
-        rand::fill_random(&mut data)?;
-        Ok(Self(data))
-    }
-
     pub fn write_slice(&self, bytes: &mut [u8]) {
         let buf = self.get_encoding();
         bytes.copy_from_slice(&buf);
@@ -224,12 +218,6 @@ impl codec::Codec for SessionID {
 }
 
 impl SessionID {
-    pub fn random() -> Result<Self, rand::GetRandomFailed> {
-        let mut data = [0u8; 32];
-        rand::fill_random(&mut data)?;
-        Ok(Self { data, len: 32 })
-    }
-
     pub fn empty() -> Self {
         Self {
             data: [0u8; 32],

@@ -1,8 +1,6 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use ring::digest::Digest;
-
 use crate::tls::rustls::anchors::{OwnedTrustAnchor, RootCertStore};
 use crate::tls::rustls::client::client_conn::ServerName;
 use crate::tls::rustls::error::Error;
@@ -674,22 +672,6 @@ fn convert_alg_tls13(
             Err(Error::PeerMisbehavedError(error_msg))
         }
     }
-}
-
-/// Constructs the signature message specified in section 4.4.3 of RFC8446.
-pub fn construct_tls13_client_verify_message(handshake_hash: &Digest) -> Vec<u8> {
-    construct_tls13_verify_message(
-        handshake_hash.as_ref(),
-        b"TLS 1.3, client CertificateVerify\x00",
-    )
-}
-
-/// Constructs the signature message specified in section 4.4.3 of RFC8446.
-pub fn construct_tls13_server_verify_message(handshake_hash: &Digest) -> Vec<u8> {
-    construct_tls13_verify_message(
-        handshake_hash.as_ref(),
-        b"TLS 1.3, server CertificateVerify\x00",
-    )
 }
 
 /// Constructs the signature message specified in section 4.4.3 of RFC8446.

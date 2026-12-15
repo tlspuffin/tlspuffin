@@ -1,0 +1,232 @@
+//! Unit tests of the crypto agility of the mapper, without any PUT: the hash of a transcript
+//! follows the suite of the term that uses it, and a digest read from a claim or a payload is
+//! honoured everywhere.
+
+use puffin::codec::{Codec, Reader};
+use rsa::pkcs1::DecodeRsaPrivateKey;
+use signature::Verifier;
+
+use crate::tls::crypto::hash::HashAlg;
+use crate::tls::crypto_tables::SCHEMES;
+use crate::tls::fn_impl::*;
+use crate::tls::rustls::hash_hs::HandshakeHash;
+use crate::tls::rustls::msgs::base::PayloadU16;
+use crate::tls::rustls::msgs::enums::{CipherSuite, NamedGroup, ProtocolVersion, SignatureScheme};
+use crate::tls::rustls::msgs::handshake::{
+    CipherSuites, ClientExtension, ClientExtensions, DigitallySignedStruct, ECDHEServerKeyExchange,
+    HandshakePayload, PresharedKeyIdentity, PresharedKeyOffer, ServerECDHParams,
+};
+use crate::tls::rustls::msgs::message::MessagePayload;
+use crate::tls::rustls::tls13::key_schedule::KeyScheduleEarly;
+
+fn transcript(messages: &[&[u8]]) -> HandshakeHash {
+    let mut t = HandshakeHash::new();
+    for m in messages {
+        t.add_raw(m);
+    }
+    t
+}
+
+/// The TLS 1.2 Finished hashes the transcript with the PRF hash of the suite, and takes a digest
+/// read from a claim or a payload as it is (it used to hash the empty string for such a digest).
+#[test_log::test]
+fn tls12_finished_follows_the_suite_and_honours_a_digest() {
+    let random = fn_new_random().unwrap();
+    let group = NamedGroup::secp384r1;
+    let peer = fn_new_pubkey12(&group).unwrap();
+    let t = transcript(&[b"client hello", b"server hello"]);
+
+    for (suite, hash) in [
+        (
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            HashAlg::Sha256,
+        ),
+        (
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+            HashAlg::Sha384,
+        ),
+    ] {
+        let lazy = fn_server_sign_transcript(&random, &peer, &t, &group, &random, &suite).unwrap();
+        let digest = HandshakeHash::new_override(t.hash(hash));
+        let read =
+            fn_server_sign_transcript(&random, &peer, &digest, &group, &random, &suite).unwrap();
+        assert_eq!(lazy, read, "{suite:?}");
+        let client =
+            fn_client_sign_transcript(&random, &peer, &digest, &group, &random, &suite).unwrap();
+        assert_ne!(lazy, client, "{suite:?}: client and server labels");
+    }
+}
+
+/// The content a TLS 1.3 CertificateVerify signs (RFC 9846 §4.5.2), with the hash of the suite.
+#[test_log::test]
+fn certificate_verify_content_follows_the_suite() {
+    let t = transcript(&[b"client hello", b"server hello", b"certificate"]);
+    for (suite, hash) in [
+        (CipherSuite::TLS13_AES_128_GCM_SHA256, HashAlg::Sha256),
+        (CipherSuite::TLS13_AES_256_GCM_SHA384, HashAlg::Sha384),
+    ] {
+        for (client, context) in [
+            (false, &b"TLS 1.3, server CertificateVerify"[..]),
+            (true, &b"TLS 1.3, client CertificateVerify"[..]),
+        ] {
+            let mut expected = vec![0x20; 64];
+            expected.extend_from_slice(context);
+            expected.push(0);
+            expected.extend_from_slice(&t.hash(hash));
+            assert_eq!(
+                fn_certificate_verify_content13(&t, &suite, &client).unwrap(),
+                expected,
+                "{suite:?} client={client}"
+            );
+        }
+    }
+    // a TLS 1.2 suite has no CertificateVerify content of TLS 1.3
+    assert!(fn_certificate_verify_content13(
+        &t,
+        &CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        &false
+    )
+    .is_err());
+}
+
+/// fn_sign computes every scheme of the table, the same signature each time; the deprecated
+/// symbols are fn_sign over the content of the hash the transcript names.
+#[test_log::test]
+fn sign_every_scheme_deterministically() {
+    let rsa = fn_alice_key().unwrap();
+    let ec = fn_random_ec_key().unwrap();
+    let data = b"signed content".to_vec();
+    for (scheme, _) in SCHEMES {
+        let key = if *scheme == SignatureScheme::ECDSA_NISTP256_SHA256 {
+            &ec
+        } else {
+            &rsa
+        };
+        let sig = fn_sign(scheme, key, &data).unwrap();
+        assert_eq!(sig, fn_sign(scheme, key, &data).unwrap(), "{scheme:?}");
+        // a key of another algorithm is an error, not a panic
+        let other = if key == &ec { &rsa } else { &ec };
+        assert!(fn_sign(scheme, other, &data).is_err(), "{scheme:?}");
+    }
+    assert!(fn_sign(&SignatureScheme::Unknown(0x0100), &rsa, &data).is_err());
+
+    let t = transcript(&[b"client hello", b"server hello"]);
+    let suite = CipherSuite::TLS13_AES_128_GCM_SHA256;
+    let content = fn_certificate_verify_content13(&t, &suite, &false).unwrap();
+    let pss = SignatureScheme::RSA_PSS_SHA256;
+    assert_eq!(
+        fn_rsa_sign_server(&t, &rsa, &pss).unwrap(),
+        fn_sign(&pss, &rsa, &content).unwrap()
+    );
+    let content = fn_certificate_verify_content13(&t, &suite, &true).unwrap();
+    let ecdsa = SignatureScheme::ECDSA_NISTP256_SHA256;
+    assert_eq!(
+        fn_ecdsa_sign_client(&t, &ec).unwrap(),
+        fn_sign(&ecdsa, &ec, &content).unwrap()
+    );
+    // deterministic, though it was marked [no_det]
+    assert_eq!(
+        fn_ecdsa_sign_client(&t, &ec).unwrap(),
+        fn_ecdsa_sign_client(&t, &ec).unwrap()
+    );
+}
+
+/// The pieces of a TLS 1.2 ServerKeyExchange give the body the deprecated all-in-one symbol gave,
+/// and the signature verifies with the certificate's key (RFC 5246 §7.4.3, RFC 8422 §5.4).
+#[test_log::test]
+fn server_key_exchange12_pieces() {
+    let client_random = fn_new_random().unwrap();
+    let mut server_random = fn_new_random().unwrap();
+    server_random.0[0] ^= 0xff;
+    let key = fn_alice_key().unwrap();
+    for group in [NamedGroup::secp384r1, NamedGroup::X25519] {
+        let params = fn_ecdh_params12(&group, &fn_new_pubkey12(&group).unwrap()).unwrap();
+        let content =
+            fn_server_key_exchange_signed_content12(&client_random, &server_random, &params)
+                .unwrap();
+        for scheme in [
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+            SignatureScheme::RSA_PSS_SHA256,
+        ] {
+            let signature = fn_sign(&scheme, &key, &content).unwrap();
+            let body = fn_server_key_exchange_body12(
+                &params,
+                &scheme,
+                &PayloadU16::new(signature.clone()),
+            )
+            .unwrap();
+            let ske = ECDHEServerKeyExchange::read(&mut Reader::init(&body)).unwrap();
+            assert_eq!(ske.params.curve_params.named_group, group);
+            assert_eq!(ske.dss.scheme, scheme);
+            assert_eq!(ske.dss.sig.0, signature);
+            if scheme == SignatureScheme::RSA_PKCS1_SHA256 {
+                assert_eq!(
+                    fn_sign_rsa_ecdhe_server_key_exchange12(
+                        &group,
+                        &client_random,
+                        &server_random,
+                        &key
+                    )
+                    .unwrap(),
+                    body
+                );
+                let public = rsa::PrivateKey::from_pkcs1_der(&key)
+                    .unwrap()
+                    .to_public_key();
+                rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(public)
+                    .verify(
+                        &content,
+                        &rsa::pkcs1v15::Signature::try_from(&signature[..]).unwrap(),
+                    )
+                    .unwrap();
+            }
+        }
+        let decoded = ServerECDHParams::read(&mut Reader::init(&params)).unwrap();
+        assert_eq!(decoded.public.0, fn_new_pubkey12(&group).unwrap());
+    }
+    let _ = DigitallySignedStruct::new(SignatureScheme::RSA_PKCS1_SHA256, vec![]);
+}
+
+/// The binder of a PSK has the length of the suite's hash, and is the binder of the ClientHello
+/// fn_fill_binder makes: the one the server checks (RFC 9846 §4.3.11.2). With a SHA-384 suite, the
+/// binder used to be computed over a ClientHello with a 32-byte placeholder, whose lengths differ
+/// from those of the ClientHello sent.
+#[test_log::test]
+fn binder_follows_the_suite() {
+    let psk = vec![9u8; 48];
+    let offer = ClientExtension::PresharedKey(PresharedKeyOffer::new(
+        PresharedKeyIdentity::new(vec![1; 40], 7),
+        vec![0; 32],
+    ));
+    let client_hello = fn_client_hello(
+        &ProtocolVersion::TLSv1_2,
+        &fn_new_random().unwrap(),
+        &fn_empty_session_id().unwrap(),
+        &CipherSuites(vec![CipherSuite::TLS13_AES_256_GCM_SHA384]),
+        &fn_compressions().unwrap(),
+        &ClientExtensions(vec![offer]),
+    )
+    .unwrap();
+    for (suite, hash) in [
+        (CipherSuite::TLS13_AES_128_GCM_SHA256, HashAlg::Sha256),
+        (CipherSuite::TLS13_AES_256_GCM_SHA384, HashAlg::Sha384),
+    ] {
+        let binder = fn_derive_binder(&client_hello, &psk, &suite).unwrap();
+        assert_eq!(binder.len(), hash.output_len(), "{suite:?}");
+        let filled = fn_fill_binder(&client_hello, &binder).unwrap();
+        let MessagePayload::Handshake(sent) = &filled.payload else {
+            panic!("a handshake message")
+        };
+        let HandshakePayload::ClientHello(ch) = &sent.payload else {
+            panic!("a ClientHello")
+        };
+        assert!(ch.check_psk_ext_is_last());
+        let expected = KeyScheduleEarly::new(hash, &psk)
+            .resumption_psk_binder_key_and_sign_verify_data(
+                &hash.digest(&sent.get_encoding_for_binder_signing()),
+            )
+            .unwrap();
+        assert_eq!(binder, expected, "{suite:?}");
+    }
+}
