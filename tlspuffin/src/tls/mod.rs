@@ -20,6 +20,7 @@ pub mod crypto_tables;
 mod key_exchange;
 mod key_schedule;
 
+pub mod conversation;
 pub mod differential_rfc_violations;
 pub mod rustls;
 pub mod seeds;

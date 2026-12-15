@@ -1,0 +1,140 @@
+---
+title: 'The matching-conversation oracle'
+---
+
+The security policy of tlspuffin (`tlspuffin/src/tls/violation.rs`, `tlspuffin/src/tls/conversation.rs`)
+checks, after each step of an execution, that every handshake an agent completed is one its peer had
+too, and one its configuration allows. A violation is an objective of the fuzzer
+(`Error::SecurityClaim`).
+
+## What it reads
+
+**The end of a handshake.** Every harness claims, once per handshake, when its library says the
+handshake is finished, what the agent believes it negotiated: the claim `CLAIM_HANDSHAKE_DONE`
+(`tlspuffin-claims/claim-interface.h`), read as `HandshakeDone` (`tlspuffin/src/claims.rs`). It is made
+at the end of the harness's `progress`, after the claims of the messages of that step, when every
+secret is derived on both sides; a renegotiation (other randoms) gives another one. Each field it fills
+has its bit in `present`: a field without its bit is unknown (the library or the version cannot tell
+it), never compared — a zero is a value. The fields: version, randoms, cipher suite, group of the key
+exchange of this handshake (0 if none), signature schemes made and verified in this handshake (0 if
+none), the certificate of the peer (DER, empty if none), whether the handshake resumed a session, the
+TLS 1.3 secrets (early, handshake, master, client and server application traffic before any
+KeyUpdate, exporter, resumption) and the TLS 1.2 master secret.
+
+**The transcripts.** The TLS 1.3 transcript hashes each agent claims at each point (see
+[how to read an agent's claims](./howto)).
+
+**The expectations of the agent.** Every claim carries what its agent expects of its handshakes
+(`Expectations`, built in `put.rs` when the agent is created), from the configuration it really runs
+with: its configuration, the values it may negotiate for each list option with a session probe that
+its PUT applies (an option the PUT cannot apply keeps the library's default: nothing is expected),
+whether it requires its peer to authenticate, its own certificate and the certificates it trusts
+(`tlspuffin/src/identities.rs`, which also gives the harness its certificate, key and store: the two
+cannot disagree).
+
+**The facts of the trace.** Once per execution, the policy reads the trace it executes, prior traces
+included (`SecurityViolationPolicy::facts`, `TlsFacts`): the identities whose private key a term of
+the trace produces (`KEY_SYMBOLS`: `fn_alice_key`, `fn_bob_key`, `fn_random_ec_key`; Eve's key has no
+symbol on purpose). The attacker can authenticate as those identities, and as no other.
+
+## What it checks
+
+**Sessions.** The claims of each agent are cut into handshakes: a handshake ends with the claim of its
+end; one without it is not completed (its agent accepted nothing). A client handshake and a server
+handshake of two agents are **linked** when they have the same randoms, and **partners** when they
+also ran the same key exchange (TLS 1.3: the same transcript up to the ServerHello; TLS 1.2: the same
+master secret): the attacker could only relay their messages.
+
+1. **Conformance**, for every completed handshake: the version is one the agent allows, and for each
+   option with a session probe of scope `Own`, the values the handshake used are in the agent's list
+   (the suite of the negotiated version and the group: chosen among those both agents have, RFC 9846
+   §4.2.1). An option of scope `Peer`, the signature schemes, is checked between partners: the
+   scheme an agent signed with is one its partner offered (RFC 9846 §4.5.2: a MUST on the signer).
+   Its own list is a preference of its library (wolfSSL before 5.7.2 signs with a scheme of the
+   client outside its own list), and a receiver may accept a scheme it did not offer (wolfSSL before
+   5.8.4 does): neither is a violation.
+2. **Agreement**, for every pair of partners of which one completed: every field of the table
+   `AGREEMENT` that both tell, and the transcripts at every point both claimed. A partner that has not
+   completed tells its version, randoms, suite and transcripts. Two linked handshakes with another key
+   exchange: the attacker ran one with each of them; legitimate only if each one that completed and
+   required its peer to authenticate holds a certificate the attacker can authenticate as.
+3. **Authentication**, for every completed handshake whose agent requires its peer to authenticate:
+   it holds a certificate of its peer (or resumed a session), one it trusts, and if the attacker cannot
+   authenticate as that identity, a partner holding that identity talked to it. This is what makes an
+   accepted signature that the attacker could not produce visible, between two PUTs or with one.
+
+What it does not do: compare handshakes nobody completed; check a server's choice among values both
+offer (the RFCs leave it to the server; the former check of "the best suite" assumed the server's
+preference and is gone); compare the outcome of the extensions that no option makes negotiable yet
+(their bytes are in the TLS 1.3 transcripts).
+
+## Violations
+
+| Violation | When |
+|---|---|
+| `Mismatching versions`, `Mismatching master secrets`, `Mismatching server random`, `Mismatching client random`, `Mismatching ciphers`, `mismatching signature algorithms` | partners disagree (the messages of the former policy) |
+| `Mismatching groups`, `Mismatching resumption status`, `Mismatching early secrets`, `Mismatching handshake secrets`, `Mismatching traffic secrets`, `Mismatching exporter secrets`, `Mismatching resumption secrets`, `Mismatching peer identity`, `Mismatching transcripts` | idem, new fields |
+| `Version undefined after handshake`, `Negotiated version is not allowed by the agent's configuration` | conformance |
+| `Negotiated cipher is not in agent's configured ciphers list`, `Negotiated group is not in agent's configured groups list`, `Signature scheme not offered by the peer` | conformance, from the session probes |
+| `Authentication bypass` | authentication |
+
+The details (agents, field, values) are logged at the `error` level. All are security violations.
+
+## The fields each PUT tells
+
+What the claim of the end tells, measured on the builds of the CI matrix
+(`every_completed_handshake_is_claimed_with_its_fields` checks it on the client-server seeds: a
+harness that stops filling a field fails it). "yes": both roles, TLS 1.2 and 1.3.
+
+| Field | OpenSSL 1.1.1k, 3.1.2, 3.4.0, 4.1.1 | BoringSSL 20260508, 20261208 | LibreSSL 3.3.3, 4.2.1, 4.4.1 | wolfSSL 4.3.0 to 5.9.4 (every preset) |
+|---|---|---|---|---|
+| version, randoms, suite, resumption, certificate of the peer | yes | yes | yes | yes |
+| group | yes (1.1.1: TLS 1.3 only) | yes | yes from 4.0 | yes (a TLS 1.3 server from 5.7.2 on) |
+| signature scheme made / verified | yes | yes | yes from 4.0 | yes (verified by a TLS 1.2 client from 5.7.0 on) |
+| early secret | yes | no (not kept) | yes | yes from 4.4.0 (secret callback) |
+| handshake, master, application traffic, resumption secrets | yes | yes | yes | yes from 4.4.0 |
+| exporter secret | yes | yes | yes | no (the builds derive none: `HAVE_KEYING_MATERIAL`) |
+| TLS 1.2 master secret | yes | yes | yes | yes |
+
+OpenSSL 1.0.1 and 1.0.2 are not instrumented: no claim, the oracle checks nothing there.
+
+**Deviations of the PUTs** the oracle reports with the configuration patterns, asserted one by one in
+`configuration_patterns_violate_nothing` (`KNOWN_DEVIATIONS`, by library version), behaviours the RFC
+forbids, measured on every wolfSSL preset: with client authentication, a wolfSSL 5.1.0 to 5.8.4 (not
+5.9.4) client signs its CertificateVerify with RSA-PSS-SHA256, a scheme the server's
+CertificateRequest did not offer; a wolfSSL 5.1.0 to 5.5.2 TLS 1.2 server takes a group outside its
+list. The expectations of a test go by the version of the library (`versions()`), not by the name
+of a build.
+
+## Recipe: add a checked parameter
+
+A PR that makes a parameter or an extension negotiable adds it to the oracle:
+
+1. **The claim.** In `claim-interface.h`, the field at the end of `Claim` and its bit at the end of
+   `ClaimField`, with its meaning in the comment. Re-vendor every OpenSSL build (`just mk_vendor openssl
+   <preset> --force`): its claims are compiled into the library.
+2. **The harnesses.** Fill it and set its bit in the four functions that fill the claim of the end:
+   `puffin_fill_done_claim` (`puffin-build/vendors/openssl/claims/puffin_claims.c`),
+   `boringssl_fill_done_claim` (`harness/boringssl/src/claims.cc`), `fill_done_claim` (LibreSSL and
+   wolfSSL `put.c`). A library or a version that cannot tell it sets no bit (a version guard), and the
+   matrix says so.
+3. **Rust.** Read it in `HandshakeDone::of` (`claims.rs`).
+4. **The check.** One line of `AGREEMENT` (`conversation.rs`) if two partners must agree on it, with
+   its violation; or, for a value of a configuration option, the session probe of the option
+   (`config/probes.rs`), which gives the conformance check.
+5. **The tests.** A line in `CHANGES` (`tests/matching_conversation.rs`: the field changed in a real
+   claim, and the violation that must follow — `every_agreement_has_a_change` fails without it), the
+   field in `expected_fields` (the matrix), and the seeds of the PR in the negative control
+   (`the_seeds_violate_nothing` runs every seed of the corpora).
+
+A symbol that produces a private key needs its line in `KEY_SYMBOLS` (`identities.rs`): the test
+`every_key_symbol_is_listed` fails otherwise. An identity that becomes configurable changes the
+bodies of `own_certificate`, `own_private_key` and `trusted_certificates`, and nothing in the policy.
+
+## Tests
+
+```bash
+cargo test -p tlspuffin --lib conversation::              # sessions, links, table, policy (no PUT)
+cargo test -p tlspuffin --lib identities::                # the symbols that produce a key
+cargo test -p tlspuffin --features=cputs --test matching_conversation
+```

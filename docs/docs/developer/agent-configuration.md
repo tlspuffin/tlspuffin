@@ -60,8 +60,9 @@ The kinds:
   option breaks no trace; an unknown tag is an error. Traces written before this format still read
   (`config::legacy`). JSON names the options and the values.
 - **Description.** `TLSDescriptorConfig::OPTIONS` lists the declarations. `options_not_applicable`
-  gives the options a PUT cannot apply (its capability is missing): an oracle takes the expectations
-  of such an option from its default.
+  gives the options a PUT cannot apply (its capability is missing): the library keeps its own default
+  for such an option, and the [matching-conversation oracle](./matching-conversation) expects nothing
+  of it.
 - **Tests that cover a new option without being written:** round trips (stable and JSON), a missing
   tag, the reuse rule per option and per role, the reach of the mutations, the count of the options the
   harness receives (`tlspuffin/src/config/tests.rs`, `tlspuffin/src/put.rs`), and, for an option with a
@@ -96,10 +97,15 @@ harness fail to compile until it handles it.
 3. **Apply it in the four harnesses**, in `<lib>_apply_config`, with the rule above, and raise their
    `PUFFIN_TLS_OPTIONS_HANDLED`. A library or version that cannot: log it, and declare the capability
    only where it can (`vendorinfo.sh.in`, `builder.cmake`; see [the build](./build)).
-4. **Give it a probe** if the agents negotiate it (`config/probes.rs`), and its known values in
-   `setup` of `tests/config.rs`.
-5. Nothing else: mutation, reuse, serialization and the generic tests follow. From the matching
-   conversation oracle on, its expectations come from the option.
+4. **Give it probes** if the agents negotiate it (`config/probes.rs`): a session probe
+   (`session_probe`: the values one handshake negotiated, read from the claim of its end
+   `HandshakeDone`, and the violation of a value outside the list) and the probe of an execution
+   (`probe`); and its known values in `setup` of `tests/config.rs`. The value must be a field of
+   `HandshakeDone`: if it is not, add it first (the recipe of
+   [the matching-conversation oracle](./matching-conversation)).
+5. Nothing else: mutation, reuse, serialization and the generic tests follow, and the
+   matching-conversation oracle checks that every completed handshake negotiates a value of the
+   option's list (when the PUT applies the option).
 
 ### Example: a fictive option
 

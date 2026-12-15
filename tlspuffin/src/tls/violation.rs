@@ -1,10 +1,90 @@
-use itertools::Itertools;
+//! The security policy of TLS: the matching-conversation oracle.
+//!
+//! When an agent completes a handshake (its claim [`HandshakeDone`](crate::claims::HandshakeDone)),
+//! it accepted its peer. The policy checks, after each step of an execution:
+//!
+//! 1. **Conformance**: what every completed handshake negotiated is allowed by the configuration
+//!    the agent runs with (version, and each option with a session probe of scope `Own`: suites,
+//!    groups); between partners, a value of scope `Peer` (a signature scheme) is one the peer
+//!    offered (RFC 9846 §4.5.2: a MUST on the signer; its own list is a preference of its library,
+//!    and a receiver may accept a scheme it did not offer).
+//! 2. **Agreement**: two handshakes of a client and a server with the same randoms and the same key
+//!    exchange talked to each other (the attacker only relayed their messages): they agree on every
+//!    field of [`AGREEMENT`](crate::tls::conversation::AGREEMENT) and on their transcripts at every
+//!    point both claimed. With the same randoms but another key exchange, the attacker was the peer
+//!    of both: legitimate only if it could authenticate as the peer each of them required.
+//! 3. **Authentication**: a completed handshake whose agent requires its peer to authenticate holds
+//!    a certificate it trusts; and if the attacker cannot sign as that identity (no symbol of the
+//!    trace gives its key, see [`TlsFacts`]), a partner holding that identity talked to it.
+//!
+//! See `docs/docs/developer/matching-conversation.md`.
+
+use std::any::Any;
+
+use log::error;
+use puffin::algebra::{DYTerm, Term};
 use puffin::claims::SecurityViolationPolicy;
+use puffin::trace::{Action, Trace};
 use security_claims::ClaimTLSVersion;
 
-use crate::claims::{ClaimData, ClaimDataMessage, Finished, TlsClaim};
-use crate::protocol::AgentType;
-use crate::static_certs::{ALICE_CERT, BOB_CERT};
+use crate::claims::TlsClaim;
+use crate::config::probes::{session_probe, Scope};
+use crate::identities::{certificate_of_key_symbol, short_name, KEY_SYMBOLS};
+use crate::protocol::{AgentType, TLSProtocolTypes};
+use crate::tls::conversation::{first_disagreement, relation, sessions, Relation, Session};
+
+/// What the policy knows of the trace of an execution: the certificates of the identities whose
+/// private key a term of the trace (prior traces included) produces, the identities the attacker
+/// can authenticate as.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TlsFacts {
+    pub corrupted: Vec<&'static [u8]>,
+}
+
+impl TlsFacts {
+    /// The facts of `trace`, from the symbols of its terms.
+    #[must_use]
+    pub fn of(trace: &Trace<TLSProtocolTypes>) -> Self {
+        let mut corrupted: Vec<&'static [u8]> = vec![];
+        let mut visit = |term: &Term<TLSProtocolTypes>| {
+            for subterm in term {
+                if let DYTerm::Application(function, _) = &subterm.term {
+                    if let Some(cert) = certificate_of_key_symbol(short_name(function.name())) {
+                        if !corrupted.contains(&cert.1) {
+                            corrupted.push(cert.1);
+                        }
+                    }
+                }
+            }
+        };
+        for sub_trace in trace.sub_traces() {
+            for step in &sub_trace.steps {
+                if let Action::Input(input) = &step.action {
+                    visit(&input.recipe);
+                    for precomputation in &input.precomputations {
+                        visit(&precomputation.recipe);
+                    }
+                }
+            }
+        }
+        Self { corrupted }
+    }
+
+    /// The facts when the trace is not known: every identity whose key a symbol of the mapper
+    /// produces may be the attacker's.
+    #[must_use]
+    pub fn unknown_trace() -> Self {
+        Self {
+            corrupted: KEY_SYMBOLS.iter().map(|(_, cert)| cert.1).collect(),
+        }
+    }
+
+    /// Whether the attacker can authenticate as the holder of `certificate`.
+    #[must_use]
+    pub fn is_corrupted(&self, certificate: &[u8]) -> bool {
+        self.corrupted.iter().any(|c| *c == certificate)
+    }
+}
 
 pub struct TlsSecurityViolationPolicy;
 
@@ -12,166 +92,228 @@ impl SecurityViolationPolicy for TlsSecurityViolationPolicy {
     type C = TlsClaim;
 
     fn check_violation(claims: &[TlsClaim]) -> Option<&'static str> {
-        if let Some((claim_a, claim_b)) = find_two_finished_messages(claims) {
-            if let Some(((_, client), (_, server))) = get_client_server(claim_a, claim_b) {
-                if client.tls_version != server.tls_version {
-                    return Some("Mismatching versions");
-                }
+        check(claims, &TlsFacts::unknown_trace())
+    }
 
-                if client.master_secret != server.master_secret {
-                    return Some("Mismatching master secrets");
-                }
+    fn facts(trace: &Trace<TLSProtocolTypes>) -> Box<dyn Any> {
+        Box::new(TlsFacts::of(trace))
+    }
 
-                if client.server_random != server.server_random {
-                    return Some("Mismatching server random");
-                }
-                if client.client_random != server.client_random {
-                    return Some("Mismatching client random");
-                }
+    fn check_violation_with(claims: &[TlsClaim], facts: &dyn Any) -> Option<&'static str> {
+        match facts.downcast_ref::<TlsFacts>() {
+            Some(facts) => check(claims, facts),
+            None => check(claims, &TlsFacts::unknown_trace()),
+        }
+    }
+}
 
-                if client.chosen_cipher != server.chosen_cipher {
-                    return Some("Mismatching ciphers");
-                }
+/// The violation of the claims of an execution whose trace has the facts `facts`, if any.
+#[must_use]
+pub fn check(claims: &[TlsClaim], facts: &TlsFacts) -> Option<&'static str> {
+    let sessions = sessions(claims);
 
-                if client.signature_algorithm != server.peer_signature_algorithm
-                    || server.signature_algorithm != client.peer_signature_algorithm
-                {
-                    return Some("mismatching signature algorithms");
-                }
+    for session in sessions.iter().filter(|s| s.accepted()) {
+        if let Some(violation) = conformance(session) {
+            return Some(violation);
+        }
+    }
 
-                if server.authenticate_peer && server.peer_certificate.as_slice() != BOB_CERT.1 {
-                    return Some("Authentication bypass");
-                }
-
-                if client.authenticate_peer && client.peer_certificate.as_slice() != ALICE_CERT.1 {
-                    return Some("Authentication bypass");
-                }
-
-                match client.tls_version {
-                    ClaimTLSVersion::CLAIM_TLS_VERSION_V1_2 => {
-                        // TLS 1.2 Checks
-
-                        // https://datatracker.ietf.org/doc/html/rfc5077#section-3.4
-                        if !server.session_id.is_empty() && client.session_id != server.session_id {
-                            return Some("Mismatching session ids");
-                        }
-                    }
-                    ClaimTLSVersion::CLAIM_TLS_VERSION_V1_3 => {
-                        // TLS 1.3 Checks
-                        if client.session_id != server.session_id {
-                            return Some("Mismatching session ids");
-                        }
-
-                        if !client.available_ciphers.is_empty()
-                            && !server.available_ciphers.is_empty()
-                        {
-                            let best_cipher = {
-                                let mut cipher = None;
-                                for server_cipher in &server.available_ciphers {
-                                    if client.available_ciphers.contains(server_cipher) {
-                                        cipher = Some(*server_cipher);
-                                        break;
-                                    }
-                                }
-
-                                cipher
-                            };
-
-                            if let Some(best_cipher) = best_cipher {
-                                if best_cipher != server.chosen_cipher {
-                                    return Some("Not the best cipher choosen");
-                                }
-                                if best_cipher != client.chosen_cipher {
-                                    return Some("Not the best cipher choosen");
-                                }
-                            }
-                        }
-                    }
-                    ClaimTLSVersion::CLAIM_TLS_VERSION_UNDEFINED => {
-                        return Some("Version undefined after handshake");
-                    }
-                }
-            } else {
-                // Could not choose exactly one server and client
-                // possibly two server because of session resumption
+    for client in sessions.iter().filter(|s| s.role == AgentType::Client) {
+        for server in sessions.iter().filter(|s| s.role == AgentType::Server) {
+            if !client.accepted() && !server.accepted() {
+                continue;
             }
-        } else {
-            // this is the case for seed_client_attacker12 which records only the server claims
-
-            let found = claims.iter().find_map(|claim| match &claim.data {
-                ClaimData::Message(ClaimDataMessage::Finished(data)) => {
-                    if data.outbound {
-                        None
-                    } else {
-                        Some((claim, data))
+            match relation(client, server) {
+                Some(Relation::Partners) => {
+                    if let Some(violation) = disagreement(client, server) {
+                        return Some(violation);
+                    }
+                    if let Some(violation) = offered(client, server).or(offered(server, client)) {
+                        return Some(violation);
                     }
                 }
-                _ => None,
-            });
-            if let Some((claim, finished)) = found {
-                if !finished.available_ciphers.is_empty()
-                    && !finished.available_ciphers.contains(&finished.chosen_cipher)
-                {
-                    // available_ciphers is set with the SSL context, it's the list of accepted
-                    // ciphers, chosen_cipher is the negotiated one
-                    return Some("Negotiated cipher is not in agent's configured ciphers list");
-                }
-
-                let violation = finished.authenticate_peer
-                    && match claim.origin {
-                        AgentType::Server => finished.peer_certificate.as_slice() != BOB_CERT.1,
-                        AgentType::Client => finished.peer_certificate.as_slice() != ALICE_CERT.1,
+                Some(Relation::OtherKeyExchange) => {
+                    // the attacker ran a key exchange with each of them: it must have been able to
+                    // authenticate as the peer each of them required
+                    let impersonable = |s: &Session| {
+                        !s.accepted()
+                            || !s.expectations.authenticates_peer
+                            || peer_certificate(s).is_some_and(|cert| facts.is_corrupted(&cert))
                     };
-
-                if violation {
-                    return Some("Authentication bypass");
+                    if !impersonable(client) || !impersonable(server) {
+                        if let Some(violation) = disagreement(client, server) {
+                            return Some(violation);
+                        }
+                    }
                 }
+                None => {}
             }
         }
-
-        None
     }
+
+    for session in sessions.iter().filter(|s| s.accepted()) {
+        if let Some(violation) = authentication(session, &sessions, facts) {
+            return Some(violation);
+        }
+    }
+
+    None
 }
 
-pub fn find_two_finished_messages(
-    claims: &[TlsClaim],
-) -> Option<((&TlsClaim, &Finished), (&TlsClaim, &Finished))> {
-    let two_finishes: Option<((&TlsClaim, &Finished), (&TlsClaim, &Finished))> = claims
+/// The first field on which the two related handshakes disagree, logged.
+fn disagreement(client: &Session, server: &Session) -> Option<&'static str> {
+    let (violation, field) = first_disagreement(client, server)?;
+    error!(
+        "matching conversation: the client {} and the server {} disagree on the {field}",
+        client.agent, server.agent
+    );
+    Some(violation)
+}
+
+/// The values a completed handshake of `agent` used that its partner `peer` must have offered
+/// (session probes of scope `Peer`: the signature schemes), against the configuration of `peer`.
+fn offered(agent: &Session, peer: &Session) -> Option<&'static str> {
+    let done = agent.done?;
+    for (option, offered) in &peer.expectations.negotiable {
+        let Some(probe) = session_probe(option).filter(|p| p.scope == Scope::Peer) else {
+            continue;
+        };
+        for value in (probe.values)(done, agent.role) {
+            if !offered.contains(&value) {
+                error!(
+                    "matching conversation: {} used {value:02x?} for {option}, its partner {} \
+                     offered {offered:02x?}",
+                    agent.agent, peer.agent
+                );
+                return Some(probe.violation);
+            }
+        }
+    }
+    None
+}
+
+/// What a completed handshake negotiated against the configuration of its agent.
+fn conformance(session: &Session) -> Option<&'static str> {
+    let done = session.done?;
+    let expectations = session.expectations;
+    if let Some(version) = done.version {
+        if version == ClaimTLSVersion::CLAIM_TLS_VERSION_UNDEFINED {
+            return Some("Version undefined after handshake");
+        }
+        if !expectations.allows_version(version) {
+            error!(
+                "matching conversation: {} negotiated {version:?}, its configuration allows {:?}",
+                session.agent, expectations.config.tls_version
+            );
+            return Some("Negotiated version is not allowed by the agent's configuration");
+        }
+    }
+    for (option, negotiable) in &expectations.negotiable {
+        let Some(probe) = session_probe(option).filter(|p| p.scope == Scope::Own) else {
+            continue;
+        };
+        for value in (probe.values)(done, session.role) {
+            if !negotiable.contains(&value) {
+                error!(
+                    "matching conversation: {} negotiated {value:02x?} for {option}, its \
+                     configuration allows {negotiable:02x?}",
+                    session.agent
+                );
+                return Some(probe.violation);
+            }
+        }
+    }
+    None
+}
+
+/// The certificate of its peer a completed handshake holds: `None` if the claim does not tell,
+/// empty if it holds none.
+fn peer_certificate(session: &Session) -> Option<Vec<u8>> {
+    session.done?.peer_certificate.clone()
+}
+
+/// The authentication of the peer of a completed handshake.
+fn authentication(
+    session: &Session,
+    sessions: &[Session],
+    facts: &TlsFacts,
+) -> Option<&'static str> {
+    let expectations = session.expectations;
+    if !expectations.authenticates_peer {
+        return None;
+    }
+    let done = session.done?;
+    let certificate = peer_certificate(session)?;
+    if certificate.is_empty() {
+        // a resumed handshake authenticates its peer by the key of the session it resumes
+        if done.resumed == Some(false) {
+            error!(
+                "matching conversation: {} requires its peer to authenticate and completed a \
+                 handshake without a certificate of its peer",
+                session.agent
+            );
+            return Some("Authentication bypass");
+        }
+        return None;
+    }
+    if !expectations
+        .trusted_certificates
         .iter()
-        .filter_map(|claim| match &claim.data {
-            ClaimData::Message(ClaimDataMessage::Finished(data)) => {
-                if data.outbound {
-                    None
-                } else {
-                    Some((claim, data))
-                }
-            }
-            _ => None,
-        })
-        .collect_tuple();
+        .any(|trusted| *trusted == certificate.as_slice())
+    {
+        error!(
+            "matching conversation: {} accepted a peer certificate it does not trust",
+            session.agent
+        );
+        return Some("Authentication bypass");
+    }
+    if facts.is_corrupted(&certificate) {
+        // the attacker can be that peer
+        return None;
+    }
 
-    if let Some(((claim_a, _), (claim_b, _))) = two_finishes {
-        if claim_a.agent_name == claim_b.agent_name {
-            // One agent finished twice because of session resumption
-            return None;
+    // the peer is an identity the attacker cannot authenticate as: an agent of the trace holding
+    // it talked to this one
+    let opposite = |other: &&Session| {
+        other.role != session.role
+            && other.agent != session.agent
+            && other.expectations.own_certificate == certificate.as_slice()
+    };
+    let related = |other: &Session| match session.role {
+        AgentType::Client => relation(session, other),
+        AgentType::Server => relation(other, session),
+    };
+    if sessions
+        .iter()
+        .filter(opposite)
+        .any(|other| related(other) == Some(Relation::Partners))
+    {
+        return None;
+    }
+    // no partner: tell what differs with the closest handshake of a holder of the identity
+    let candidate = sessions
+        .iter()
+        .filter(opposite)
+        .find(|other| related(other).is_some())
+        .or_else(|| {
+            sessions
+                .iter()
+                .filter(opposite)
+                .find(|other| other.concurrent_with(session))
+        });
+    if let Some(other) = candidate {
+        let (client, server) = match session.role {
+            AgentType::Client => (session, other),
+            AgentType::Server => (other, session),
+        };
+        if let Some(violation) = disagreement(client, server) {
+            return Some(violation);
         }
     }
-
-    two_finishes
-}
-
-pub fn get_client_server<'a, T>(
-    a: (&'a TlsClaim, &'a T),
-    b: (&'a TlsClaim, &'a T),
-) -> Option<((&'a TlsClaim, &'a T), (&'a TlsClaim, &'a T))> {
-    match a.0.origin {
-        AgentType::Server => match b.0.origin {
-            AgentType::Server => None,
-            AgentType::Client => Some((b, a)),
-        },
-        AgentType::Client => match b.0.origin {
-            AgentType::Server => Some((a, b)),
-            AgentType::Client => None,
-        },
-    }
+    error!(
+        "matching conversation: {} accepted a peer whose key the attacker does not have, and no \
+         agent holding that identity talked to it",
+        session.agent
+    );
+    Some("Authentication bypass")
 }

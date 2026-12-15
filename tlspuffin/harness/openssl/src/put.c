@@ -33,6 +33,10 @@ struct AGENT_TYPE
     BIO *out;
 
     const CLAIMER_CB *claimer;
+
+    // the randoms of the last handshake whose end was claimed (CLAIM_HANDSHAKE_DONE), if any
+    bool done_claimed;
+    unsigned char done_randoms[2 * 32];
 };
 
 AGENT openssl_create(const TLS_AGENT_DESCRIPTOR *descriptor);
@@ -55,6 +59,13 @@ static RESULT get_result(AGENT agent, int retcode, bool allow_would_block);
 static bool recreate_ssl_from_agent_ctx(AGENT agent);
 static void release_claimer(AGENT agent);
 static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor);
+static void claim_handshake_done(AGENT agent);
+
+#ifdef HAS_CLAIMS
+// in the instrumented library (puffin_claims.c)
+void puffin_fill_done_claim(SSL *s, Claim *claim);
+void _inner_claimer(Claim claim, void *ctx);
+#endif
 
 static void default_claimer_notify(void *context, Claim *claim)
 {
@@ -174,18 +185,46 @@ RESULT openssl_progress(AGENT agent)
         // not connected yet -> do handshake
         int ret = SSL_do_handshake(agent->ssl);
 
-        return get_result(agent, ret, true);
+        RESULT result = get_result(agent, ret, true);
+        claim_handshake_done(agent);
+        return result;
     }
 
     // trigger another read
     uint8_t buf[128];
     int ret = SSL_read(agent->ssl, &buf, 128);
-    if (ret > 0)
+    RESULT result =
+        ret > 0 ? get_result(agent, SSL_ERROR_NONE, false) : get_result(agent, ret, true);
+    claim_handshake_done(agent);
+    return result;
+}
+
+// Claims the end of the handshake (CLAIM_HANDSHAKE_DONE) once, when the library says it is
+// finished: a handshake is told apart from the previous one by its randoms (a renegotiation).
+static void claim_handshake_done(AGENT agent)
+{
+#ifdef HAS_CLAIMS
+    if (!SSL_is_init_finished(agent->ssl))
     {
-        return get_result(agent, SSL_ERROR_NONE, false);
+        return;
     }
 
-    return get_result(agent, ret, true);
+    unsigned char randoms[sizeof(agent->done_randoms)];
+    SSL_get_client_random(agent->ssl, randoms, 32);
+    SSL_get_server_random(agent->ssl, randoms + 32, 32);
+    if (agent->done_claimed && memcmp(randoms, agent->done_randoms, sizeof(randoms)) == 0)
+    {
+        return;
+    }
+    memcpy(agent->done_randoms, randoms, sizeof(randoms));
+    agent->done_claimed = true;
+
+    Claim claim = {-1};
+    puffin_fill_done_claim(agent->ssl, &claim);
+    _inner_claimer(claim, agent);
+#else
+    (void)agent;
+#endif
 }
 
 static bool recreate_ssl_from_agent_ctx(AGENT agent)
@@ -234,6 +273,8 @@ RESULT openssl_reset(AGENT agent, uint8_t new_name, uint8_t use_clear)
         return PUFFIN.make_result(RESULT_ERROR_OTHER,
                                   "fatal error openssl_reset called with agent == NULL");
     }
+
+    agent->done_claimed = false;
 
     if (use_clear)
     {
@@ -664,6 +705,7 @@ static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor
     agent->out = out;
 
     agent->claimer = NULL;
+    agent->done_claimed = false;
     openssl_register_claimer(agent, &DEFAULT_CLAIMER_CB);
 
     SSL_set_bio(agent->ssl, agent->in, agent->out);

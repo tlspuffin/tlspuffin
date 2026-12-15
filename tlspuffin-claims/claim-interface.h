@@ -48,7 +48,53 @@ typedef enum ClaimType
     CLAIM_CERTIFICATE_STATUS,
     CLAIM_EARLY_DATA,
     CLAIM_ENCRYPTED_EXTENSIONS,
+
+    // The end of a handshake: made once per handshake, when the agent has completed it (the
+    // library says its handshake is finished), with the fields that `present` names. New types go
+    // after it: the values of the others never change.
+    CLAIM_HANDSHAKE_DONE,
 } ClaimType;
+
+/*
+ * The fields a claim fills, one bit each in `Claim.present` (CLAIM_HANDSHAKE_DONE only). A field
+ * whose bit is not set is unknown: the harness cannot tell it for this library or version, or it
+ * has no meaning in this handshake. A field whose bit is set holds the value of THIS handshake:
+ *
+ * - VERSION: `version`. RANDOMS: `client_random`, `server_random`. CIPHER: `chosen_cipher`.
+ * - GROUP: `tmp_skey_group_id`, the IANA NamedGroup of the key exchange this handshake performed
+ *   ((EC)DHE of TLS 1.2, key share of TLS 1.3), 0 if it performed none (abbreviated TLS 1.2
+ *   handshake, TLS 1.3 psk_ke, RSA key exchange).
+ * - SIGALG, PEER_SIGALG: `signature_algorithm`, `peer_signature_algorithm`, the IANA
+ *   SignatureScheme of the signature the agent made (CertificateVerify, ServerKeyExchange) or
+ *   verified from its peer in this handshake, 0 if none.
+ * - PEER_CERT: `peer_cert` (its DER in `data`, `data_length` 0 if the agent holds no certificate of
+ *   its peer) and `peer_authentication` (1 if it holds one).
+ * - RESUMED: `resumed`, 1 if the handshake resumed a session (ticket, session id or PSK).
+ * - The secrets, zero-padded to CLAIM_MAX_SECRET_SIZE: TLS 1.3 ones as the key schedule derived
+ *   them in this handshake (the application traffic secrets before any KeyUpdate); TLS 1.2's
+ *   `master_secret_12`.
+ */
+typedef enum ClaimField
+{
+    CLAIM_FIELD_VERSION = 0,
+    CLAIM_FIELD_RANDOMS = 1,
+    CLAIM_FIELD_CIPHER = 2,
+    CLAIM_FIELD_GROUP = 3,
+    CLAIM_FIELD_SIGALG = 4,
+    CLAIM_FIELD_PEER_SIGALG = 5,
+    CLAIM_FIELD_PEER_CERT = 6,
+    CLAIM_FIELD_RESUMED = 7,
+    CLAIM_FIELD_EARLY_SECRET = 8,
+    CLAIM_FIELD_HANDSHAKE_SECRET = 9,
+    CLAIM_FIELD_MASTER_SECRET = 10,
+    CLAIM_FIELD_CLIENT_APP_TRAFFIC_SECRET = 11,
+    CLAIM_FIELD_SERVER_APP_TRAFFIC_SECRET = 12,
+    CLAIM_FIELD_EXPORTER_SECRET = 13,
+    CLAIM_FIELD_RESUMPTION_SECRET = 14,
+    CLAIM_FIELD_MASTER_SECRET_12 = 15,
+} ClaimField;
+
+#define CLAIM_FIELD_BIT(field) (((uint64_t)1) << (field))
 
 typedef enum ClaimKeyType
 {
@@ -170,6 +216,11 @@ typedef struct Claim
 
     // Transcript
     ClaimTranscript transcript;
+
+    // The fields this claim fills (CLAIM_FIELD_BIT of each ClaimField), see ClaimField. New fields
+    // go at the end of the structure.
+    uint64_t present;
+    uint8_t resumed;
 } Claim;
 
 typedef void (*claim_t)(Claim claim, void *ctx);

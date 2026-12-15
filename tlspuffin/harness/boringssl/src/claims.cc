@@ -333,6 +333,105 @@ extern "C" void boringssl_snapshot_secrets(void *agent_opaque)
 }
 
 // ---------------------------------------------------------------------------
+// boringssl_fill_done_claim — the claim of the end of a handshake (CLAIM_HANDSHAKE_DONE).
+//
+// Called by progress() once the handshake is finished: hs is freed by then, so the secrets come
+// from the snapshot of the last Finished message (taken while hs was alive) and from the state
+// that outlives the handshake (s3, the established session).
+// ---------------------------------------------------------------------------
+
+extern "C" void boringssl_fill_done_claim(void *agent_opaque, Claim *claim)
+{
+    boringssl_fill_claim(agent_opaque, claim);
+    claim->typ = CLAIM_HANDSHAKE_DONE;
+    claim->write = 0;
+    claim->present = 0;
+
+    SSL *ssl = boringssl_agent_get_ssl(agent_opaque);
+    if (ssl == NULL || claim->version.data == CLAIM_TLS_VERSION_UNDEFINED)
+    {
+        return;
+    }
+
+    uint64_t present = CLAIM_FIELD_BIT(CLAIM_FIELD_VERSION) | CLAIM_FIELD_BIT(CLAIM_FIELD_RANDOMS) |
+                       CLAIM_FIELD_BIT(CLAIM_FIELD_CIPHER) | CLAIM_FIELD_BIT(CLAIM_FIELD_GROUP) |
+                       CLAIM_FIELD_BIT(CLAIM_FIELD_SIGALG) |
+                       CLAIM_FIELD_BIT(CLAIM_FIELD_PEER_SIGALG) |
+                       CLAIM_FIELD_BIT(CLAIM_FIELD_RESUMED);
+
+    bool resumed = SSL_session_reused(ssl);
+    claim->resumed = resumed ? 1 : 0;
+
+    // the group of the key exchange of this handshake: an abbreviated TLS 1.2 handshake has none
+    // (the session keeps the group of the handshake that made it)
+    claim->tmp_skey_group_id =
+        (resumed && claim->version.data == CLAIM_TLS_VERSION_V1_2) ? 0 : SSL_get_group_id(ssl);
+
+    // the signatures of this handshake: a resumed one has none
+    SnappedTLS13Secrets snapped;
+    bool have_snapped = boringssl_agent_get_snapped_secrets(agent_opaque, &snapped);
+    claim->signature_algorithm = (!resumed && have_snapped) ? (int)snapped.signature_algorithm : 0;
+    claim->peer_signature_algorithm = resumed ? 0 : (int)SSL_get_peer_signature_algorithm(ssl);
+
+    // boringssl_fill_claim took the DER of the certificate of the peer, if the claim can hold it
+    {
+        X509 *peer_cert = SSL_get_peer_certificate(ssl);
+        int length = peer_cert != NULL ? i2d_X509(peer_cert, NULL) : 0;
+        if (peer_cert == NULL || (length > 0 && length <= CLAIM_MAX_CERTIFICATE_LENGTH))
+        {
+            present |= CLAIM_FIELD_BIT(CLAIM_FIELD_PEER_CERT);
+        }
+        X509_free(peer_cert);
+    }
+
+    if (claim->version.data == CLAIM_TLS_VERSION_V1_3)
+    {
+        const uint8_t *stored_hs = NULL;
+        size_t stored_hs_len = 0;
+        boringssl_agent_get_stored_handshake_secret(agent_opaque, &stored_hs, &stored_hs_len);
+        if (stored_hs != NULL && stored_hs_len > 0)
+        {
+            present |= CLAIM_FIELD_BIT(CLAIM_FIELD_HANDSHAKE_SECRET);
+        }
+        if (have_snapped && snapped.master_secret_len > 0)
+        {
+            present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MASTER_SECRET);
+        }
+        if (have_snapped && snapped.client_app_traffic_len > 0)
+        {
+            present |= CLAIM_FIELD_BIT(CLAIM_FIELD_CLIENT_APP_TRAFFIC_SECRET);
+        }
+        if (have_snapped && snapped.server_app_traffic_len > 0)
+        {
+            present |= CLAIM_FIELD_BIT(CLAIM_FIELD_SERVER_APP_TRAFFIC_SECRET);
+        }
+        if (PUFFIN_SSL(ssl)->s3 != NULL && PUFFIN_SSL(ssl)->s3->exporter_secret.size() > 0)
+        {
+            present |= CLAIM_FIELD_BIT(CLAIM_FIELD_EXPORTER_SECRET);
+        }
+        // the resumption master secret: the secret of the session this handshake established
+        if (PUFFIN_SSL(ssl)->s3 != NULL && PUFFIN_SSL(ssl)->s3->established_session != nullptr)
+        {
+            const auto &secret = PUFFIN_SSL(ssl)->s3->established_session->secret;
+            if (secret.size() > 0)
+            {
+                memset(claim->resumption_master_secret.secret, 0, CLAIM_MAX_SECRET_SIZE);
+                memcpy(claim->resumption_master_secret.secret,
+                       secret.data(),
+                       MIN(secret.size(), (size_t)CLAIM_MAX_SECRET_SIZE));
+                present |= CLAIM_FIELD_BIT(CLAIM_FIELD_RESUMPTION_SECRET);
+            }
+        }
+    }
+    else if (claim->version.data == CLAIM_TLS_VERSION_V1_2 && SSL_get_session(ssl) != NULL)
+    {
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MASTER_SECRET_12);
+    }
+
+    claim->present = present;
+}
+
+// ---------------------------------------------------------------------------
 // boringssl_fill_claim — populates a Claim struct from current SSL state.
 //
 // Called from progress() after SSL_do_handshake() returns, when the SSL
@@ -554,7 +653,7 @@ extern "C" void boringssl_fill_claim(void *agent_opaque, Claim *claim)
             };
 
             copy_secret(claim->master_secret, hs->secret);
-            copy_secret(claim->early_secret, hs->early_traffic_secret);
+            // the early secret is not kept: hs->early_traffic_secret is another secret
             copy_secret(claim->client_app_traffic_secret, hs->client_traffic_secret_0);
             copy_secret(claim->server_app_traffic_secret, hs->server_traffic_secret_0);
         }
@@ -573,10 +672,6 @@ extern "C" void boringssl_fill_claim(void *agent_opaque, Claim *claim)
                 memcpy(claim->server_app_traffic_secret.secret,
                        snapped.server_app_traffic,
                        snapped.server_app_traffic_len);
-            if (snapped.early_traffic_len > 0)
-                memcpy(claim->early_secret.secret,
-                       snapped.early_traffic,
-                       snapped.early_traffic_len);
         }
 
         // Exporter master secret: try live (ssl->s3), fall back to snapped

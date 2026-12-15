@@ -37,6 +37,7 @@ const sidebars: SidebarsConfig = {
                 'developer/howto',
                 'developer/integrating-a-protocol',
                 'developer/agent-configuration',
+                'developer/matching-conversation',
                 'developer/benchmarks',
                 'developer/differential-fuzzing',
                 'developer/mutations',

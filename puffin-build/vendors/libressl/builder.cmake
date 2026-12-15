@@ -55,6 +55,7 @@ list(APPEND INSTALL_COMMANDS COMMAND ${CMAKE_COMMAND} -E make_directory "${INTER
 if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "4.0.0")
   list(APPEND INSTALL_COMMANDS COMMAND ${CMAKE_COMMAND} -E copy
     "<SOURCE_DIR>/ssl/ssl_local.h"
+    "<SOURCE_DIR>/ssl/ssl_sigalgs.h"
     "<SOURCE_DIR>/ssl/tls13_internal.h"
     "<SOURCE_DIR>/ssl/tls_internal.h"
     "<SOURCE_DIR>/ssl/tls12_internal.h"

@@ -1,4 +1,5 @@
 use std::fmt::Debug;
+use std::rc::Rc;
 
 use comparable::Comparable;
 use puffin::agent::AgentName;
@@ -12,6 +13,7 @@ use security_claims::ClaimTLSVersion;
 use smallvec::SmallVec;
 
 use crate::protocol::{AgentType, TLSProtocolTypes, TLSVersion};
+use crate::tls::conversation::Expectations;
 
 #[derive(Debug, Clone, PartialEq, Comparable)]
 pub struct TlsTranscript(pub [u8; 64], pub i32);
@@ -249,7 +251,7 @@ pub struct ClaimedTranscript {
 
 impl ClaimedTranscript {
     /// The transcript `claim` carries, if it is a transcript claim.
-    fn of(claim: &TlsClaim) -> Option<Self> {
+    pub(crate) fn of(claim: &TlsClaim) -> Option<Self> {
         type T = ClaimDataTranscript;
         let ClaimData::Transcript(data) = &claim.data else {
             return None;
@@ -267,6 +269,12 @@ impl ClaimedTranscript {
             point,
             transcript: transcript.clone(),
         })
+    }
+
+    /// The point of the transcript `claim` carries, if it is a transcript claim.
+    #[must_use]
+    pub fn point_of(claim: &TlsClaim) -> Option<TranscriptPoint> {
+        Self::of(claim).map(|t| t.point)
     }
 
     /// The transcript hash, the bytes the PUT claimed.
@@ -423,6 +431,108 @@ pub struct Finished {
 }
 dummy_extract_knowledge_codec!(TLSProtocolTypes, Finished);
 
+/// A secret of a handshake, zero-padded to the size of the claims (64 bytes).
+pub type ClaimedSecret = Vec<u8>;
+
+/// The end of a handshake, as an agent claims it once it has completed it (`CLAIM_HANDSHAKE_DONE`):
+/// what it believes it negotiated. A field is `None` when the harness cannot tell it for this
+/// library or version, or when it has no meaning in this handshake (see `claim-interface.h`).
+#[derive(Debug, Clone, PartialEq, Default, Comparable)]
+pub struct HandshakeDone {
+    #[comparable_ignore]
+    pub version: Option<ClaimTLSVersion>,
+    #[comparable_ignore]
+    pub client_random: Option<[u8; 32]>,
+    #[comparable_ignore]
+    pub server_random: Option<[u8; 32]>,
+    /// The cipher suite (its code point).
+    #[comparable_ignore]
+    pub cipher: Option<u16>,
+    /// The group of the key exchange of this handshake, 0 if it performed none.
+    #[comparable_ignore]
+    pub group: Option<u16>,
+    /// The signature scheme of the signature the agent made in this handshake, 0 if none.
+    #[comparable_ignore]
+    pub signature_scheme: Option<u16>,
+    /// The signature scheme of the signature of its peer the agent verified, 0 if none.
+    #[comparable_ignore]
+    pub peer_signature_scheme: Option<u16>,
+    /// The certificate of its peer the agent holds (DER), empty if none.
+    #[comparable_ignore]
+    pub peer_certificate: Option<Vec<u8>>,
+    /// Whether the handshake resumed a session.
+    #[comparable_ignore]
+    pub resumed: Option<bool>,
+    #[comparable_ignore]
+    pub early_secret: Option<ClaimedSecret>,
+    #[comparable_ignore]
+    pub handshake_secret: Option<ClaimedSecret>,
+    #[comparable_ignore]
+    pub master_secret: Option<ClaimedSecret>,
+    #[comparable_ignore]
+    pub client_app_traffic_secret: Option<ClaimedSecret>,
+    #[comparable_ignore]
+    pub server_app_traffic_secret: Option<ClaimedSecret>,
+    #[comparable_ignore]
+    pub exporter_secret: Option<ClaimedSecret>,
+    #[comparable_ignore]
+    pub resumption_secret: Option<ClaimedSecret>,
+    /// The TLS 1.2 master secret.
+    #[comparable_ignore]
+    pub master_secret_12: Option<ClaimedSecret>,
+}
+dummy_extract_knowledge_codec!(TLSProtocolTypes, HandshakeDone);
+
+impl HandshakeDone {
+    /// The claim of the end of a handshake of the C claim `claim`, with the fields its bits name.
+    #[must_use]
+    pub fn of(claim: &security_claims::Claim) -> Self {
+        use security_claims::ClaimField as F;
+        let has = |field: F| claim.present & (1u64 << (field as u32)) != 0;
+        let secret = |field: F, secret: &security_claims::ClaimSecret| {
+            has(field).then(|| secret.secret.to_vec())
+        };
+        let certificate = || {
+            let length = usize::try_from(claim.peer_cert.data_length).unwrap_or(0);
+            claim.peer_cert.data[..length.min(claim.peer_cert.data.len())].to_vec()
+        };
+        Self {
+            version: has(F::CLAIM_FIELD_VERSION).then_some(claim.version.data),
+            client_random: has(F::CLAIM_FIELD_RANDOMS).then_some(claim.client_random.data),
+            server_random: has(F::CLAIM_FIELD_RANDOMS).then_some(claim.server_random.data),
+            cipher: has(F::CLAIM_FIELD_CIPHER).then_some(claim.chosen_cipher.data),
+            group: has(F::CLAIM_FIELD_GROUP)
+                .then(|| u16::try_from(claim.tmp_skey_group_id).unwrap_or(u16::MAX)),
+            signature_scheme: has(F::CLAIM_FIELD_SIGALG)
+                .then(|| u16::try_from(claim.signature_algorithm).unwrap_or(u16::MAX)),
+            peer_signature_scheme: has(F::CLAIM_FIELD_PEER_SIGALG)
+                .then(|| u16::try_from(claim.peer_signature_algorithm).unwrap_or(u16::MAX)),
+            peer_certificate: has(F::CLAIM_FIELD_PEER_CERT).then(certificate),
+            resumed: has(F::CLAIM_FIELD_RESUMED).then_some(claim.resumed != 0),
+            early_secret: secret(F::CLAIM_FIELD_EARLY_SECRET, &claim.early_secret),
+            handshake_secret: secret(F::CLAIM_FIELD_HANDSHAKE_SECRET, &claim.handshake_secret),
+            master_secret: secret(F::CLAIM_FIELD_MASTER_SECRET, &claim.master_secret),
+            client_app_traffic_secret: secret(
+                F::CLAIM_FIELD_CLIENT_APP_TRAFFIC_SECRET,
+                &claim.client_app_traffic_secret,
+            ),
+            server_app_traffic_secret: secret(
+                F::CLAIM_FIELD_SERVER_APP_TRAFFIC_SECRET,
+                &claim.server_app_traffic_secret,
+            ),
+            exporter_secret: secret(
+                F::CLAIM_FIELD_EXPORTER_SECRET,
+                &claim.exporter_master_secret,
+            ),
+            resumption_secret: secret(
+                F::CLAIM_FIELD_RESUMPTION_SECRET,
+                &claim.resumption_master_secret,
+            ),
+            master_secret_12: secret(F::CLAIM_FIELD_MASTER_SECRET_12, &claim.master_secret_12),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Comparable, PartialEq)]
 pub enum ClaimDataTranscript {
     ClientHello(TranscriptClientHello),
@@ -445,6 +555,7 @@ pub enum ClaimDataMessage {
     Certificate(Certificate),
     CertificateVerify(CertificateVerify),
     Finished(Finished),
+    HandshakeDone(HandshakeDone),
 }
 
 #[derive(Debug, Clone, Comparable, PartialEq)]
@@ -461,6 +572,9 @@ pub struct TlsClaim {
     pub data: ClaimData,
     #[comparable_ignore]
     pub step: Option<StepNumber>,
+    /// What the agent expects of its handshakes, from the configuration it runs with.
+    #[comparable_ignore]
+    pub expectations: Rc<Expectations>,
 }
 
 dummy_codec!(TLSProtocolTypes, TlsClaim);
@@ -483,6 +597,7 @@ impl Claim for TlsClaim {
                 Message::Certificate(_) => Type::of::<Certificate>(),
                 Message::CertificateVerify(_) => Type::of::<CertificateVerify>(),
                 Message::Finished(_) => Type::of::<Finished>(),
+                Message::HandshakeDone(_) => Type::of::<HandshakeDone>(),
             },
             ClaimData::Transcript(transcript) => match transcript {
                 Transcript::ClientHello(_) => Type::of::<TranscriptClientHello>(),
@@ -506,6 +621,7 @@ impl Claim for TlsClaim {
                 Message::Certificate(claim) => claim.boxed(),
                 Message::CertificateVerify(claim) => claim.boxed(),
                 Message::Finished(claim) => claim.boxed(),
+                Message::HandshakeDone(claim) => claim.boxed(),
             },
             ClaimData::Transcript(transcript) => match transcript {
                 Transcript::ClientHello(claim) => claim.boxed(),
@@ -669,6 +785,9 @@ pub mod claims_helpers {
             security_claims::ClaimType::CLAIM_CERTIFICATE_STATUS => None,
             security_claims::ClaimType::CLAIM_EARLY_DATA => None,
             security_claims::ClaimType::CLAIM_ENCRYPTED_EXTENSIONS => None,
+            security_claims::ClaimType::CLAIM_HANDSHAKE_DONE => Some(ClaimData::Message(
+                ClaimDataMessage::HandshakeDone(super::HandshakeDone::of(&claim)),
+            )),
             _ => None,
         }
     }
@@ -695,6 +814,7 @@ mod tests {
             config_version: TLSVersion::V1_3,
             data,
             step: None,
+            expectations: Default::default(),
         }
     }
 

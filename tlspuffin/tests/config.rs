@@ -310,37 +310,11 @@ fn setup(option: &str) -> (T, Vec<Encoded>) {
     }
 }
 
-/// Whether the claims of `put` give a signature scheme as its TLS code point, which the probe of
-/// the schemes reads. OpenSSL before 3.4 gives a NID instead (`PUFFIN_SIGALG` of its claims
-/// instrumentation, as `test_cipher_config_takes_effect` says): its schemes are applied, the probe
-/// cannot tell which one was negotiated.
-fn claims_give_scheme_code_points(put: &str) -> bool {
-    let library = tls_registry()
-        .find_by_id(put)
-        .expect("PUT not found")
-        .versions()
-        .into_iter()
-        .find_map(|(part, version)| (part == "library").then_some(version))
-        .unwrap_or_default();
-    let Some(version) = library.strip_prefix("openssl ") else {
-        return true;
-    };
-    let mut numbers = version.split('.').map(|n| {
-        n.trim_end_matches(|c: char| !c.is_ascii_digit())
-            .parse::<u32>()
-            .unwrap_or(0)
-    });
-    let major = numbers.next().unwrap_or(0);
-    let minor = numbers.next().unwrap_or(0);
-    (major, minor) >= (3, 4)
-}
-
-/// The options with a probe that `put` can apply (and whose negotiated value its claims tell).
+/// The options with a probe that `put` can apply.
 fn options_of(put: &str) -> Vec<(&'static str, Vec<Encoded>)> {
     list_options()
         .into_iter()
         .filter(|(name, _)| probe(name).is_some())
-        .filter(|(name, _)| *name != "signature_schemes" || claims_give_scheme_code_points(put))
         .filter(|(name, _)| {
             let info = TLSDescriptorConfig::options_info()
                 .iter()
@@ -520,13 +494,11 @@ fn check_coherent_and_local(
             // the PUT (the client of the server attacker seed) verified the attacker's scheme,
             // which it did not offer
             let agent = configuration_only.descriptors[0].name;
-            if claims_give_scheme_code_points(put) {
-                assert_eq!(
-                    probe(option).unwrap()(&ctx, agent, AgentType::Client),
-                    Some(old.clone()),
-                    "{put} {name}: the scheme the PUT accepted"
-                );
-            }
+            assert_eq!(
+                probe(option).unwrap()(&ctx, agent, AgentType::Client),
+                Some(old.clone()),
+                "{put} {name}: the scheme the PUT accepted"
+            );
             true
         }
         _ => false,
