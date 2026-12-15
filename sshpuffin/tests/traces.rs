@@ -106,18 +106,26 @@ fn library_version(put: &str) -> Vec<u32> {
         .collect()
 }
 
+/// Whether two peers on `put` negotiate chacha20-poly1305, the cipher the sequence number keys:
+/// libssh from 0.10, whose default ciphers start with it. libssh 0.9 has it but leaves it out of
+/// its defaults, and wolfSSH has none: both negotiate AES-GCM.
+fn negotiates_chacha20(put: &str) -> bool {
+    put_names("libssh").iter().any(|p| p == put) && library_version(put) >= vec![0, 10]
+}
+
 /// Every two-party / Terrapin relay seed must reach ITS verdict on each built
 /// PUT — not die on an unresolvable relay query first (they all used to):
 ///   * the honest relays (flight and packet granularity) complete, both agents DONE;
 ///   * on a PUT with strict KEX (libssh from 0.10.6, wolfSSH from 1.6.0), every Terrapin variant is
 ///     stopped by it: the IGNORE injected during the initial KEX is rejected (libssh: "strict KEX";
 ///     wolfSSH: `WS_MSGID_NOT_ALLOWED_E` = -1094);
-///   * on wolfSSH 1.5.0 (no strict KEX), the c2s variants run to the end but stall (no later c2s
-///     packet to realign on), and the s2c variant fails the client's AES-GCM tag check
-///     (`AES_GCM_AUTH_E` = -180: GCM nonces do not follow the sequence number, so the truncation
-///     cannot be hidden);
-///   * on libssh without strict KEX (0.10.4), the c2s variants stall too, but the s2c variant
-///     SUCCEEDS, which is Terrapin (CVE-2023-48795): the two libssh peers negotiate
+///   * on wolfSSH 1.5.0 and libssh 0.9 (no strict KEX, AES-GCM), the c2s variants run to the end
+///     but stall (no later c2s packet to realign on), and the s2c variant fails the client's
+///     AES-GCM tag check (wolfSSH: `AES_GCM_AUTH_E` = -180; libssh reports no code, its client
+///     sends nothing more): GCM nonces do not follow the sequence number, so the truncation cannot
+///     be hidden. libssh 0.9 has chacha20-poly1305, but not among its default ciphers;
+///   * on libssh from 0.10 without strict KEX (0.10.4), the c2s variants stall too, but the s2c
+///     variant SUCCEEDS, which is Terrapin (CVE-2023-48795): the two libssh peers negotiate
 ///     chacha20-poly1305, keyed by the sequence number, so the injected IGNORE and the dropped
 ///     EXT_INFO cancel out and the client completes without having seen EXT_INFO.
 #[test]
@@ -134,7 +142,7 @@ fn two_party_seeds_reach_their_verdict() {
     let client = AgentName::first();
     let server = client.next();
     type Seed = fn(AgentName, AgentName) -> Trace<SshProtocolTypes>;
-    // (seed, verdict with strict KEX, without it on wolfSSH, without it on libssh)
+    // (seed, verdict with strict KEX, without it on AES-GCM, without it on chacha20-poly1305)
     let cases: [(&str, Seed, Verdict, Verdict, Verdict); 5] = [
         (
             "two_party",
@@ -177,11 +185,11 @@ fn two_party_seeds_reach_their_verdict() {
     for put in all_puts() {
         let strict = has_strict_kex(&put);
         let libssh = put_names("libssh").contains(&put);
-        for (name, seed, with_strict, wolfssh_without, libssh_without) in &cases {
-            let want = match (strict, libssh) {
+        for (name, seed, with_strict, aes_gcm, chacha20) in &cases {
+            let want = match (strict, negotiates_chacha20(&put)) {
                 (true, _) => with_strict,
-                (false, true) => libssh_without,
-                (false, false) => wolfssh_without,
+                (false, true) => chacha20,
+                (false, false) => aes_gcm,
             };
             let (res, ctx) = execute_on(&put, &[client, server], &seed(client, server));
             let states = format!(
@@ -195,7 +203,9 @@ fn two_party_seeds_reach_their_verdict() {
                 (StrictKexReject, Err(e)) => {
                     e.to_string().contains("strict KEX") || states.contains("gerr=-1094")
                 }
-                (GcmTagFailure, Err(_)) => states.contains("gerr=-180"),
+                (GcmTagFailure, Err(_)) => {
+                    states.contains("gerr=-180") || (libssh && !ctx.agents_successful())
+                }
                 _ => false,
             };
             if !ok {

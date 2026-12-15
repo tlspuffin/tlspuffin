@@ -3582,7 +3582,10 @@ pub fn seed_terrapin_packet(client: AgentName, server: AgentName) -> Trace<SshPr
 ///     control;
 ///   * wolfSSH 1.5.0 (no strict KEX) accepts the IGNORE, but it has no Terrapin-affected cipher:
 ///     with AES-GCM, whose nonce is an invocation counter independent of the sequence number, the
-///     next forwarded chunk fails its tag and the session never completes.
+///     next forwarded chunk fails its tag and the session never completes;
+///   * libssh 0.9 before 0.9.8 (no strict KEX) fails the same way: it has chacha20-poly1305 but not
+///     among its default ciphers, so its peers negotiate AES-GCM. With chacha20-poly1305 configured
+///     on both peers, the attack succeeds there too.
 pub fn seed_terrapin_s2c(client: AgentName, server: AgentName) -> Trace<SshProtocolTypes> {
     use SshQueryMatcher::MsgType;
     let mut steps = relay_kex_messages(client, server);
