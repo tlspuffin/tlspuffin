@@ -851,6 +851,9 @@ static char *get_result_information(WOLFSSL *ssl, int retval, RESULT_CODE *resul
         switch (error_code)
         {
         case WOLFSSL_ERROR_NONE:
+        // the peer closed its side with close_notify: the end of its data, not an error (as in
+        // the harnesses of OpenSSL and LibreSSL)
+        case WOLFSSL_ERROR_ZERO_RETURN:
             *result_code = RESULT_OK;
             break;
         case WOLFSSL_ERROR_WANT_READ:
