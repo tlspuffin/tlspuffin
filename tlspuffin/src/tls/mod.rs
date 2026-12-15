@@ -13,6 +13,7 @@ use puffin::error::Error;
 use crate::protocol::TLSProtocolTypes;
 
 pub mod crypto;
+pub mod crypto_tables;
 mod key_exchange;
 mod key_schedule;
 mod sign;

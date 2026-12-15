@@ -45,14 +45,11 @@ pub mod error;
 pub mod hash_hs;
 pub mod key;
 pub mod key_log;
-pub mod kx;
 pub mod limited_cache;
 pub mod msgs;
 pub mod rand;
-pub mod record_layer;
 /// Message signing interfaces and implementations.
 pub mod sign;
-pub mod suites;
 pub mod ticketer;
 pub mod tls12;
 pub mod tls13;
@@ -70,6 +67,3 @@ pub mod client {
 pub mod server {
     pub mod server_conn;
 }
-
-/// APIs for implementing QUIC TLS
-pub mod quic;

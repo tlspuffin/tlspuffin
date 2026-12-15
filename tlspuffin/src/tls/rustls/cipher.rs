@@ -1,5 +1,4 @@
 use puffin::codec;
-use ring::{aead, hkdf};
 
 use crate::tls::rustls::error::Error;
 use crate::tls::rustls::msgs::message::{BorrowedPlainMessage, OpaqueMessage, PlainMessage};
@@ -7,7 +6,6 @@ use crate::tls::rustls::msgs::message::{BorrowedPlainMessage, OpaqueMessage, Pla
 /// Objects with this trait can decrypt TLS messages.
 pub trait MessageDecrypter: Send + Sync {
     /// Perform the decryption over the concerned TLS message.
-
     fn decrypt(&self, m: OpaqueMessage, seq: u64) -> Result<PlainMessage, Error>;
 }
 
@@ -16,31 +14,19 @@ pub trait MessageEncrypter: Send + Sync {
     fn encrypt(&self, m: BorrowedPlainMessage, seq: u64) -> Result<OpaqueMessage, Error>;
 }
 
-impl dyn MessageEncrypter {
-    pub fn invalid() -> Box<dyn MessageEncrypter> {
-        Box::new(InvalidMessageEncrypter {})
-    }
-}
-
-impl dyn MessageDecrypter {
-    pub fn invalid() -> Box<dyn MessageDecrypter> {
-        Box::new(InvalidMessageDecrypter {})
-    }
-}
+/// The length of the nonce of every AEAD of TLS (RFC 9846 §5.3, RFC 5116 §3.2).
+pub const NONCE_LEN: usize = 12;
 
 /// A write or read IV.
 #[derive(Default)]
-pub struct Iv(pub [u8; ring::aead::NONCE_LEN]);
+pub struct Iv(pub [u8; NONCE_LEN]);
 
 impl Iv {
-    fn new(value: [u8; ring::aead::NONCE_LEN]) -> Self {
-        Self(value)
-    }
-
+    /// The IV of `value`: its first 12 bytes, zero-padded if shorter.
     pub fn copy(value: &[u8]) -> Self {
-        debug_assert_eq!(value.len(), ring::aead::NONCE_LEN);
-        let mut iv = Self::new(Default::default());
-        iv.0.copy_from_slice(value);
+        let mut iv = Self::default();
+        let len = value.len().min(NONCE_LEN);
+        iv.0[..len].copy_from_slice(&value[..len]);
         iv
     }
 
@@ -50,47 +36,15 @@ impl Iv {
     }
 }
 
-pub struct IvLen;
-
-impl hkdf::KeyType for IvLen {
-    fn len(&self) -> usize {
-        aead::NONCE_LEN
-    }
-}
-
-impl From<hkdf::Okm<'_, IvLen>> for Iv {
-    fn from(okm: hkdf::Okm<IvLen>) -> Self {
-        let mut r = Self(Default::default());
-        okm.fill(&mut r.0[..]).unwrap();
-        r
-    }
-}
-
-pub fn make_nonce(iv: &Iv, seq: u64) -> ring::aead::Nonce {
-    let mut nonce = [0u8; ring::aead::NONCE_LEN];
+/// The per-record nonce: the IV XORed with the sequence number, left-padded (RFC 9846 §5.3,
+/// RFC 7905 §2).
+pub fn make_nonce(iv: &Iv, seq: u64) -> [u8; NONCE_LEN] {
+    let mut nonce = [0u8; NONCE_LEN];
     codec::put_u64(seq, &mut nonce[4..]);
 
     nonce.iter_mut().zip(iv.0.iter()).for_each(|(nonce, iv)| {
         *nonce ^= *iv;
     });
 
-    aead::Nonce::assume_unique_for_key(nonce)
-}
-
-/// A `MessageEncrypter` which doesn't work.
-struct InvalidMessageEncrypter {}
-
-impl MessageEncrypter for InvalidMessageEncrypter {
-    fn encrypt(&self, _m: BorrowedPlainMessage, _seq: u64) -> Result<OpaqueMessage, Error> {
-        Err(Error::General("encrypt not yet available".to_string()))
-    }
-}
-
-/// A `MessageDecrypter` which doesn't work.
-struct InvalidMessageDecrypter {}
-
-impl MessageDecrypter for InvalidMessageDecrypter {
-    fn decrypt(&self, _m: OpaqueMessage, _seq: u64) -> Result<PlainMessage, Error> {
-        Err(Error::DecryptError)
-    }
+    nonce
 }
