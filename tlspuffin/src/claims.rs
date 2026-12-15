@@ -615,6 +615,13 @@ pub struct TlsClaim {
     /// What the agent expects of its handshakes, from the configuration it runs with.
     #[comparable_ignore]
     pub expectations: Rc<Expectations>,
+    /// The connection of the agent that made the claim: the number of claims of the execution
+    /// when its claimer was registered (a new agent, a reset agent), so the same in every
+    /// execution of a trace. It tells apart the connections of an agent that a later sub-trace
+    /// takes over (two registrations with no claim between them share it: nothing to tell
+    /// apart).
+    #[comparable_ignore]
+    pub connection: u64,
 }
 
 dummy_codec!(TLSProtocolTypes, TlsClaim);
@@ -860,6 +867,7 @@ mod tests {
             data,
             step: None,
             expectations: Default::default(),
+            connection: 0,
         }
     }
 

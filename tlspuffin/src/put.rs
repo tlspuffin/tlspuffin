@@ -233,6 +233,9 @@ impl CAgent {
             let origin = self.config.descriptor.protocol_config.typ;
             let agent_name = self.config.descriptor.name;
             let expectations = self.expectations.clone();
+            // a claimer is registered for each connection (a new agent, a reset agent): its
+            // number is the number of claims of the execution so far, the same in every execution
+            let connection = claims.deref_borrow().slice().len() as u64;
 
             let claimer = make_claimer(move |claim: Claim| {
                 if let Some(data) = claims_helpers::to_claim_data(claim) {
@@ -243,6 +246,7 @@ impl CAgent {
                         data,
                         step: None,
                         expectations: expectations.clone(),
+                        connection,
                     })
                 }
             });
