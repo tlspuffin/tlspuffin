@@ -307,6 +307,14 @@ static int make_dir(void)
              "KbdInteractiveAuthentication no\n"
              "PermitEmptyPasswords no\n"
              "X11Forwarding no\n"
+             /* every output answers an input: no terminal (it echoes), no forwarding (a real
+              * connection or listener, on its own time) and no subsystem (internal-sftp answers
+              * from a process of its own) */
+             "PermitTTY no\n"
+             "AllowTcpForwarding no\n"
+             "AllowStreamLocalForwarding no\n"
+             "AllowAgentForwarding no\n"
+             "PermitTunnel no\n"
              "PrintMotd no\n"
              "PrintLastLog no\n"
 #ifdef PUFFIN_OSSH_HAS_SSHD_SESSION
@@ -315,7 +323,7 @@ static int make_dir(void)
 #ifdef PUFFIN_OSSH_HAS_SSHD_AUTH
              "SshdAuthPath " PUFFIN_OSSH_PREFIX "/libexec/sshd-auth\n"
 #endif
-             "Subsystem sftp internal-sftp\n",
+             ,
              g_dir,
              g_dir);
     snprintf(p, sizeof(p), "%s/sshd_config", g_dir);
@@ -480,7 +488,13 @@ static AGENT openssh_create(const SSH_AGENT_DESCRIPTOR *descriptor)
     shm->version = PUFFIN_OSSH_SHM_VERSION;
     shm->size = sizeof(*shm);
     snprintf(shm->home, sizeof(shm->home), "%s", g_dir);
+    /* a shell that writes nothing (puffin_ossh_shell.c): every output of the session answers an
+     * input */
+#ifdef PUFFIN_OSSH_HAS_PUFFIN_SHELL
+    snprintf(shm->shell, sizeof(shm->shell), "%s", PUFFIN_OSSH_PREFIX "/libexec/puffin-shell");
+#else
     snprintf(shm->shell, sizeof(shm->shell), "/bin/cat");
+#endif
     for (size_t i = 0; i < sizeof(SSH_AUTHORIZED_PW) / sizeof(SSH_AUTHORIZED_PW[0]) &&
                        i < PUFFIN_OSSH_MAX_ACCOUNTS;
          i++)

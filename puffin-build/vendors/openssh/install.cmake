@@ -1,11 +1,13 @@
 # Install the OpenSSH programs and what the harness needs: sbin/sshd, libexec/sshd-session and
-# libexec/sshd-auth (when built), var/empty (the privilege separation directory, unused by a
-# non-root sshd, but it must exist), include/puffin_ossh_shm.h, and include/puffin_ossh_build.h:
-# where the programs are, which ones exist, and the version.
+# libexec/sshd-auth (when built), libexec/puffin-shell (the accounts' shell), var/empty (the
+# privilege separation directory, unused by a non-root sshd, but it must exist),
+# include/puffin_ossh_shm.h, and include/puffin_ossh_build.h: where the programs are, which ones
+# exist, and the version.
 # Usage: cmake -DSOURCE_DIR=<dir> -DPREFIX=<install prefix> -DHOOKS_DIR=<vendors/openssh> -P install.cmake
 file(MAKE_DIRECTORY "${PREFIX}/sbin" "${PREFIX}/libexec" "${PREFIX}/include" "${PREFIX}/var/empty")
 file(COPY "${SOURCE_DIR}/sshd" DESTINATION "${PREFIX}/sbin")
-set(defines "")
+file(COPY "${SOURCE_DIR}/puffin-shell" DESTINATION "${PREFIX}/libexec")
+set(defines "#define PUFFIN_OSSH_HAS_PUFFIN_SHELL 1\n")
 foreach(t sshd-session sshd-auth)
   if(EXISTS "${SOURCE_DIR}/${t}")
     file(COPY "${SOURCE_DIR}/${t}" DESTINATION "${PREFIX}/libexec")
