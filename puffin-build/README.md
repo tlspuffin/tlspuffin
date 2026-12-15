@@ -198,7 +198,8 @@ which one to add to `[versions]`. The workflow `upstream` runs it too, in its jo
 Both checks run weekly and on demand: Actions > upstream > Run workflow runs them both (or one of them: its input
 `run`), as does `gh workflow run on-schedule-upstream.yml [-f run=latest|upstream]`.
 
-Templates: `{version}`, `{version_}` (its dots as `_`), `{compact}` (without dots). Two kinds of patches, two files:
+Templates: `{version}`, `{version_}` (its dots as `_`), `{version_P}` (as `{version_}`, and OpenSSH's portable
+`p<n>` as `_P<n>`: `10.6p2` is `10_6_P2`), `{compact}` (without dots). Two kinds of patches, two files:
 presets.toml's are applied to every build of their versions (instrumentation for tlspuffin, build fixes); the
 catalogue's fix a bug, applied only when that bug is fixed (`fix-…`, `only-…`, `fix-all`). Rewrite patterns for "every
 version that has this code" (`patch(PATTERN …)`) stay in builder.cmake.

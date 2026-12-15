@@ -38,7 +38,9 @@
 //! why = "…"
 //! ```
 //!
-//! Templates: `{version}`, `{version_}` (its dots replaced by `_`), `{compact}` (without its dots).
+//! Templates: `{version}`, `{version_}` (its dots replaced by `_`), `{version_P}` (as `{version_}`,
+//! and an OpenSSH portable release's `p<n>` as `_P<n>`: `10.6p2` is `10_6_P2`), `{compact}`
+//! (without its dots).
 //! Every other build has a name of the vendor's names (`wolfssl540-asan`, `5.4.0,asan,only-BUF`:
 //! see [`crate::catalogue::spec`]): presets.toml lists only versions and the builds named for
 //! benchmarks.
@@ -258,12 +260,24 @@ struct VersionV2 {
     hash: Option<String>,
 }
 
-/// A template with a version: `{version}`, `{version_}`, `{compact}`.
+/// A template with a version: `{version}`, `{version_}`, `{version_P}`, `{compact}`.
 fn expand(template: &str, version: &str) -> String {
     template
+        .replace("{version_P}", &version_portable(version))
         .replace("{version_}", &version.replace('.', "_"))
         .replace("{compact}", &version.replace('.', ""))
         .replace("{version}", version)
+}
+
+/// `{version_P}`: the dots as `_`, and a portable release's `p<n>` as `_P<n>` (OpenSSH's tags,
+/// `V_10_6_P2`).
+pub(crate) fn version_portable(version: &str) -> String {
+    match version.split_once('p') {
+        Some((numbers, n)) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => {
+            format!("{}_P{n}", numbers.replace('.', "_"))
+        }
+        _ => version.replace('.', "_"),
+    }
 }
 
 fn parse_v2(
