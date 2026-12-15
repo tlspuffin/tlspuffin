@@ -7,6 +7,7 @@
 
 #include <puffin/puffin.h>
 #include <puffin/tls.h>
+#include <puffin/tls_config.h>
 
 #include <claim-interface.h>
 
@@ -1371,60 +1372,125 @@ static int myCryptoCb_Func(int devId, wc_CryptoInfo *info, void *ctx)
 }
 #endif
 
-#if LIBWOLFSSL_VERSION_HEX < 0x05007002
-// The groups of a colon-separated list, by the harness's own names, with wolfSSL_CTX_set_groups.
-// - Before 5.0, wolfSSL_CTX_set1_groups_list (from 4.4) does not behave like in 5.x: it stores the
-//   curve NIDs (e.g. 415 for P-256) as TLS group ids. It is not used.
-// - From 5.0 to 5.7.0, it knows the NIST curves by name only (kNistCurves), not X25519 nor X448,
-//   which 5.7.2 added: a list it refuses is set here.
-static int wolfssl_set_groups_list(WOLFSSL_CTX *ctx, const char *list)
+// The setters of the lists of names of wolfSSL.
+static bool wolfssl_set_cipher_list(void *ctx, const char *names)
 {
-    static const struct
-    {
-        const char *name;
-        int group;
-    } group_names[] = {
-        {"P-256", WOLFSSL_ECC_SECP256R1},
-        {"P-384", WOLFSSL_ECC_SECP384R1},
-        {"P-521", WOLFSSL_ECC_SECP521R1},
-#ifdef HAVE_CURVE25519
-        {"X25519", WOLFSSL_ECC_X25519},
-#endif
-#ifdef HAVE_CURVE448
-        {"X448", WOLFSSL_ECC_X448},
-#endif
-    };
-    const size_t group_names_count = sizeof(group_names) / sizeof(group_names[0]);
-    int groups[WOLFSSL_MAX_GROUP_COUNT];
-    int count = 0;
+    return wolfSSL_CTX_set_cipher_list(ctx, names) == WOLFSSL_SUCCESS;
+}
 
-    for (const char *name = list; *name != '\0';)
-    {
-        const char *end = strchr(name, ':');
-        size_t len = (end != NULL) ? (size_t)(end - name) : strlen(name);
-        size_t i = 0;
-
-        while (i < group_names_count &&
-               (strlen(group_names[i].name) != len || strncmp(name, group_names[i].name, len) != 0))
-        {
-            i++;
-        }
-        if (i == group_names_count || count == WOLFSSL_MAX_GROUP_COUNT)
-        {
-            return WOLFSSL_FAILURE;
-        }
-        groups[count++] = group_names[i].group;
-
-        if (end == NULL)
-        {
-            break;
-        }
-        name = end + 1;
-    }
-
-    return wolfSSL_CTX_set_groups(ctx, groups, count);
+#if LIBWOLFSSL_VERSION_HEX >= 0x05001000
+static bool wolfssl_set_sigalgs_list(void *ctx, const char *names)
+{
+    return wolfSSL_CTX_set1_sigalgs_list(ctx, (char *)names) == WOLFSSL_SUCCESS;
 }
 #endif
+
+// Sets the groups of <ctx> to those of <list> that wolfSSL takes, by code point (the TLS group ids
+// of wolfSSL are the IANA code points); the others are logged. In TLS 1.3 (wolfSSL_CTX_set_groups,
+// which wolfSSL refuses on a TLS 1.2-only context), and in TLS 1.2 as the supported curves the
+// agent sends and accepts (wolfSSL_CTX_UseSupportedCurve). Returns false when it takes none.
+static bool wolfssl_set_groups(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    const TLS_CODEPOINT_LIST *list = &descriptor->groups;
+    int groups[WOLFSSL_MAX_GROUP_COUNT];
+    int count = 0;
+    for (size_t i = 0; i < list->length; ++i)
+    {
+        int group = list->items[i].id;
+        bool taken = count < WOLFSSL_MAX_GROUP_COUNT;
+        if (taken && descriptor->tls_version != V1_2)
+        {
+            taken = wolfSSL_CTX_set_groups(ctx, &group, 1) == WOLFSSL_SUCCESS;
+        }
+#ifdef HAVE_SUPPORTED_CURVES
+        if (taken && descriptor->tls_version == V1_2)
+        {
+            taken = wolfSSL_CTX_UseSupportedCurve(ctx, (word16)group) == WOLFSSL_SUCCESS;
+        }
+#endif
+        if (!taken)
+        {
+            _log(PUFFIN.debug, "wolfSSL does not take the group 0x%04x: left out", group);
+            continue;
+        }
+        groups[count++] = group;
+    }
+    if (count == 0)
+    {
+        _log(PUFFIN.error, "groups: wolfSSL takes none of the list");
+        return false;
+    }
+    if (descriptor->tls_version != V1_2 &&
+        wolfSSL_CTX_set_groups(ctx, groups, count) != WOLFSSL_SUCCESS)
+    {
+        _log(PUFFIN.error, "wolfSSL_CTX_set_groups failed");
+        return false;
+    }
+    return true;
+}
+
+// The options of the descriptor this harness handles: role, version, the two authentications, the
+// four lists.
+PUFFIN_TLS_OPTIONS_HANDLED(8);
+
+// Applies the lists of <descriptor> to <ctx> (see TLS_CODEPOINT_LIST). Returns false when a list
+// cannot be applied: the agent would not have its configuration.
+static bool wolfssl_apply_config(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    // One list of suites, the TLS 1.3 suites by their IANA names then the TLS 1.2 suites by
+    // OpenSSL's names, whatever the versions of the agent: wolfSSL takes one list for all versions
+    // (and a client offers every suite of it, whatever its versions). An agent that should list the
+    // suites of one version only has an empty list for the other.
+    const TLS_CODEPOINT_LIST *tls13 = &descriptor->cipher_suites_tls13;
+    const TLS_CODEPOINT_LIST *tls12 = &descriptor->cipher_suites_tls12;
+    size_t n13 = tls13->length;
+    size_t n12 = tls12->length;
+    TLS_CODEPOINT *items = calloc(n13 + n12 + 1, sizeof(TLS_CODEPOINT));
+    if (items == NULL)
+    {
+        return false;
+    }
+    for (size_t i = 0; i < n13; ++i)
+    {
+        items[i] = tls13->items[i];
+        items[i].alias = NULL; // the IANA name
+    }
+    for (size_t i = 0; i < n12; ++i)
+    {
+        items[n13 + i] = tls12->items[i];
+    }
+    TLS_CODEPOINT_LIST suites = {.is_set = true, .items = items, .length = n13 + n12};
+    bool applied =
+        puffin_apply_names(ctx, &suites, true, ':', wolfssl_set_cipher_list, "cipher suites");
+    free(items);
+    if (!applied)
+    {
+        return false;
+    }
+
+    if (descriptor->groups.is_set && !wolfssl_set_groups(ctx, descriptor))
+    {
+        return false;
+    }
+
+    if (descriptor->signature_schemes.is_set)
+    {
+#if LIBWOLFSSL_VERSION_HEX >= 0x05001000
+        if (!puffin_apply_names(ctx,
+                                &descriptor->signature_schemes,
+                                true,
+                                ':',
+                                wolfssl_set_sigalgs_list,
+                                "signature schemes"))
+        {
+            return false;
+        }
+#else
+        _log(PUFFIN.debug, "wolfSSL < 5.1.0 cannot set the signature schemes: the list is ignored");
+#endif
+    }
+    return true;
+}
 
 static AGENT wolfssl_create_agent(TLS_AGENT_DESCRIPTOR const *descriptor,
                                   WOLFSSL_METHOD *tls_method,
@@ -1488,72 +1554,11 @@ static AGENT wolfssl_create_agent(TLS_AGENT_DESCRIPTOR const *descriptor,
         goto ERROR__wolfssl_create_agent;
     }
 
-    char const *cipher_string = NULL;
-    switch (descriptor->tls_version)
+    if (!wolfssl_apply_config(agent->ctx, descriptor))
     {
-    case V1_3:
-        cipher_string = descriptor->cipher_string_tls13;
-        break;
-    case Both:
-        cipher_string = descriptor->cipher_string_tlsboth;
-        break;
-    case V1_2:
-        cipher_string = descriptor->cipher_string_tls12;
-        break;
-    default:
-        break;
+        strncpy(error_msg, "the lists of the descriptor cannot be applied", 128);
+        goto ERROR__wolfssl_create_agent;
     }
-    if (cipher_string != NULL)
-    {
-        // Allow EXPORT in server
-        // Disallow EXPORT in client
-        int_retval = wolfSSL_CTX_set_cipher_list(agent->ctx, cipher_string);
-        if (int_retval != WOLFSSL_SUCCESS)
-        {
-            snprintf(error_msg, 128, "wolfssl set cipher list %s failed", cipher_string);
-            goto ERROR__wolfssl_create_agent;
-        }
-    }
-    else
-    {
-        _log(PUFFIN.warn, "wolfssl warning no cipher string");
-    }
-
-    // WolfSSL rejects set_groups on TLS 1.2-only contexts
-    if (descriptor->group_list != NULL && descriptor->tls_version != V1_2)
-    {
-#if LIBWOLFSSL_VERSION_HEX >= 0x05000000
-        int_retval = wolfSSL_CTX_set1_groups_list(agent->ctx, (char *)(descriptor->group_list));
-#if LIBWOLFSSL_VERSION_HEX < 0x05007002
-        if (int_retval != WOLFSSL_SUCCESS) // e.g. a list with X25519 (see wolfssl_set_groups_list)
-        {
-            int_retval = wolfssl_set_groups_list(agent->ctx, descriptor->group_list);
-        }
-#endif
-#else
-        int_retval = wolfssl_set_groups_list(agent->ctx, descriptor->group_list);
-#endif
-        if (int_retval != WOLFSSL_SUCCESS)
-        {
-            snprintf(error_msg, 128, "wolfssl set group list %s failed", descriptor->group_list);
-            goto ERROR__wolfssl_create_agent;
-        }
-    }
-
-#if LIBWOLFSSL_VERSION_HEX >= 0x05001000
-    if (descriptor->sigalgs_list != NULL)
-    {
-        int_retval = wolfSSL_CTX_set1_sigalgs_list(agent->ctx, (char *)(descriptor->sigalgs_list));
-        if (int_retval != WOLFSSL_SUCCESS)
-        {
-            snprintf(error_msg,
-                     128,
-                     "wolfssl set sigalgs list %s failed",
-                     descriptor->sigalgs_list);
-            goto ERROR__wolfssl_create_agent;
-        }
-    }
-#endif
 
     if (peer_authentication)
     {
