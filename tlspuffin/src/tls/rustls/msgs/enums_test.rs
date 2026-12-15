@@ -57,10 +57,7 @@ fn test_enums() {
     test_enum8::<ContentType>(ContentType::ChangeCipherSpec, ContentType::Heartbeat);
     test_enum8::<HandshakeType>(HandshakeType::HelloRequest, HandshakeType::MessageHash);
     test_enum8::<AlertLevel>(AlertLevel::Warning, AlertLevel::Fatal);
-    test_enum8::<AlertDescription>(
-        AlertDescription::CloseNotify,
-        AlertDescription::NoApplicationProtocol,
-    );
+    test_enum8::<AlertDescription>(AlertDescription::CloseNotify, AlertDescription::EchRequired);
     test_enum8::<HeartbeatMessageType>(
         HeartbeatMessageType::Request,
         HeartbeatMessageType::Response,

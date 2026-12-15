@@ -198,7 +198,11 @@ enum_builder! {
         BadCertificateHashValue => 0x72,
         UnknownPSKIdentity => 0x73,
         CertificateRequired => 0x74,
-        NoApplicationProtocol => 0x78
+        NoApplicationProtocol => 0x78,
+        // Added after the others: a variant is serialized by its index (the codec's `serde`).
+        TooManyCidsRequested => 0x34,
+        GeneralError => 0x75,
+        EchRequired => 0x79
     }
 }
 
