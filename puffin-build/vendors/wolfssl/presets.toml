@@ -30,6 +30,7 @@ sancov = { default = true, doc = "SanitizerCoverage: the edge coverage the fuzze
 gcov = { default = false, doc = "gcov counters, to measure coverage (a build that is not fuzzed: implies no-sancov)" }
 llvm_cov = { default = false, doc = "LLVM source-based coverage counters, to measure coverage" }
 postauth = { default = true, doc = "--enable-postauth (off: the build of CVE-2022-38152, SDOS2)" }
+maxfragment = { default = true, doc = "--enable-maxfragment: the max_fragment_length extension (RFC 6066 §4)" }
 
 # The builds of the Vuln benchmarks (group A and B) and of Perf, by the names their history has.
 [aliases]

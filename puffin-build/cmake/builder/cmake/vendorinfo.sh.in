@@ -41,6 +41,8 @@ declare -a CAPABILITIES=(
     $<$<BOOL:@psk_ke_support@>:psk_ke_support>
     $<$<BOOL:@clear_reuse_other_version@>:clear_reuse_other_version>
     $<$<BOOL:@allow_setting_sigalgs@>:allow_setting_sigalgs>
+    $<$<BOOL:@max_fragment_length@>:max_fragment_length>
+    $<$<BOOL:@allow_setting_max_send_fragment@>:allow_setting_max_send_fragment>
 )
 
 declare -a INSTRUMENTATION=(

@@ -87,6 +87,8 @@ set(tls13 yes)
 set(tls12_session_resumption yes)
 # LibreSSL does not support TLS 1.3 session resumption, only 0-RTT
 set(tls13_session_resumption no)
+# max_fragment_length (RFC 6066): no implementation, up to the development branch
+set(allow_setting_max_send_fragment yes)  # TLS 1.2 only: the TLS 1.3 record layer ignores it
 set(transcript_extraction yes)
 set(client_authentication_transcript_extraction yes)
 set(allow_setting_tls12_ciphers yes)
