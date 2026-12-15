@@ -227,43 +227,56 @@ fn knowledges_are_dated_with_the_numbers_of_the_steps(put: &str) {
     }
 }
 
-/// `MakeMessage`, then `ReadMessage`, on the recipes of the prior trace: the payload of a term is
-/// its encoding as the execution evaluates it (after the steps before it), so the trace still runs
-/// to a successful handshake.
+/// `MakeMessage` on the term at `path` of `trace`: its payload is its encoding as the execution
+/// evaluates it (after the steps before it), so the trace still runs to a successful handshake.
+fn make_message_keeps_the_handshake(put: &str, trace: &Trace<TLSProtocolTypes>, path: &TracePath) {
+    let mut mutant = trace.clone();
+    make_message_term(&mut mutant, path, &mut context(put)).unwrap();
+    assert!(!find_term(&mutant, path).unwrap().is_symbolic());
+    assert!(
+        mutant.steps.iter().all(|step| match &step.action {
+            Action::Input(input) => input.recipe.is_symbolic(),
+            Action::Output(_) => true,
+        }),
+        "the trace itself is unchanged"
+    );
+    let ctx = default_runner_for(put).execute(&mutant, &mut 0).unwrap();
+    assert!(ctx.agents_successful(), "MakeMessage on the {}", path.0);
+}
+
+/// `MakeMessage`, then `ReadMessage`, on the first step of the prior trace (the ClientHello).
 #[apply(test_puts, filter = all(tls13))]
 fn make_and_read_message_in_a_prior_trace(put: &str) {
     let trace = two_sessions();
-    let runner = || default_runner_for(put);
-    let inputs: Vec<usize> = trace.prior_traces[0]
+    let path: TracePath = (StepNumber::new(0, 0), vec![]);
+    make_message_keeps_the_handshake(put, &trace, &path);
+
+    // the ClientHello reads back as a message
+    let mut mutant = trace.clone();
+    make_message_term(&mut mutant, &path, &mut context(put)).unwrap();
+    read_message_term(&mut mutant, &path, &mut context(put)).unwrap();
+    let ctx = default_runner_for(put).execute(&mutant, &mut 0).unwrap();
+    assert!(ctx.agents_successful(), "ReadMessage on the {}", path.0);
+}
+
+/// `MakeMessage` on a later step of the prior trace (the Finished), after the steps before it ran.
+///
+/// The payload holds what the step derives from the server's messages: the trace replays it only
+/// on a PUT that answers the same in every execution. wolfSSL 4.3.0 does not: the determinism
+/// tests exclude it, and `MakeMessage` on the Finished of a trace without prior trace fails the
+/// same way on it ("error during decryption" when the trace runs again).
+#[apply(test_puts, filter = all(tls13, not(wolfssl430)))]
+fn make_message_after_a_step_of_a_prior_trace(put: &str) {
+    let trace = two_sessions();
+    let later_input = trace.prior_traces[0]
         .steps
         .iter()
         .enumerate()
-        .filter(|(_, step)| matches!(step.action, Action::Input(_)))
+        .skip(1)
+        .find(|(_, step)| matches!(step.action, Action::Input(_)))
         .map(|(index, _)| index)
-        .collect();
-    assert!(
-        inputs.len() >= 2,
-        "test fixture: inputs after the first one"
-    );
-
-    for step in inputs {
-        let path: TracePath = (StepNumber::new(0, step), vec![]);
-        let mut mutant = trace.clone();
-        make_message_term(&mut mutant, &path, &mut context(put)).unwrap();
-        assert!(!find_term(&mutant, &path).unwrap().is_symbolic());
-        assert!(find_term(&mutant, &(trace.main_step_number(step), vec![]))
-            .unwrap()
-            .is_symbolic());
-        let ctx = runner().execute(&mutant, &mut 0).unwrap();
-        assert!(ctx.agents_successful(), "MakeMessage on the {}", path.0);
-
-        if step == 0 {
-            // the ClientHello reads back as a message
-            read_message_term(&mut mutant, &path, &mut context(put)).unwrap();
-            let ctx = runner().execute(&mutant, &mut 0).unwrap();
-            assert!(ctx.agents_successful(), "ReadMessage on the {}", path.0);
-        }
-    }
+        .expect("test fixture: an input after the first step");
+    make_message_keeps_the_handshake(put, &trace, &(StepNumber::new(0, later_input), vec![]));
 }
 
 /// The mutators that need an execution, `MakeMessage` and `ReadMessage`, reach the prior trace
