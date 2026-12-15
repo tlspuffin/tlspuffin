@@ -61,16 +61,12 @@ impl Releases {
         };
         let mut newest: Option<Release> = None;
         for (range, template) in templates {
-            let (pattern, underscores) = pattern(template)?;
+            let (pattern, written) = pattern(template)?;
             for name in names.iter().map(AsRef::as_ref) {
                 let Some(found) = pattern.captures(name) else {
                     continue;
                 };
-                let text = if underscores {
-                    found["version"].replace('_', ".")
-                } else {
-                    found["version"].to_string()
-                };
+                let text = written.read(&found["version"]);
                 let Ok(version) = text.parse::<Version>() else {
                     continue;
                 };
@@ -136,33 +132,58 @@ impl Releases {
 
 /// The names a template gives (`v{version}-stable`, `OpenSSL_{version_}`): a version is dotted
 /// numbers and lowercase letters (`1.1.1w`), with underscores for `{version_}` (true then).
-fn pattern(template: &str) -> Result<(Regex, bool), String> {
-    let underscores = template.contains("{version_}");
-    let (placeholder, separator) = match (template.contains("{version}"), underscores) {
-        (true, false) => ("{version}", r"\."),
-        (false, true) => ("{version_}", "_"),
-        _ => {
-            return Err(format!(
-            "release name '{template}': one {{version}} or {{version_}} (a version is read back \
-                 from it)"
-        ))
+/// How a release name writes its version: `{version}`, `{version_}`, or `{version_P}`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Written {
+    Dots,
+    Underscores,
+    /// `{version_P}`: underscores, and a portable release's `p<n>` as `_P<n>` (OpenSSH)
+    Portable,
+}
+
+impl Written {
+    /// The version a matched name writes.
+    fn read(self, text: &str) -> String {
+        match self {
+            Written::Dots => text.to_string(),
+            Written::Underscores => text.replace('_', "."),
+            Written::Portable => text.replace("_P", "p").replace('_', "."),
         }
+    }
+}
+
+fn pattern(template: &str) -> Result<(Regex, Written), String> {
+    let written = [
+        ("{version}", Written::Dots),
+        ("{version_}", Written::Underscores),
+        ("{version_P}", Written::Portable),
+    ]
+    .into_iter()
+    .filter(|(p, _)| template.contains(p))
+    .collect::<Vec<_>>();
+    let [(placeholder, written)] = written[..] else {
+        return Err(format!(
+            "release name '{template}': one {{version}}, {{version_}} or {{version_P}} (a version \
+             is read back from it)"
+        ));
     };
     if template.matches(placeholder).count() != 1 || template.contains("{compact}") {
         return Err(format!(
             "release name '{template}': one {placeholder}, and no {{compact}}"
         ));
     }
+    let version = match written {
+        Written::Dots => r"[0-9]+(?:\.[0-9]+)*[a-z]*",
+        Written::Underscores => r"[0-9]+(?:_[0-9]+)*[a-z]*",
+        Written::Portable => r"[0-9]+(?:_[0-9]+)*(?:_P[0-9]+)?",
+    };
     let (before, after) = template.split_once(placeholder).unwrap();
     let pattern = format!(
-        "^{}(?P<version>[0-9]+(?:{separator}[0-9]+)*[a-z]*){}$",
+        "^{}(?P<version>{version}){}$",
         regex::escape(before),
         regex::escape(after)
     );
-    Ok((
-        Regex::new(&pattern).map_err(|e| e.to_string())?,
-        underscores,
-    ))
+    Ok((Regex::new(&pattern).map_err(|e| e.to_string())?, written))
 }
 
 #[cfg(test)]
@@ -184,6 +205,29 @@ mod tests {
             .newest(names)
             .unwrap()
             .map(|r| format!("{} {}", r.version, r.name))
+    }
+
+    #[test]
+    fn openssh_releases_are_read_from_their_portable_tags() {
+        let openssh = tags(&[(None, "V_{version_P}")]);
+        assert_eq!(
+            newest(
+                &openssh,
+                &[
+                    "V_10_5_P1",
+                    "V_10_6_P1",
+                    "V_10_6_P2",
+                    "V_9_9_P2",
+                    "master",
+                    "V_10_7"
+                ]
+            ),
+            Some("10.7 V_10_7".into())
+        );
+        assert_eq!(
+            newest(&openssh, &["V_10_5_P1", "V_10_6_P2", "V_10_6_P1"]),
+            Some("10.6p2 V_10_6_P2".into())
+        );
     }
 
     #[test]

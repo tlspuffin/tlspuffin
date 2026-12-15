@@ -15,7 +15,8 @@ wt=$(cd "$(dirname "$0")/../.." && pwd)
 case $put in
   libssh*) vendor_kind=libssh ;;
   wolfssh*) vendor_kind=wolfssh ;;
-  *) echo "$put: neither a libssh nor a wolfSSH build" >&2; exit 2 ;;
+  openssh*) vendor_kind=openssh ;;
+  *) echo "$put: neither a libssh, a wolfSSH nor an OpenSSH build" >&2; exit 2 ;;
 esac
 # a missing build would leave the vendor directory empty, and build.rs would then build its default PUT
 [ -d "$vendor/$put" ] || { echo "$vendor/$put: no such vendor build directory" >&2; exit 2; }

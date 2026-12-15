@@ -19,7 +19,8 @@ if(NOT INCLUDE_DIRS)
 endif()
 string(REPLACE "," ";" INCLUDE_DIRS "${INCLUDE_DIRS}")
 
-if(NOT LINK_LIBRARIES)
+# Empty for a PUT that links no library (sshpuffin's OpenSSH harness runs the PUT as processes).
+if(NOT DEFINED LINK_LIBRARIES)
   message(FATAL_ERROR "Missing mandatory argument 'LINK_LIBRARIES'")
 endif()
 string(REPLACE "," ";" LINK_LIBRARIES "${LINK_LIBRARIES}")

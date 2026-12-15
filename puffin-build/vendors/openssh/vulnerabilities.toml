@@ -1,0 +1,4 @@
+# Known vulnerabilities of OpenSSH.
+#
+# Format: puffin-build/README.md, section "Vulnerability catalogue". None is catalogued yet: the
+# OpenSSH PUT is new (sshpuffin/harness/openssh), and its witnesses come with the versions they need.

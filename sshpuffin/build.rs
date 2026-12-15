@@ -2,9 +2,9 @@
 //!
 //! 1. Generates Rust FFI bindings from `sshpuffin/include/puffin/ssh.h` (the harness ABI header).
 //!    This is bindgen *parity* with `tlspuffin/build.rs` — the same mechanism, not a new one.
-//! 2. Finds every libssh and wolfSSH instance in the vendor directory and compiles the C harness
-//!    (`sshpuffin/harness/{libssh,wolfssh}/`) against each, bundling them via puffin-build
-//!    (`harness::bundle`).
+//! 2. Finds every libssh, wolfSSH and OpenSSH instance in the vendor directory and compiles the C
+//!    harness (`sshpuffin/harness/{libssh,wolfssh,openssh}/`) against each, bundling them via
+//!    puffin-build (`harness::bundle`).
 //! 3. Links the `atexit` shim of the profile runtime when a PUT's library has gcov or llvm_cov.
 //!
 //! A PUT has the instrumentation of its vendor build (ASan, gcov, llvm_cov), and puffin-build adds
@@ -38,7 +38,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=VENDOR_DIR");
     println!("cargo:rerun-if-env-changed=SSHPUFFIN_ONLY_VENDOR");
     // `sort_by_preference` reads each vendor's `[library] latest`.
-    for vendor in ["libssh", "wolfssh"] {
+    for vendor in ["libssh", "wolfssh", "openssh"] {
         let presets = catalogue::vendors_dir().join(vendor).join("presets.toml");
         println!("cargo:rerun-if-changed={}", presets.display());
     }
@@ -100,20 +100,28 @@ fn main() {
     let mut wolfssh_vendors = ensure_wolfssh_vendors(&libssh_vendors);
     sort_by_preference("wolfssh", &mut wolfssh_vendors);
 
+    // OpenSSH vendors, never built here: an OpenSSH PUT is optional.
+    let mut openssh_vendors = openssh_vendors();
+    sort_by_preference("openssh", &mut openssh_vendors);
+
     // `has_libssh` / `has_wolfssh`: the binary has a PUT of that vendor, whatever its version and
     // instrumentation (`has_put` names one build, `libssh0114`, and not `libssh0122-asan`). The PUT
     // tests are gated on these and run on every PUT of the vendor (`put_registry::put_names`).
-    println!("cargo:rustc-check-cfg=cfg(has_libssh, has_wolfssh)");
+    println!("cargo:rustc-check-cfg=cfg(has_libssh, has_wolfssh, has_openssh)");
     if !libssh_vendors.is_empty() {
         println!("cargo:rustc-cfg=has_libssh");
     }
     if !wolfssh_vendors.is_empty() {
         println!("cargo:rustc-cfg=has_wolfssh");
     }
+    if !openssh_vendors.is_empty() {
+        println!("cargo:rustc-cfg=has_openssh");
+    }
 
     let puts: Vec<harness::Put> = libssh_vendors
         .iter()
         .chain(wolfssh_vendors.iter())
+        .chain(openssh_vendors.iter())
         .filter_map(|lib| build_harness(lib.clone(), &out_bundle))
         .collect();
 
@@ -137,6 +145,7 @@ fn main() {
     if libssh_vendors
         .iter()
         .chain(wolfssh_vendors.iter())
+        .chain(openssh_vendors.iter())
         .any(|lib| has_instrumentation(lib, "gcov") || has_instrumentation(lib, "llvm_cov"))
     {
         let shim_src = project_dir.join("sshpuffin/harness/gcov_atexit_shim.c");
@@ -171,8 +180,8 @@ fn ensure_wolfssh_vendors(libssh: &[library::Library]) -> Vec<library::Library> 
     // into vendor/ even with both the cache dir and the preset dir moved away.
     // (The Rust PUT registry is bundle-driven, so a build with no wolfSSH simply
     // yields a libssh-only binary.)
-    if std::env::var("SSHPUFFIN_ONLY_VENDOR").ok().as_deref() == Some("libssh") {
-        println!("cargo:warning=SSHPUFFIN_ONLY_VENDOR=libssh: building without the wolfSSH PUT");
+    if let Some(only) = only_vendor().filter(|v| v != "wolfssh") {
+        println!("cargo:warning=SSHPUFFIN_ONLY_VENDOR={only}: building without the wolfSSH PUT");
         return vec![];
     }
     let vendor = vendor_dir::from_env();
@@ -199,6 +208,11 @@ fn ensure_wolfssh_vendors(libssh: &[library::Library]) -> Vec<library::Library> 
     }
     if !existing.is_empty() {
         return existing;
+    }
+    // An OpenSSH-only vendor directory: no wolfSSH built back from the preset (as for libssh).
+    if libssh.is_empty() && vendor.all().into_iter().any(|lib| is_openssh(&lib)) {
+        println!("cargo:warning=no wolfSSH vendor found but an OpenSSH vendor is present; building without the wolfSSH PUT");
+        return vec![];
     }
 
     let (config, name) = match fallback("wolfssh", WOLFSSH_PRESET, libssh) {
@@ -292,8 +306,8 @@ fn ensure_libssh_vendors() -> Vec<library::Library> {
     // and checked first, so it overrides even a libssh vendor still present in the
     // cache. libssh is otherwise the default primary PUT, but the bundle-driven
     // Rust registry adapts to a wolfSSH-only binary.
-    if std::env::var("SSHPUFFIN_ONLY_VENDOR").ok().as_deref() == Some("wolfssh") {
-        println!("cargo:warning=SSHPUFFIN_ONLY_VENDOR=wolfssh: building without the libssh PUT");
+    if let Some(only) = only_vendor().filter(|v| v != "libssh") {
+        println!("cargo:warning=SSHPUFFIN_ONLY_VENDOR={only}: building without the libssh PUT");
         return vec![];
     }
     let vendor = vendor_dir::from_env();
@@ -351,6 +365,13 @@ fn ensure_libssh_vendors() -> Vec<library::Library> {
         );
         return vec![];
     }
+    if vendor.all().into_iter().any(|lib| is_openssh(&lib)) {
+        println!(
+            "cargo:warning=no libssh vendor found but an OpenSSH vendor is present; \
+             building without the libssh PUT"
+        );
+        return vec![];
+    }
 
     // No SSH vendor is present, so the fallback has no instrumentation to follow.
     let (config, name) = fallback("libssh", LIBSSH_PRESET, &[])
@@ -369,6 +390,32 @@ fn ensure_libssh_vendors() -> Vec<library::Library> {
             lib.path().join("include/libssh/libssh.h").exists() && !lib.link_libraries().is_empty()
         })
         .collect()
+}
+
+/// `SSHPUFFIN_ONLY_VENDOR`: the one SSH vendor whose PUTs the binary has (`libssh`, `wolfssh`,
+/// `openssh`), for the single-PUT campaign binaries (tools/general/build_single_put.sh).
+fn only_vendor() -> Option<String> {
+    std::env::var("SSHPUFFIN_ONLY_VENDOR")
+        .ok()
+        .filter(|v| !v.is_empty())
+}
+
+/// An OpenSSH build of puffin-build (`vendors/openssh/`): its programs and the headers of the
+/// harness.
+fn is_openssh(lib: &library::Library) -> bool {
+    lib.metadata().vendor == "openssh" && lib.path().join("include/puffin_ossh_build.h").exists()
+}
+
+/// The OpenSSH builds of the vendor directory. Never built here: OpenSSH is an optional PUT, run as
+/// processes from its build's directory (`sshpuffin/harness/openssh`), so the binary needs that
+/// directory at run time.
+fn openssh_vendors() -> Vec<library::Library> {
+    if let Some(only) = only_vendor().filter(|v| v != "openssh") {
+        println!("cargo:warning=SSHPUFFIN_ONLY_VENDOR={only}: building without the OpenSSH PUT");
+        return vec![];
+    }
+    let vendor = vendor_dir::from_env();
+    vendor.all().into_iter().filter(is_openssh).collect()
 }
 
 fn has_instrumentation(lib: &library::Library, kind: &str) -> bool {

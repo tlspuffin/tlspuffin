@@ -12,7 +12,13 @@
 //! Each direction is framed by the tap itself:
 //! - identification lines (RFC 4253 §4.2) until the one starting "SSH-";
 //! - then cleartext binary packets (§6), each with its sequence number (§6.4), up to and including
-//!   the direction's first SSH_MSG_NEWKEYS (§7.3);
+//!   the direction's first SSH_MSG_NEWKEYS (§7.3) that can take effect: an inbound NEWKEYS before
+//!   any key-exchange method message of its direction (RFC 4250 §4.1.2, numbers 30 to 49) after its
+//!   KEXINIT cannot, since the PUT has no keys to switch to yet (OpenSSH answers it, and a method
+//!   message before the KEXINIT, with UNIMPLEMENTED and goes on in the clear): it is a cleartext
+//!   packet like any other. Nor does the packet after a KEXINIT whose guess is wrong (RFC 4253
+//!   §7.1: `first_kex_packet_follows`, the two sides preferring other KEX or host-key algorithms),
+//!   which the PUT must ignore;
 //! - everything after that is kept raw, as [`WireEvent::Sealed`] chunks, for `wire_crypto`.
 //!
 //! The log reaches the policy and the tests as a claim of its own type (`SshClaim::wire`,
@@ -32,8 +38,13 @@ use puffin::{codec, dummy_codec, dummy_extract_knowledge};
 use crate::protocol::SshProtocolTypes;
 use crate::wire_auth::{verify, SigCheck};
 
-/// SSH_MSG_NEWKEYS (RFC 4253 §12).
+/// SSH_MSG_KEXINIT and SSH_MSG_NEWKEYS (RFC 4253 §12).
+const KEXINIT: u8 = 20;
 const NEWKEYS: u8 = 21;
+
+/// The key-exchange method messages (RFC 4250 §4.1.2): a party has keys to switch to at a NEWKEYS
+/// only after those of the exchange (ECDH_INIT, ECDH_REPLY, the group exchange's).
+pub const KEX_METHOD_MESSAGES: std::ops::RangeInclusive<u8> = 30..=49;
 /// The longest identification line the tap waits for (RFC 4253 §4.2 allows 255 bytes with CR LF;
 /// lines before it are bounded the same way here).
 const MAX_LINE: usize = 1024;
@@ -310,6 +321,15 @@ struct DirState {
     pending: Vec<u8>,
     /// The sequence number of the next packet (RFC 4253 §6.4).
     seq: u32,
+    /// The direction's KEXINIT was framed.
+    kexinit: bool,
+    /// A key-exchange method message was framed after it ([`KEX_METHOD_MESSAGES`]).
+    kex_method: bool,
+    /// Inbound: the PUT's own first KEXINIT, to tell whether the peer's guess is wrong.
+    own_kexinit: Option<crate::wire_crypto::Kexinit>,
+    /// The next packet is the guessed packet of a wrong guess, which the PUT ignores (RFC 4253
+    /// §7.1).
+    ignore_next: bool,
 }
 
 impl DirState {
@@ -380,7 +400,33 @@ impl DirState {
                     self.pending.drain(..4 + packet_length);
                     let seq = self.seq;
                     self.seq = self.seq.wrapping_add(1);
-                    let newkeys = payload.first() == Some(&NEWKEYS);
+                    // the guessed packet of a wrong guess: the PUT ignores it, whatever it is
+                    let ignored = std::mem::take(&mut self.ignore_next);
+                    match payload.first() {
+                        Some(&KEXINIT) => {
+                            if !self.kexinit && dir == Dir::In {
+                                let peer = crate::wire_crypto::Kexinit::parse(&payload);
+                                self.ignore_next = match (&peer, &self.own_kexinit) {
+                                    (Some(p), Some(o)) => {
+                                        p.first_kex_follows
+                                            && (p.kex.first() != o.kex.first()
+                                                || p.host_key.first() != o.host_key.first())
+                                    }
+                                    _ => false,
+                                };
+                            }
+                            self.kexinit = true;
+                        }
+                        // one before the KEXINIT is out of order: the PUT does not act on it
+                        Some(t) if !ignored && self.kexinit && KEX_METHOD_MESSAGES.contains(t) => {
+                            self.kex_method = true
+                        }
+                        _ => {}
+                    }
+                    // the PUT's own NEWKEYS says it switched; one delivered to it before any
+                    // key-exchange method message, or ignored as a wrong guess, cannot switch it
+                    let newkeys = payload.first() == Some(&NEWKEYS)
+                        && (dir == Dir::Out || (self.kex_method && !ignored));
                     events.push(WireEvent::Plain {
                         dir,
                         seq,
@@ -538,6 +584,19 @@ impl WireLog {
 
     /// Bytes the trace delivered to the PUT.
     pub fn record_inbound(&mut self, bytes: &[u8]) {
+        if self.dir_in.own_kexinit.is_none() {
+            // the PUT's first KEXINIT, if it sent one already: whether the peer's guess is wrong
+            self.dir_in.own_kexinit = self.events.iter().find_map(|e| match e {
+                WireEvent::Plain {
+                    dir: Dir::Out,
+                    payload,
+                    ..
+                } if payload.first() == Some(&KEXINIT) => {
+                    crate::wire_crypto::Kexinit::parse(payload)
+                }
+                _ => None,
+            });
+        }
         self.dir_in.feed(Dir::In, bytes, &mut self.events);
     }
 
@@ -716,6 +775,124 @@ mod tests {
             .flatten()
             .collect();
         assert_eq!(bytes, sealed);
+    }
+
+    #[test]
+    fn an_inbound_newkeys_before_the_key_exchange_stays_in_the_clear() {
+        // KEXINIT, then a NEWKEYS the PUT cannot take (no ECDH_INIT yet): the next packets are
+        // still cleartext, up to the NEWKEYS after the ECDH_INIT
+        let mut wire = b"SSH-2.0-x\r\n".to_vec();
+        wire.extend(test_packet(&[20]));
+        wire.extend(test_packet(&[NEWKEYS]));
+        wire.extend(test_packet(&[30, 1, 2]));
+        wire.extend(test_packet(&[NEWKEYS]));
+        let sealed = [0xAAu8; 37];
+        wire.extend(sealed);
+        let mut log = WireLog::new(Role::Server);
+        log.record_inbound(&wire);
+        assert_eq!(types(&log, Dir::In), vec![20, NEWKEYS, 30, NEWKEYS]);
+        let seqs: Vec<u32> = log
+            .events()
+            .iter()
+            .filter_map(|e| match e {
+                WireEvent::Plain { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seqs, vec![0, 1, 2, 3]);
+        assert!(matches!(
+            log.events().last(),
+            Some(WireEvent::Sealed { dir: Dir::In, bytes }) if bytes[..] == sealed[..]
+        ));
+        // an ECDH_INIT before the KEXINIT is out of order: it lets no NEWKEYS switch keys
+        let mut wire = b"SSH-2.0-x\r\n".to_vec();
+        for p in [
+            &[30u8, 1][..],
+            &[20],
+            &[NEWKEYS],
+            &[2],
+            &[30, 1, 2],
+            &[NEWKEYS],
+        ] {
+            wire.extend(test_packet(p));
+        }
+        wire.extend(sealed);
+        let mut log = WireLog::new(Role::Server);
+        log.record_inbound(&wire);
+        assert_eq!(types(&log, Dir::In), vec![30, 20, NEWKEYS, 2, 30, NEWKEYS]);
+        assert!(matches!(
+            log.events().last(),
+            Some(WireEvent::Sealed { dir: Dir::In, bytes }) if bytes[..] == sealed[..]
+        ));
+    }
+
+    /// A KEXINIT payload with these KEX and host-key algorithms.
+    fn kexinit(kex: &str, host_key: &str, guess: bool) -> Vec<u8> {
+        let mut p = vec![20u8];
+        p.extend([7u8; 16]);
+        for l in [
+            kex,
+            host_key,
+            "aes256-gcm@openssh.com",
+            "aes256-gcm@openssh.com",
+            "",
+            "",
+            "none",
+            "none",
+            "",
+            "",
+        ] {
+            p.extend((l.len() as u32).to_be_bytes());
+            p.extend(l.as_bytes());
+        }
+        p.push(u8::from(guess));
+        p.extend([0, 0, 0, 0]);
+        p
+    }
+
+    #[test]
+    fn the_guessed_packet_of_a_wrong_guess_lets_no_newkeys_switch_keys() {
+        // the server prefers another method: the client's guess is wrong, and the server ignores
+        // the packet after its KEXINIT (RFC 4253 §7.1), here an ECDH_INIT; its NEWKEYS after that
+        // switches no keys, the one after the ECDH_INIT that counts does
+        let sealed = [0xAAu8; 37];
+        let server = |kex: &str| {
+            let mut log = WireLog::new(Role::Server);
+            let mut out = b"SSH-2.0-x\r\n".to_vec();
+            out.extend(test_packet(&kexinit(kex, "rsa-sha2-256", false)));
+            log.record_outbound(&out);
+            log
+        };
+        let mut log = server("mlkem768x25519-sha256,curve25519-sha256");
+        let mut wire = b"SSH-2.0-x\r\n".to_vec();
+        wire.extend(test_packet(&kexinit(
+            "curve25519-sha256",
+            "rsa-sha2-256",
+            true,
+        )));
+        for p in [&[30u8, 1][..], &[NEWKEYS], &[30, 1, 2], &[NEWKEYS]] {
+            wire.extend(test_packet(p));
+        }
+        wire.extend(sealed);
+        log.record_inbound(&wire);
+        assert_eq!(types(&log, Dir::In), vec![20, 30, NEWKEYS, 30, NEWKEYS]);
+        assert!(matches!(
+            log.events().last(),
+            Some(WireEvent::Sealed { dir: Dir::In, bytes }) if bytes[..] == sealed[..]
+        ));
+        // a right guess: its packet is the method's first message, and the NEWKEYS after it counts
+        let mut log = server("curve25519-sha256");
+        let mut wire = b"SSH-2.0-x\r\n".to_vec();
+        wire.extend(test_packet(&kexinit(
+            "curve25519-sha256",
+            "rsa-sha2-256",
+            true,
+        )));
+        wire.extend(test_packet(&[30, 1]));
+        wire.extend(test_packet(&[NEWKEYS]));
+        wire.extend(sealed);
+        log.record_inbound(&wire);
+        assert_eq!(types(&log, Dir::In), vec![20, 30, NEWKEYS]);
     }
 
     #[test]

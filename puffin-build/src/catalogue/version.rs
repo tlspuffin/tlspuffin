@@ -4,6 +4,8 @@
 //! - letters: a patch release after the plain version (OpenSSL: `1.0.1` < `1.0.1a` < `1.0.1f` <
 //!   `1.0.1g`, and `0.9.8z` < `0.9.8za`);
 //! - `-<text>`: a pre-release, before the plain version (`3.0.0-alpha1` < `3.0.0`);
+//! - `p<number>`: a portable release of OpenSSH, after the plain version (`10.6` < `10.6p1` <
+//!   `10.6p2` < `10.7p1`);
 //! - `+<text>`: build metadata, not compared (BoringSSL's commits: `1.1.1g+git.368d0d87d0bd` =
 //!   `1.1.1g`).
 //!
@@ -38,6 +40,7 @@ enum Key {
 enum Suffix {
     Pre(String),
     None,
+    Portable(u64),
     Letters(String),
 }
 
@@ -46,7 +49,8 @@ impl Suffix {
         match self {
             Suffix::Pre(_) => 0,
             Suffix::None => 1,
-            Suffix::Letters(_) => 2,
+            Suffix::Portable(_) => 2,
+            Suffix::Letters(_) => 3,
         }
     }
 }
@@ -55,6 +59,7 @@ impl Ord for Suffix {
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Suffix::Pre(a), Suffix::Pre(b)) => a.cmp(b),
+            (Suffix::Portable(a), Suffix::Portable(b)) => a.cmp(b),
             // `z` < `za`: shorter first, then alphabetical
             (Suffix::Letters(a), Suffix::Letters(b)) => (a.len(), a).cmp(&(b.len(), b)),
             _ => self.rank().cmp(&other.rank()),
@@ -150,6 +155,11 @@ impl FromStr for Version {
                 return Err(format!("invalid pre-release in version '{text}'"));
             }
             Suffix::Pre(pre.into())
+        } else if let Some(n) = rest
+            .strip_prefix('p')
+            .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        {
+            Suffix::Portable(n.parse().map_err(|_| format!("invalid version '{text}'"))?)
         } else if rest.chars().all(|c| c.is_ascii_lowercase()) {
             Suffix::Letters(rest.into())
         } else {
@@ -328,6 +338,19 @@ mod tests {
         assert!(v("1.0.1z") < v("1.0.1za"));
         assert!(v("1.0.1za") < v("1.0.2"));
         assert!(v("1.1.1j") < v("1.1.1k"));
+    }
+
+    #[test]
+    fn openssh_portable_releases_follow_the_plain_version() {
+        assert!(v("10.6") < v("10.6p1"));
+        assert!(v("10.6p1") < v("10.6p2"));
+        assert!(v("10.6p2") < v("10.7p1"));
+        assert!(v("9.9p2") < v("10.0p1"));
+        assert!(v("9.9p10") > v("9.9p9"));
+        assert!(r(">= 9.8p1, < 9.9p1").contains(&v("9.8p2")));
+        assert!(!r(">= 9.8p1, < 9.9p1").contains(&v("9.9p1")));
+        // a lone `p` is a letter suffix, as OpenSSL's 1.0.1p
+        assert!(v("1.0.1p") < v("1.0.1q"));
     }
 
     #[test]

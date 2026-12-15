@@ -9,7 +9,9 @@
 //! - The tap counts each direction's sequence numbers itself (§6.4). Strict KEX resets them at
 //!   every NEWKEYS (OpenSSH `PROTOCOL`, `kex-strict-*-v00@openssh.com`).
 //! - At each NEWKEYS a direction moves on to the next key record, with the algorithms negotiated by
-//!   that epoch's (sealed) KEXINITs, so rekeys are followed.
+//!   that epoch's (sealed) KEXINITs, so rekeys are followed. A NEWKEYS delivered to the PUT before
+//!   any key-exchange method message of its epoch does not: the PUT has no keys to switch to (as in
+//!   the clear, `crate::wiretap`).
 //!
 //! Supported: `aes128-gcm@openssh.com`, `aes256-gcm@openssh.com`, `chacha20-poly1305@openssh.com`,
 //! and `aes{128,192,256}-ctr` with `hmac-sha2-{256,512}` (plain or `-etm@openssh.com`). Anything
@@ -707,6 +709,9 @@ struct DirDecrypt {
     opener: Option<Opener>,
     /// Waiting at a NEWKEYS for the next epoch's keys.
     at_newkeys: bool,
+    /// The epoch's KEXINIT was opened, then a key-exchange method message.
+    kexinit: bool,
+    kex_method: bool,
     end: Option<Tail>,
 }
 
@@ -777,6 +782,8 @@ pub fn decrypt(log: &WireLog) -> Decrypted {
             epoch: 0,
             opener: None,
             at_newkeys: true, // waiting for epoch 0's keys
+            kexinit: false,
+            kex_method: false,
             end: None,
         })
         .collect();
@@ -823,6 +830,8 @@ pub fn decrypt(log: &WireLog) -> Decrypted {
                     s.opener = Some(o);
                     s.epoch = epoch;
                     s.at_newkeys = false;
+                    s.kexinit = false;
+                    s.kex_method = false;
                     progress = true;
                 }
                 Err(why) => {
@@ -844,6 +853,7 @@ pub fn decrypt(log: &WireLog) -> Decrypted {
                         let event = s.stream.event_at(s.pos + n - 1);
                         match payload.first() {
                             Some(&KEXINIT) => {
+                                s.kexinit = true;
                                 if kexinits.len() <= s.epoch + 1 {
                                     kexinits.resize(s.epoch + 2, [None, None]);
                                 }
@@ -852,7 +862,17 @@ pub fn decrypt(log: &WireLog) -> Decrypted {
                                     *slot = Kexinit::parse(&payload); // the first valid one counts
                                 }
                             }
-                            Some(&NEWKEYS) => s.at_newkeys = true,
+                            // one before the epoch's KEXINIT is out of order: not acted on
+                            Some(t)
+                                if s.kexinit && crate::wiretap::KEX_METHOD_MESSAGES.contains(t) =>
+                            {
+                                s.kex_method = true
+                            }
+                            // the PUT's own NEWKEYS says it switched; one delivered to it before
+                            // any key-exchange method message of the epoch cannot switch it
+                            Some(&NEWKEYS) if s.dir == Dir::Out || s.kex_method => {
+                                s.at_newkeys = true
+                            }
                             _ => {}
                         }
                         packets.push(Opened {

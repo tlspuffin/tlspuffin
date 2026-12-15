@@ -1,0 +1,24 @@
+# The builds of OpenSSH (portable): its server, sshd, run by sshpuffin as processes
+# (sshpuffin/harness/openssh). One per version below, and the aliases. Any other build is named with
+# modifiers (openssh:10.6p2,asan, openssh1062-asan: `mk_vendor modifiers openssh`,
+# puffin-build/README.md). A build installs sbin/sshd, libexec/sshd-session and libexec/sshd-auth
+# (the programs of the version), linked with the runtime of the harness (puffin_ossh_rt.c), and
+# include/puffin_ossh_{shm,build}.h for the harness: the binary that has this PUT runs them from
+# this directory, which it needs at run time.
+format = 2
+
+[library]
+repo = "https://github.com/openssh/openssh-portable.git"
+builder = "openssh"
+ref = "V_{version_P}" # 10.6p2: V_10_6_P2
+latest = "10.6p2" # the newest release
+upstream = "master" # the development branch: openssh:upstream
+
+[versions]
+"10.6p2" = {}
+
+[modifiers]
+asan = { default = false, doc = "AddressSanitizer: memory errors abort with a report (about 2x slower)" }
+sancov = { default = true, doc = "SanitizerCoverage: the edge coverage the fuzzer's feedback reads" }
+gcov = { default = false, doc = "gcov counters, to measure coverage (a build that is not fuzzed: implies no-sancov)" }
+llvm_cov = { default = false, doc = "LLVM source-based coverage counters, to measure coverage" }
