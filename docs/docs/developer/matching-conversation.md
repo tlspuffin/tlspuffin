@@ -82,6 +82,10 @@ preference and is gone); compare the outcome of the extensions that no option ma
 
 The details (agents, field, values) are logged at the `error` level. All are security violations.
 
+The same policy then runs the alert oracle (a handshake completed after a fatal or closure alert of
+its connection, the levels of the alerts sent): see [the alerts](./alerts). Its conformance
+violations are no objective under `Objectives::SecurityOnly`.
+
 ## The fields each PUT tells
 
 What the claim of the end tells, measured on the builds of the CI matrix
