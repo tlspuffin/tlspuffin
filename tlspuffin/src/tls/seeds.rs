@@ -3306,11 +3306,9 @@ pub mod tests {
     /// Verify that cipher and sigalgs configuration actually takes effect.
     /// This catches silent failures like BoringSSL ignoring unrecognised IANA cipher names.
     /// It runs on the PUTs whose harness sets the sigalgs (`allow_setting_sigalgs`: not LibreSSL,
-    /// nor wolfSSL before 5.1.0). OpenSSL before 3.4 is left out: its claims give the signature
-    /// algorithm as a NID, not as the TLS code point (`PUFFIN_SIGALG` of the OpenSSL claims
-    /// instrumentation); a newer OpenSSL is covered without a change here.
-    #[apply(test_puts, filter = all(tls13, allow_setting_sigalgs,
-        not(any(openssl111j, openssl111k, openssl111u, openssl312, openssl320))))]
+    /// nor wolfSSL before 5.1.0). The claims of every instrumented OpenSSL give the signature
+    /// scheme as its TLS code point (`PUFFIN_SIGALG`).
+    #[apply(test_puts, filter = all(tls13, allow_setting_sigalgs))]
     fn test_cipher_config_takes_effect(put: &str) {
         use crate::claims::Finished;
 
