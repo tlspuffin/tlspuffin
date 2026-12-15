@@ -937,7 +937,10 @@ where
     }
 }
 
-/// SKIP:  Removes an input step
+/// SKIP: Removes a step of the trace or of one of its prior traces.
+///
+/// The step is drawn uniformly among the steps of the sub-traces that have more than
+/// `min_trace_length` steps: each sub-trace keeps at least that many.
 pub struct SkipMutator<S>
 where
     S: HasRand,
@@ -969,20 +972,35 @@ where
         if !self.with_dy {
             return Ok(MutationResult::Skipped);
         }
-        let steps = &mut trace.steps;
-        let length = steps.len();
-        if length <= self.min_trace_length {
-            log::debug!("       Skipped {}", self.name());
-            return Ok(MutationResult::Skipped);
-        }
+        // the sub-traces that may lose a step, with their number of steps
+        let candidates: Vec<(usize, usize)> = trace
+            .sub_traces()
+            .iter()
+            .enumerate()
+            .map(|(number, sub_trace)| (number, sub_trace.steps.len()))
+            .filter(|(_, length)| *length > self.min_trace_length)
+            .collect();
+        let length: usize = candidates.iter().map(|(_, length)| length).sum();
         if length == 0 {
             log::debug!("       Skipped {}", self.name());
             return Ok(MutationResult::Skipped);
         }
-        let remove_index = state.rand_mut().between(0, length - 1);
-        log::debug!("[Mutation] Mutate SkipMutator on step {remove_index}");
-        steps.remove(remove_index);
-        Ok(MutationResult::Mutated)
+        // without prior trace: the index of a step of the trace, as before
+        let mut remove_index = state.rand_mut().between(0, length - 1);
+        for (number, sub_trace_length) in candidates {
+            if remove_index < sub_trace_length {
+                let step = StepNumber::new(number, remove_index);
+                log::debug!("[Mutation] Mutate SkipMutator on the {step}");
+                let Some(sub_trace) = trace.sub_trace_mut(number) else {
+                    break;
+                };
+                sub_trace.steps.remove(remove_index);
+                return Ok(MutationResult::Mutated);
+            }
+            remove_index -= sub_trace_length;
+        }
+        log::debug!("       Skipped {}", self.name());
+        Ok(MutationResult::Skipped)
     }
 
     fn post_exec(&mut self, _state: &mut S, _new_corpus_id: Option<CorpusId>) -> Result<(), Error> {
@@ -998,7 +1016,13 @@ where
     }
 }
 
-/// REPEAT: Repeats an input which is already part of the trace
+/// REPEAT: Repeats a step which is already part of the trace or of one of its prior traces, in the
+/// same (sub-)trace: a step of one session copied into another would address agents that are not
+/// there yet.
+///
+/// The position of the copy is drawn uniformly among the positions of every sub-trace, then the
+/// step to copy among the steps of that sub-trace. `max_result_trace_length` bounds the steps of
+/// the trace and of its prior traces together, which all run in every execution.
 pub struct RepeatMutator<S>
 where
     S: HasRand,
@@ -1030,8 +1054,7 @@ where
         if !self.with_dy {
             return Ok(MutationResult::Skipped);
         }
-        let steps = &trace.steps;
-        let length = steps.len();
+        let length = trace.total_steps();
         if length >= self.max_result_trace_length {
             log::debug!("       Skipped {}", self.name());
             return Ok(MutationResult::Skipped);
@@ -1040,13 +1063,33 @@ where
             log::debug!("       Skipped {}", self.name());
             return Ok(MutationResult::Skipped);
         }
-        let insert_index = state.rand_mut().between(0, length);
-        let Some(step) = state.rand_mut().choose(steps) else {
+        // a sub-trace of n steps has n + 1 positions; without prior trace the draw is the position
+        // in the trace, as before
+        let lengths: Vec<usize> = trace
+            .sub_traces()
+            .iter()
+            .map(|sub_trace| sub_trace.steps.len())
+            .collect();
+        let positions: usize = lengths.iter().map(|length| length + 1).sum();
+        let mut insert_index = state.rand_mut().between(0, positions - 1);
+        let mut number = 0;
+        while insert_index > lengths[number] {
+            insert_index -= lengths[number] + 1;
+            number += 1;
+        }
+        let Some(sub_trace) = trace.sub_trace_mut(number) else {
+            return Ok(MutationResult::Skipped);
+        };
+        let Some(step) = state.rand_mut().choose(&sub_trace.steps) else {
+            log::debug!("       Skipped {}", self.name());
             return Ok(MutationResult::Skipped);
         };
         let step = step.clone();
-        log::debug!("[Mutation] Mutate RepeatMutator on step {insert_index}");
-        trace.steps.insert(insert_index, step);
+        log::debug!(
+            "[Mutation] Mutate RepeatMutator on the {}",
+            StepNumber::new(number, insert_index)
+        );
+        sub_trace.steps.insert(insert_index, step);
         Ok(MutationResult::Mutated)
     }
 
@@ -2284,5 +2327,119 @@ mod tests {
             assert!(in_prior, "{name} never changed a prior trace");
             assert!(in_trace, "{name} never changed the trace itself");
         }
+    }
+
+    /// `steps` input steps for the agent `agent` (each `fn_seq_0`), with the given prior traces.
+    fn trace_of_agent(agent: AgentName, steps: usize, prior_traces: Vec<TestTrace>) -> TestTrace {
+        let mut trace = crate::trace::sub_traces::trace_with(steps, prior_traces);
+        for step in &mut trace.steps {
+            step.agent = agent;
+        }
+        trace
+    }
+
+    /// Repeat copies a step within its own sub-trace, into the trace or into a prior trace.
+    #[test_log::test]
+    fn test_repeat_mutator_on_prior_traces() {
+        let (a, b, c) = (
+            AgentName::first(),
+            AgentName::first().next(),
+            AgentName::first().next().next(),
+        );
+        // execution order: c (1 step), b (2 steps), a (3 steps)
+        let fixture = || {
+            trace_of_agent(
+                a,
+                3,
+                vec![trace_of_agent(b, 2, vec![trace_of_agent(c, 1, vec![])])],
+            )
+        };
+        let mut state = create_state();
+        let mut mutator = RepeatMutator::new(15, true);
+        let mut grown = HashSet::new();
+        for _ in 0..500 {
+            let mut trace = fixture();
+            assert_eq!(
+                mutator.mutate(&mut state, &mut trace).unwrap(),
+                MutationResult::Mutated
+            );
+            assert_eq!(trace.total_steps(), 7);
+            let lengths: Vec<usize> = trace.sub_traces().iter().map(|t| t.steps.len()).collect();
+            grown.insert(
+                lengths
+                    .iter()
+                    .zip([1, 2, 3])
+                    .position(|(l, before)| *l > before),
+            );
+            // each sub-trace still has only the steps of its own agent
+            for (sub_trace, agent) in trace.sub_traces().iter().zip([c, b, a]) {
+                assert!(sub_trace.steps.iter().all(|step| step.agent == agent));
+            }
+        }
+        assert_eq!(grown.len(), 3, "each sub-trace gets copies: {grown:?}");
+    }
+
+    /// `max_result_trace_length` bounds the steps of the trace and of its prior traces together.
+    #[test_log::test]
+    fn test_repeat_mutator_bounds_all_the_steps() {
+        let fixture = || {
+            trace_of_agent(
+                AgentName::first(),
+                2,
+                vec![trace_of_agent(AgentName::first(), 2, vec![])],
+            )
+        };
+        let mut state = create_state();
+        assert_eq!(
+            RepeatMutator::new(4, true)
+                .mutate(&mut state, &mut fixture())
+                .unwrap(),
+            MutationResult::Skipped
+        );
+        assert_eq!(
+            RepeatMutator::new(5, true)
+                .mutate(&mut state, &mut fixture())
+                .unwrap(),
+            MutationResult::Mutated
+        );
+    }
+
+    /// Skip removes steps of the prior traces too, and keeps `min_trace_length` steps in each
+    /// sub-trace.
+    #[test_log::test]
+    fn test_skip_mutator_on_prior_traces() {
+        let mut state = create_state();
+        let mut mutator = SkipMutator::new(2, true);
+        // the prior trace has 4 steps, the trace 2: only the prior trace can lose some
+        let mut trace = trace_of_agent(
+            AgentName::first(),
+            2,
+            vec![trace_of_agent(AgentName::first(), 4, vec![])],
+        );
+        for expected_prior_length in [3, 2] {
+            assert_eq!(
+                mutator.mutate(&mut state, &mut trace).unwrap(),
+                MutationResult::Mutated
+            );
+            assert_eq!(trace.prior_traces[0].steps.len(), expected_prior_length);
+            assert_eq!(trace.steps.len(), 2);
+        }
+        assert_eq!(
+            mutator.mutate(&mut state, &mut trace).unwrap(),
+            MutationResult::Skipped
+        );
+
+        // both can lose steps
+        let mut removed = HashSet::new();
+        for _ in 0..200 {
+            let mut trace = trace_of_agent(
+                AgentName::first(),
+                3,
+                vec![trace_of_agent(AgentName::first(), 3, vec![])],
+            );
+            mutator.mutate(&mut state, &mut trace).unwrap();
+            removed.insert((trace.prior_traces[0].steps.len(), trace.steps.len()));
+        }
+        assert_eq!(removed, HashSet::from([(2, 3), (3, 2)]));
     }
 }
