@@ -13,9 +13,10 @@
 //! - identification lines (RFC 4253 §4.2) until the one starting "SSH-";
 //! - then cleartext binary packets (§6), each with its sequence number (§6.4), up to and including
 //!   the direction's first SSH_MSG_NEWKEYS (§7.3) that can take effect: an inbound NEWKEYS before
-//!   any key-exchange method message of its direction (RFC 4250 §4.1.2, numbers 30 to 49) cannot,
-//!   since the PUT has no keys to switch to yet (OpenSSH answers it with UNIMPLEMENTED and goes on
-//!   in the clear): it is a cleartext packet like any other;
+//!   any key-exchange method message of its direction (RFC 4250 §4.1.2, numbers 30 to 49) after its
+//!   KEXINIT cannot, since the PUT has no keys to switch to yet (OpenSSH answers it, and a method
+//!   message before the KEXINIT, with UNIMPLEMENTED and goes on in the clear): it is a cleartext
+//!   packet like any other;
 //! - everything after that is kept raw, as [`WireEvent::Sealed`] chunks, for `wire_crypto`.
 //!
 //! The log reaches the policy and the tests as a claim of its own type (`SshClaim::wire`,
@@ -35,7 +36,8 @@ use puffin::{codec, dummy_codec, dummy_extract_knowledge};
 use crate::protocol::SshProtocolTypes;
 use crate::wire_auth::{verify, SigCheck};
 
-/// SSH_MSG_NEWKEYS (RFC 4253 §12).
+/// SSH_MSG_KEXINIT and SSH_MSG_NEWKEYS (RFC 4253 §12).
+const KEXINIT: u8 = 20;
 const NEWKEYS: u8 = 21;
 
 /// The key-exchange method messages (RFC 4250 §4.1.2): a party has keys to switch to at a NEWKEYS
@@ -317,7 +319,9 @@ struct DirState {
     pending: Vec<u8>,
     /// The sequence number of the next packet (RFC 4253 §6.4).
     seq: u32,
-    /// A key-exchange method message was framed ([`KEX_METHOD_MESSAGES`]).
+    /// The direction's KEXINIT was framed.
+    kexinit: bool,
+    /// A key-exchange method message was framed after it ([`KEX_METHOD_MESSAGES`]).
     kex_method: bool,
 }
 
@@ -389,11 +393,13 @@ impl DirState {
                     self.pending.drain(..4 + packet_length);
                     let seq = self.seq;
                     self.seq = self.seq.wrapping_add(1);
-                    if payload
-                        .first()
-                        .is_some_and(|t| KEX_METHOD_MESSAGES.contains(t))
-                    {
-                        self.kex_method = true;
+                    match payload.first() {
+                        Some(&KEXINIT) => self.kexinit = true,
+                        // one before the KEXINIT is out of order: the PUT does not act on it
+                        Some(t) if self.kexinit && KEX_METHOD_MESSAGES.contains(t) => {
+                            self.kex_method = true
+                        }
+                        _ => {}
                     }
                     // the PUT's own NEWKEYS says it switched; one delivered to it before any
                     // key-exchange method message cannot switch it
@@ -759,6 +765,26 @@ mod tests {
             })
             .collect();
         assert_eq!(seqs, vec![0, 1, 2, 3]);
+        assert!(matches!(
+            log.events().last(),
+            Some(WireEvent::Sealed { dir: Dir::In, bytes }) if bytes[..] == sealed[..]
+        ));
+        // an ECDH_INIT before the KEXINIT is out of order: it lets no NEWKEYS switch keys
+        let mut wire = b"SSH-2.0-x\r\n".to_vec();
+        for p in [
+            &[30u8, 1][..],
+            &[20],
+            &[NEWKEYS],
+            &[2],
+            &[30, 1, 2],
+            &[NEWKEYS],
+        ] {
+            wire.extend(test_packet(p));
+        }
+        wire.extend(sealed);
+        let mut log = WireLog::new(Role::Server);
+        log.record_inbound(&wire);
+        assert_eq!(types(&log, Dir::In), vec![30, 20, NEWKEYS, 2, 30, NEWKEYS]);
         assert!(matches!(
             log.events().last(),
             Some(WireEvent::Sealed { dir: Dir::In, bytes }) if bytes[..] == sealed[..]

@@ -709,7 +709,8 @@ struct DirDecrypt {
     opener: Option<Opener>,
     /// Waiting at a NEWKEYS for the next epoch's keys.
     at_newkeys: bool,
-    /// A key-exchange method message was opened in this epoch.
+    /// The epoch's KEXINIT was opened, then a key-exchange method message.
+    kexinit: bool,
     kex_method: bool,
     end: Option<Tail>,
 }
@@ -781,6 +782,7 @@ pub fn decrypt(log: &WireLog) -> Decrypted {
             epoch: 0,
             opener: None,
             at_newkeys: true, // waiting for epoch 0's keys
+            kexinit: false,
             kex_method: false,
             end: None,
         })
@@ -828,6 +830,7 @@ pub fn decrypt(log: &WireLog) -> Decrypted {
                     s.opener = Some(o);
                     s.epoch = epoch;
                     s.at_newkeys = false;
+                    s.kexinit = false;
                     s.kex_method = false;
                     progress = true;
                 }
@@ -850,6 +853,7 @@ pub fn decrypt(log: &WireLog) -> Decrypted {
                         let event = s.stream.event_at(s.pos + n - 1);
                         match payload.first() {
                             Some(&KEXINIT) => {
+                                s.kexinit = true;
                                 if kexinits.len() <= s.epoch + 1 {
                                     kexinits.resize(s.epoch + 2, [None, None]);
                                 }
@@ -858,7 +862,10 @@ pub fn decrypt(log: &WireLog) -> Decrypted {
                                     *slot = Kexinit::parse(&payload); // the first valid one counts
                                 }
                             }
-                            Some(t) if crate::wiretap::KEX_METHOD_MESSAGES.contains(t) => {
+                            // one before the epoch's KEXINIT is out of order: not acted on
+                            Some(t)
+                                if s.kexinit && crate::wiretap::KEX_METHOD_MESSAGES.contains(t) =>
+                            {
                                 s.kex_method = true
                             }
                             // the PUT's own NEWKEYS says it switched; one delivered to it before
