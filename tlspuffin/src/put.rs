@@ -17,13 +17,16 @@ use security_claims::Claim;
 
 use crate::claims::TlsClaim;
 use crate::config::options::{effective_list, CodePoint};
-use crate::config::{CipherSuites12, CipherSuites13, Groups, SignatureSchemes};
+use crate::config::{
+    CipherSuites12, CipherSuites13, Groups, ListSetting, ListSpec, SignatureSchemes,
+};
 use crate::protocol::{
     AgentType, OpaqueMessageFlight, TLSDescriptorConfig, TLSProtocolBehavior, TLSProtocolTypes,
     TLSVersion,
 };
 use crate::put_registry::bindings::{
-    AGENT, CLAIMER_CB, PEM, TLS_AGENT_DESCRIPTOR, TLS_AGENT_ROLE, TLS_PUT_INTERFACE, TLS_VERSION,
+    AGENT, CLAIMER_CB, PEM, TLS_AGENT_DESCRIPTOR, TLS_AGENT_ROLE, TLS_CODEPOINT,
+    TLS_CODEPOINT_LIST, TLS_PUT_INTERFACE, TLS_VERSION,
 };
 use crate::static_certs::{ALICE_CERT, ALICE_PRIVATE_KEY, BOB_CERT, BOB_PRIVATE_KEY, EVE_CERT};
 use crate::tls::rustls::msgs::deframer::MessageDeframer;
@@ -210,6 +213,7 @@ impl CAgent {
             .map(|groups| CString::new(names(&groups, true)).unwrap());
         let sigalgs = effective_list::<SignatureSchemes>(&protocol_config.signature_schemes)
             .map(|schemes| CString::new(names(&schemes, true)).unwrap());
+        let lists = CodePointLists::of(protocol_config);
 
         let descriptor = match config.descriptor.protocol_config.typ {
             AgentType::Server => make_descriptor(
@@ -222,6 +226,7 @@ impl CAgent {
                 &ciphers_tlsboth,
                 &groups,
                 &sigalgs,
+                &lists,
             ),
             AgentType::Client => make_descriptor(
                 &config,
@@ -233,6 +238,7 @@ impl CAgent {
                 &ciphers_tlsboth,
                 &groups,
                 &sigalgs,
+                &lists,
             ),
         };
 
@@ -395,6 +401,67 @@ impl Drop for CAgent {
     }
 }
 
+/// A list of values of the configuration as the harness receives it (see `TLS_CODEPOINT_LIST`):
+/// it owns the items the C list points to.
+struct CodePoints {
+    is_set: bool,
+    items: Vec<TLS_CODEPOINT>,
+}
+
+impl CodePoints {
+    fn of<S: ListSpec>(setting: &ListSetting<S::Value>) -> Self {
+        match effective_list::<S>(setting) {
+            None => Self {
+                is_set: false,
+                items: vec![],
+            },
+            Some(values) => Self {
+                is_set: true,
+                items: values
+                    .iter()
+                    .map(|value| {
+                        let row = value.row();
+                        TLS_CODEPOINT {
+                            id: value.code(),
+                            name: row.map_or(std::ptr::null(), |r| r.name.as_ptr()),
+                            alias: row
+                                .and_then(|r| r.alias)
+                                .map_or(std::ptr::null(), |a| a.as_ptr()),
+                        }
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    fn c(&self) -> TLS_CODEPOINT_LIST {
+        TLS_CODEPOINT_LIST {
+            is_set: self.is_set,
+            items: self.items.as_ptr(),
+            length: self.items.len(),
+        }
+    }
+}
+
+/// The lists of values of a configuration, as the harness receives them.
+struct CodePointLists {
+    cipher_suites_tls13: CodePoints,
+    cipher_suites_tls12: CodePoints,
+    groups: CodePoints,
+    signature_schemes: CodePoints,
+}
+
+impl CodePointLists {
+    fn of(config: &TLSDescriptorConfig) -> Self {
+        Self {
+            cipher_suites_tls13: CodePoints::of::<CipherSuites13>(&config.cipher_suites_tls13),
+            cipher_suites_tls12: CodePoints::of::<CipherSuites12>(&config.cipher_suites_tls12),
+            groups: CodePoints::of::<Groups>(&config.groups),
+            signature_schemes: CodePoints::of::<SignatureSchemes>(&config.signature_schemes),
+        }
+    }
+}
+
 /// The names of `values` separated by `:`: their aliases if `alias` and they have one, their IANA
 /// names otherwise.
 fn names<T: CodePoint>(values: &[T], alias: bool) -> String {
@@ -419,6 +486,7 @@ fn make_descriptor(
     ciphers_tlsboth: &CString,
     groups: &Option<CString>,
     sigalgs: &Option<CString>,
+    lists: &CodePointLists,
 ) -> TLS_AGENT_DESCRIPTOR {
     // eprintln!("{:?}", cert);
     // eprintln!("{:?}", pkey);
@@ -452,6 +520,11 @@ fn make_descriptor(
         } else {
             std::ptr::null()
         },
+
+        cipher_suites_tls13: lists.cipher_suites_tls13.c(),
+        cipher_suites_tls12: lists.cipher_suites_tls12.c(),
+        groups: lists.groups.c(),
+        signature_schemes: lists.signature_schemes.c(),
 
         cert,
         pkey,
@@ -512,5 +585,24 @@ impl<'a> Read for CReader<'a> {
             Ok(_) => Ok(readbytes),
             Err(cerror) => Err(cerror.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config::Declared;
+    use crate::protocol::TLSDescriptorConfig;
+    use crate::put_registry::bindings::PUFFIN_TLS_DESCRIPTOR_OPTIONS;
+
+    /// Every option the declaration passes to the harness is counted in `tls.h`: an option added
+    /// to the declaration needs its field in `TLS_AGENT_DESCRIPTOR` (and `put.rs` cannot build the
+    /// descriptor without filling it), and the count makes every harness say it handles it.
+    #[test]
+    fn the_options_passed_to_the_harness_are_those_tls_h_counts() {
+        let passed = TLSDescriptorConfig::options_info()
+            .iter()
+            .filter(|o| o.in_c)
+            .count();
+        assert_eq!(passed, PUFFIN_TLS_DESCRIPTOR_OPTIONS as usize);
     }
 }

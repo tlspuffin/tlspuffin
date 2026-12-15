@@ -30,6 +30,48 @@ extern "C"
         const size_t length;
     } PEM;
 
+    /*
+     * A value of the configuration: its TLS code point (IANA registry), its IANA name and the
+     * name OpenSSL-style libraries use. `name` and `alias` are NULL when tlspuffin has no name
+     * for the value. The strings live as long as the program.
+     */
+    typedef struct
+    {
+        uint16_t id;
+        const char *name;
+        const char *alias;
+    } TLS_CODEPOINT;
+
+    /*
+     * A list of values in order of preference. `is_set` false: the library's default (a harness
+     * may choose its own, as it did before). A harness applies the values its library knows and
+     * logs the others; a list that is set and of which the library knows no value makes the
+     * creation of the agent fail (the agent would not have the configuration of its descriptor).
+     */
+    typedef struct
+    {
+        bool is_set;
+        const TLS_CODEPOINT *items;
+        size_t length;
+    } TLS_CODEPOINT_LIST;
+
+/*
+ * The number of options of TLS_AGENT_DESCRIPTOR (the role and the fields after it, up to the
+ * certificates). Adding an option adds one: every harness declares the number it handles with
+ * PUFFIN_TLS_OPTIONS_HANDLED, so that a harness that was not revisited does not compile.
+ */
+#define PUFFIN_TLS_DESCRIPTOR_OPTIONS 8
+
+#ifdef __cplusplus
+#define PUFFIN_TLS_OPTIONS_HANDLED(n)                                                              \
+    static_assert((n) == PUFFIN_TLS_DESCRIPTOR_OPTIONS,                                            \
+                  "this harness does not handle every option of TLS_AGENT_DESCRIPTOR")
+#else
+#define PUFFIN_TLS_OPTIONS_HANDLED(n)                                                              \
+    _Static_assert((n) == PUFFIN_TLS_DESCRIPTOR_OPTIONS,                                           \
+                   "this harness does not handle every option of TLS_AGENT_DESCRIPTOR")
+#endif
+
     typedef struct
     {
         uint8_t name;
@@ -42,6 +84,11 @@ extern "C"
         const char *cipher_string_tlsboth;
         const char *group_list;
         const char *sigalgs_list;
+
+        TLS_CODEPOINT_LIST cipher_suites_tls13;
+        TLS_CODEPOINT_LIST cipher_suites_tls12;
+        TLS_CODEPOINT_LIST groups;
+        TLS_CODEPOINT_LIST signature_schemes;
 
         const PEM *cert;
         const PEM *pkey;
