@@ -61,19 +61,25 @@ pub fn fn_new_hrr_transcript(original_client_hello: &Message) -> Result<Handshak
 /// in the input flight.
 /// The resulting `OpaqueMessage` is not encrypted but is considered opaque as it doesn't contains
 /// only one message but multiple payloads with a common header.
+/// The bytes of the flight that are not messages (its `unread` bytes, see [`MessageFlight`]) end
+/// the fragment, as they are; a flight that has no message but such bytes gives a handshake
+/// record of version TLS 1.2, the record version of all records but the first ClientHello's
+/// (RFC 9846 §5.1).
 pub fn fn_coalesced_flight(flight: &MessageFlight) -> Result<OpaqueMessage, FnError> {
+    let (typ, version) = match flight.messages.first() {
+        Some(first) => (first.payload.content_type(), first.version),
+        None if !flight.unread.is_empty() => (ContentType::Handshake, ProtocolVersion::TLSv1_2),
+        None => {
+            return Err(FnError::Malformed(
+                "Could not coalesce messages from empty flight".into(),
+            ))
+        }
+    };
     let mut payload = Payload::empty();
-
-    if flight.messages.is_empty() {
-        return Err(FnError::Malformed(
-            "Could not coalesce messages from empty flight".into(),
-        ));
-    }
-    let version = flight.messages[0].version;
-    let typ = flight.messages[0].payload.content_type();
     for m in &flight.messages {
         m.payload.encode(&mut payload.0);
     }
+    payload.0.extend_from_slice(&flight.unread);
 
     Ok(OpaqueMessage {
         version,
@@ -106,9 +112,11 @@ pub fn fn_new_flight() -> Result<MessageFlight, FnError> {
     Ok(MessageFlight::new())
 }
 
+/// The flight, then the message (after the bytes of the flight that are not messages, if any: see
+/// [`MessageFlight`]).
 pub fn fn_append_flight(flight: &MessageFlight, msg: &Message) -> Result<MessageFlight, FnError> {
     let mut new_flight = flight.clone();
-    new_flight.messages.push(msg.clone());
+    ProtocolMessageFlight::push(&mut new_flight, msg.clone());
     Ok(new_flight)
 }
 
@@ -202,6 +210,7 @@ fn decrypt_handshake_records(
         .collect::<Result<Vec<OpaqueMessage>, FnError>>()?;
     Ok(MessageFlight {
         messages: messages_of_records(&records, false, decrypted_messages),
+        unread: vec![],
     })
 }
 

@@ -20,7 +20,7 @@ use comparable::Comparable;
 use puffin::algebra::error::FnError;
 use puffin::codec::{Codec, Reader};
 
-use crate::protocol::{MessageFlight, OpaqueMessageFlight};
+use crate::protocol::{records_of, MessageFlight, OpaqueMessageFlight};
 use crate::tls::crypto_tables::{SuiteParams, SuiteVersion};
 use crate::tls::key_exchange::tls12_new_secrets;
 use crate::tls::key_schedule::{tls13_application_traffic_secret, tls13_handshake_traffic_secret};
@@ -251,7 +251,15 @@ pub fn fn_opaque_message(message: &Message) -> Result<OpaqueMessage, FnError> {
 }
 
 /// The plaintext records of the messages of a flight.
+///
+/// The bytes of the flight that are not messages (see [`MessageFlight`]) must read as records:
+/// they are those records; bytes that are no record are an error, not left out.
 pub fn fn_opaque_flight(flight: &MessageFlight) -> Result<OpaqueMessageFlight, FnError> {
+    if !records_of(&flight.unread).1.is_empty() {
+        return Err(FnError::Malformed(
+            "The bytes of the flight after its messages are not records".into(),
+        ));
+    }
     Ok(OpaqueMessageFlight::from(flight.clone()))
 }
 
@@ -598,6 +606,8 @@ pub(crate) fn protect_record(
 
 #[cfg(test)]
 mod tests {
+    use puffin::protocol::ProtocolMessageFlight;
+
     use super::*;
 
     fn record(typ: ContentType, payload: &[u8]) -> OpaqueMessage {
@@ -704,6 +714,88 @@ mod tests {
         assert_eq!(record.get_encoding(), vec![0x15, 3, 3, 0, 2, 1, 90]);
     }
 
+    /// The bytes of a flight with a payload of the zoo in them (its first byte set to 2 and three
+    /// bytes 2 added), at `at` and of `len` bytes.
+    fn with_payload(bytes: &[u8], at: usize, len: usize) -> Vec<u8> {
+        let mut payload = bytes[at..at + len].to_vec();
+        payload[0] = 2;
+        payload.extend([2, 2, 2]);
+        [&bytes[..at], &payload[..], &bytes[at + len..]].concat()
+    }
+
+    #[test]
+    fn a_flight_reads_back_its_bytes_whatever_they_are() {
+        let messages = handshake_messages();
+        let flight = MessageFlight {
+            messages: messages.clone(),
+            unread: vec![],
+        };
+        let bytes = flight.get_encoding();
+        let read = MessageFlight::read_bytes(&bytes).unwrap();
+        assert_eq!(read.messages, messages);
+        assert!(read.unread.is_empty());
+        let first = messages[0].get_encoding().len();
+        for (at, len) in [
+            (0, 1),
+            (0, bytes.len()),
+            (3, 2),
+            (first + 6, 4),
+            (bytes.len() - 1, 1),
+        ] {
+            let bytes = with_payload(&bytes, at, len);
+            let read = MessageFlight::read_bytes(&bytes).unwrap();
+            assert_eq!(read.get_encoding(), bytes, "payload at {at}, {len} bytes");
+            // the messages before the payload still read as messages
+            if at >= first {
+                assert_eq!(read.messages[0], messages[0]);
+            }
+            // and the flight still coalesces, the unread bytes ending its fragment
+            let coalesced = crate::tls::fn_impl::fn_coalesced_flight(&read).unwrap();
+            assert!(coalesced.payload.0.ends_with(&read.unread));
+        }
+    }
+
+    #[test]
+    fn a_message_after_unread_bytes_is_kept_as_its_bytes() {
+        let messages = handshake_messages();
+        let bytes = with_payload(&messages[0].get_encoding(), 0, 1);
+        let mut flight = MessageFlight::read_bytes(&bytes).unwrap();
+        assert!(flight.messages.is_empty());
+        flight.push(messages[1].clone());
+        assert!(flight.messages.is_empty());
+        assert_eq!(
+            flight.get_encoding(),
+            [bytes, messages[1].get_encoding()].concat()
+        );
+        // no message: a handshake record of version TLS 1.2 holds the bytes
+        let coalesced = crate::tls::fn_impl::fn_coalesced_flight(&flight).unwrap();
+        assert_eq!(coalesced.typ, ContentType::Handshake);
+        assert_eq!(coalesced.version, ProtocolVersion::TLSv1_2);
+        assert_eq!(coalesced.payload.0, flight.unread);
+        assert!(crate::tls::fn_impl::fn_coalesced_flight(&MessageFlight::new()).is_err());
+    }
+
+    #[test]
+    fn the_unread_bytes_of_a_flight_are_its_records_or_an_error() {
+        let messages = handshake_messages();
+        // a record that reads as a message which encodes to other bytes (an alert of three
+        // bytes reads as an alert of two): read as a record, not as a message
+        let not_a_message = record(ContentType::Alert, &[1, 0, 9]);
+        let bytes = [
+            messages[0].get_encoding(),
+            not_a_message.get_encoding(),
+            messages[1].get_encoding(),
+        ]
+        .concat();
+        let flight = MessageFlight::read_bytes(&bytes).unwrap();
+        assert_eq!(flight.messages, vec![messages[0].clone()]);
+        let records = fn_opaque_flight(&flight).unwrap();
+        assert_eq!(records.get_encoding(), bytes);
+        // bytes that are no record
+        let flight = MessageFlight::read_bytes(&with_payload(&bytes, 0, 1)).unwrap();
+        assert!(fn_opaque_flight(&flight).is_err());
+    }
+
     fn handshake_messages() -> Vec<Message> {
         use crate::tls::fn_impl::{fn_encrypted_extensions, fn_finished, fn_server_hello_done};
         vec![
@@ -737,6 +829,7 @@ mod tests {
         let messages = handshake_messages();
         let flight = MessageFlight {
             messages: messages.clone(),
+            unread: vec![],
         };
         let coalesced = crate::tls::fn_impl::fn_coalesced_flight(&flight).unwrap();
         // coalesced in one record

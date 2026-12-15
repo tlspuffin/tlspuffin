@@ -50,6 +50,10 @@ use crate::tls::TLS_SIGNATURE;
 #[derive(Debug, Clone, Comparable)]
 pub struct MessageFlight {
     pub messages: Vec<Message>,
+    /// The bytes after the last message of a flight read from bytes that do not all read back as
+    /// messages (a payload placed in a flight, for instance), kept as they are so that reading a
+    /// flight loses none of its bytes. Empty in a flight built from messages.
+    pub unread: Vec<u8>,
 }
 
 impl Extractable<TLSProtocolTypes> for MessageFlight {
@@ -94,11 +98,20 @@ impl ProtocolMessageFlight<TLSProtocolTypes, Message, OpaqueMessage, OpaqueMessa
     for MessageFlight
 {
     fn new() -> Self {
-        Self { messages: vec![] }
+        Self {
+            messages: vec![],
+            unread: vec![],
+        }
     }
 
+    /// After bytes that are not messages, a message is kept as its bytes: the encoding of the
+    /// flight stays the encoding of its parts, in their order.
     fn push(&mut self, msg: Message) {
-        self.messages.push(msg);
+        if self.unread.is_empty() {
+            self.messages.push(msg);
+        } else {
+            codec::Codec::encode(&msg, &mut self.unread);
+        }
     }
 
     fn debug(&self, info: &str) {
@@ -110,6 +123,7 @@ impl From<Message> for MessageFlight {
     fn from(value: Message) -> Self {
         Self {
             messages: vec![value],
+            unread: vec![],
         }
     }
 }
@@ -119,16 +133,47 @@ impl codec::Codec for MessageFlight {
         for msg in &self.messages {
             msg.encode(bytes);
         }
+        bytes.extend_from_slice(&self.unread);
     }
 
+    /// The messages that the bytes read as, each one only if it encodes back to the bytes it was
+    /// read from, then the bytes from the first that does not, kept in `unread`: reading a flight
+    /// and encoding it gives back its bytes, whatever they are.
     fn read(reader: &mut codec::Reader) -> Option<Self> {
+        let bytes = reader.rest();
         let mut flight = Self::new();
-
-        while let Some(msg) = Message::read(reader) {
-            flight.push(msg);
+        let mut rd = codec::Reader::init(bytes);
+        while rd.any_left() {
+            let start = rd.used();
+            match Message::read(&mut rd) {
+                Some(msg) if msg.get_encoding()[..] == bytes[start..rd.used()] => {
+                    flight.messages.push(msg);
+                }
+                _ => {
+                    flight.unread = bytes[start..].to_vec();
+                    break;
+                }
+            }
         }
         Some(flight)
     }
+}
+
+/// The records that `bytes` read as exactly, one after the other, and the bytes after the last
+/// of them.
+pub(crate) fn records_of(bytes: &[u8]) -> (Vec<OpaqueMessage>, &[u8]) {
+    let mut records = vec![];
+    let mut rd = codec::Reader::init(bytes);
+    while rd.any_left() {
+        let start = rd.used();
+        match OpaqueMessage::read(&mut rd) {
+            Ok(record) if codec::Codec::get_encoding(&record)[..] == bytes[start..rd.used()] => {
+                records.push(record);
+            }
+            _ => return (records, &bytes[start..]),
+        }
+    }
+    (records, &[])
 }
 
 #[derive(Debug, Clone, Extractable, Comparable)]
@@ -174,10 +219,13 @@ impl codec::Codec for OpaqueMessageFlight {
 }
 
 impl From<MessageFlight> for OpaqueMessageFlight {
+    /// The records of the messages, then those that the unread bytes read as exactly; the bytes
+    /// after them are no record and are left out.
     fn from(value: MessageFlight) -> Self {
-        Self {
-            messages: value.messages.iter().map(|m| m.create_opaque()).collect(),
-        }
+        let mut messages: Vec<OpaqueMessage> =
+            value.messages.iter().map(|m| m.create_opaque()).collect();
+        messages.extend(records_of(&value.unread).0);
+        Self { messages }
     }
 }
 
@@ -192,6 +240,7 @@ impl TryFrom<OpaqueMessageFlight> for MessageFlight {
             messages: messages_of_records(&value.messages, true, |m| {
                 Message::try_from(m.clone()).into_iter().collect()
             }),
+            unread: vec![],
         };
 
         if flight.messages.is_empty() {

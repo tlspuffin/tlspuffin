@@ -34,6 +34,9 @@ from its encoding (`try_read_bytes`): the bit-level mutations reach every other 
   TLS 1.2 records are protected; in TLS 1.3 the ServerHello comes before it). The other records stay.
 - Other records between fragments: `fn_append_opaque_flight`. Coalesced messages, of any types:
   `fn_coalesced_flight`.
+- A `MessageFlight` read from bytes keeps those that do not read back as messages (`unread`): a
+  payload placed in the flight of `fn_coalesced_flight`, an opaque symbol, is read back before the
+  symbol runs, and its bytes end the fragment as they are.
 
 ## Protection
 
