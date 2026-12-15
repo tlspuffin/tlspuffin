@@ -23,6 +23,9 @@ use crate::claims::{
 };
 use crate::debug::{debug_message_with_info, debug_opaque_message_with_info};
 use crate::query::TlsQueryMatcher;
+use crate::tls::fn_impl::fn_record::{
+    messages_of_records, FragmentLength, RecordKeys, RecordPadding,
+};
 use crate::tls::fn_impl::{
     fn_decrypt_handshake_flight_with_secret, fn_false, fn_finished_get_cipher,
     fn_finished_get_client_random, fn_finished_get_handshake_secret, fn_seq_0,
@@ -181,13 +184,14 @@ impl From<MessageFlight> for OpaqueMessageFlight {
 impl TryFrom<OpaqueMessageFlight> for MessageFlight {
     type Error = ();
 
+    /// The messages of the records, the handshake messages reassembled across the records before
+    /// the first change_cipher_spec (a peer may fragment them, RFC 9846 §5.1); a record that
+    /// starts no whole message is read alone, as before.
     fn try_from(value: OpaqueMessageFlight) -> Result<Self, Self::Error> {
         let flight = Self {
-            messages: value
-                .messages
-                .iter()
-                .filter_map(|m| (*m).clone().try_into().ok())
-                .collect(),
+            messages: messages_of_records(&value.messages, true, |m| {
+                Message::try_from(m.clone()).into_iter().collect()
+            }),
         };
 
         if flight.messages.is_empty() {
@@ -283,6 +287,9 @@ atom_extract_knowledge!(TLSProtocolTypes, NewSessionTicketExtension);
 atom_extract_knowledge!(TLSProtocolTypes, NewSessionTicketPayloadTLS13);
 atom_extract_knowledge!(TLSProtocolTypes, PresharedKeyIdentity);
 atom_extract_knowledge!(TLSProtocolTypes, Random);
+atom_extract_knowledge!(TLSProtocolTypes, FragmentLength);
+atom_extract_knowledge!(TLSProtocolTypes, RecordPadding);
+atom_extract_knowledge!(TLSProtocolTypes, RecordKeys);
 atom_extract_knowledge!(TLSProtocolTypes, ServerExtension);
 atom_extract_knowledge!(TLSProtocolTypes, SessionID);
 atom_extract_knowledge!(TLSProtocolTypes, u32);

@@ -9,6 +9,7 @@ use puffin::protocol::{EvaluatedTerm, ProtocolMessage};
 
 use crate::claims::*;
 use crate::protocol::{MessageFlight, OpaqueMessageFlight, TLSProtocolTypes};
+use crate::tls::fn_impl::fn_record::{FragmentLength, RecordKeys, RecordPadding};
 use crate::tls::rustls::error::Error;
 use crate::tls::rustls::hash_hs::HandshakeHash;
 use crate::tls::rustls::key::Certificate;
@@ -515,6 +516,12 @@ pub fn try_read_bytes(
         Message,
         OpaqueMessage,
         MessageFlight,
+        ContentType,
+        FragmentLength,
+        RecordPadding,
+        RecordKeys,
+        AlertLevel,
+        AlertDescription,
         OpaqueMessageFlight,
         Vec<Certificate>,
         Certificate,
