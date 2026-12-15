@@ -3113,6 +3113,8 @@ mod tests {
             &[
                 (Dir::Out, kexinit("curve25519-sha256")),
                 (Dir::In, kexinit("curve25519-sha256")),
+                // the client's ECDH_INIT: only after it can its NEWKEYS switch the server's keys
+                (Dir::In, [vec![30], string(&[1u8; 32])].concat()),
                 (Dir::In, vec![NEWKEYS]),
             ],
         );
