@@ -63,6 +63,11 @@ struct AGENT_TYPE
         int transcript_len;
         // Snapshot of secrets at msg_callback time (hs still alive)
         bool has_secrets;
+        // CLAIM_ALERT: the alert, its direction, and the state when the library read or wrote it
+        uint8_t alert[2];
+        int alert_write;
+        bool alert_handshake_done;
+        enum ClaimTLSVersion alert_version;
     } claimQueue[CLAIM_QUEUE_SIZE];
     int claimQueueLen;
 
@@ -181,6 +186,31 @@ static void boringssl_msg_callback(int write_p,
     AGENT agent = (AGENT)arg;
     if (agent == NULL)
     {
+        return;
+    }
+
+    // An alert BoringSSL read (after its record was checked to hold exactly two bytes) or wrote
+    // (when it went into the write buffer): queued like the other claims, in order.
+    if (content_type == SSL3_RT_ALERT && len == 2)
+    {
+        if (agent->claimQueueLen < CLAIM_QUEUE_SIZE)
+        {
+            int idx = agent->claimQueueLen++;
+            agent->claimQueue[idx].type = CLAIM_ALERT;
+            agent->claimQueue[idx].transcript_len = 0;
+            agent->claimQueue[idx].has_secrets = false;
+            memcpy(agent->claimQueue[idx].alert, buf, 2);
+            agent->claimQueue[idx].alert_write = write_p;
+            agent->claimQueue[idx].alert_handshake_done = !SSL_in_init(ssl);
+            agent->claimQueue[idx].alert_version =
+                SSL_version(ssl) == TLS1_3_VERSION   ? CLAIM_TLS_VERSION_V1_3
+                : SSL_version(ssl) == TLS1_2_VERSION ? CLAIM_TLS_VERSION_V1_2
+                                                     : CLAIM_TLS_VERSION_UNDEFINED;
+        }
+        else
+        {
+            _log(PUFFIN.error, "claim queue full: the claim of an alert is lost");
+        }
         return;
     }
 
@@ -800,6 +830,20 @@ RESULT boringssl_progress(AGENT agent)
         {
             enum ClaimType ct = agent->claimQueue[i].type;
             int tlen = agent->claimQueue[i].transcript_len;
+
+            if (ct == CLAIM_ALERT)
+            {
+                struct Claim claim = {};
+                claim.typ = CLAIM_ALERT;
+                claim.write = agent->claimQueue[i].alert_write;
+                claim.server = agent->descriptor.role == SERVER;
+                claim.version.data = agent->claimQueue[i].alert_version;
+                claim.alert_level = agent->claimQueue[i].alert[0];
+                claim.alert_description = agent->claimQueue[i].alert[1];
+                claim.handshake_done = agent->claimQueue[i].alert_handshake_done ? 1 : 0;
+                agent->claimer->notify(agent->claimer->context, &claim);
+                continue;
+            }
 
             // For Finished-related transcripts, emit a standalone CLAIM_FINISHED first.
             // This is critical: decryption recipes look for CLAIM_FINISHED to extract
