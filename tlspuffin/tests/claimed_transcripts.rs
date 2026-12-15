@@ -339,11 +339,45 @@ fn with_version(
     trace
 }
 
+/// The name and version of the library of `put` (`("wolfssl", [5, 4, 0])`).
+fn library(put: &str) -> (String, Vec<u32>) {
+    let registry = tls_registry();
+    let factory = registry.find_by_id(put).unwrap();
+    let (_, library) = factory
+        .versions()
+        .into_iter()
+        .find(|(component, _)| component == "library")
+        .unwrap();
+    let (name, version) = library.split_once(' ').unwrap();
+    let version = version
+        .split('.')
+        .map(|number| number.parse().unwrap_or(0))
+        .collect();
+    (name.to_owned(), version)
+}
+
+/// Whether the library fails a TLS 1.2 handshake on a connection reset with `SSL_clear`
+/// (`wolfSSL_clear`) after a TLS 1.3 handshake, whatever the seeds read (with the harness of
+/// `feat/2-leak-oracle` too): measured on wolfSSL 4.3.0, 4.4.0, 5.1.0, 5.3.0, 5.4.0 ("parse error
+/// on header", "record layer version error"; not 5.8.4, 5.9.4; 5.5.2 to 5.8.0 not measured) and
+/// OpenSSL 4.1.1 ("internal error" of `ssl_choose_{server,client}_version`; not 3.4.0). The reset
+/// by `SSL_free` and `SSL_new` (`use_clear=false`) works on all of them.
+fn clear_cannot_downgrade(put: &str) -> bool {
+    let (name, version) = library(put);
+    match name.as_str() {
+        "wolfssl" => version <= vec![5, 4, 0],
+        "openssl" => version >= vec![4, 0, 0],
+        _ => false,
+    }
+}
+
 /// An agent reused by the next trace, after a TLS 1.3 handshake in a prior trace, for a TLS 1.2
 /// handshake, claims no transcript of its previous handshake, whether it is reset with `SSL_clear`
 /// or recreated, as a server and as a client. (BoringSSL's transcript patch kept the CH..SH hash of
 /// the last connection that derived TLS 1.3 secrets, keyed by its pointer: a TLS 1.2 client that
-/// reads the ServerHello and sends its Finished in one step claimed it as its own.)
+/// reads the ServerHello and sends its Finished in one step claimed it as its own.) A library that
+/// cannot run the TLS 1.2 handshake after `SSL_clear` is reset without it only
+/// (`clear_cannot_downgrade`).
 #[apply(test_puts, filter = all(tls12, tls13))]
 fn test_a_reused_agent_claims_no_old_transcript(put: &str) {
     let (first, second) = (AgentName::first(), AgentName::first().next());
@@ -370,11 +404,7 @@ fn test_a_reused_agent_claims_no_old_transcript(put: &str) {
 
     for (role, trace) in &flows {
         for use_clear in ["false", "true"] {
-            // OpenSSL 4.1.1 (the latest release, not in the support matrix) fails a TLS 1.2
-            // handshake on a connection reset with SSL_clear after a TLS 1.3 one, as a server or a
-            // client, whatever the seeds read ("internal error" of ssl_choose_server_version,
-            // ssl_choose_client_version): that reset cannot run there
-            if put.starts_with("openssl411") && use_clear == "true" {
+            if use_clear == "true" && clear_cannot_downgrade(put) {
                 continue;
             }
             let options = PutOptions::new(vec![("use_clear".to_owned(), use_clear.to_owned())]);
