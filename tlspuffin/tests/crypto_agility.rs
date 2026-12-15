@@ -163,7 +163,8 @@ fn suite12() -> (T, T) {
     )
 }
 
-fn groups() -> [(T, T); 2] {
+/// The groups of every PUT that offers TLS 1.3.
+fn groups13() -> [(T, T); 2] {
     [
         (
             term! { fn_named_group_secp384r1 },
@@ -174,6 +175,23 @@ fn groups() -> [(T, T); 2] {
             term! { fn_named_group_secp256r1 },
         ),
     ]
+}
+
+/// secp384r1 to secp256r1, a group of every PUT that offers TLS 1.2 (OpenSSL 1.0.x has no X25519,
+/// see [`client_attacker12_x25519`]).
+fn group12() -> (T, T) {
+    (
+        term! { fn_named_group_secp384r1 },
+        term! { fn_named_group_secp256r1 },
+    )
+}
+
+/// secp384r1 to X25519 (RFC 8422 §5.1.1 for TLS 1.2).
+fn x25519() -> (T, T) {
+    (
+        term! { fn_named_group_secp384r1 },
+        term! { fn_named_group_x25519 },
+    )
 }
 
 fn pss_schemes() -> [(T, T); 2] {
@@ -189,11 +207,31 @@ fn pss_schemes() -> [(T, T); 2] {
     ]
 }
 
+fn suite_and_groups13() -> Vec<(T, T)> {
+    let mut replacements = vec![suite13()];
+    replacements.extend(groups13());
+    replacements
+}
+
+fn suite_and_schemes13() -> Vec<(T, T)> {
+    let mut replacements = vec![suite13()];
+    replacements.extend(pss_schemes());
+    replacements
+}
+
+// Each test runs a seed on the PUTs its own seed test (tls::seeds::tests) runs it on.
+
 /// TLS 1.3, attacker client: the suite (hash of the transcripts, key schedule, AEAD) and the group.
-#[apply(test_puts, filter = all(tls13))]
+#[apply(test_puts, filter = all(tls13, transcript_extraction))]
 fn client_attacker13(put: &str) {
+    let seeds = [("seed_client_attacker", seed_client_attacker.build_trace())];
+    check_all(put, &seeds, &suite_and_groups13());
+}
+
+/// TLS 1.3, attacker client, full handshake, also with precomputations.
+#[apply(test_puts, filter = tls13)]
+fn client_attacker13_full(put: &str) {
     let seeds = [
-        ("seed_client_attacker", seed_client_attacker.build_trace()),
         (
             "seed_client_attacker_full",
             seed_client_attacker_full.build_trace(),
@@ -203,9 +241,7 @@ fn client_attacker13(put: &str) {
             seed_client_attacker_full_precomputation.build_trace(),
         ),
     ];
-    let mut replacements = vec![suite13()];
-    replacements.extend(groups());
-    check_all(put, &seeds, &replacements);
+    check_all(put, &seeds, &suite_and_groups13());
 }
 
 /// TLS 1.3, attacker server: the suite and the scheme of the CertificateVerify it signs.
@@ -218,17 +254,21 @@ fn server_attacker13(put: &str) {
             seed_server_attacker_full.build_trace(),
         ),
         (
-            "seed_server_attacker_full_coalesced",
-            seed_server_attacker_full_coalesced.build_trace(),
-        ),
-        (
             "seed_server_attacker_with_hello_retry_request",
             seed_server_attacker_with_hello_retry_request.build_trace(),
         ),
     ];
-    let mut replacements = vec![suite13()];
-    replacements.extend(pss_schemes());
-    check_all(put, &seeds, &replacements);
+    check_all(put, &seeds, &suite_and_schemes13());
+}
+
+/// TLS 1.3, attacker server sending its flight in one record.
+#[apply(test_puts, filter = all(tls13, not(boringssl)))]
+fn server_attacker13_coalesced(put: &str) {
+    let seeds = [(
+        "seed_server_attacker_full_coalesced",
+        seed_server_attacker_full_coalesced.build_trace(),
+    )];
+    check_all(put, &seeds, &suite_and_schemes13());
 }
 
 /// TLS 1.3, attacker client authenticated by a certificate: the suite and the scheme of the
@@ -239,14 +279,12 @@ fn client_attacker_auth13(put: &str) {
         "seed_client_attacker_auth",
         seed_client_attacker_auth.build_trace(),
     )];
-    let mut replacements = vec![suite13()];
-    replacements.extend(pss_schemes());
-    check_all(put, &seeds, &replacements);
+    check_all(put, &seeds, &suite_and_schemes13());
 }
 
 /// TLS 1.3 session resumption: the suite of both sessions, prior trace included (the PSK and the
 /// binder follow the suite's hash, RFC 9846 §4.3.11.2).
-#[apply(test_puts, filter = all(tls13, tls13_session_resumption))]
+#[apply(test_puts, filter = all(tls13, tls13_session_resumption, not(disable_postauth)))]
 fn resumption13(put: &str) {
     let seeds = [
         (
@@ -262,7 +300,7 @@ fn resumption13(put: &str) {
 }
 
 /// TLS 1.3 session resumption with psk_ke (no key share): the suite of both sessions.
-#[apply(test_puts, filter = all(tls13, tls13_session_resumption, psk_ke_support))]
+#[apply(test_puts, filter = all(tls13, tls13_session_resumption, psk_ke_support, not(disable_postauth)))]
 fn resumption13_ke(put: &str) {
     let seeds = [(
         "seed_session_resumption_ke",
@@ -271,16 +309,26 @@ fn resumption13_ke(put: &str) {
     check_all(put, &seeds, &[suite13()]);
 }
 
-/// TLS 1.2, attacker client: the suite (PRF hash, AEAD) and the group.
+/// TLS 1.2, attacker client: the suite (PRF hash, AEAD).
 #[apply(test_puts, filter = all(tls12))]
 fn client_attacker12(put: &str) {
     let seeds = [(
         "seed_client_attacker12",
         seed_client_attacker12.build_trace(),
     )];
-    let mut replacements = vec![suite12()];
-    replacements.extend(groups());
-    check_all(put, &seeds, &replacements);
+    check_all(put, &seeds, &[suite12()]);
+}
+
+/// TLS 1.2, attacker client: the group. Not on OpenSSL 1.0.1f: before 1.0.2 an OpenSSL server
+/// serves ECDHE on the one curve the harness gives it (secp384r1, `SSL_CTX_set_tmp_ecdh`), so it
+/// accepts no other group ("no shared cipher").
+#[apply(test_puts, filter = all(tls12, not(openssl101f)))]
+fn client_attacker12_group(put: &str) {
+    let seeds = [(
+        "seed_client_attacker12",
+        seed_client_attacker12.build_trace(),
+    )];
+    check_all(put, &seeds, &[group12()]);
 }
 
 /// TLS 1.2, attacker server: the suite, the group of its ServerKeyExchange and the scheme of its
@@ -291,16 +339,48 @@ fn server_attacker12(put: &str) {
         "seed_server_attacker12",
         seed_server_attacker12.build_trace(),
     )];
-    let mut replacements = vec![suite12()];
-    replacements.extend(groups());
-    replacements.push((
-        term! { fn_sig_scheme_rsa_pkcs1_sha256 },
-        term! { fn_sig_scheme_rsa_pkcs1_sha384 },
-    ));
-    replacements.push((
-        term! { fn_sig_scheme_rsa_pkcs1_sha256 },
-        term! { fn_sig_scheme_rsa_pss_sha256 },
-    ));
+    let replacements = [
+        suite12(),
+        group12(),
+        (
+            term! { fn_sig_scheme_rsa_pkcs1_sha256 },
+            term! { fn_sig_scheme_rsa_pkcs1_sha384 },
+        ),
+    ];
+    check_all(put, &seeds, &replacements);
+}
+
+// X25519 in TLS 1.2 needs OpenSSL 1.1.0 or later and RSA-PSS in TLS 1.2 OpenSSL 1.1.1 or later
+// (OpenSSL 1.0.1 and 1.0.2 answer "no shared cipher", "wrong curve" or "wrong signature type"). No
+// capability names the groups or the schemes of a PUT (the groups and signature-schemes features
+// will); every PUT that offers TLS 1.3 offers both (OpenSSL from 1.1.1, BoringSSL, LibreSSL from
+// 3.2, wolfSSL, which tlspuffin always builds with curve25519), so these tests run on those.
+
+/// TLS 1.2, attacker client: the group, to X25519.
+#[apply(test_puts, filter = all(tls12, tls13))]
+fn client_attacker12_x25519(put: &str) {
+    let seeds = [(
+        "seed_client_attacker12",
+        seed_client_attacker12.build_trace(),
+    )];
+    check_all(put, &seeds, &[x25519()]);
+}
+
+/// TLS 1.2, attacker server: the group of its ServerKeyExchange to X25519, and the scheme of its
+/// signature to rsa_pss_rsae_sha256.
+#[apply(test_puts, filter = all(tls12, tls13))]
+fn server_attacker12_x25519_pss(put: &str) {
+    let seeds = [(
+        "seed_server_attacker12",
+        seed_server_attacker12.build_trace(),
+    )];
+    let replacements = [
+        x25519(),
+        (
+            term! { fn_sig_scheme_rsa_pkcs1_sha256 },
+            term! { fn_sig_scheme_rsa_pss_sha256 },
+        ),
+    ];
     check_all(put, &seeds, &replacements);
 }
 
