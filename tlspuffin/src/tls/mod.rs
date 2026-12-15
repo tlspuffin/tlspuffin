@@ -14,7 +14,8 @@ use crate::protocol::TLSProtocolTypes;
 
 #[cfg(test)]
 mod agility_tests;
-pub mod crypto;
+/// The cryptographic provider ([`tlspuffin_crypto`]), under its former path
+pub use tlspuffin_crypto as crypto;
 pub mod crypto_tables;
 mod key_exchange;
 mod key_schedule;

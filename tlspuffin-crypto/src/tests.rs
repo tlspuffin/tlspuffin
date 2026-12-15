@@ -16,13 +16,16 @@ fn h(s: &str) -> Vec<u8> {
     hex::decode(s).expect("test vector")
 }
 
-const ALICE_KEY: &[u8] = include_bytes!("../../../assets/alice-key.der");
-const RSA_PKCS8: &[u8] = include_bytes!("../rustls/testdata/rsa2048key.pkcs8.der");
-const P256_SEC1: &[u8] = include_bytes!("../rustls/testdata/nistp256key.der");
-const P256_PKCS8: &[u8] = include_bytes!("../rustls/testdata/nistp256key.pkcs8.der");
-const P384_SEC1: &[u8] = include_bytes!("../rustls/testdata/nistp384key.der");
-const P384_PKCS8: &[u8] = include_bytes!("../rustls/testdata/nistp384key.pkcs8.der");
-const ED25519_PKCS8: &[u8] = include_bytes!("../rustls/testdata/eddsakey.der");
+const ALICE_KEY: &[u8] = include_bytes!("../../tlspuffin/assets/alice-key.der");
+const RSA_PKCS8: &[u8] =
+    include_bytes!("../../tlspuffin/src/tls/rustls/testdata/rsa2048key.pkcs8.der");
+const P256_SEC1: &[u8] = include_bytes!("../../tlspuffin/src/tls/rustls/testdata/nistp256key.der");
+const P256_PKCS8: &[u8] =
+    include_bytes!("../../tlspuffin/src/tls/rustls/testdata/nistp256key.pkcs8.der");
+const P384_SEC1: &[u8] = include_bytes!("../../tlspuffin/src/tls/rustls/testdata/nistp384key.der");
+const P384_PKCS8: &[u8] =
+    include_bytes!("../../tlspuffin/src/tls/rustls/testdata/nistp384key.pkcs8.der");
+const ED25519_PKCS8: &[u8] = include_bytes!("../../tlspuffin/src/tls/rustls/testdata/eddsakey.der");
 
 // ---------------------------------------------------------------- hashes, HMAC, HKDF, PRF
 
@@ -92,7 +95,7 @@ fn tls12_prf_vectors() {
     );
     assert_eq!(
         out,
-        include_bytes!("../rustls/testdata/prf-result.1.bin").to_vec()
+        include_bytes!("../../tlspuffin/src/tls/rustls/testdata/prf-result.1.bin").to_vec()
     );
     let out = HashAlg::Sha512.tls12_prf(
         b"\xb0\x32\x35\x23\xc1\x85\x35\x99\x58\x4d\x88\x56\x8b\xbb\x05\xeb",
@@ -102,7 +105,7 @@ fn tls12_prf_vectors() {
     );
     assert_eq!(
         out,
-        include_bytes!("../rustls/testdata/prf-result.2.bin").to_vec()
+        include_bytes!("../../tlspuffin/src/tls/rustls/testdata/prf-result.2.bin").to_vec()
     );
 }
 
@@ -540,7 +543,7 @@ fn rsa_pkcs1_and_pss() {
         sign(alg, RSA_PKCS8, b"m").unwrap(),
         sign(
             alg,
-            include_bytes!("../rustls/testdata/rsa2048key.pkcs1.der"),
+            include_bytes!("../../tlspuffin/src/tls/rustls/testdata/rsa2048key.pkcs1.der"),
             b"m"
         )
         .unwrap()

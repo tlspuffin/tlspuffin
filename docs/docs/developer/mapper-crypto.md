@@ -3,12 +3,13 @@ title: 'Cryptography of the TLS mapper'
 ---
 
 The TLS mapper computes what the attacker sends and reads: transcript hashes, key schedules,
-record protection, key shares, signatures. All of it goes through one **provider**,
-`tlspuffin/src/tls/crypto/`, and one set of **tables**, `tlspuffin/src/tls/crypto_tables.rs`.
+record protection, key shares, signatures. All of it goes through one **provider**, the crate
+`tlspuffin-crypto` (re-exported as `tlspuffin::tls::crypto`), and one set of **tables**,
+`tlspuffin/src/tls/crypto_tables.rs`.
 
 ## The provider
 
-`tlspuffin::tls::crypto` knows algorithms, not TLS code points:
+`tlspuffin-crypto` knows algorithms, not TLS code points:
 
 | Module | Algorithms |
 |---|---|
@@ -28,7 +29,7 @@ defines no C symbol.
 Crates outside RustCrypto's stable releases: `x25519-dalek` and `ed25519-dalek` (BSD-3-Clause,
 already used by sshpuffin), and `ed448-goldilocks` and `x448`, which exist only as pre-releases
 of RustCrypto's elliptic-curves and are pinned to their exact version. brainpoolP512r1 has no
-crate: `crypto/bp512.rs` states its parameters (RFC 5639 §3.7) on the generic `primefield` and
+crate: `tlspuffin-crypto/src/bp512.rs` states its parameters (RFC 5639 §3.7) on the generic `primefield` and
 `primeorder` arithmetic, checked by the RFC 7027 §A.3 vector.
 
 ### Two rules
@@ -45,9 +46,15 @@ crate: `crypto/bp512.rs` states its parameters (RFC 5639 §3.7) on the generic `
   `FnError::Crypto`) for a malformed key, point, share, ciphertext or DH parameter; the provider
   tests feed every entry point inputs of adversarial lengths.
 
-Costs to know (release build, one call): RSA-2048 signature 1.9 ms, ML-DSA-65 0.4 ms, ML-KEM-768
-key generation and encapsulation 0.04 ms, SLH-DSA-SHA2-128s 190 ms. A debug build is about eight
-times slower than `ring` was for RSA and AES-GCM.
+Costs to know (release build, one call, measured on the prototype of the provider): RSA-2048
+signature 1.9 ms, ML-DSA-65 0.4 ms, ML-KEM-768 key generation and encapsulation 0.04 ms,
+SLH-DSA-SHA2-128s 190 ms.
+
+Unoptimized, RustCrypto is several times slower than `ring` was (`ring`'s assembly ignores the
+profile). The provider is therefore a crate of its own: the generic code of the RustCrypto crates is
+instantiated there, and the workspace `Cargo.toml` optimizes it and the RustCrypto crates
+(`[profile.dev.package.<crate>] opt-level = 3`) in debug builds, without optimizing tlspuffin. Its
+tests need no PUT: `cargo test -p tlspuffin-crypto`.
 
 ## The tables
 

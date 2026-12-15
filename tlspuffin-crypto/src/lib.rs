@@ -4,11 +4,11 @@
 //! PRF ([`hash`]), AEADs ([`aead`]), raw CBC ([`block`]), key exchanges, Diffie-Hellman and KEM
 //! ([`kx`]), signatures and RSA encryption ([`sign`]). It knows no TLS code point: the tables that
 //! map a cipher suite, a group or a signature scheme to an algorithm of this module are in
-//! [`crate::tls::crypto_tables`], and list only the algorithms the mapper exposes.
+//! `tlspuffin::tls::crypto_tables`, and list only the algorithms the mapper exposes.
 //!
 //! The provider is written on the RustCrypto crates, in pure Rust: it defines no C symbol, so it
 //! cannot bind to the symbols the bundles of the PUTs leave global or undefined (a C libcrypto
-//! would, see `docs/docs/developer/mapper-crypto.md`).
+//! would, see `docs/docs/developer/mapper-crypto.md` of tlspuffin).
 //!
 //! Two rules hold for every function of this module:
 //! - **Determinism**: no randomness but [`DetRng`], seeded from the inputs. Signing twice the same
@@ -39,7 +39,7 @@ use puffin::algebra::error::FnError;
 pub struct CryptoError(pub String);
 
 impl CryptoError {
-    pub(crate) fn new(msg: impl Into<String>) -> Self {
+    pub fn new(msg: impl Into<String>) -> Self {
         Self(msg.into())
     }
 }

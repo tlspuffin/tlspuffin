@@ -7,6 +7,7 @@ members = [
     "tlspuffin",
     "sshpuffin",
     "tlspuffin-claims",
+    "tlspuffin-crypto",
     "puffin-build",
     "puffin-macros",
     "extractable-macro",
@@ -85,9 +86,12 @@ panic = "abort"
 # you need to activate LTO.
 # lto = true
 
-# The cryptography of the TLS mapper (tlspuffin/src/tls/crypto) is RustCrypto, in pure Rust:
-# unoptimized, it made the debug tests several times slower than ring did (ring's assembly ignores
-# the profile). Its crates alone are optimized in debug builds.
+# The cryptography of the TLS mapper is RustCrypto, in pure Rust: unoptimized, it made the debug
+# tests several times slower than ring did (ring's assembly ignores the profile). The provider
+# (tlspuffin-crypto, where the generic code of these crates is instantiated) and these crates alone
+# are optimized in debug builds.
+[profile.dev.package.tlspuffin-crypto]
+opt-level = 3
 [profile.dev.package.aead]
 opt-level = 3
 [profile.dev.package.aes]
