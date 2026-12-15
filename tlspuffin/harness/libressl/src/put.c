@@ -1113,6 +1113,10 @@ void openssl_destroy(AGENT agent)
     SSL_CTX_free(agent->ctx);
     SSL_free(agent->ssl);
     free(agent);
+    // the errors of the agent's calls stay in the thread's error queue until it is cleared: it is
+    // emptied with the agent, so that they reach neither the messages of the next trace nor the
+    // memory the leak oracle must check (one entry kept per trace made LeakSanitizer check it)
+    ERR_clear_error();
 }
 
 RESULT openssl_progress(AGENT agent)
