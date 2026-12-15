@@ -76,6 +76,7 @@ fn only_at(
         &ScopedTargets {
             recipes: vec![occurrence.clone()],
             precomputations: vec![],
+            descriptors: vec![],
         },
         to,
         from,
