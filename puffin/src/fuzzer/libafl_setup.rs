@@ -17,6 +17,7 @@ pub(crate) use crate::fuzzer::config::FuzzerConfig;
 use crate::fuzzer::config::{FuzzingTarget, MIN_BIT_CORPUS, MIN_BIT_EXECS};
 use crate::fuzzer::feedback::{MinimizingFeedback, ObjectiveFeedback};
 use crate::fuzzer::mutations::{dy_mutations, MutationConfig};
+use crate::fuzzer::sanitizer::lsan::LeakWindow;
 use crate::fuzzer::stages::FocusScheduledMutator;
 use crate::fuzzer::stats_monitor::StatsMonitor;
 use crate::fuzzer::stats_stage::{StatsStage, CORPUS_EXEC, CORPUS_EXEC_MINIMAL};
@@ -313,6 +314,9 @@ where
                     let mut current_testcase = cs.corpus().get(*current_idx)?.borrow_mut();
                     // Input will already be loaded.
                     let current_input = current_testcase.load_input(cs.corpus()).unwrap();
+                    // the leak oracle does not judge this execution, but remembers the libraries'
+                    // state it leaves (declared first: dropped after the agents of `ctx`)
+                    let _observed = LeakWindow::observe::<PB>();
                     let spawner = Spawner::new(put_registry.clone());
                     let mut ctx = TraceContext::new_config(
                         spawner,

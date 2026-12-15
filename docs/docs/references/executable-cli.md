@@ -284,10 +284,11 @@ Only the memory the trace allocated is judged, once its agents are dropped (`puf
 
 - the oracle is armed when the executable starts, while it has a single thread; what the fuzzer allocates between two
   traces, and what any other thread allocates, is ignored;
-- LeakSanitizer checks only when the trace kept more of its blocks than it freed of older ones: most traces free all
-  their memory, or replace older blocks (the oldest entry of an error queue, a state reseeded at each trace), and need no
-  check, which costs about ten executions. A block a library keeps in a cache is still reached and is no leak. A leak is
-  missed only if its trace also frees more older blocks than it keeps;
+- LeakSanitizer checks only when the trace kept more of its blocks than it freed of those earlier traces kept (the
+  state of the libraries; the fuzzer's own memory does not count): most traces free all their memory, or replace blocks
+  earlier traces kept (the oldest entry of an error queue, a state reseeded at each trace), and need no check, which costs
+  about ten executions. A block a library keeps in a cache is still reached and is no leak. A leak is missed only if its
+  trace also frees more blocks of earlier traces than it keeps;
 - a protocol asks for the oracle (`ProtocolBehavior::LEAK_ORACLE`): `tlspuffin` does, `sshpuffin` does not yet.
 
 It needs these ASan options, which are the defaults of the release binaries and of `.cargo/config.toml` (`cargo run`,

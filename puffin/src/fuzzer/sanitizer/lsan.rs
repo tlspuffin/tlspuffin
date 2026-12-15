@@ -15,10 +15,12 @@
 //! - **Windows** ([`LeakWindow`]): around one execution of a trace, from before its agents are
 //!   spawned to after they are dropped. In a window, the trace thread is enabled and the hooks
 //!   track the blocks it allocates and frees. At the end, LSan checks only if the trace kept more
-//!   of its blocks than it freed of older ones: a check costs about ten executions, and most traces
-//!   free all their memory, or replace older blocks (the oldest entry of an error queue, a state
-//!   reseeded at each trace). A block that a library keeps in a cache is still reached and is no
-//!   leak. A leak is missed only if its trace also frees more older blocks than it keeps.
+//!   of its blocks than it freed of those earlier traces kept (the state of the libraries, which
+//!   the hooks remember until it is freed; the fuzzer's own blocks do not count): a check costs
+//!   about ten executions, and most traces free all their memory, or replace blocks earlier traces
+//!   kept (the oldest entry of an error queue, a state reseeded at each trace). A block that a
+//!   library keeps in a cache is still reached and is no leak. A leak is missed only if its trace
+//!   also frees more blocks of earlier traces than it keeps.
 //! - **Fork**: a child inherits the state. Memory that only another thread of the parent reached
 //!   would look lost in the child, but every block of the other threads is ignored since the
 //!   arming, which happened while the process had one thread.
@@ -66,9 +68,9 @@ impl fmt::Display for OracleState {
 pub enum Verdict {
     /// The oracle does not judge this execution (see [`OracleState`])
     NotJudged,
-    /// The trace kept no more of its blocks than it freed of older ones: no check was needed. It
-    /// freed all its blocks, or replaced older ones (the oldest entry of an error queue, a state
-    /// reseeded at each trace)
+    /// The trace kept no more of its blocks than it freed of those earlier traces kept: no check
+    /// was needed. It freed all its blocks, or replaced blocks of earlier traces (the oldest entry
+    /// of an error queue, a state reseeded at each trace)
     NotGrown,
     /// Some blocks of the trace were still allocated, and LSan found them all reachable (a cache
     /// of the library, for instance)
@@ -127,6 +129,8 @@ pub fn state() -> Option<&'static OracleState> {
 #[must_use = "close the window to have its verdict"]
 pub struct LeakWindow {
     open: bool,
+    /// A window that judges its execution; else it only observes it ([`LeakWindow::observe`])
+    judge: bool,
 }
 
 impl LeakWindow {
@@ -134,18 +138,32 @@ impl LeakWindow {
     /// asks for the oracle, the oracle is armed, and this is the trace thread (the one that
     /// armed it).
     pub fn open<PB: ProtocolBehavior>() -> Self {
-        let open = arm::<PB>() == Some(&OracleState::Armed) && imp::open();
-        LeakWindow { open }
+        let open = arm::<PB>() == Some(&OracleState::Armed) && imp::open(true);
+        LeakWindow { open, judge: true }
+    }
+
+    /// Opens a window that judges nothing (LeakSanitizer stays off for it) but remembers the
+    /// blocks the execution keeps: the state of the libraries, which a later trace may replace
+    /// without a check. For the executions outside the fuzzer's harness (the introspection stage,
+    /// the bit-level mutations that run a trace): the state they leave would otherwise make the
+    /// next judged trace that replaces it need a check. Closes when dropped.
+    pub fn observe<PB: ProtocolBehavior>() -> Self {
+        let open = arm::<PB>() == Some(&OracleState::Armed) && imp::open(false);
+        LeakWindow { open, judge: false }
     }
 
     /// Closes the window and checks for leaks if the trace kept more of its blocks than it freed
-    /// of older ones.
+    /// of those earlier traces kept.
     pub fn close(mut self) -> Verdict {
         if !self.open {
             return Verdict::NotJudged;
         }
         self.open = false;
-        let verdict = imp::close(true);
+        if !self.judge {
+            imp::close(false, false);
+            return Verdict::NotJudged;
+        }
+        let verdict = imp::close(true, true);
         let windows = WINDOWS.fetch_add(1, Ordering::Relaxed) + 1;
         if verdict != Verdict::NotGrown {
             CHECKS.fetch_add(1, Ordering::Relaxed);
@@ -169,7 +187,7 @@ impl LeakWindow {
 impl Drop for LeakWindow {
     fn drop(&mut self) {
         if self.open {
-            imp::close(false);
+            imp::close(self.judge, false);
         }
     }
 }
@@ -331,8 +349,9 @@ mod imp {
         OracleState::Armed
     }
 
-    /// Starts tracking the trace thread's blocks; `false` on another thread (nothing is judged).
-    pub(super) fn open() -> bool {
+    /// Starts tracking the trace thread's blocks, LeakSanitizer enabled if `enable` (a judging
+    /// window); `false` on another thread or in a window (nothing is tracked).
+    pub(super) fn open(enable: bool) -> bool {
         if ROLE.get() != TRACE_IDLE {
             return false;
         }
@@ -341,37 +360,51 @@ mod imp {
         };
         // SAFETY: only the trace thread, outside a window, gets here: no hook uses the set
         unsafe { LIVE.reset() };
-        // SAFETY: balanced with the `disable` of the arming or of the last `close`
-        unsafe { (runtime.enable)() };
+        if enable {
+            // SAFETY: balanced with the `disable` of the arming or of the last `close`
+            unsafe { (runtime.enable)() };
+        }
         ROLE.set(TRACE_WINDOW);
         true
     }
 
-    /// Stops tracking and, if `judge` and the trace kept more of its blocks than it freed of older
-    /// ones, runs LSan's check.
-    pub(super) fn close(judge: bool) -> Verdict {
+    /// Stops tracking, remembers the blocks the trace kept, and, if `judge` and the trace kept more
+    /// of its blocks than it freed of those earlier traces kept, runs LSan's check.
+    pub(super) fn close(enabled: bool, judge: bool) -> Verdict {
         let runtime = RUNTIME.get().expect("a window is open only once armed");
         ROLE.set(TRACE_IDLE);
-        // SAFETY: balanced with the `enable` of `open`
-        unsafe { (runtime.disable)() };
+        if enabled {
+            // SAFETY: balanced with the `enable` of `open`
+            unsafe { (runtime.disable)() };
+        }
         // SAFETY: the trace thread is no longer in a window: no hook uses the set
         let (live, old_freed, overflowed) =
             unsafe { (LIVE.live(), LIVE.old_freed(), LIVE.overflowed()) };
+        // the blocks the execution kept: the state of the libraries, which a later trace may
+        // replace
+        // SAFETY: the window is closed: no hook uses the tables
+        unsafe { LIVE.for_each_live(|block| KEPT.insert(block)) };
         if !judge {
             return Verdict::NotJudged;
         }
-        // A trace whose blocks still allocated are no more than the older blocks it freed has not
-        // grown the heap: it freed all its memory, or replaced older blocks with new ones, as a
-        // library does at each connection (the oldest entry of OpenSSL's error queue, BoringSSL's
-        // RNG state reseeded): no check, which costs tenfold the execution in a fuzzer. A leak adds
-        // a block to the replacements and is checked; it is missed only if the trace also frees
-        // more older blocks than it keeps (a cache it empties).
+        // A trace whose blocks still allocated are no more than the blocks of earlier traces it
+        // freed has not grown the libraries' state: it freed all its memory, or replaced the
+        // blocks earlier traces kept with new ones, as a library does at each connection (the
+        // oldest entry of an error queue, BoringSSL's RNG state reseeded): no check, which costs
+        // tenfold the execution in a fuzzer. Only such blocks count, not the fuzzer's own (a trace
+        // freed in the window): a leak adds a block to the replacements and is checked; it is
+        // missed only if the trace also frees more blocks of earlier traces than it keeps (a cache
+        // it empties).
+        log::trace!(
+            "leak oracle: the trace kept {live} of its blocks, replaced {old_freed} that earlier \
+             traces kept"
+        );
         if live <= old_freed && !overflowed {
             return Verdict::NotGrown;
         }
         log::debug!(
-            "leak oracle: {}{live} blocks of the trace still allocated, {old_freed} older ones \
-             freed: LeakSanitizer checks",
+            "leak oracle: {}{live} blocks of the trace still allocated, {old_freed} of earlier \
+             traces replaced: LeakSanitizer checks",
             if overflowed {
                 "too many blocks to track, "
             } else {
@@ -464,9 +497,24 @@ mod imp {
     }
 
     unsafe extern "C" fn free_hook(ptr: *const libc::c_void) {
-        if HOOKS_ACTIVE.load(Ordering::Acquire) && ROLE.get() == TRACE_WINDOW {
-            // SAFETY: only the trace thread is in a window
-            unsafe { LIVE.remove(ptr as usize) };
+        if !HOOKS_ACTIVE.load(Ordering::Acquire) || ptr.is_null() {
+            return;
+        }
+        // SAFETY: only the trace thread uses the tables (the role is a thread local)
+        unsafe {
+            match ROLE.get() {
+                // a block of this window, or one an earlier window kept: a replacement
+                TRACE_WINDOW => {
+                    if !LIVE.remove(ptr as usize) && KEPT.remove(ptr as usize) {
+                        LIVE.count_replaced();
+                    }
+                }
+                // freed between two traces: no longer one a later trace may replace
+                TRACE_IDLE => {
+                    KEPT.remove(ptr as usize);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -479,7 +527,7 @@ mod imp {
         generation: Cell<u64>,
         used: Cell<usize>,
         live: Cell<usize>,
-        /// Blocks allocated before the window (or not by this thread) and freed in it
+        /// Blocks an earlier window kept ([`KEPT`]) and this one freed
         old_freed: Cell<usize>,
         overflowed: Cell<bool>,
     }
@@ -546,10 +594,12 @@ mod imp {
             self.live.set(self.live.get() + 1);
         }
 
-        unsafe fn remove(&self, pointer: usize) {
+        /// Removes a block of this window; `false` if it is not one (allocated before the window,
+        /// or by another thread). Overflowed, the table cannot tell and says `true`.
+        unsafe fn remove(&self, pointer: usize) -> bool {
             let pointer = pointer as u64;
             if self.overflowed.get() {
-                return;
+                return true;
             }
             let generation = self.generation.get();
             let slots = unsafe { &mut *self.slots.get() };
@@ -558,13 +608,26 @@ mod imp {
                 if slots[i] & POINTER_MASK == pointer {
                     slots[i] = generation << 48 | TOMBSTONE;
                     self.live.set(self.live.get() - 1);
-                    return;
+                    return true;
                 }
                 i = (i + 1) % LIVE_SLOTS;
             }
-            // not a block of this window: allocated before it, or by another thread
-            if pointer != 0 {
-                self.old_freed.set(self.old_freed.get() + 1);
+            false
+        }
+
+        /// Counts a block an earlier window kept and this one freed (a replacement).
+        unsafe fn count_replaced(&self) {
+            self.old_freed.set(self.old_freed.get() + 1);
+        }
+
+        /// Calls `f` with each block of the current window still allocated.
+        unsafe fn for_each_live(&self, mut f: impl FnMut(usize)) {
+            let generation = self.generation.get();
+            let slots = unsafe { &*self.slots.get() };
+            for slot in slots.iter() {
+                if *slot >> 48 == generation && *slot & POINTER_MASK != TOMBSTONE {
+                    f((slot & POINTER_MASK) as usize);
+                }
             }
         }
 
@@ -593,6 +656,120 @@ mod imp {
         }
     }
 
+    /// The blocks that windows kept (still allocated when they closed), until they are freed: the
+    /// state of the libraries that the next traces may replace. A persistent open addressing table
+    /// of fixed size, which allocates nothing. Its entries are the pointers with their high bits
+    /// set ([`KEPT_TAG`]): LeakSanitizer scans the globals for pointers, and an entry must not make
+    /// a block look reached. Full (more than half of its slots kept after a compaction), it stops
+    /// recording: a block it does not know is not counted as replaced, and a window checks more.
+    struct KeptSet {
+        slots: UnsafeCell<[u64; KEPT_SLOTS]>,
+        /// The kept blocks of a compaction, in order
+        spare: UnsafeCell<[u64; KEPT_SLOTS]>,
+        used: Cell<usize>,
+        kept: Cell<usize>,
+        full: Cell<bool>,
+    }
+
+    const KEPT_BITS: u32 = 17;
+    const KEPT_SLOTS: usize = 1 << KEPT_BITS;
+    /// Slots in use (blocks and tombstones) past which the table is compacted
+    const KEPT_MAX_USED: usize = KEPT_SLOTS * 3 / 4;
+    /// Not an address: the high bits of an entry
+    const KEPT_TAG: u64 = 0xA5A5 << 48;
+
+    // SAFETY: only the trace thread uses the set (see the callers)
+    unsafe impl Sync for KeptSet {}
+
+    static KEPT: KeptSet = KeptSet {
+        slots: UnsafeCell::new([0; KEPT_SLOTS]),
+        spare: UnsafeCell::new([0; KEPT_SLOTS]),
+        used: Cell::new(0),
+        kept: Cell::new(0),
+        full: Cell::new(false),
+    };
+
+    impl KeptSet {
+        fn start(pointer: u64) -> usize {
+            ((pointer >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - KEPT_BITS)) as usize
+        }
+
+        /// Records a block a window kept (outside the hooks: it may compact the table).
+        unsafe fn insert(&self, pointer: usize) {
+            let pointer = pointer as u64;
+            if self.full.get() || pointer > POINTER_MASK || pointer <= TOMBSTONE {
+                return;
+            }
+            if self.used.get() >= KEPT_MAX_USED {
+                unsafe { self.compact() };
+                if self.full.get() {
+                    return;
+                }
+            }
+            let entry = pointer | KEPT_TAG;
+            let slots = unsafe { &mut *self.slots.get() };
+            let mut i = Self::start(pointer);
+            // a free slot exists: at most three quarters of them are used
+            while slots[i] != 0 {
+                if slots[i] == entry {
+                    return;
+                }
+                i = (i + 1) % KEPT_SLOTS;
+            }
+            slots[i] = entry;
+            self.used.set(self.used.get() + 1);
+            self.kept.set(self.kept.get() + 1);
+        }
+
+        /// Forgets a freed block; whether it was kept.
+        unsafe fn remove(&self, pointer: usize) -> bool {
+            if self.kept.get() == 0 {
+                return false;
+            }
+            let entry = pointer as u64 | KEPT_TAG;
+            let slots = unsafe { &mut *self.slots.get() };
+            let mut i = Self::start(pointer as u64);
+            while slots[i] != 0 {
+                if slots[i] == entry {
+                    slots[i] = TOMBSTONE;
+                    self.kept.set(self.kept.get() - 1);
+                    return true;
+                }
+                i = (i + 1) % KEPT_SLOTS;
+            }
+            false
+        }
+
+        /// Drops the tombstones; full if the kept blocks still use more than half of the slots.
+        unsafe fn compact(&self) {
+            let slots = unsafe { &mut *self.slots.get() };
+            let spare = unsafe { &mut *self.spare.get() };
+            let mut n = 0;
+            for slot in slots.iter_mut() {
+                if *slot != 0 && *slot != TOMBSTONE {
+                    spare[n] = *slot;
+                    n += 1;
+                }
+                *slot = 0;
+            }
+            self.used.set(0);
+            self.kept.set(0);
+            if n > KEPT_SLOTS / 2 {
+                self.full.set(true);
+                return;
+            }
+            for entry in spare.iter().take(n) {
+                let mut i = Self::start(entry & POINTER_MASK);
+                while slots[i] != 0 {
+                    i = (i + 1) % KEPT_SLOTS;
+                }
+                slots[i] = *entry;
+            }
+            self.used.set(n);
+            self.kept.set(n);
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use std::sync::{Mutex, MutexGuard};
@@ -607,7 +784,13 @@ mod imp {
             let guard = TABLE
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            unsafe { LIVE.reset() };
+            unsafe {
+                LIVE.reset();
+                (*KEPT.slots.get()).fill(0);
+                KEPT.used.set(0);
+                KEPT.kept.set(0);
+                KEPT.full.set(false);
+            }
             (guard, &LIVE)
         }
 
@@ -619,11 +802,11 @@ mod imp {
                 set.insert(0x2000);
                 set.insert(0x3010);
                 assert_eq!(set.live(), 3);
-                set.remove(0x2000);
-                // a block of an earlier window, or of another thread: counted apart
-                set.remove(0x9000);
+                assert!(set.remove(0x2000));
+                // not a block of this window: the hook decides what it was
+                assert!(!set.remove(0x9000));
                 assert_eq!(set.live(), 2);
-                assert_eq!(set.old_freed(), 1);
+                assert_eq!(set.old_freed(), 0);
                 set.remove(0x1000);
                 set.remove(0x3010);
                 assert_eq!(set.live(), 0);
@@ -633,13 +816,11 @@ mod imp {
                 set.reset();
                 assert_eq!(set.live(), 0);
                 assert_eq!(set.old_freed(), 0);
-                set.remove(0x4000);
-                assert_eq!(set.live(), 0);
-                assert_eq!(
-                    set.old_freed(),
-                    1,
-                    "a block of the last window is an older one"
+                assert!(
+                    !set.remove(0x4000),
+                    "a block of the last window is not this one's"
                 );
+                assert_eq!(set.live(), 0);
             }
         }
 
@@ -667,6 +848,66 @@ mod imp {
             }
         }
 
+        /// A kept block is a replacement when a later window frees it; the fuzzer's own blocks (a
+        /// trace freed in a window) are not; a block freed between two traces is forgotten.
+        #[test]
+        fn only_blocks_earlier_windows_kept_count_as_replaced() {
+            let (_guard, set) = fresh();
+            let window_frees = |pointer: usize| unsafe {
+                if !set.remove(pointer) && KEPT.remove(pointer) {
+                    set.count_replaced();
+                }
+            };
+            unsafe {
+                // window 1 keeps 0x7000
+                set.insert(0x7000);
+                set.for_each_live(|block| KEPT.insert(block));
+                // window 2 frees it (replaced), frees a block of the fuzzer (not counted), keeps
+                // one
+                set.reset();
+                window_frees(0x7000);
+                window_frees(0x8000);
+                set.insert(0x7100);
+                assert_eq!((set.live(), set.old_freed()), (1, 1));
+                set.for_each_live(|block| KEPT.insert(block));
+                // freed between two traces: a later free of the address is not a replacement
+                assert!(KEPT.remove(0x7100));
+                set.reset();
+                window_frees(0x7100);
+                assert_eq!(set.old_freed(), 0);
+            }
+        }
+
+        /// LeakSanitizer reads the table as memory: its entries are not addresses.
+        #[test]
+        fn kept_entries_are_not_pointers() {
+            let (_guard, _) = fresh();
+            unsafe {
+                KEPT.insert(0x7fff_1234_5670);
+                let slots = &*KEPT.slots.get();
+                assert!(slots
+                    .iter()
+                    .all(|slot| *slot == 0 || *slot == TOMBSTONE || *slot >> 48 == KEPT_TAG >> 48));
+                assert!(KEPT.remove(0x7fff_1234_5670));
+            }
+        }
+
+        #[test]
+        fn the_kept_table_compacts_its_tombstones() {
+            let (_guard, _) = fresh();
+            unsafe {
+                // blocks freed at once: their tombstones are dropped
+                for i in 0..KEPT_MAX_USED + 10 {
+                    let block = 0x1000_0000 + 16 * i;
+                    KEPT.insert(block);
+                    KEPT.remove(block);
+                }
+                assert!(!KEPT.full.get());
+                KEPT.insert(0x2000_0000);
+                assert!(KEPT.remove(0x2000_0000));
+            }
+        }
+
         #[test]
         fn the_generations_wrap_around() {
             let (_guard, set) = fresh();
@@ -691,11 +932,11 @@ mod imp {
         OracleState::Unavailable("LeakSanitizer's hooks are used on Linux only".into())
     }
 
-    pub(super) fn open() -> bool {
+    pub(super) fn open(_enable: bool) -> bool {
         false
     }
 
-    pub(super) fn close(_judge: bool) -> Verdict {
+    pub(super) fn close(_enabled: bool, _judge: bool) -> Verdict {
         Verdict::NotJudged
     }
 }
@@ -711,6 +952,6 @@ mod tests {
             imp::arm(),
             OracleState::Unavailable(why) if why.contains("no ASan runtime")
         ));
-        assert!(!imp::open());
+        assert!(!imp::open(true));
     }
 }
