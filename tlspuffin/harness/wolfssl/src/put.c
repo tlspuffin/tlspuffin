@@ -69,6 +69,10 @@ struct AGENT_TYPE
 
     bool handshake_done;
     enum ClaimType transcriptType;
+    /* TLS 1.3: the transcripts up to the ServerHello and up to the server's Finished are claimed
+     * once per handshake (claim_tls13_transcripts) */
+    bool ch_sh_claimed;
+    bool ch_server_fin_claimed;
     bool peer_authentication;
     uint32_t secret_size;
     uint8_t handshake_secret[SECRET_LEN];
@@ -704,6 +708,116 @@ static int handshake_length_correct(const uint8_t *msg, size_t len)
     return len >= 4 && 4 + handshake_length(msg) == len;
 }
 
+// Claim `type` with the transcript the agent has now.
+static void claim_transcript(AGENT agent, enum ClaimType type)
+{
+    struct Claim claim = {};
+    claim.typ = type;
+    fill_claim(agent, &claim);
+    agent->claimer.notify(agent->claimer.context, &claim);
+}
+
+// The transcript hash once `message` is added to it, into `out` (its size), without changing the
+// agent's: a read callback comes before the message it announces is hashed. 0 if the hash function
+// is not known yet, or on failure.
+static int transcript_with_message(AGENT agent,
+                                   const uint8_t *message,
+                                   size_t length,
+                                   unsigned char *out,
+                                   int out_size)
+{
+    int hash_size = extract_current_transcript(agent, NULL, 0);
+    if (hash_size == 0 || out_size < hash_size)
+    {
+        return 0;
+    }
+
+    int ret = -1;
+    switch (agent->ssl->specs.mac_algorithm)
+    {
+    case sha256_mac:
+    {
+        wc_Sha256 copy;
+        if (wc_Sha256Copy(&agent->ssl->hsHashes->hashSha256, &copy) == 0)
+        {
+            ret = wc_Sha256Update(&copy, message, (word32)length);
+            if (ret == 0)
+            {
+                ret = wc_Sha256Final(&copy, out);
+            }
+            wc_Sha256Free(&copy);
+        }
+        break;
+    }
+    case sha384_mac:
+    {
+        wc_Sha384 copy;
+        if (wc_Sha384Copy(&agent->ssl->hsHashes->hashSha384, &copy) == 0)
+        {
+            ret = wc_Sha384Update(&copy, message, (word32)length);
+            if (ret == 0)
+            {
+                ret = wc_Sha384Final(&copy, out);
+            }
+            wc_Sha384Free(&copy);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    return ret == 0 ? hash_size : 0;
+}
+
+// Claim `type` with the transcript up to and including `message`, the handshake message a read
+// callback announces.
+static void claim_transcript_with_message(AGENT agent,
+                                          enum ClaimType type,
+                                          const uint8_t *message,
+                                          size_t length)
+{
+    unsigned char hash[CLAIM_MAX_SECRET_SIZE];
+    int hash_size = transcript_with_message(agent, message, length, hash, sizeof(hash));
+    if (agent->claimer.notify == NULL || hash_size == 0)
+    {
+        return;
+    }
+    struct Claim claim = {};
+    claim.typ = type;
+    fill_claim(agent, &claim);
+    memcpy(claim.transcript.data, hash, hash_size);
+    claim.transcript.length = hash_size;
+    agent->claimer.notify(agent->claimer.context, &claim);
+}
+
+// TLS 1.3: claim the transcript up to the ServerHello (both peers), and up to the server's Finished
+// (the server), once per handshake, as soon as the agent is past that message (`serverState`, on
+// both sides): at the next message callback, which comes before the message it announces is
+// hashed, or at the end of the progress. The messages an agent reads are claimed when it reads them
+// (wolfssl_message_callback). TLS 1.2 keeps its claims.
+static void claim_tls13_transcripts(AGENT agent)
+{
+    if (agent->claimer.notify == NULL || agent->ssl == NULL ||
+        agent->ssl->version.minor != TLSv1_3_MINOR ||
+        extract_current_transcript(agent, NULL, 0) == 0)
+    {
+        return;
+    }
+
+    enum states state = (enum states)agent->ssl->options.serverState;
+    if (!agent->ch_sh_claimed && state >= SERVER_HELLO_COMPLETE)
+    {
+        claim_transcript(agent, CLAIM_TRANSCRIPT_CH_SH);
+        agent->ch_sh_claimed = true;
+    }
+    if (!agent->ch_server_fin_claimed && agent->descriptor.role == SERVER &&
+        state >= SERVER_FINISHED_COMPLETE)
+    {
+        claim_transcript(agent, CLAIM_TRANSCRIPT_CH_SERVER_FIN);
+        agent->ch_server_fin_claimed = true;
+    }
+}
+
 static void wolfssl_message_callback(int write_p,
                                      int version,
                                      int content_type,
@@ -718,6 +832,9 @@ static void wolfssl_message_callback(int write_p,
         return;
     }
 
+    // before the message of this callback is hashed
+    claim_tls13_transcripts(agent);
+
     uint8_t type = 0;
     if (content_type == 22)
     {
@@ -725,14 +842,31 @@ static void wolfssl_message_callback(int write_p,
     }
     if (write_p == 0) // packet being read
     {
+        // TLS 1.3: a message read is claimed at once, with the transcript up to it; TLS 1.2: at the
+        // end of the progress, with the transcript then (only the last message's)
+        bool tls13 = agent->ssl != NULL && agent->ssl->version.minor == TLSv1_3_MINOR;
         // fprintf(stderr, "agent: %2.2x type = %2.2x\n", agent->name, type);
         switch (type)
         {
         case 0x0b:
-            agent->transcriptType = CLAIM_TRANSCRIPT_CH_CERT;
+            if (tls13)
+            {
+                claim_transcript_with_message(agent, CLAIM_TRANSCRIPT_CH_CERT, buf, len);
+            }
+            else
+            {
+                agent->transcriptType = CLAIM_TRANSCRIPT_CH_CERT;
+            }
             break;
         case 0x0f:
-            agent->transcriptType = CLAIM_CERTIFICATE_VERIFY;
+            if (tls13)
+            {
+                claim_transcript_with_message(agent, CLAIM_CERTIFICATE_VERIFY, buf, len);
+            }
+            else
+            {
+                agent->transcriptType = CLAIM_CERTIFICATE_VERIFY;
+            }
             /* CertificateVerify body: [type(1)][len(3)][sig_algo(2)][sig_len(2)][sig] */
             if (len >= 6)
             {
@@ -741,6 +875,13 @@ static void wolfssl_message_callback(int write_p,
             }
             break;
         case 0x14:
+            if (tls13 && agent->descriptor.role == CLIENT && !agent->ch_server_fin_claimed)
+            {
+                claim_transcript_with_message(agent, CLAIM_TRANSCRIPT_CH_SERVER_FIN, buf, len);
+                agent->ch_server_fin_claimed = true;
+            }
+            // the Finished claim, and the transcript at the end of the progress: the client has
+            // then sent its own Finished
             agent->transcriptType = CLAIM_TRANSCRIPT_CH_CLIENT_FIN;
             break;
         default:
@@ -770,7 +911,9 @@ static void wolfssl_message_callback(int write_p,
         }
     }
 
-    if (extract_current_transcript(agent, NULL, 0) != 0)
+    // TLS 1.2 (TLS 1.3: claim_tls13_transcripts)
+    if (agent->ssl->version.minor != TLSv1_3_MINOR &&
+        extract_current_transcript(agent, NULL, 0) != 0)
     {
         if (agent->ssl->options.serverState == SERVER_HELLO_COMPLETE)
         {
@@ -886,6 +1029,10 @@ static RESULT wolfssl_reset(AGENT agent, uint8_t new_name, uint8_t use_clear)
         int ret = wolfSSL_clear(agent->ssl);
         memset((void *)&agent->claimer, 0, sizeof(CLAIMER_CB));
         agent->name = new_name;
+        // a new handshake: no transcript of the previous one is pending or claimed
+        agent->transcriptType = CLAIM_NOT_SET;
+        agent->ch_sh_claimed = false;
+        agent->ch_server_fin_claimed = false;
         if (ret != WOLFSSL_SUCCESS)
         {
             char *reason = get_result_information(agent->ssl, ret, NULL);
@@ -978,6 +1125,9 @@ static RESULT wolfssl_progress(AGENT agent)
             free(reason);
         }
     }
+
+    // the transcripts of the last message handled, if no callback came after it
+    claim_tls13_transcripts(agent);
 
     // deferred_transcript_extraction
     if ((agent->claimer.notify != NULL) && (agent->transcriptType != CLAIM_NOT_SET))
@@ -1133,6 +1283,8 @@ static AGENT make_agent(AGENT agent, TLS_AGENT_DESCRIPTOR const *descriptor)
 
     agent->handshake_done = false;
     agent->transcriptType = CLAIM_NOT_SET;
+    agent->ch_sh_claimed = false;
+    agent->ch_server_fin_claimed = false;
     agent->peer_authentication = descriptor->role == CLIENT ? descriptor->server_authentication
                                                             : descriptor->client_authentication;
     agent->secret_size = 0;
