@@ -16,7 +16,9 @@ use puffin::test_utils::{
 use sshpuffin::protocol::SshProtocolBehavior;
 use sshpuffin::put_registry::ssh_registry;
 use sshpuffin::ssh::fn_impl::{
-    fn_claim_exchange_hash, fn_concat_raw_flights, fn_encrypt_packet_aesgcm, fn_onwire_message,
+    fn_claim_exchange_hash, fn_concat_raw_flights, fn_encrypt_packet_aesgcm,
+    fn_fold_c2s_transcript_epochs, fn_fold_s2c_transcript_epochs, fn_fold_transcript_first_epoch,
+    fn_onwire_message,
 };
 use sshpuffin::ssh::SSH_SIGNATURE;
 
@@ -43,8 +45,14 @@ fn test_term_generation() {
         stop_on_error: true,
         filter_executable: false,
         filter_no_gen: false,
-        // Its argument is a claim, which only a PUT emits: no term builds one.
-        ignored_functions: [fn_claim_exchange_hash.name().to_string()].into(),
+        // Their argument is a claim, which only a PUT emits: no term builds one.
+        ignored_functions: [
+            fn_claim_exchange_hash.name().to_string(),
+            fn_fold_s2c_transcript_epochs.name().to_string(),
+            fn_fold_c2s_transcript_epochs.name().to_string(),
+            fn_fold_transcript_first_epoch.name().to_string(),
+        ]
+        .into(),
         ..ssh_zoo()
     };
     assert!(zoo.run(StdRand::with_seed(102), |_, _, _| Ok(())));
@@ -131,6 +139,14 @@ fn test_term_payloads_eval() {
     assert_eq!(stats.term_bug, 0, "{:#?}", stats.term_bug_terms);
 }
 
+/// The seed of `test_term_payloads_mutate_eval`'s random terms. The stream depends on the
+/// signature: adding symbols shifts it, and seed 0 then drew a term (rooted at `fn_sender_channel`)
+/// whose 1,000 mutation tries took 1,129 s. The seed is chosen for a run of about a minute, as
+/// before: when it was chosen, seeds 1-8 took 62, 59, 200, 55, 73, 70, 69 and 75 s, all passing.
+/// After a change of the signature, time a few seeds again (`SSHPUFFIN_ZOO_SEED` overrides
+/// this one).
+const MUTATE_EVAL_SEED: u64 = 1;
+
 #[test_log::test]
 /// As `test_term_payloads_eval`, with a bit-level mutation of one payload.
 fn test_term_payloads_mutate_eval() {
@@ -138,7 +154,11 @@ fn test_term_payloads_mutate_eval() {
         ignored_functions: no_gen(),
         ..ssh_zoo()
     };
-    let (ok, stats) = term_payloads_mutate_eval(&zoo, 0..1);
+    let seed = std::env::var("SSHPUFFIN_ZOO_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(MUTATE_EVAL_SEED);
+    let (ok, stats) = term_payloads_mutate_eval(&zoo, seed..seed + 1);
     log::info!("[test_term_payloads_mutate_eval] {stats:?}");
     assert!(ok);
     assert_eq!(stats.term_bug, 0, "{:#?}", stats.term_bug_terms);

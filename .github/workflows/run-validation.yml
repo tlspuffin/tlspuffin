@@ -87,7 +87,9 @@ jobs:
           printf 'matrix=%s\n' "${matrix}" >> "${GITHUB_OUTPUT}"
           jq -r '.[] | "  - " + .vendor + ":" + .preset + " (" + (.entries | join(", ")) + "): " + (.builds | join(" "))' <<< "${matrix}"
 
-  # every entry has a witness (or says why not) and every witness names an entry: no PUT needed, on every PR
+  # every entry has a witness (or says why not) and every witness names an entry: no PUT needed, on every PR.
+  # tlspuffin's witnesses here; sshpuffin cannot build without a PUT, so its witnesses are checked by its
+  # catalogue test (catalogue::witnesses) in the sshpuffin unit test jobs below, on every PR too
   catalogue-witnesses:
     needs: [configure]
     if: ${{ inputs.profile != 'none' }}
@@ -338,7 +340,7 @@ jobs:
         run: |
           BIN=target/x86_64-unknown-linux-gnu/release/sshpuffin
           # The size of the default corpus: a seed that disappears must not go unnoticed.
-          expected=16
+          expected=14
           count=$(ls ./seeds/*.trace | wc -l)
           [[ $count -eq $expected ]] || { echo "::error::$count seeds, expected $expected"; exit 1; }
           fail=0

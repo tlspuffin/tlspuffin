@@ -4,6 +4,20 @@
 //! ChaCha20-Poly1305@openssh.com packet encryption using pure Rust crates.
 //! All values are returned as DY terms the fuzzer can extract, mutate and
 //! compose.
+//!
+//! **The wire oracle reads what this mapper writes, and only that.** The wire oracle
+//! (`crate::wire_crypto`, `crate::wire_auth`)
+//! decrypts and verifies, on its own, the cryptography this mapper produces:
+//! - the key exchange: curve25519-sha256, with the RFC 4253 §7.2 KDF over SHA-256;
+//! - packet protection: chacha20-poly1305@openssh.com (`fn_encrypt_packet`), aes256-gcm@openssh.com
+//!   (`fn_encrypt_packet_aesgcm`), and aes256-ctr with hmac-sha2-256 (`fn_encrypt_packet_ctr`);
+//! - signatures: rsa-sha2-256, by the RSA keys of the identities (`crate::ssh::identities`).
+//!
+//! A session using anything else is inconclusive for the oracle (it cannot see it), by design.
+//! **Extending this mapper requires extending the oracle accordingly:** a
+//! new cipher or MAC goes into `wire_crypto::Opener`, a new KEX method into `wire_crypto::Hash` and
+//! `kex_candidates`, a new signature or key type into `wire_auth::verify`. Then add a case to
+//! `wire_crypto::tests::the_oracle_opens_everything_the_mapper_seals`.
 
 #![allow(clippy::ptr_arg)]
 
@@ -11,15 +25,16 @@ use std::sync::OnceLock;
 
 use puffin::algebra::error::FnError;
 use puffin::codec::Codec;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use crate::claim::SshClaimInner;
+use crate::claim::{KexSecret, SshClaimInner};
 use crate::protocol::{RawSshMessageFlight, SshMessageFlight};
 use crate::ssh::message::{
-    AlgoName, ChannelId, ExchangeHash, KexEcdhReplyMessage, OnWireData, RawMessage, RawSshMessage,
-    ServiceName, SessionId, SharedSecret, SshBytes, SshMessage, SshMsgNumber, SshMsgOrdinal,
-    SshPublicKey, SshPublicKeyBlob, SshSecretKey, SshSignature, Username, VersionString,
+    AlgoName, ChannelId, ExchangeHash, KexEcdhInitMessage, KexEcdhReplyMessage, OnWireData,
+    RawMessage, RawSshMessage, ServiceName, SessionId, SharedSecret, SshBytes, SshMessage,
+    SshMsgNumber, SshMsgOrdinal, SshPublicKey, SshPublicKeyBlob, SshSecretKey, SshSignature,
+    Username, VersionString,
 };
 use crate::ssh::transcript::AlignedTranscript;
 
@@ -107,6 +122,19 @@ pub fn fn_server_ecdh_pubkey(msg: &SshMessage) -> Result<SshBytes, FnError> {
         }) => Ok(ephemeral_public_key.clone()),
         _ => Err(FnError::Malformed(
             "Expected SshMessage::KexEcdhReply".into(),
+        )),
+    }
+}
+
+/// Extract the client's ephemeral X25519 public key (Q_C) from a KexEcdhInit, e.g. a rekey's,
+/// decrypted from the client's stream (`fn_decrypted_message`).
+pub fn fn_kex_ecdh_init_pubkey(msg: &SshMessage) -> Result<SshBytes, FnError> {
+    match msg {
+        SshMessage::KexEcdhInit(KexEcdhInitMessage {
+            ephemeral_public_key,
+        }) => Ok(ephemeral_public_key.clone()),
+        _ => Err(FnError::Malformed(
+            "Expected SshMessage::KexEcdhInit".into(),
         )),
     }
 }
@@ -202,7 +230,7 @@ fn to_mpint(raw: &[u8]) -> Vec<u8> {
 /// * `i_c` — client kexinit payload (type byte + fields; use `fn_kexinit_payload`)
 /// * `i_s` — server kexinit payload
 /// * `k_s` — server host key as raw SSH outer-string bytes (use `fn_server_hostkey_raw` OR
-///   `fn_server_rsa_pubkey_bytes` for the server-attacker seed)
+///   `fn_host_attacker_trusted_pubkey_bytes` for the server-attacker seeds)
 /// * `q_c` — client ephemeral X25519 public key (32 bytes)
 /// * `q_s` — server ephemeral X25519 public key (32 bytes)
 /// * `shared_secret` — 32-byte output of `fn_ecdh_shared_secret`
@@ -625,10 +653,12 @@ pub fn fn_decrypt_flight_aesgcm(
 /// recorded as an explicit `Raw(0)` marker rather than silently dropped, so the transcript reflects
 /// that a packet was present there (see [`malformed_packet_marker`]).
 ///
-/// LIMIT — epoch 0 only: `key`/`iv` are the FIRST-KEX keys and the GCM counter starts at 0, so
-/// packets sent after a rekey (epoch >= 1, under re-derived keys) do not decrypt here; the peel
-/// stops at the first such packet. Post-rekey transcript folding is unsupported; the negotiation /
-/// plaintext-prefix signal never depends on it.
+/// Epochs: with `key`/`iv` alone (the first key exchange's keys), packets sent after a rekey
+/// (epoch >= 1, under re-derived keys) do not decrypt, and the peel stops at the first such packet.
+/// `fn_fold_s2c_transcript_epochs` and `fn_fold_c2s_transcript_epochs` go on: after each NEWKEYS of
+/// the stream, with the next epoch's keys, derived from the key-exchange secrets of the PUT's
+/// claim. The differential uses them whenever the claim carries such secrets. The negotiation /
+/// plaintext-prefix signal never depends on decryption.
 // A 2-variant cipher built once per fold on a cold path; the ~256-byte size gap between the
 // AES-128 and AES-256 states does not warrant boxing here.
 #[allow(clippy::large_enum_variant)]
@@ -721,6 +751,143 @@ pub fn fn_fold_s2c_transcript(
     key: &SshBytes,
     iv: &SshBytes,
 ) -> Result<AlignedTranscript, FnError> {
+    fold_transcript_epochs(flight, &[(key.0.clone(), iv.0.clone())])
+}
+
+/// [`fn_fold_s2c_transcript`] over every epoch of a server PUT's output, with the keys of each
+/// epoch derived from the secrets of its key exchange that `claim` carries (the PUT's last claim,
+/// the one `find_claim` resolves to): the first epoch's, then, after each NEWKEYS the PUT sent, the
+/// next one's. Nothing comes from the wire, so it also decrypts after the attacker's ECDH key or
+/// the key-exchange algorithm was mutated. An error when the claim carries no such secrets (a
+/// vendor built with an older instrumentation): [`fn_fold_transcript_first_epoch`] folds the first
+/// epoch then. The c2s mirror is [`fn_fold_c2s_transcript_epochs`].
+#[allow(clippy::borrowed_box)] // the claim type, see `fn_claim_exchange_hash`
+pub fn fn_fold_s2c_transcript_epochs(
+    flight: &RawSshMessageFlight,
+    claim: &Box<SshClaimInner>,
+) -> Result<AlignedTranscript, FnError> {
+    let epochs = claim_epochs(claim, b'D', b'B').ok_or_else(no_kex_secrets)?;
+    fold_transcript_epochs(flight, &epochs)
+}
+
+/// [`fn_fold_s2c_transcript_epochs`] for a client PUT's output (c2s: key `'C'`, IV `'A'`).
+#[allow(clippy::borrowed_box)] // the claim type, see `fn_claim_exchange_hash`
+pub fn fn_fold_c2s_transcript_epochs(
+    flight: &RawSshMessageFlight,
+    claim: &Box<SshClaimInner>,
+) -> Result<AlignedTranscript, FnError> {
+    let epochs = claim_epochs(claim, b'C', b'A').ok_or_else(no_kex_secrets)?;
+    fold_transcript_epochs(flight, &epochs)
+}
+
+/// [`fn_fold_s2c_transcript`]: the first epoch, with the recipe's keys from the wire, for a PUT
+/// whose `claim` carries no key-exchange secrets, and an error otherwise. With the epochs folds,
+/// it gives each PUT exactly one transcript: the differential compares the PUTs' transcripts as
+/// they come, and two of one PUT would not pair with one of the other.
+#[allow(clippy::borrowed_box)] // the claim type, see `fn_claim_exchange_hash`
+pub fn fn_fold_transcript_first_epoch(
+    flight: &RawSshMessageFlight,
+    claim: &Box<SshClaimInner>,
+    key: &SshBytes,
+    iv: &SshBytes,
+) -> Result<AlignedTranscript, FnError> {
+    if claim_has_epochs(claim) {
+        return Err(FnError::Malformed(
+            "the claim carries key-exchange secrets: the epochs fold decrypts".into(),
+        ));
+    }
+    fold_transcript_epochs(flight, &[(key.0.clone(), iv.0.clone())])
+}
+
+/// Whether keys derive from `kex`: it has a shared secret, and an exchange hash as long as the
+/// output of a key exchange's hash (SHA-256, SHA-384, SHA-512).
+fn derivable(kex: &KexSecret) -> bool {
+    !kex.shared_secret.is_empty() && matches!(kex.exchange_hash.len(), 32 | 48 | 64)
+}
+
+/// Whether `claim` gives the keys of its first epoch at least: what decides between the epochs
+/// folds and the first-epoch fold, which therefore never both decrypt, nor both refuse, for a
+/// claim. It derives no key (the first-epoch fold runs on every execution).
+fn claim_has_epochs(claim: &SshClaimInner) -> bool {
+    !claim.session_id.is_empty() && claim.kex_secrets.first().is_some_and(derivable)
+}
+
+fn no_kex_secrets() -> FnError {
+    FnError::Malformed("claim carries no key-exchange secrets (older instrumentation?)".into())
+}
+
+/// RFC 4253 §7.2 key derivation with the hash `D` of the key exchange: `K1 = D(K || H || id ||
+/// session_id)`, extended with `Kn = D(K || H || K1 || ... || Kn-1)`, K encoded as an mpint.
+fn derive_key_with<D: Digest>(
+    shared: &[u8],
+    h: &[u8],
+    sid: &[u8],
+    id: u8,
+    needed: usize,
+) -> Vec<u8> {
+    let k_mpint = to_mpint(shared);
+    let mut out = D::new()
+        .chain_update(&k_mpint)
+        .chain_update(h)
+        .chain_update([id])
+        .chain_update(sid)
+        .finalize()
+        .to_vec();
+    while out.len() < needed {
+        let kn = D::new()
+            .chain_update(&k_mpint)
+            .chain_update(h)
+            .chain_update(&out)
+            .finalize()
+            .to_vec();
+        out.extend_from_slice(&kn);
+    }
+    out.truncate(needed);
+    out
+}
+
+/// The key (32 bytes: AES-256-GCM, or AES-128-GCM over its first 16, see
+/// `GcmStreamCipher::candidates`) and IV (12 bytes) of the epoch of `kex`, in the direction of the
+/// letters `key_id` and `iv_id`. The hash is the key exchange's, the one whose output is as long as
+/// H: SHA-256, SHA-384 or SHA-512. `None` when keys do not derive from `kex` ([`derivable`]).
+fn epoch_key_iv(kex: &KexSecret, sid: &[u8], key_id: u8, iv_id: u8) -> Option<(Vec<u8>, Vec<u8>)> {
+    if !derivable(kex) {
+        return None;
+    }
+    let (h, k) = (kex.exchange_hash.as_slice(), kex.shared_secret.as_slice());
+    let derive = |id: u8, needed: usize| match h.len() {
+        32 => Some(derive_key_with::<Sha256>(k, h, sid, id, needed)),
+        48 => Some(derive_key_with::<Sha384>(k, h, sid, id, needed)),
+        64 => Some(derive_key_with::<Sha512>(k, h, sid, id, needed)),
+        _ => None,
+    };
+    Some((derive(key_id, 32)?, derive(iv_id, 12)?))
+}
+
+/// The keys of the epochs whose key exchange `claim` carries the secrets of, in order, up to the
+/// first it cannot derive keys for; `None` when there is none ([`claim_has_epochs`]).
+fn claim_epochs(claim: &SshClaimInner, key_id: u8, iv_id: u8) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    if !claim_has_epochs(claim) {
+        return None;
+    }
+    let epochs: Vec<_> = claim
+        .kex_secrets
+        .iter()
+        .map_while(|kex| epoch_key_iv(kex, &claim.session_id, key_id, iv_id))
+        .collect();
+    (!epochs.is_empty()).then_some(epochs)
+}
+
+/// The transcript of a PUT's outbound stream: its plaintext packets, then its encrypted packets,
+/// peeled from the start of the stream, epoch by epoch. `epochs` holds the key and IV of each, in
+/// order. After a NEWKEYS of the stream (the PUT switched its keys), the next packet is decrypted
+/// with the next epoch's keys, from counter 0, and the cipher (AES-256-GCM or AES-128-GCM) is
+/// chosen anew, since a rekey may negotiate another one. Without a next epoch, the peel goes on
+/// with the same keys, which stop at the first packet they do not authenticate.
+fn fold_transcript_epochs(
+    flight: &RawSshMessageFlight,
+    epochs: &[(Vec<u8>, Vec<u8>)],
+) -> Result<AlignedTranscript, FnError> {
     let mut messages: Vec<SshMessage> = Vec::new();
     let mut wire: Vec<u8> = Vec::new();
     for m in &flight.messages {
@@ -741,52 +908,59 @@ pub fn fn_fold_s2c_transcript(
     // doc comment). A wrong key/IV or a truncated packet stops the peel; the plaintext prefix
     // already gathered above is kept, so the negotiation signal never depends on decryption. A
     // packet that decrypts but is malformed is recorded as a `Raw(0)` marker, not dropped.
-    if iv.0.len() == 12 && !wire.is_empty() {
-        let candidates = GcmStreamCipher::candidates(&key.0);
-        if !candidates.is_empty() {
-            // The negotiated cipher is unknown until the first packet authenticates; `selected`
-            // locks onto the candidate index that works and reuses it for the rest of the stream.
-            let mut selected: Option<usize> = None;
-            let mut off = 0usize;
-            let mut counter = 0u64;
-            while off + 4 + 16 <= wire.len() {
-                let len_be: [u8; 4] = wire[off..off + 4].try_into().unwrap();
-                let enc_len = u32::from_be_bytes(len_be) as usize;
-                if off + 4 + enc_len + 16 > wire.len() {
-                    break; // truncated / not a packet boundary
-                }
-                let ct_and_tag = &wire[off + 4..off + 4 + enc_len + 16];
-                let nonce = aesgcm_nonce(&iv.0, counter);
-                let decrypted = match selected {
-                    Some(i) => candidates[i].decrypt(&nonce, ct_and_tag, &len_be),
-                    None => {
-                        let mut found = None;
-                        for (i, cand) in candidates.iter().enumerate() {
-                            if let Some(pt) = cand.decrypt(&nonce, ct_and_tag, &len_be) {
-                                selected = Some(i);
-                                found = Some(pt);
-                                break;
-                            }
-                        }
-                        found
-                    }
-                };
-                match decrypted {
-                    // Authentication/tag failure (no candidate on the first packet, or the
-                    // locked-in cipher afterwards): the stream is desynced, stop peeling.
-                    None => break,
-                    Some(pt) => {
-                        let payload = gcm_packet_payload(&pt);
-                        messages.push(
-                            payload
-                                .and_then(parse_whole_payload)
-                                .unwrap_or_else(|| malformed_packet_marker(&pt, payload)),
-                        );
+    let mut epoch = 0usize;
+    let mut off = 0usize;
+    let mut counter = 0u64;
+    // The negotiated cipher is unknown until the first packet of an epoch authenticates;
+    // `selected` locks onto the candidate index that works and reuses it for the rest of the epoch.
+    let mut selected: Option<usize> = None;
+    let mut candidates = epochs
+        .first()
+        .map_or_else(Vec::new, |(key, _)| GcmStreamCipher::candidates(key));
+    while !wire.is_empty() && off + 4 + 16 <= wire.len() {
+        let Some((_, iv)) = epochs.get(epoch) else {
+            break;
+        };
+        if iv.len() != 12 || candidates.is_empty() {
+            break;
+        }
+        let len_be: [u8; 4] = wire[off..off + 4].try_into().unwrap();
+        let enc_len = u32::from_be_bytes(len_be) as usize;
+        if off + 4 + enc_len + 16 > wire.len() {
+            break; // truncated / not a packet boundary
+        }
+        let ct_and_tag = &wire[off + 4..off + 4 + enc_len + 16];
+        let nonce = aesgcm_nonce(iv, counter);
+        let decrypted = match selected {
+            Some(i) => candidates[i].decrypt(&nonce, ct_and_tag, &len_be),
+            None => {
+                let mut found = None;
+                for (i, cand) in candidates.iter().enumerate() {
+                    if let Some(pt) = cand.decrypt(&nonce, ct_and_tag, &len_be) {
+                        selected = Some(i);
+                        found = Some(pt);
+                        break;
                     }
                 }
-                off += 4 + enc_len + 16;
-                counter += 1;
+                found
             }
+        };
+        // Authentication/tag failure (no candidate on the first packet of the epoch, or the
+        // locked-in cipher afterwards): the stream is desynced, stop peeling.
+        let Some(pt) = decrypted else { break };
+        let payload = gcm_packet_payload(&pt);
+        let msg = payload
+            .and_then(parse_whole_payload)
+            .unwrap_or_else(|| malformed_packet_marker(&pt, payload));
+        let switches_keys = matches!(msg, SshMessage::NewKeys) && epoch + 1 < epochs.len();
+        messages.push(msg);
+        off += 4 + enc_len + 16;
+        counter += 1;
+        if switches_keys {
+            epoch += 1;
+            counter = 0;
+            selected = None;
+            candidates = GcmStreamCipher::candidates(&epochs[epoch].0);
         }
     }
 
@@ -1205,8 +1379,8 @@ pub fn fn_decrypt_packet(
 
 // ── Server-attacker helpers ───────────────────────────────────────────────────
 
-/// The embedded server RSA private key in OpenSSH format (same key as put.c).
-const SERVER_HOST_KEY_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+/// hostHonest: the server PUTs' host key in OpenSSH format (the harnesses embed the same key).
+const HOST_HONEST_KEY_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABlwAAAAdzc2gtcn
 NhAAAAAwEAAQAAAYEAt64tFPuOmhkrMjTdXgD6MrLhV0BBX0gC6yp+fAaFA+Mbz+28OZ0j
 UhDV7QFL2C1b0Yz9ykb4jTzhJT5Cxi05fPZCrE+3BChvBobXF+h5kgNRLBk2EmVVSzVO1D
@@ -1247,53 +1421,15 @@ FVCIVIuCGO0unWSrPlL7FFPldcYMTy7S33HmlzIuywlUdqD8qCMbA1IP2a9+oD9SAhzk4f
 
 // ── Client identity keys ─────────────────────────────────────────────────────
 //
-// Distinct client credentials the fuzzer can present. Identity A reuses the
-// server host key (historical, keeps the pubkey seeds stable); identities B and
-// C are their own RSA-3072 keypairs. The harness authorized-keys allow-list
-// (both PUTs) grants A and B; C is deliberately NOT authorized, so presenting
-// C's key is the "unauthorized key" attack. Mutations that swap a username, a
-// pubkey blob, and/or a signature across identities are the credential-confusion
-// / impersonation surface — a cross-vendor accept/reject asymmetry is a finding.
-const CLIENT_B_KEY_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
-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
------END OPENSSH PRIVATE KEY-----";
+// The users' keys, each its own RSA-3072 keypair. The
+// harness allow-list (both PUTs) grants keyHonest to userHonest and the attacker's authorized key
+// to userAttackerAuthorized; the key of userAttackerUnauthorized is deliberately NOT authorized, so
+// presenting it is the "unauthorized key" attack. Mutations that swap a username, a pubkey blob,
+// and/or a signature across identities are the credential-confusion / impersonation surface.
 
-const CLIENT_C_KEY_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+/// The key of userAttackerUnauthorized (RSA-3072).
+
+const KEY_ATTACKER_UNAUTHORIZED_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABlwAAAAdzc2gtcn
 NhAAAAAwEAAQAAAYEA20JRPXEhu9sxw6lGkvsBe/IVSJB3JQQ/OKteg6SVzfry6NBS4Mh0
 qYl0b+1hiDqsZVfAWU8FiaraLIOUYhMPauQPfk0kCsUggUNcEQTEz/czhFyG55vza7Kwb6
@@ -1330,6 +1466,171 @@ l2cafIx/NBDk7yUA7lBKBaBp8QqcwN+QAAAMEA5Guh2YDwVjoUGWv1gX818uReyn/dpWaZ
 11ZgaK9Qw6v+MXnrbtl8p+9pdFfkvM9aDU5FT/DnZPHsOD/75wD/jLY927jRxvE3o5Bjd4
 sipW8OKh2aOJ/ercXTvLurKWkaHy8J2Cji7LgKh1QO1QAw5nRlk2SLqVbnIQaZkAgHYcgd
 EKNKslfLTRrlWvAAAAD2NsaWVudC1jQHB1ZmZpbgECAw==
+-----END OPENSSH PRIVATE KEY-----";
+
+/// hostAttackerTrusted (RSA-3072): the attacker's host key that a client facing the fuzzer trusts.
+/// The server-attacker seeds sign their KEX replies with it; a client trusting hostHonest must
+/// refuse it.
+const HOST_ATTACKER_TRUSTED_KEY_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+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
+-----END OPENSSH PRIVATE KEY-----";
+
+/// hostAttackerUntrusted (RSA-3072): a host key the attacker holds and no client trusts.
+const HOST_ATTACKER_UNTRUSTED_KEY_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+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
+75MDkFuCYUozsAAAAAAQID
+-----END OPENSSH PRIVATE KEY-----
+";
+
+/// keyHonest: userHonest's own key (RSA-3072), separate from hostHonest, so that a signature by the
+/// host key can only come from the host. Authorized for userHonest.
+const KEY_HONEST_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABlwAAAAdzc2gtcn
+NhAAAAAwEAAQAAAYEAyKN3VOanP6Zl16cPLHgcor3qjLAHDYk0rgxbp82qfb471iie/aog
+IafGLEEgQZ9Xda98bBthAzKGaSECh+r+sNreVwlxDeMJ4DrDyvtp6mYhOadZis/QIXWIMq
+RPWueyLbxwLA5pE2TpNkXfoUDq+8esgru2RbH/DsPAZcTEpGAsAt3onaeZIccLEt05rbRv
+lXFNJTQuyPMHRpnb29jIXaHKinh8K9jN+Mnx9gOqPaN6Ev02JdY2B3XwWS5pvKhfycnC3/
+d0YrghOWLi+xy82w4k9ZDoV8+V4JFG+yaB4KNdMYbDaYJ1ozyBfBH2VdY2KQcBb4F5AR0b
+2J/Fmg8qZXS2BkAzbbI2ZveRrNo+YJwDi1ZJWi8qZNfkx25ijlUv/6yz7itWaXeBOe6cGf
+B/PnOOEpjNbiTD4cWFZuBZh4+alYXR9md5GP4Nrugoh3RGSy+hexjAaSZPBm5uaAGNhQH7
+jDySkqtyVkkmoPYfRVo6jTGDonkVtT6EHn0OmtR7AAAFiN7g/o7e4P6OAAAAB3NzaC1yc2
+EAAAGBAMijd1Tmpz+mZdenDyx4HKK96oywBw2JNK4MW6fNqn2+O9Yonv2qICGnxixBIEGf
+V3WvfGwbYQMyhmkhAofq/rDa3lcJcQ3jCeA6w8r7aepmITmnWYrP0CF1iDKkT1rnsi28cC
+wOaRNk6TZF36FA6vvHrIK7tkWx/w7DwGXExKRgLALd6J2nmSHHCxLdOa20b5VxTSU0Lsjz
+B0aZ29vYyF2hyop4fCvYzfjJ8fYDqj2jehL9NiXWNgd18FkuabyoX8nJwt/3dGK4ITli4v
+scvNsOJPWQ6FfPleCRRvsmgeCjXTGGw2mCdaM8gXwR9lXWNikHAW+BeQEdG9ifxZoPKmV0
+tgZAM22yNmb3kazaPmCcA4tWSVovKmTX5MduYo5VL/+ss+4rVml3gTnunBnwfz5zjhKYzW
+4kw+HFhWbgWYePmpWF0fZneRj+Da7oKId0RksvoXsYwGkmTwZubmgBjYUB+4w8kpKrclZJ
+JqD2H0VaOo0xg6J5FbU+hB59DprUewAAAAMBAAEAAAGABLbg7ue9mRJN1CFLOC+oUgGPCk
+sPCE62s0I/uaw3yhHTcgyDpq8YOj50SbMISX+gbWE4IS+xgXtJPB00PmcL86Mdn8rPNSfE
+VudvSecWeu+kZzd8/3T25AeNOShXvg8qTeTes+BtCqJa7rc2AU8goaiK75k51fyi26L8KG
+2n7CR9iPSIiNz6nD2ovJHiOKCxAmYElQDizVy6o7aarEpTdBtMb6jMNaghRxVncBasBCsN
+GknjBq4pLsffNqBLxGNxrpGEov8ymDAqByS+FeztoicC/qDU7yXNFvdN1fpUpeX8i7/wL4
+IGh/rkKy722d2Klkb4uhw4PsLCgO7+5QRT/KaGLCD61rapVVfz4gxvULwDLdrdIL1ehH7z
+dSAOMfuBiLzIBsnfOgeKlp+aNdFyQkVAl/r9q88nmk4i1/GR5v+FXlmAve7t0lDmQ/DwBV
+UJbPLavGN1oNOH/XqTYuMQ72yXp6C/vpPR8No3EtG/l4394+DJC0sI8RGG9ZnClzjFAAAA
+wFUqKy9pyCXg8lZKq70hfLCJ6246c8wUBPFlZB9xrdjNl8HN3stKtz1GoaEMyOlAv0AjUu
+tTpQXxLk2HFI5ebZXNaOdJzP2T69D7YN8GkddQQatF3VmKkUUoeqBV/CfbmA8tn5zhf36d
++NCoJ4xxicy4qp1U6HFgPzVAn5c+4/ldZTMieAnXBT/II6kGhgvC2Huax8j/ZwUMJO2owL
+unbbJU3H/Qnx27Kg7GsvRSc3oSlg9iV2QBdAXkr45bAnIA/wAAAMEA5QzANEvVplHlMc66
+VT+xOVJhqS4QQL8UDgmHFoBkqhg+8RG2yqsX7dBOlyUVj8IXIUDkndJ+j5TH99+9puvXhe
+yEXG+w8VNSxd/Zj5GpD2fzuwJruMeRoVdMAUR2fUP0yTr1SCEPMcbFPfVeyNpkB6SuJCAE
+yPn0JmfTKgxgG2uC2t/gKjXL8xEWVLgUbDWiJqBUgaBnPznV68dv5+h4DxLzIc/2cFLNH+
+0cHbqJHqKw0GTSpCvrVgm7Il9wsW3dAAAAwQDgPu9AedRl0SMTgNijLALP9s2/mh1QdSDC
+pbJP6CQCsTi6cr4PVpWmDFq4tjol5sno5Et4j7+j/w9D+ljyf+LpcPMK3FBAyr5y2BkuQs
+cQc230OCAikkEIunPJdQaG+8S7z9frrcGiC+EuQoMS62h4rX3//xVJiFaDUmV0RRbgEv8m
+yBFeuUibw+K9fAOX/azpgHHsWTHHuISwydRycJEvuH3wAwhLZIsboIptHOZpOYtpa0BjvZ
+6RjIIOUStagjcAAAAQY2xpZW50LWEyQHB1ZmZpbgECAw==
+-----END OPENSSH PRIVATE KEY-----";
+
+/// The key of userAttackerAuthorized (RSA-3072): the attacker's own authorized account (it makes
+/// the rogue-session class expressible).
+const KEY_ATTACKER_AUTHORIZED_OPENSSH: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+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
 -----END OPENSSH PRIVATE KEY-----";
 
 /// An embedded private key, parsed once: every signature and public-key blob of a trace needs
@@ -1382,13 +1683,37 @@ impl EmbeddedKey {
     }
 }
 
-static SERVER_KEY: EmbeddedKey = EmbeddedKey::new(SERVER_HOST_KEY_OPENSSH, "server");
-static CLIENT_B_KEY: EmbeddedKey = EmbeddedKey::new(CLIENT_B_KEY_OPENSSH, "client B");
-static CLIENT_C_KEY: EmbeddedKey = EmbeddedKey::new(CLIENT_C_KEY_OPENSSH, "client C");
+// The identities' keys. The honest ones' private
+// halves are the PUTs' (the server harnesses embed hostHonest; the honest client logs in by
+// password): no symbol of the signature uses them, only tests building honest wire logs.
+static HOST_HONEST_KEY: EmbeddedKey = EmbeddedKey::new(HOST_HONEST_KEY_OPENSSH, "hostHonest");
+static HOST_ATTACKER_TRUSTED_KEY: EmbeddedKey =
+    EmbeddedKey::new(HOST_ATTACKER_TRUSTED_KEY_OPENSSH, "hostAttackerTrusted");
+static HOST_ATTACKER_UNTRUSTED_KEY: EmbeddedKey =
+    EmbeddedKey::new(HOST_ATTACKER_UNTRUSTED_KEY_OPENSSH, "hostAttackerUntrusted");
+static KEY_HONEST: EmbeddedKey = EmbeddedKey::new(KEY_HONEST_OPENSSH, "keyHonest");
+static KEY_ATTACKER_AUTHORIZED: EmbeddedKey =
+    EmbeddedKey::new(KEY_ATTACKER_AUTHORIZED_OPENSSH, "keyAttackerAuthorized");
+static KEY_ATTACKER_UNAUTHORIZED: EmbeddedKey =
+    EmbeddedKey::new(KEY_ATTACKER_UNAUTHORIZED_OPENSSH, "keyAttackerUnauthorized");
 
-/// Return the server RSA public key as a `SshPublicKey` (for use in `fn_kex_ecdh_reply`).
-pub fn fn_server_rsa_pubkey() -> Result<SshPublicKey, FnError> {
-    let key = SERVER_KEY.parsed()?;
+/// hostHonest's public key as a `SshPublicKey` (for use in `fn_kex_ecdh_reply`).
+pub fn fn_host_honest_pubkey() -> Result<SshPublicKey, FnError> {
+    host_pubkey(&HOST_HONEST_KEY)
+}
+
+/// hostAttackerTrusted's public key as a `SshPublicKey`.
+pub fn fn_host_attacker_trusted_pubkey() -> Result<SshPublicKey, FnError> {
+    host_pubkey(&HOST_ATTACKER_TRUSTED_KEY)
+}
+
+/// hostAttackerUntrusted's public key as a `SshPublicKey`.
+pub fn fn_host_attacker_untrusted_pubkey() -> Result<SshPublicKey, FnError> {
+    host_pubkey(&HOST_ATTACKER_UNTRUSTED_KEY)
+}
+
+fn host_pubkey(embedded: &EmbeddedKey) -> Result<SshPublicKey, FnError> {
+    let key = embedded.parsed()?;
     // Encode using ssh-key's wire format then parse into our SshPublicKey
     let pubkey = key.public_key();
     let wire = pubkey
@@ -1409,10 +1734,24 @@ pub fn fn_server_rsa_pubkey() -> Result<SshPublicKey, FnError> {
     })
 }
 
-/// Return the server RSA public key as raw outer-SSH-string bytes for use in
-/// the K_S position of the exchange hash.
-pub fn fn_server_rsa_pubkey_bytes() -> Result<SshBytes, FnError> {
-    let key = SERVER_KEY.parsed()?;
+/// hostHonest's public key as raw outer-SSH-string bytes, for the K_S position of the exchange
+/// hash.
+pub fn fn_host_honest_pubkey_bytes() -> Result<SshBytes, FnError> {
+    host_pubkey_bytes(&HOST_HONEST_KEY)
+}
+
+/// hostAttackerTrusted's K_S (the outer SSH string).
+pub fn fn_host_attacker_trusted_pubkey_bytes() -> Result<SshBytes, FnError> {
+    host_pubkey_bytes(&HOST_ATTACKER_TRUSTED_KEY)
+}
+
+/// hostAttackerUntrusted's K_S (the outer SSH string).
+pub fn fn_host_attacker_untrusted_pubkey_bytes() -> Result<SshBytes, FnError> {
+    host_pubkey_bytes(&HOST_ATTACKER_UNTRUSTED_KEY)
+}
+
+fn host_pubkey_bytes(embedded: &EmbeddedKey) -> Result<SshBytes, FnError> {
+    let key = embedded.parsed()?;
     let wire = key
         .public_key()
         .to_bytes()
@@ -1426,15 +1765,30 @@ pub fn fn_server_rsa_pubkey_bytes() -> Result<SshBytes, FnError> {
     Ok(SshBytes::new(out))
 }
 
-/// Sign the exchange hash with the embedded server RSA private key using rsa-sha2-256.
+/// Sign the exchange hash with hostHonest (rsa-sha2-256), as the honest server does: for tests that
+/// build honest wire logs only. Not a symbol: the attacker does not hold hostHonest.
 /// Returns the raw PKCS#1v1.5 signature bytes (without algorithm wrapper).
-pub fn fn_sign_exchange_hash(h: &ExchangeHash) -> Result<SshBytes, FnError> {
+pub fn sign_exchange_hash_honest(h: &ExchangeHash) -> Result<SshBytes, FnError> {
+    sign_exchange_hash_with(&HOST_HONEST_KEY, h)
+}
+
+/// Sign the exchange hash with hostAttackerTrusted (rsa-sha2-256).
+pub fn fn_sign_exchange_hash_attacker_trusted(h: &ExchangeHash) -> Result<SshBytes, FnError> {
+    sign_exchange_hash_with(&HOST_ATTACKER_TRUSTED_KEY, h)
+}
+
+/// Sign the exchange hash with hostAttackerUntrusted (rsa-sha2-256).
+pub fn fn_sign_exchange_hash_attacker_untrusted(h: &ExchangeHash) -> Result<SshBytes, FnError> {
+    sign_exchange_hash_with(&HOST_ATTACKER_UNTRUSTED_KEY, h)
+}
+
+fn sign_exchange_hash_with(key: &EmbeddedKey, h: &ExchangeHash) -> Result<SshBytes, FnError> {
     use rsa::pkcs1v15::SigningKey;
     use rsa::signature::{SignatureEncoding, Signer};
     use sha2::Sha256;
 
     // rsa-sha2-256 = RSASSA-PKCS1-v1_5 over SHA-256.
-    let signing_key = SigningKey::<Sha256>::new(SERVER_KEY.rsa()?.clone());
+    let signing_key = SigningKey::<Sha256>::new(key.rsa()?.clone());
     let signature = signing_key
         .try_sign(h.0.as_slice())
         .map_err(|e| FnError::Malformed(format!("signing failed: {e}")))?;
@@ -1478,6 +1832,20 @@ fn sign_userauth_with(
     service: &ServiceName,
     pubkey_blob: &SshPublicKeyBlob,
 ) -> Result<SshBytes, FnError> {
+    sign_userauth_data(key, algorithm, session_id, user, service, pubkey_blob, None)
+}
+
+/// The RFC 4252 §7 signature of a publickey request, or with `host_key` (K_S, already an SSH
+/// string) of a host-bound one (OpenSSH `PROTOCOL` §2.5), whose signed data ends with it.
+fn sign_userauth_data(
+    key: &EmbeddedKey,
+    algorithm: &AlgoName,
+    session_id: &SessionId,
+    user: &Username,
+    service: &ServiceName,
+    pubkey_blob: &SshPublicKeyBlob,
+    host_key: Option<&[u8]>,
+) -> Result<SshBytes, FnError> {
     use rsa::pkcs1v15::SigningKey;
     use rsa::signature::{SignatureEncoding, Signer};
     use sha2::{Sha256, Sha512};
@@ -1487,10 +1855,18 @@ fn sign_userauth_with(
     data.push(50u8); // SSH_MSG_USERAUTH_REQUEST
     push_ssh_string(&mut data, &user.0);
     push_ssh_string(&mut data, &service.0);
-    push_ssh_string(&mut data, b"publickey");
+    push_ssh_string(
+        &mut data,
+        if host_key.is_some() {
+            b"publickey-hostbound-v00@openssh.com".as_slice()
+        } else {
+            b"publickey"
+        },
+    );
     data.push(0x01); // has-signature = TRUE
     push_ssh_string(&mut data, &algorithm.0);
     push_ssh_string(&mut data, &pubkey_blob.0);
+    data.extend_from_slice(host_key.unwrap_or_default());
 
     let priv_key = key.rsa()?.clone();
     let signature = if algorithm.0 == b"rsa-sha2-512" {
@@ -1506,33 +1882,32 @@ fn sign_userauth_with(
     Ok(SshBytes::new(signature.to_vec()))
 }
 
-/// Client identity key A's public key blob (reuses the embedded server RSA key).
-/// This is the blob carried in a publickey USERAUTH_REQUEST and hashed (SHA-256)
-/// to the fingerprint the server records — the harness allow-list authorizes A.
-pub fn fn_client_a_pubkey_blob() -> Result<SshPublicKeyBlob, FnError> {
+/// userHonest's public key blob (keyHonest): the blob of a publickey USERAUTH_REQUEST, whose
+/// SHA-256 is the fingerprint the server allow-list authorizes for userHonest. The attacker can
+/// present it, not sign with it.
+pub fn fn_client_honest_pubkey_blob() -> Result<SshPublicKeyBlob, FnError> {
     Ok(SshPublicKeyBlob::new(
-        pubkey_blob_of(SERVER_KEY.parsed()?)?.0,
+        pubkey_blob_of(KEY_HONEST.parsed()?)?.0,
     ))
 }
 
-/// Client identity key B's public key blob. B is a distinct RSA-3072 key that the
-/// harness allow-list also authorizes — the swap target for impersonation tests.
-pub fn fn_client_b_pubkey_blob() -> Result<SshPublicKeyBlob, FnError> {
+/// userAttackerAuthorized's public key blob: the attacker's own authorized account.
+pub fn fn_client_attacker_authorized_pubkey_blob() -> Result<SshPublicKeyBlob, FnError> {
     Ok(SshPublicKeyBlob::new(
-        pubkey_blob_of(CLIENT_B_KEY.parsed()?)?.0,
+        pubkey_blob_of(KEY_ATTACKER_AUTHORIZED.parsed()?)?.0,
     ))
 }
 
-/// Client identity key C's public key blob. C is a distinct RSA-3072 key that is
-/// deliberately NOT in the harness allow-list — the "unauthorized key" attack.
-pub fn fn_client_c_pubkey_blob() -> Result<SshPublicKeyBlob, FnError> {
+/// userAttackerUnauthorized's public key blob: deliberately NOT in the harness allow-list.
+pub fn fn_client_attacker_unauthorized_pubkey_blob() -> Result<SshPublicKeyBlob, FnError> {
     Ok(SshPublicKeyBlob::new(
-        pubkey_blob_of(CLIENT_C_KEY.parsed()?)?.0,
+        pubkey_blob_of(KEY_ATTACKER_UNAUTHORIZED.parsed()?)?.0,
     ))
 }
 
-/// Sign a publickey USERAUTH_REQUEST with client identity key A.
-pub fn fn_sign_userauth(
+/// Sign a publickey USERAUTH_REQUEST with keyHonest, as the honest client could: for tests that
+/// build honest wire logs only. Not a symbol: the attacker does not hold keyHonest.
+pub fn sign_userauth_honest(
     algorithm: &AlgoName,
     session_id: &SessionId,
     user: &Username,
@@ -1540,7 +1915,7 @@ pub fn fn_sign_userauth(
     pubkey_blob: &SshPublicKeyBlob,
 ) -> Result<SshBytes, FnError> {
     sign_userauth_with(
-        &SERVER_KEY,
+        &KEY_HONEST,
         algorithm,
         session_id,
         user,
@@ -1549,8 +1924,8 @@ pub fn fn_sign_userauth(
     )
 }
 
-/// Sign a publickey USERAUTH_REQUEST with client identity key B.
-pub fn fn_sign_userauth_b(
+/// Sign a publickey USERAUTH_REQUEST with the key of userAttackerAuthorized.
+pub fn fn_sign_userauth_attacker_authorized(
     algorithm: &AlgoName,
     session_id: &SessionId,
     user: &Username,
@@ -1558,7 +1933,7 @@ pub fn fn_sign_userauth_b(
     pubkey_blob: &SshPublicKeyBlob,
 ) -> Result<SshBytes, FnError> {
     sign_userauth_with(
-        &CLIENT_B_KEY,
+        &KEY_ATTACKER_AUTHORIZED,
         algorithm,
         session_id,
         user,
@@ -1567,8 +1942,29 @@ pub fn fn_sign_userauth_b(
     )
 }
 
-/// Sign a publickey USERAUTH_REQUEST with client identity key C.
-pub fn fn_sign_userauth_c(
+/// Sign a host-bound publickey USERAUTH_REQUEST (OpenSSH `PROTOCOL` §2.5) with the key of
+/// userAttackerAuthorized, bound to the server host key `host_key` (K_S, an SSH string).
+pub fn fn_sign_userauth_hostbound_attacker_authorized(
+    algorithm: &AlgoName,
+    session_id: &SessionId,
+    user: &Username,
+    service: &ServiceName,
+    pubkey_blob: &SshPublicKeyBlob,
+    host_key: &SshBytes,
+) -> Result<SshBytes, FnError> {
+    sign_userauth_data(
+        &KEY_ATTACKER_AUTHORIZED,
+        algorithm,
+        session_id,
+        user,
+        service,
+        pubkey_blob,
+        Some(&host_key.0),
+    )
+}
+
+/// Sign a publickey USERAUTH_REQUEST with the key of userAttackerUnauthorized.
+pub fn fn_sign_userauth_attacker_unauthorized(
     algorithm: &AlgoName,
     session_id: &SessionId,
     user: &Username,
@@ -1576,7 +1972,7 @@ pub fn fn_sign_userauth_c(
     pubkey_blob: &SshPublicKeyBlob,
 ) -> Result<SshBytes, FnError> {
     sign_userauth_with(
-        &CLIENT_C_KEY,
+        &KEY_ATTACKER_UNAUTHORIZED,
         algorithm,
         session_id,
         user,
@@ -1588,34 +1984,95 @@ pub fn fn_sign_userauth_c(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ssh::message::{ServiceRequestMessage, SshMessage};
+    use crate::ssh::message::{ServiceAcceptMessage, ServiceRequestMessage, SshMessage};
+
+    /// The client harnesses' copy of keyHonest (`include/puffin/ssh_honest_client_key.h`, for the
+    /// two-PUT publickey seed) is this key: the same OpenSSH text and public-key blob. (The PKCS#1
+    /// form is checked by the seed itself: a wolfSSH client signing with another key is refused.)
+    #[test]
+    fn the_harnesses_hold_key_honest() {
+        let header = include_str!("../../include/puffin/ssh_honest_client_key.h");
+        let array = |name: &str| -> Vec<u8> {
+            let start = header.find(&format!("{name}[]")).expect(name);
+            let body = &header[start..];
+            let body = &body[body.find('{').unwrap() + 1..body.find("};").unwrap()];
+            body.split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(|t| u8::from_str_radix(t.trim_start_matches("0x"), 16).unwrap())
+                .collect()
+        };
+        let start = header.find("SSH_HONEST_CLIENT_KEY_OPENSSH[]").unwrap();
+        let text: String = header[start..header[start..].find(';').unwrap() + start]
+            .lines()
+            .skip(1)
+            .map(|l| {
+                l.trim()
+                    .trim_start_matches('"')
+                    .trim_end_matches('"')
+                    .trim_end_matches("\\n")
+                    .to_string()
+                    + "\n"
+            })
+            .collect();
+        assert_eq!(text.trim_end(), KEY_HONEST_OPENSSH.trim_end());
+        assert_eq!(
+            array("SSH_HONEST_CLIENT_KEY_BLOB"),
+            fn_client_honest_pubkey_blob().unwrap().0
+        );
+        assert!(
+            array("SSH_HONEST_CLIENT_KEY_DER").len() > 1000,
+            "an RSA-3072 PKCS#1 key"
+        );
+    }
 
     #[test]
     fn client_identities_load_and_are_distinct() {
-        // Guards against a copy-paste error in the embedded B/C PEMs: each key
-        // must parse, yield an ssh-rsa publickey blob, and be distinct from the
-        // others (A reuses the server key, B and C are their own keypairs).
-        let a = fn_client_a_pubkey_blob().expect("A blob");
-        let b = fn_client_b_pubkey_blob().expect("B blob");
-        let c = fn_client_c_pubkey_blob().expect("C blob");
-        for (name, blob) in [("A", &a), ("B", &b), ("C", &c)] {
+        // Guards against a copy-paste error in the embedded PEMs: each key must parse, yield an
+        // ssh-rsa publickey blob, and be distinct from the others.
+        let honest = fn_client_honest_pubkey_blob().expect("keyHonest");
+        let authorized =
+            fn_client_attacker_authorized_pubkey_blob().expect("keyAttackerAuthorized");
+        let unauthorized =
+            fn_client_attacker_unauthorized_pubkey_blob().expect("keyAttackerUnauthorized");
+        for (name, blob) in [
+            ("honest", &honest),
+            ("authorized", &authorized),
+            ("unauthorized", &unauthorized),
+        ] {
             assert!(
                 blob.0.windows(7).any(|w| w == b"ssh-rsa"),
-                "identity {name} blob is not an ssh-rsa key"
+                "{name} blob is not an ssh-rsa key"
             );
         }
-        assert_ne!(a.0, b.0, "A and B must differ");
-        assert_ne!(a.0, c.0, "A and C must differ");
-        assert_ne!(b.0, c.0, "B and C must differ");
-
+        assert_ne!(honest.0, authorized.0);
+        assert_ne!(honest.0, unauthorized.0);
+        assert_ne!(authorized.0, unauthorized.0);
+        // the three host keys too
+        let hosts = [
+            fn_host_honest_pubkey_bytes().unwrap(),
+            fn_host_attacker_trusted_pubkey_bytes().unwrap(),
+            fn_host_attacker_untrusted_pubkey_bytes().unwrap(),
+        ];
+        assert!(hosts[0] != hosts[1] && hosts[0] != hosts[2] && hosts[1] != hosts[2]);
         // Each identity signs the RFC 4252 §7 blob with its own key without error.
         let sid = SessionId::new(vec![7u8; 32]);
-        let user = Username::new(b"user".to_vec());
+        let user = Username::new(b"userAttackerAuthorized".to_vec());
         let svc = ServiceName::new(b"ssh-connection".to_vec());
         let algorithm = AlgoName::new(b"rsa-sha2-256".to_vec());
-        assert!(fn_sign_userauth(&algorithm, &sid, &user, &svc, &a).is_ok());
-        assert!(fn_sign_userauth_b(&algorithm, &sid, &user, &svc, &b).is_ok());
-        assert!(fn_sign_userauth_c(&algorithm, &sid, &user, &svc, &c).is_ok());
+        assert!(sign_userauth_honest(&algorithm, &sid, &user, &svc, &honest).is_ok());
+        assert!(
+            fn_sign_userauth_attacker_authorized(&algorithm, &sid, &user, &svc, &authorized)
+                .is_ok()
+        );
+        assert!(fn_sign_userauth_attacker_unauthorized(
+            &algorithm,
+            &sid,
+            &user,
+            &svc,
+            &unauthorized
+        )
+        .is_ok());
     }
 
     /// The signed data names the algorithm, and the algorithm selects the hash (RFC 8332 §3).
@@ -1626,7 +2083,7 @@ mod tests {
         use rsa::{BigUint, RsaPublicKey};
         use sha2::Sha512;
 
-        let key = SERVER_KEY.parsed().unwrap();
+        let key = KEY_ATTACKER_AUTHORIZED.parsed().unwrap();
         let ssh_key::private::KeypairData::Rsa(rsa_key) = key.key_data() else {
             panic!("the test key is RSA");
         };
@@ -1641,9 +2098,9 @@ mod tests {
         );
 
         let sid = SessionId::new(vec![7u8; 32]);
-        let user = Username::new(b"user".to_vec());
+        let user = Username::new(b"userAttackerAuthorized".to_vec());
         let svc = ServiceName::new(b"ssh-connection".to_vec());
-        let blob = fn_client_a_pubkey_blob().unwrap();
+        let blob = fn_client_attacker_authorized_pubkey_blob().unwrap();
         let signed_data = |algorithm: &[u8]| {
             let mut data = Vec::new();
             push_ssh_string(&mut data, &sid.0);
@@ -1658,7 +2115,8 @@ mod tests {
         };
         let sign = |algorithm: &[u8]| {
             let name = AlgoName::new(algorithm.to_vec());
-            let signature = fn_sign_userauth(&name, &sid, &user, &svc, &blob).unwrap();
+            let signature =
+                fn_sign_userauth_attacker_authorized(&name, &sid, &user, &svc, &blob).unwrap();
             Signature::try_from(&signature.0[..]).unwrap()
         };
 
@@ -1937,5 +2395,145 @@ mod tests {
         // Fewer than the 4 padding bytes RFC 4253 §6 requires: invalid, even if it would parse.
         let short_padding = [&[3][..], &service, &[0x5a; 3]].concat();
         assert_eq!(fold(&short_padding), marker(0, &short_padding));
+    }
+
+    /// A claim carrying the secrets of `n` distinct key exchanges with `h_len`-byte exchange
+    /// hashes; its session id is the first one's H.
+    fn claim_with_kex_secrets(n: usize, h_len: usize) -> Box<SshClaimInner> {
+        let secrets: Vec<KexSecret> = (0..n)
+            .map(|i| KexSecret {
+                exchange_hash: (0..h_len)
+                    .map(|b| (b as u8).wrapping_mul(7).wrapping_add(31 * i as u8))
+                    .collect(),
+                shared_secret: (0..32)
+                    .map(|b| (b as u8).wrapping_add(0x40 + i as u8))
+                    .collect(),
+            })
+            .collect();
+        Box::new(SshClaimInner {
+            session_id: secrets[0].exchange_hash.clone(),
+            kex_secrets: secrets,
+            ..Default::default()
+        })
+    }
+
+    fn service_accept() -> SshMessage {
+        SshMessage::ServiceAccept(ServiceAcceptMessage {
+            service_name: SshBytes::new(b"ssh-userauth".to_vec()),
+        })
+    }
+
+    /// What a server PUT sends: the messages of `epochs[i]` encrypted with the s2c keys of the
+    /// claim's i-th key exchange, each epoch from counter 0.
+    fn s2c_flight(claim: &SshClaimInner, epochs: &[Vec<SshMessage>]) -> RawSshMessageFlight {
+        let mut messages = Vec::new();
+        for (i, msgs) in epochs.iter().enumerate() {
+            let (key, iv) =
+                epoch_key_iv(&claim.kex_secrets[i], &claim.session_id, b'D', b'B').unwrap();
+            let (key, iv) = (SshBytes::new(key), SshBytes::new(iv));
+            for (counter, msg) in msgs.iter().enumerate() {
+                messages.push(fn_encrypt_packet_aesgcm(msg, &key, &iv, &(counter as u32)).unwrap());
+            }
+        }
+        RawSshMessageFlight { messages }
+    }
+
+    #[test]
+    fn the_epochs_fold_switches_to_the_next_keys_after_each_newkeys() {
+        let claim = claim_with_kex_secrets(3, 32);
+        let epochs = vec![
+            vec![service_accept(), SshMessage::NewKeys],
+            vec![service_accept(), SshMessage::NewKeys],
+            vec![service_accept()],
+        ];
+        let flight = s2c_flight(&claim, &epochs);
+        assert_eq!(
+            fn_fold_s2c_transcript_epochs(&flight, &claim).unwrap(),
+            AlignedTranscript::from_messages(epochs.concat())
+        );
+
+        // The secrets of the first two key exchanges only: the peel stops at the third epoch.
+        let mut first_two = claim.clone();
+        first_two.kex_secrets.truncate(2);
+        assert_eq!(
+            fn_fold_s2c_transcript_epochs(&flight, &first_two).unwrap(),
+            AlignedTranscript::from_messages(epochs[..2].concat())
+        );
+
+        // The c2s fold derives other keys: it decrypts none of this s2c stream.
+        assert!(fn_fold_c2s_transcript_epochs(&flight, &claim).is_err());
+    }
+
+    #[test]
+    fn exactly_one_of_the_two_folds_decrypts_for_a_claim() {
+        let claim = claim_with_kex_secrets(1, 32);
+        let flight = s2c_flight(&claim, &[vec![service_accept(), SshMessage::NewKeys]]);
+        let (key, iv) = epoch_key_iv(&claim.kex_secrets[0], &claim.session_id, b'D', b'B').unwrap();
+        let (key, iv) = (SshBytes::new(key), SshBytes::new(iv));
+        let decrypted =
+            AlignedTranscript::from_messages(vec![service_accept(), SshMessage::NewKeys]);
+
+        // With key-exchange secrets: the epochs fold, not the first-epoch one.
+        assert_eq!(
+            fn_fold_s2c_transcript_epochs(&flight, &claim).unwrap(),
+            decrypted
+        );
+        assert!(fn_fold_transcript_first_epoch(&flight, &claim, &key, &iv).is_err());
+
+        // Without (a vendor with the older instrumentation): the first-epoch fold, with the
+        // recipe's keys.
+        let older = Box::new(SshClaimInner {
+            session_id: claim.session_id.clone(),
+            ..Default::default()
+        });
+        assert!(fn_fold_s2c_transcript_epochs(&flight, &older).is_err());
+        assert_eq!(
+            fn_fold_transcript_first_epoch(&flight, &older, &key, &iv).unwrap(),
+            decrypted
+        );
+    }
+
+    #[test]
+    fn the_epoch_keys_derive_with_the_hash_of_the_key_exchange() {
+        // SHA-256 (a 32-byte H): the derivation of the AES-GCM key and IV functions.
+        let claim = claim_with_kex_secrets(1, 32);
+        let secret = &claim.kex_secrets[0];
+        let (key, iv) = epoch_key_iv(secret, &claim.session_id, b'D', b'B').unwrap();
+        let shared = SharedSecret::new(secret.shared_secret.clone());
+        let h = ExchangeHash::new(secret.exchange_hash.clone());
+        let sid = SessionId::new(claim.session_id.clone());
+        assert_eq!(key, fn_derive_aes_key_s2c(&shared, &h, &sid).unwrap().0);
+        assert_eq!(iv, fn_derive_iv_s2c(&shared, &h, &sid).unwrap().0);
+
+        // SHA-512 (a 64-byte H): K1 = SHA-512(K || H || id || session_id), cut to length.
+        let claim = claim_with_kex_secrets(1, 64);
+        let secret = &claim.kex_secrets[0];
+        let (key, iv) = epoch_key_iv(secret, &claim.session_id, b'D', b'B').unwrap();
+        let k1 = |id: u8| {
+            Sha512::new()
+                .chain_update(to_mpint(&secret.shared_secret))
+                .chain_update(&secret.exchange_hash)
+                .chain_update([id])
+                .chain_update(&claim.session_id)
+                .finalize()
+                .to_vec()
+        };
+        assert_eq!(key, k1(b'D')[..32]);
+        assert_eq!(iv, k1(b'B')[..12]);
+
+        // K given with a leading zero (wolfSSH may keep one, BN_bn2bin never does): the same keys.
+        let mut padded = secret.clone();
+        padded.shared_secret.insert(0, 0);
+        assert_eq!(
+            epoch_key_iv(&padded, &claim.session_id, b'D', b'B'),
+            Some((key, iv))
+        );
+
+        // An exchange hash of no key-exchange hash's length: no keys.
+        let claim = claim_with_kex_secrets(1, 20);
+        assert_eq!(
+            epoch_key_iv(&claim.kex_secrets[0], &claim.session_id, b'D', b'B'),
+            None
+        );
     }
 }

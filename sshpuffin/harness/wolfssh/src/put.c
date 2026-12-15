@@ -16,10 +16,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+/* The library's build options that change wolfSSH's declarations (WOLFSSH_KEYBOARD_INTERACTIVE adds
+ * WS_UserAuthData's `keyboard` member, and settings.h its limits): puffin-build writes them, from
+ * the configured library, into this header (vendors/wolfssh/features_header.cmake), since wolfSSH
+ * keeps them in its CFLAGS. First, before any wolfSSH header. A build made before it has none: the
+ * harness then has no keyboard-interactive, nor does such a library. */
+#if __has_include(<wolfssh/puffin_features.h>)
+#include <wolfssh/puffin_features.h>
+#endif
 #include <wolfssh/error.h>
 #include <wolfssh/ssh.h>
 #include <wolfssh/version.h>
@@ -29,20 +38,38 @@
 #include "bindings.h"
 #include "server_key.h"
 #include <puffin/ssh_authorized_creds.h>
+#include <puffin/ssh_honest_client_key.h>
 
 /*
  * Claim instrumentation (HAS_CLAIMS). Set iff the vendored wolfSSH carries the
  * PUFFIN session-id patch (puffin-build/vendors/wolfssh/instrument_claims.cmake).
  * The accessor exposes the SSH session id (exchange hash H) from the internal
  * WOLFSSH struct — not in any public wolfSSH header — so the decryption recipe
- * can derive the server-to-client keys. Declared weak so a plain (non-patched)
- * wolfSSH still links; then the call resolves to NULL and session_id stays
- * empty. Pure observation; never affects the protocol path.
+ * can derive the server-to-client keys; a second one the secrets of the key exchange behind the
+ * outbound keys, from which the differential derives the keys of every epoch, also after a rekey.
+ * Declared weak so a plain (non-patched) wolfSSH still links; then the call resolves to NULL and
+ * session_id stays empty (or, with an older patch, the claims carry no key-exchange secrets).
+ * Pure observation; never affects the protocol path.
  */
 #ifdef HAS_CLAIMS
 extern int puffin_wolfssh_get_session_id(WOLFSSH *ssh, const unsigned char **out, unsigned int *len)
     __attribute__((weak));
+/* Client-side safety accessor of the CVE-2025-14942 claim oracle (same instrument). */
+extern int puffin_wolfssh_authed_while_keying(WOLFSSH *ssh) __attribute__((weak));
+/* ... and of the CVE-2025-11625 one. */
+extern int puffin_wolfssh_client_keyed(WOLFSSH *ssh) __attribute__((weak));
+/* Server-side safety accessor of the entity-auth invariant S1. */
+extern int puffin_wolfssh_server_user_authed(WOLFSSH *ssh) __attribute__((weak));
+extern int puffin_wolfssh_get_kex_secret(WOLFSSH *ssh,
+                                         const unsigned char **h,
+                                         unsigned int *h_len,
+                                         const unsigned char **k,
+                                         unsigned int *k_len) __attribute__((weak));
 #endif /* HAS_CLAIMS */
+/* The key log of the wire tap (instrument_keylog.cmake), independent of the claim instrument;
+ * absent (NULL) on a build without it. */
+extern size_t puffin_wolfssh_keylog_take(WOLFSSH *ssh, unsigned char *buf, size_t cap)
+    __attribute__((weak));
 
 /* ── Internal state ──────────────────────────────────────────────────────── */
 
@@ -67,9 +94,20 @@ struct AGENT_TYPE
     PutState state;
     char state_desc[256];
 
-    const CLAIMER_CB *claimer; /* registered claim callback, or NULL */
-    bool claim_emitted;        /* guard so the completion claim fires once */
-    bool kex_claim_emitted;    /* guard so the post-KEX (session-id) claim fires once */
+    const CLAIMER_CB *claimer;      /* registered claim callback, or NULL */
+    bool claim_emitted;             /* guard so the completion claim fires once */
+    bool kex_claim_emitted;         /* guard so the post-KEX (session-id) claim fires once */
+    bool auth_while_keying_emitted; /* guard so the CVE-2025-14942 safety claim fires once */
+    bool host_key_checked;          /* the client's host-key-check callback ran (CVE-2025-11625) */
+    uint8_t pin[1024];              /* client: the pinned host-key blob, if pin_len > 0 */
+    size_t pin_len;
+    bool host_auth_skipped_emitted; /* guard so the CVE-2025-11625 safety claim fires once */
+    bool auth_approved; /* SERVER: this harness approved a credential (entity-auth S1) */
+    bool user_auth_unapproved_emitted; /* guard so the S1 safety claim fires once */
+    /* The secrets of each key exchange so far, recorded once the outbound keys switched to it
+       (track_kex_secrets); every claim carries them. */
+    SSH_KEX_SECRET kex_secrets[SSH_CLAIM_MAX_KEX];
+    uint8_t kex_count;
 
     /* Authentication belief recorded by the userauth callback (server side). */
     char auth_method[SSH_CLAIM_STR_LEN];
@@ -129,12 +167,12 @@ static int fwd_callback(WS_FwdCbAction action, void *ctx, const char *address, w
 
 /* ── auth callback: enforce the shared authorization boundary ─────────────── */
 
-/* The CLIENT role logs in as identity A ("user"/"test", the first entry of the
+/* The CLIENT role logs in as the honest client's account ("userHonest"/"passwordHonest", in the
  * shared allow-list), exactly like the libssh client harness, so a real client
  * PUT authenticates against a real server PUT (two-party relay seeds). It was
  * "password" — not authorized — so wolfSSH-client vs wolfSSH-server looped on
  * USERAUTH_FAILURE forever. */
-static const char WOLFSSH_AUTH_PASSWORD[] = "test";
+static const char WOLFSSH_AUTH_PASSWORD[] = "passwordHonest";
 
 static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
 {
@@ -151,6 +189,41 @@ static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
         {
             authData->sf.password.password = (const uint8_t *)WOLFSSH_AUTH_PASSWORD;
             authData->sf.password.passwordSz = (uint32_t)(sizeof(WOLFSSH_AUTH_PASSWORD) - 1);
+        }
+#ifdef WOLFSSH_KEYBOARD_INTERACTIVE
+        /* Keyboard-interactive (RFC 4256): every prompt of the INFO_REQUEST is
+           answered with the password, as the libssh client harness answers. (wolfSSH's client
+           takes this method whenever the server lists it.) */
+        if (authType == WOLFSSH_USERAUTH_KEYBOARD && authData != NULL)
+        {
+            /* wolfSSH reads them after the callback returns; per thread, as the agents of the
+               in-process tests run in several */
+            static _Thread_local byte *answers[WOLFSSH_MAX_PROMPTS];
+            static _Thread_local word32 answer_lengths[WOLFSSH_MAX_PROMPTS];
+            word32 n = authData->sf.keyboard.promptCount;
+            if (n > WOLFSSH_MAX_PROMPTS)
+                return WOLFSSH_USERAUTH_FAILURE;
+            for (word32 k = 0; k < n; ++k)
+            {
+                answers[k] = (byte *)WOLFSSH_AUTH_PASSWORD;
+                answer_lengths[k] = (word32)(sizeof(WOLFSSH_AUTH_PASSWORD) - 1);
+            }
+            authData->sf.keyboard.responseCount = n;
+            authData->sf.keyboard.responses = answers;
+            authData->sf.keyboard.responseLengths = answer_lengths;
+        }
+#endif
+        /* publickey: userHonest's key keyHonest, which wolfSSH's client
+           asks for where the server lists publickey and not password (it signs directly). */
+        if (authType == WOLFSSH_USERAUTH_PUBLICKEY && authData != NULL)
+        {
+            static const byte rsa[] = "ssh-rsa";
+            authData->sf.publicKey.publicKeyType = rsa;
+            authData->sf.publicKey.publicKeyTypeSz = (word32)(sizeof(rsa) - 1);
+            authData->sf.publicKey.publicKey = SSH_HONEST_CLIENT_KEY_BLOB;
+            authData->sf.publicKey.publicKeySz = (word32)sizeof(SSH_HONEST_CLIENT_KEY_BLOB);
+            authData->sf.publicKey.privateKey = SSH_HONEST_CLIENT_KEY_DER;
+            authData->sf.publicKey.privateKeySz = (word32)sizeof(SSH_HONEST_CLIENT_KEY_DER);
         }
         return WOLFSSH_USERAUTH_SUCCESS;
     }
@@ -181,6 +254,39 @@ static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
     memcpy(user, authData->username, authData->usernameSz);
     user[authData->usernameSz] = '\0';
 
+#ifdef WOLFSSH_KEYBOARD_INTERACTIVE
+    /* Keyboard-interactive (RFC 4256), as the libssh harness: the request gets one
+       prompt, the password (SETUP); the response is checked against the shared (user, password)
+       allow-list. wolfSSH itself refuses a response whose number of answers is not the number of
+       prompts. */
+    if (authType == WOLFSSH_USERAUTH_KEYBOARD_SETUP)
+    {
+        static byte *prompts[] = {(byte *)"Password: "};
+        static word32 prompt_lengths[] = {10};
+        static byte echo[] = {0};
+        memset(&authData->sf.keyboard, 0, sizeof(authData->sf.keyboard));
+        authData->sf.keyboard.promptCount = 1;
+        authData->sf.keyboard.prompts = prompts;
+        authData->sf.keyboard.promptLengths = prompt_lengths;
+        authData->sf.keyboard.promptEcho = echo;
+        return WOLFSSH_USERAUTH_SUCCESS;
+    }
+    if (authType == WOLFSSH_USERAUTH_KEYBOARD)
+    {
+        if (authData->sf.keyboard.responseCount != 1 || authData->sf.keyboard.responses == NULL ||
+            !ssh_creds_password_authorized(user,
+                                           authData->sf.keyboard.responses[0],
+                                           authData->sf.keyboard.responseLengths[0]))
+            return WOLFSSH_USERAUTH_INVALID_PASSWORD;
+        snprintf(agent->auth_method, sizeof(agent->auth_method), "keyboard-interactive");
+        snprintf(agent->auth_user, sizeof(agent->auth_user), "%s", user);
+        agent->auth_key_fp_len = 0;
+        agent->auth_approved = true; /* entity-auth S1, as a password's approval */
+        emit_handshake_claim(agent);
+        return WOLFSSH_USERAUTH_SUCCESS;
+    }
+#endif
+
     if (authType == WOLFSSH_USERAUTH_PUBLICKEY)
     {
         uint8_t fp[32];
@@ -203,6 +309,13 @@ static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
     }
     else if (authType == WOLFSSH_USERAUTH_PASSWORD)
     {
+        /* A password-change request (RFC 4252 §8): the allow-list is fixed, so this server changes
+           no password, and USERAUTH_FAILURE says so. Granting it while ignoring the new password
+           would claim a change the server did not make (UA6), a choice of this
+           harness and not of wolfSSH, which shows the request to the application. (libssh's server
+           API does not show it: its harness cannot refuse, and libssh grants the old password.) */
+        if (authData->sf.password.hasNewPassword)
+            return WOLFSSH_USERAUTH_FAILURE;
         if (!ssh_creds_password_authorized(user,
                                            authData->sf.password.password,
                                            authData->sf.password.passwordSz))
@@ -211,6 +324,7 @@ static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
         snprintf(agent->auth_method, sizeof(agent->auth_method), "password");
         snprintf(agent->auth_user, sizeof(agent->auth_user), "%s", user);
         agent->auth_key_fp_len = 0;
+        agent->auth_approved = true; /* entity-auth S1: the only approval of a password */
         /* Emit the completion claim HERE, at auth success — not at
            wolfSSH_accept()==WS_SUCCESS, which for a server only fires after a
            channel is opened. The differential corpus is auth-complete (no channel
@@ -225,6 +339,28 @@ static int auth_callback(uint8_t authType, WS_UserAuthData *authData, void *ctx)
     return WOLFSSH_USERAUTH_FAILURE;
 }
 
+/* The methods the server lists in USERAUTH_FAILURE (see its registration): its descriptor's
+ * (SSH_LOGIN_METHOD). A build without keyboard-interactive lists the default for it: it cannot
+ * serve it. */
+static int auth_types_callback(WOLFSSH *ssh, void *ctx)
+{
+    (void)ssh;
+    AGENT agent = (AGENT)ctx;
+    switch (agent != NULL ? agent->descriptor.login_method : SSH_LOGIN_DEFAULT)
+    {
+    case SSH_LOGIN_PASSWORD:
+        return WOLFSSH_USERAUTH_PASSWORD;
+#ifdef WOLFSSH_KEYBOARD_INTERACTIVE
+    case SSH_LOGIN_KEYBOARD_INTERACTIVE:
+        return WOLFSSH_USERAUTH_KEYBOARD;
+#endif
+    case SSH_LOGIN_PUBLICKEY:
+        return WOLFSSH_USERAUTH_PUBLICKEY;
+    default:
+        return WOLFSSH_USERAUTH_PUBLICKEY | WOLFSSH_USERAUTH_PASSWORD;
+    }
+}
+
 /* wolfSSH calls this once it has checked a publickey signature: only then is the
  * attempt auth_callback approved an authentication. */
 static int auth_result_callback(uint8_t result, WS_UserAuthData *authData, void *ctx)
@@ -237,6 +373,8 @@ static int auth_result_callback(uint8_t result, WS_UserAuthData *authData, void 
         memcpy(agent->auth_user, agent->pending_user, sizeof(agent->auth_user));
         memcpy(agent->auth_key_fp, agent->pending_key_fp, sizeof(agent->auth_key_fp));
         agent->auth_key_fp_len = sizeof(agent->auth_key_fp);
+        agent->auth_approved =
+            true; /* entity-auth S1: wolfSSH verified the signature, we approve */
         emit_handshake_claim(agent); /* see the password branch: emit at auth success */
     }
     return WS_SUCCESS;
@@ -246,17 +384,45 @@ static int auth_result_callback(uint8_t result, WS_UserAuthData *authData, void 
    client rejects the (fuzzer-supplied) host key and aborts the handshake. */
 static int public_key_check_callback(const uint8_t *publicKey, uint32_t publicKeySz, void *ctx)
 {
-    (void)publicKey;
-    (void)publicKeySz;
-    (void)ctx;
-    return 0; /* 0 = accept */
+    /* Only DoKexDhReply calls it, after checking the server's signature over H: record that the
+       host key was checked, for the CVE-2025-11625 oracle. ctx is the AGENT. */
+    AGENT agent = (AGENT)ctx;
+    if (agent == NULL)
+        return 0;
+    agent->host_key_checked = true;
+    /* Host-key pinning: with a pin, only the pinned key is accepted. */
+    if (agent->pin_len > 0 && (publicKeySz != agent->pin_len || publicKey == NULL ||
+                               memcmp(publicKey, agent->pin, agent->pin_len) != 0))
+        return -1; /* reject */
+    return 0;      /* 0 = accept */
 }
 
 /* ── PUT interface table ─────────────────────────────────────────────────── */
 
+/* The key log of the wire tap: pure observation, see instrument_keylog.cmake. */
+static size_t wolfssh_take_keylog(AGENT agent, uint8_t *buf, size_t cap)
+{
+    if (agent == NULL || agent->ssh == NULL || buf == NULL || puffin_wolfssh_keylog_take == NULL)
+        return 0;
+    return puffin_wolfssh_keylog_take(agent->ssh, buf, cap);
+}
+
+/* What add_inbound delivered that wolfSSH has not read yet: the receive queue of its end of the
+ * socketpair (see unread_inbound in ssh.h). */
+static size_t wolfssh_unread_inbound(AGENT agent)
+{
+    int n = 0;
+    if (agent == NULL || agent->state == PUT_STATE_ERROR || agent->put_fd < 0 ||
+        ioctl(agent->put_fd, FIONREAD, &n) < 0 || n < 0)
+        return 0;
+    return (size_t)n;
+}
+
 static const SSH_PUT_INTERFACE WOLFSSH_PUT = {
     .create = wolfssh_create,
     .rng_reseed = wolfssh_rng_reseed,
+    .take_keylog = wolfssh_take_keylog,
+    .unread_inbound = wolfssh_unread_inbound,
     .agent_interface =
         {
             .destroy = wolfssh_destroy,
@@ -363,6 +529,12 @@ static AGENT wolfssh_create(const SSH_AGENT_DESCRIPTOR *descriptor)
     {
         wolfSSH_SetUserAuth(ctx, auth_callback);
         wolfSSH_SetUserAuthResult(ctx, auth_result_callback);
+        /* The methods USERAUTH_FAILURE lists stay "publickey,password" by default, as without
+           keyboard-interactive and as the libssh harness lists them: the differential corpus's
+           bytes and the clients' choices do not change. wolfSSH serves a keyboard-interactive
+           request anyway (the list is only advertised). A descriptor's login method lists that one
+           alone. */
+        wolfSSH_SetUserAuthTypes(ctx, auth_types_callback);
         /* Gate forwarding on the shared (host,port) allow-list so a forward
          * accept/reject asymmetry vs libssh is a real differential. Unconditional
          * (see fwd_callback): WOLFSSH_FWD is not visible at harness-compile time. */
@@ -395,7 +567,7 @@ static AGENT wolfssh_create(const SSH_AGENT_DESCRIPTOR *descriptor)
         /* Client also uses the userauth callback — here to PROVIDE a password. */
         wolfSSH_SetUserAuth(ctx, auth_callback);
         /* A username is required before connect. */
-        wolfSSH_SetUsername(ssh, "user");
+        wolfSSH_SetUsername(ssh, "userHonest");
         /* Accept the server's host key (fuzzer-supplied) rather than rejecting. */
         wolfSSH_CTX_SetPublicKeyCheck(ctx, public_key_check_callback);
     }
@@ -412,7 +584,13 @@ static AGENT wolfssh_create(const SSH_AGENT_DESCRIPTOR *descriptor)
         return NULL;
     }
     agent->name = descriptor->name;
-    agent->descriptor = *descriptor;
+    agent->descriptor = *descriptor; /* its pin pointers are dangling after create: not used */
+    if (descriptor->role == SSH_CLIENT && descriptor->host_key_pin != NULL &&
+        descriptor->host_key_pin_len <= sizeof(agent->pin))
+    {
+        memcpy(agent->pin, descriptor->host_key_pin, descriptor->host_key_pin_len);
+        agent->pin_len = descriptor->host_key_pin_len;
+    }
     agent->fuzz_fd = fuzz_fd;
     agent->put_fd = put_fd;
     agent->ctx = ctx;
@@ -423,6 +601,7 @@ static AGENT wolfssh_create(const SSH_AGENT_DESCRIPTOR *descriptor)
      * authentication belief (method / user / verified-key fingerprint). */
     wolfSSH_SetUserAuthCtx(ssh, agent);
     wolfSSH_SetUserAuthResultCtx(ssh, agent);
+    wolfSSH_SetPublicKeyCheckCtx(ssh, agent);
     return agent;
 }
 
@@ -498,13 +677,70 @@ static void drain_extended_data(AGENT agent, word32 channel_id)
 
 /* ── claim emission ──────────────────────────────────────────────────────── */
 
+/* wolfSSH_GetText, the negotiated algorithm names, exists from 1.4.18 on. Before it (the held-out
+   1.4.16 and 1.4.17 builds), the claims carry no algorithm names, and the post-KEX claim waits for
+   the session id only. The wire oracle needs neither: it reads the negotiation off the wire. */
+#if defined(LIBWOLFSSH_VERSION_HEX) && LIBWOLFSSH_VERSION_HEX < 0x01004018
+#define PUFFIN_NO_GETTEXT 1
+typedef enum
+{
+    WOLFSSH_TEXT_KEX_ALGO,
+    WOLFSSH_TEXT_CRYPTO_IN_CIPHER,
+    WOLFSSH_TEXT_CRYPTO_OUT_CIPHER,
+    WOLFSSH_TEXT_CRYPTO_IN_MAC,
+    WOLFSSH_TEXT_CRYPTO_OUT_MAC
+} WS_Text;
+#endif
+
 /* Write the negotiated text value identified by <id> into a fixed claim buffer. */
 static void claim_get_text(AGENT agent, WS_Text id, char *dst)
 {
     dst[0] = '\0';
+#ifndef PUFFIN_NO_GETTEXT
     /* wolfSSH_GetText returns the number of chars that would be written; it may
        exceed the buffer (truncation) but never overruns it. */
     (void)wolfSSH_GetText(agent->ssh, id, dst, SSH_CLAIM_STR_LEN);
+#else
+    (void)agent;
+    (void)id;
+#endif
+}
+
+#ifdef HAS_CLAIMS
+/* Record the secrets of the key exchange behind the outbound keys if they are new: the first key
+ * exchange's, or a rekey's once this agent has sent its NEWKEYS. True when it recorded one. */
+static bool record_kex_secret(AGENT agent)
+{
+    if (puffin_wolfssh_get_kex_secret == NULL || agent->kex_count >= SSH_CLAIM_MAX_KEX)
+        return false;
+    const unsigned char *h = NULL;
+    const unsigned char *k = NULL;
+    unsigned int h_len = 0;
+    unsigned int k_len = 0;
+    if (puffin_wolfssh_get_kex_secret(agent->ssh, &h, &h_len, &k, &k_len) != 0 || h == NULL ||
+        k == NULL || h_len == 0 || h_len > sizeof(agent->kex_secrets[0].h) || k_len == 0 ||
+        k_len > sizeof(agent->kex_secrets[0].k))
+        return false;
+    if (agent->kex_count > 0)
+    {
+        const SSH_KEX_SECRET *last = &agent->kex_secrets[agent->kex_count - 1];
+        if (last->h_len == h_len && memcmp(last->h, h, h_len) == 0)
+            return false; /* the key exchange already recorded */
+    }
+    SSH_KEX_SECRET *secret = &agent->kex_secrets[agent->kex_count++];
+    memcpy(secret->h, h, h_len);
+    secret->h_len = (uint8_t)h_len;
+    memcpy(secret->k, k, k_len);
+    secret->k_len = (uint16_t)k_len;
+    return true;
+}
+#endif /* HAS_CLAIMS */
+
+/* Every claim carries the secrets of the key exchanges recorded so far. */
+static void claim_set_kex_secrets(AGENT agent, Claim *claim)
+{
+    memcpy(claim->kex_secrets, agent->kex_secrets, sizeof(SSH_KEX_SECRET) * agent->kex_count);
+    claim->kex_count = agent->kex_count;
 }
 
 /*
@@ -545,11 +781,84 @@ static void emit_handshake_claim(AGENT agent)
             claim.session_id_len = (uint8_t)sid_len;
         }
     }
-#endif               /* HAS_CLAIMS */
+    /* This claim comes from the userauth callback, inside a step, which may be the one that
+       switched the outbound keys (a client that sends the end of its key exchange and its
+       authentication in one write): record their secrets first, track_kex_secrets has not run. */
+    record_kex_secret(agent);
+#endif /* HAS_CLAIMS */
+    claim_set_kex_secrets(agent, &claim);
     claim.phase = 3; /* PHASE_DONE: this is the completed-handshake claim */
 
     agent->claimer->notify(agent->claimer->context, &claim);
     agent->claim_emitted = true;
+}
+
+#ifdef HAS_CLAIMS
+/*
+ * The claim announcing a rekey, once this agent's outbound keys switched to it (its NEWKEYS sent),
+ * as in the libssh harness: the auth belief once authenticated, the session id, and the secrets of
+ * every key exchange so far, so that the differential decrypts the agent's output after the rekey.
+ */
+static void emit_rekey_claim(AGENT agent)
+{
+    Claim claim;
+    memset(&claim, 0, sizeof(claim));
+    claim_get_text(agent, WOLFSSH_TEXT_KEX_ALGO, claim.kex);
+    claim_get_text(agent, WOLFSSH_TEXT_CRYPTO_IN_CIPHER, claim.cipher_in);
+    claim_get_text(agent, WOLFSSH_TEXT_CRYPTO_OUT_CIPHER, claim.cipher_out);
+    claim_get_text(agent, WOLFSSH_TEXT_CRYPTO_IN_MAC, claim.hmac_in);
+    claim_get_text(agent, WOLFSSH_TEXT_CRYPTO_OUT_MAC, claim.hmac_out);
+    if (agent->claim_emitted)
+    {
+        snprintf(claim.auth_method, SSH_CLAIM_STR_LEN, "%s", agent->auth_method);
+        snprintf(claim.auth_user, SSH_CLAIM_STR_LEN, "%s", agent->auth_user);
+        if (agent->auth_key_fp_len > 0)
+        {
+            memcpy(claim.auth_key_fp, agent->auth_key_fp, agent->auth_key_fp_len);
+            claim.auth_key_fp_len = agent->auth_key_fp_len;
+        }
+    }
+    if (puffin_wolfssh_get_session_id != NULL)
+    {
+        const unsigned char *sid = NULL;
+        unsigned int sid_len = 0;
+        if (puffin_wolfssh_get_session_id(agent->ssh, &sid, &sid_len) == 0 && sid != NULL)
+        {
+            if (sid_len > sizeof(claim.session_id))
+                sid_len = sizeof(claim.session_id);
+            memcpy(claim.session_id, sid, sid_len);
+            claim.session_id_len = (uint8_t)sid_len;
+        }
+    }
+    claim_set_kex_secrets(agent, &claim);
+    claim.phase = agent->claim_emitted ? 3 : 2;
+
+    agent->claimer->notify(agent->claimer->context, &claim);
+}
+#endif /* HAS_CLAIMS */
+
+/*
+ * Around each step, before its post-KEX claim, and after each call into wolfSSH (accept/connect,
+ * worker): record the secrets of the key exchange behind the outbound keys when they are new, so
+ * that every claim carries those recorded so far (the claims also record them themselves). After
+ * each call, so that a step with two rekeys keeps the secrets of both: in the session,
+ * wolfSSH_worker handles one packet per call. The first key exchange's travel in the post-KEX
+ * claim; a rekey's are announced by a claim of their own, once the post-KEX claim exists, so that
+ * the decryption recipe, which reads the agent's last claim, has them as soon as the outbound keys
+ * switch, also in a rekey that never completes. That claim repeats the auth belief of the last
+ * one: the claim comparison, which merges adjacent equal claims, does not see it. As in the libssh
+ * harness, where a poll may handle two rekeys.
+ */
+static void track_kex_secrets(AGENT agent)
+{
+#ifdef HAS_CLAIMS
+    if (agent->claimer == NULL || !record_kex_secret(agent))
+        return;
+    if (agent->kex_count > 1 && agent->kex_claim_emitted)
+        emit_rekey_claim(agent);
+#else
+    (void)agent;
+#endif /* HAS_CLAIMS */
 }
 
 /*
@@ -568,13 +877,15 @@ static void emit_kex_claim(AGENT agent)
     if (agent->claimer == NULL || agent->kex_claim_emitted)
         return;
 #ifdef HAS_CLAIMS
-    /* wolfSSH holds H from the moment it computes it, before the peer's NEWKEYS;
-       libssh only exposes it after. The inbound cipher is named once that NEWKEYS
-       is processed, so waiting for it puts the claim at the same protocol point. */
+        /* wolfSSH holds H from the moment it computes it, before the peer's NEWKEYS;
+           libssh only exposes it after. The inbound cipher is named once that NEWKEYS
+           is processed, so waiting for it puts the claim at the same protocol point. */
+#ifndef PUFFIN_NO_GETTEXT
     char cipher_in[SSH_CLAIM_STR_LEN];
     claim_get_text(agent, WOLFSSH_TEXT_CRYPTO_IN_CIPHER, cipher_in);
     if (cipher_in[0] == '\0')
         return;
+#endif
     if (puffin_wolfssh_get_session_id != NULL)
     {
         const unsigned char *sid = NULL;
@@ -587,6 +898,9 @@ static void emit_kex_claim(AGENT agent)
                 sid_len = sizeof(claim.session_id);
             memcpy(claim.session_id, sid, sid_len);
             claim.session_id_len = (uint8_t)sid_len;
+            /* Inside a step too (from emit_handshake_claim): record the secrets first. */
+            record_kex_secret(agent);
+            claim_set_kex_secrets(agent, &claim);
             claim.phase = 2; /* PHASE_AUTH: KEX done, auth outcome not yet known */
             agent->claimer->notify(agent->claimer->context, &claim);
             agent->kex_claim_emitted = true;
@@ -598,6 +912,83 @@ static void emit_kex_claim(AGENT agent)
 }
 
 static RESULT wolfssh_step(AGENT agent);
+
+#ifdef HAS_CLAIMS
+/* Send a safety claim (one of the oracle's flags set), with the session id when there is one. */
+static void notify_safety_claim(AGENT agent, Claim *claim)
+{
+    const unsigned char *sid = NULL;
+    unsigned int sid_len = 0;
+    if (puffin_wolfssh_get_session_id != NULL &&
+        puffin_wolfssh_get_session_id(agent->ssh, &sid, &sid_len) == 0 && sid != NULL)
+    {
+        if (sid_len > sizeof(claim->session_id))
+            sid_len = sizeof(claim->session_id);
+        memcpy(claim->session_id, sid, sid_len);
+        claim->session_id_len = (uint8_t)sid_len;
+    }
+    /* The key-exchange secrets too: the recipe decrypts with those of the last claim. */
+    claim_set_kex_secrets(agent, claim);
+    agent->claimer->notify(agent->claimer->context, claim);
+}
+#endif /* HAS_CLAIMS */
+
+/*
+ * Client-side safety claims of the catalogue's claim oracles (SshSecurityViolationPolicy): a
+ * one-shot claim raising a flag when the client's own state contradicts the protocol, which never
+ * happens on an honest run. Checked around every progress tick, like the post-KEX claim, so it
+ * also fires on the WOULD_BLOCK a vulnerable client returns while it keeps keying. Carries the
+ * session id when there is one.
+ */
+static void check_client_safety(AGENT agent)
+{
+    if (agent->claimer == NULL || agent->descriptor.role == SSH_SERVER)
+        return;
+#ifdef HAS_CLAIMS
+    Claim claim;
+    memset(&claim, 0, sizeof(claim));
+    /* CVE-2025-14942: user-authentication success accepted during the initial key exchange. */
+    if (!agent->auth_while_keying_emitted && puffin_wolfssh_authed_while_keying != NULL &&
+        puffin_wolfssh_authed_while_keying(agent->ssh))
+    {
+        claim.auth_while_keying = 1;
+        agent->auth_while_keying_emitted = true;
+    }
+    /* CVE-2025-11625: key exchange finished without the server's host key ever being checked. */
+    if (!agent->host_auth_skipped_emitted && !agent->host_key_checked &&
+        puffin_wolfssh_client_keyed != NULL && puffin_wolfssh_client_keyed(agent->ssh))
+    {
+        claim.host_auth_skipped = 1;
+        agent->host_auth_skipped_emitted = true;
+    }
+    if (!claim.auth_while_keying && !claim.host_auth_skipped)
+        return;
+    notify_safety_claim(agent, &claim);
+#endif /* HAS_CLAIMS */
+}
+
+/*
+ * Server-side safety claim of the entity-authentication oracle (invariant S1): the server's library
+ * considers the client authenticated although this harness never approved a credential. The harness
+ * approves in exactly three places, after its allow-list: the password and keyboard-interactive
+ * branches of auth_callback, and auth_result_callback once wolfSSH verified a publickey signature.
+ * Checked around every progress tick, like the client-side flags.
+ */
+static void check_server_safety(AGENT agent)
+{
+    if (agent->claimer == NULL || agent->descriptor.role != SSH_SERVER)
+        return;
+#ifdef HAS_CLAIMS
+    if (agent->user_auth_unapproved_emitted || agent->auth_approved ||
+        puffin_wolfssh_server_user_authed == NULL || !puffin_wolfssh_server_user_authed(agent->ssh))
+        return;
+    Claim claim;
+    memset(&claim, 0, sizeof(claim));
+    claim.user_auth_unapproved = 1;
+    agent->user_auth_unapproved_emitted = true;
+    notify_safety_claim(agent, &claim);
+#endif /* HAS_CLAIMS */
+}
 
 static RESULT wolfssh_progress(AGENT agent)
 {
@@ -615,10 +1006,14 @@ static RESULT wolfssh_progress(AGENT agent)
        progress of a trace. This is what makes the two harnesses emit the H-carrying
        phase-2 claim at the SAME handshake point, so a mid-handshake abort no
        longer yields a spurious "one PUT has a transcript, the other has none"
-       differential. */
+       differential. The key-exchange secrets first, so that the claims carry them. */
+    track_kex_secrets(agent);
     emit_kex_claim(agent);
     RESULT result = wolfssh_step(agent);
+    track_kex_secrets(agent);
     emit_kex_claim(agent);
+    check_client_safety(agent);
+    check_server_safety(agent);
     return result;
 }
 
@@ -628,6 +1023,7 @@ static RESULT wolfssh_step(AGENT agent)
     {
         int rc = (agent->descriptor.role == SSH_SERVER) ? wolfSSH_accept(agent->ssh)
                                                         : wolfSSH_connect(agent->ssh);
+        track_kex_secrets(agent);
         int cause = failure_cause(agent, rc);
         if (rc == WS_SUCCESS)
         {
@@ -720,6 +1116,7 @@ static RESULT wolfssh_step(AGENT agent)
         {
             word32 channelId = 0;
             int rc = wolfSSH_worker(agent->ssh, &channelId);
+            track_kex_secrets(agent);
             /* Mirror the wolfSSH echoserver's post-handshake loop exactly (see
              * examples/echoserver.c): during a rekey, KEEP TURNING THE CRANK —
              * wolfSSH_worker returns WS_REKEYING while it drives the re-exchange

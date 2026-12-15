@@ -112,6 +112,9 @@ pub fn fn_u32_0x10000() -> Result<u32, FnError> {
 pub fn fn_msg_kexinit() -> Result<SshMsgNumber, FnError> {
     Ok(SshMsgNumber::new(20))
 }
+pub fn fn_msg_kex_ecdh_init() -> Result<SshMsgNumber, FnError> {
+    Ok(SshMsgNumber::new(30))
+}
 pub fn fn_msg_kex_ecdh_reply() -> Result<SshMsgNumber, FnError> {
     Ok(SshMsgNumber::new(31))
 }
@@ -184,19 +187,37 @@ pub fn fn_method_password() -> Result<SshBytes, FnError> {
 pub fn fn_method_publickey() -> Result<SshBytes, FnError> {
     Ok(SshBytes::new(b"publickey".to_vec()))
 }
+/// OpenSSH's host-bound publickey method (`PROTOCOL` §2.5), libssh 0.12's client default.
+pub fn fn_method_publickey_hostbound() -> Result<SshBytes, FnError> {
+    Ok(SshBytes::new(
+        b"publickey-hostbound-v00@openssh.com".to_vec(),
+    ))
+}
 pub fn fn_method_none() -> Result<SshBytes, FnError> {
     Ok(SshBytes::new(b"none".to_vec()))
+}
+/// The keyboard-interactive method name (RFC 4256).
+pub fn fn_method_keyboard_interactive() -> Result<SshBytes, FnError> {
+    Ok(SshBytes::new(b"keyboard-interactive".to_vec()))
+}
+/// The auth-method name "keyboard-interactive" as a name-list entry: what a USERAUTH_FAILURE lists
+/// among the authentications that can continue. An [`AlgoName`], the name-lists' element type, so
+/// the mutator also swaps it with the other names a list may carry.
+pub fn fn_auth_name_keyboard_interactive() -> Result<AlgoName, FnError> {
+    Ok(AlgoName::new(b"keyboard-interactive".to_vec()))
 }
 
 // ── Common field values ──────────────────────────────────────────────────────
 
-pub fn fn_username() -> Result<Username, FnError> {
-    Ok(Username::new(b"user".to_vec()))
+/// userHonest: the honest client PUTs' account. Its
+/// name is public; its password ([`PASSWORD_HONEST`]) and key are not the attacker's.
+pub fn fn_username_honest() -> Result<Username, FnError> {
+    Ok(Username::new(b"userHonest".to_vec()))
 }
-// method_data is raw bytes (not SSH-format string), so Vec<u8>
-pub fn fn_password() -> Result<Vec<u8>, FnError> {
-    Ok(b"test".to_vec())
-}
+
+/// userHonest's password: a secret of the honest PUTs' setup, no symbol of the signature, for tests
+/// that build honest wire logs only.
+pub const PASSWORD_HONEST: &[u8] = b"passwordHonest";
 
 /// "SSH-2.0-puffin" as SshBytes (no \\r\\n) — used as the attacker's banner ID.
 pub fn fn_puffin_id() -> Result<VersionString, FnError> {
@@ -271,6 +292,13 @@ pub fn fn_algo_none() -> Result<AlgoName, FnError> {
 }
 pub fn fn_algo_dh_group14_sha256() -> Result<AlgoName, FnError> {
     Ok(AlgoName::new(b"diffie-hellman-group14-sha256".to_vec()))
+}
+/// `diffie-hellman-group16-sha512`: a KEX whose exchange hash is SHA-512 (64 bytes, against the
+/// 32 of curve25519-sha256 and group14-sha256), the only KEX name of the signature whose digest
+/// differs in size from the default one. Rekeying a curve25519 session to it reaches
+/// CVE-2021-3634 (libssh < 0.9.6 sizes the carried-over session id with the new digest length).
+pub fn fn_algo_dh_group16_sha512() -> Result<AlgoName, FnError> {
+    Ok(AlgoName::new(b"diffie-hellman-group16-sha512".to_vec()))
 }
 pub fn fn_algo_ssh_rsa() -> Result<AlgoName, FnError> {
     Ok(AlgoName::new(b"ssh-rsa".to_vec()))
@@ -406,6 +434,26 @@ pub fn fn_password_auth_data(password: &Vec<u8>) -> Result<Vec<u8>, FnError> {
 pub fn fn_none_auth_data() -> Result<Vec<u8>, FnError> {
     // "none" method has no method_data
     Ok(vec![])
+}
+
+pub fn fn_kbdint_auth_data() -> Result<Vec<u8>, FnError> {
+    // RFC 4256 §3.1: string language tag (empty: deprecated), string submethods (empty: the
+    // server's choice)
+    Ok(vec![0; 8])
+}
+
+/// The keyboard-interactive method data (RFC 4256 §3.1) with the given language tag and submethods
+/// (without it, the DY mutations could build only empty ones).
+pub fn fn_kbdint_auth_data_with(
+    language: &Vec<u8>,
+    submethods: &Vec<u8>,
+) -> Result<Vec<u8>, FnError> {
+    let mut data = Vec::new();
+    for field in [language, submethods] {
+        data.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        data.extend_from_slice(field);
+    }
+    Ok(data)
 }
 
 // ── TCP/IP forwarding names + payloads (RFC 4254 §7; issue #1047 items 2-4) ──
@@ -574,23 +622,22 @@ pub fn fn_password_long() -> Result<Vec<u8>, FnError> {
 
 // ── Identities B and C ───────────────────────────────────────────────────────
 //
-// Distinct credentials for credential-confusion / impersonation fuzzing. The
-// harness allow-list (both PUTs) authorizes A ("user"/"test", key A) and B
-// ("userb"/"testb", key B); C ("userc"/"testc", key C) is NOT authorized. The
-// fuzzer swaps a username / pubkey-blob / signature across identities to try to
-// make a stack authenticate the wrong pairing. See fn_client_{b,c}_pubkey_blob
-// and fn_sign_userauth_{b,c} in fn_crypto.rs.
-pub fn fn_username_b() -> Result<Username, FnError> {
-    Ok(Username::new(b"userb".to_vec()))
+// The attacker's accounts: one the server allow-list
+// authorizes, one it does not. The fuzzer swaps a username / pubkey blob / signature / password
+// across the identities, the honest one's public data included, to try to make a stack authenticate
+// the wrong pairing. Their keys are in fn_crypto.rs. (Method data is raw bytes, not an SSH string,
+// so the passwords are Vec<u8>.)
+pub fn fn_username_attacker_authorized() -> Result<Username, FnError> {
+    Ok(Username::new(b"userAttackerAuthorized".to_vec()))
 }
-pub fn fn_username_c() -> Result<Username, FnError> {
-    Ok(Username::new(b"userc".to_vec()))
+pub fn fn_password_attacker_authorized() -> Result<Vec<u8>, FnError> {
+    Ok(b"passwordAttackerAuthorized".to_vec())
 }
-pub fn fn_password_b() -> Result<Vec<u8>, FnError> {
-    Ok(b"testb".to_vec())
+pub fn fn_username_attacker_unauthorized() -> Result<Username, FnError> {
+    Ok(Username::new(b"userAttackerUnauthorized".to_vec()))
 }
-pub fn fn_password_c() -> Result<Vec<u8>, FnError> {
-    Ok(b"testc".to_vec())
+pub fn fn_password_attacker_unauthorized() -> Result<Vec<u8>, FnError> {
+    Ok(b"passwordAttackerUnauthorized".to_vec())
 }
 
 /// A channel payload of exactly `len` bytes (capped at 1 MiB so a mutated length
@@ -649,6 +696,31 @@ pub fn fn_publickey_auth_data(
     push_str(&mut data, &algorithm.0);
     push_str(&mut data, &pubkey_blob.0);
     // The signature field is itself an SSH string wrapping [algo][raw sig].
+    let mut sig_blob = Vec::new();
+    push_str(&mut sig_blob, &signature_algorithm.0);
+    push_str(&mut sig_blob, &signature_raw.0);
+    push_str(&mut data, &sig_blob);
+    Ok(data)
+}
+
+/// The method data of a signed host-bound publickey request (OpenSSH `PROTOCOL` §2.5): the
+/// publickey fields, then the server host key `host_key` (K_S, already an SSH string), then the
+/// signature.
+pub fn fn_publickey_hostbound_auth_data(
+    algorithm: &AlgoName,
+    pubkey_blob: &SshPublicKeyBlob,
+    host_key: &SshBytes,
+    signature_algorithm: &AlgoName,
+    signature_raw: &SshBytes,
+) -> Result<Vec<u8>, FnError> {
+    fn push_str(buf: &mut Vec<u8>, s: &[u8]) {
+        buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+        buf.extend_from_slice(s);
+    }
+    let mut data = vec![0x01]; // has-signature = TRUE
+    push_str(&mut data, &algorithm.0);
+    push_str(&mut data, &pubkey_blob.0);
+    data.extend_from_slice(&host_key.0);
     let mut sig_blob = Vec::new();
     push_str(&mut sig_blob, &signature_algorithm.0);
     push_str(&mut sig_blob, &signature_raw.0);

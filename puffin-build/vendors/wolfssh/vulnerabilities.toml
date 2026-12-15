@@ -1,3 +1,86 @@
-# Known vulnerabilities of wolfSSH: none yet.
+# Known vulnerabilities of wolfSSH.
 #
-# Format: puffin-build/README.md, section "Vulnerability catalogue".
+# Format: puffin-build/README.md, section "Vulnerability catalogue". Each entry has a witness
+# (`#[puffin::witness("<ID>")]`, sshpuffin/src/ssh/vulnerabilities.rs) or a `no_witness` reason; the
+# catalogue test (`cargo test -p sshpuffin --test catalogue`) checks each witness against its oracle
+# with and without the patch. Claim oracles are the one-sided flags of `SshSecurityViolationPolicy`
+# (sshpuffin/src/violation.rs), raised by the harness from the instrument accessors of
+# instrument_claims.cmake.
+#
+# CVSS: NVD's CVSS v3.1 base score, NIST's primary assessment.
+
+[CVE-2025-14942]
+alias = "AUTHKEX"
+summary = "wolfSSH client key-exchange state machine accepts user-authentication-protocol messages out of order, during KEX: a malicious server can skip the client's user authentication, make it leak its password in the clear, or trick it into a premature (bogus) signature"
+category = "auth-bypass"
+cwe = "CWE-287"
+cvss = { version = "3.1", score = 9.8, vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", source = "nvd" }
+affected = "< 1.4.22"
+oracle = { kind = "claim", violation = "Authentication bypass" }
+references = [
+    "https://nvd.nist.gov/vuln/detail/CVE-2025-14942",
+    "https://github.com/wolfSSL/wolfssh/pull/855",
+    "https://www.wolfssl.com/wolfssh-v1-4-22-release/",
+]
+
+[CVE-2025-14942.find]
+by_puffin = false
+asan = false # a claim oracle: no memory error involved
+
+[[CVE-2025-14942.patches]]
+versions = ">= 1.4.21, < 1.4.22"
+# #855 alone brings WOLFSSH-F-7628 (below), as it did in 1.4.22: #1147's line follows it, so that
+# a -fix-all build of 1.4.21, which validation takes as free of the known bugs, is.
+files = ["patches/fix-CVE-2025-14942.patch", "patches/fix-WOLFSSH-F-7628.patch"]
+upstream = "https://github.com/wolfSSL/wolfssh/pull/855"
+
+[CVE-2025-11625]
+alias = "HOSTAUTH"
+summary = "wolfSSH client host-authentication bypass: a malicious server can send NEWKEYS before any KEX_ECDH_REPLY, and the vulnerable client clears its keying state and proceeds past key exchange without ever verifying a server host-key signature, then sends its user-authentication credentials in the clear (it never ran SendNewKeys, so its own transport stays unencrypted)"
+category = "auth-bypass"
+cwe = "CWE-287"
+cvss = { version = "3.1", score = 9.8, vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", source = "nvd" }
+affected = "< 1.4.21"
+oracle = { kind = "claim", violation = "Host authentication bypass" }
+references = [
+    "https://nvd.nist.gov/vuln/detail/CVE-2025-11625",
+    "https://github.com/wolfSSL/wolfssh/pull/840",
+    "https://github.com/wolfSSL/wolfssh/releases/tag/v1.4.21-stable",
+]
+
+[CVE-2025-11625.find]
+by_puffin = false
+asan = false # a claim oracle: no memory error involved
+
+[[CVE-2025-11625.patches]]
+versions = ">= 1.4.20, < 1.4.21"
+files = ["patches/fix-CVE-2025-11625.patch"]
+upstream = "https://github.com/wolfSSL/wolfssh/pull/840"
+
+# No CVE and no advisory: wolfSSL fixed it as its issue F-7628, in 1.6.0 (ChangeLog, Fixes: "the
+# client accepting an unencrypted CHANNEL_OPEN pre-KEX"). The CVE-2025-14942 fix (#855, 1.4.22)
+# brought it: before, the client rejected every message ID >= 80 until user authentication had
+# completed; #855 rewrote IsMessageAllowedClient and applied that rule only from CONNECT_KEYED on.
+# Found again by the entity-authentication invariant C2.
+[WOLFSSH-F-7628]
+alias = "CONNKEX"
+summary = "wolfSSH client accepts connection-protocol messages (ID >= 80) before key exchange: its rejection of them before user authentication applies only once keyed, so a malicious server can send them in plaintext while the client is still keying; a CHANNEL_SUCCESS sets the client's record of the server to SERVER_DONE, past user authentication, on a connection never keyed (wolfSSL: an unencrypted CHANNEL_OPEN creates a channel the client confirms)"
+category = "auth-bypass"
+cwe = "CWE-841" # no CVE, so no NVD CWE: ours (the client does not enforce KEX, then user auth, then connection)
+no_cvss = "no CVE: wolfSSL fixed it as its issue F-7628 (wolfSSL/wolfssh#1147) without an advisory, and NVD has no record"
+affected = ">= 1.4.22, < 1.6.0"
+oracle = { kind = "claim", violation = "Authentication bypass" }
+references = [
+    "https://github.com/wolfSSL/wolfssh/pull/1147",
+    "https://github.com/wolfSSL/wolfssh/pull/855",
+    "https://github.com/wolfSSL/wolfssh/releases/tag/v1.6.0-stable",
+]
+
+[WOLFSSH-F-7628.find]
+by_puffin = false # fixed upstream on 2026-08-10, before C2 found it (2026-11-25)
+asan = false # a claim oracle: no memory error involved
+
+[[WOLFSSH-F-7628.patches]]
+versions = ">= 1.4.22, < 1.6.0"
+files = ["patches/fix-WOLFSSH-F-7628.patch"]
+upstream = "https://github.com/wolfSSL/wolfssh/pull/1147"

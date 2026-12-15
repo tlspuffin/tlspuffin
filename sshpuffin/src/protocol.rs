@@ -165,6 +165,14 @@ pub enum AgentType {
     Client,
 }
 
+/// A user-authentication method a server lists (`SshDescriptorConfig::login_method`).
+#[derive(Serialize, Deserialize, Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum LoginMethod {
+    Password,
+    KeyboardInteractive,
+    Publickey,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Hash)]
 pub struct SshDescriptorConfig {
     /// Whether the agent which holds this descriptor is a server.
@@ -191,6 +199,18 @@ pub struct SshDescriptorConfig {
     /// EXT_INFO no longer diverges on static per-implementation capability.
     #[serde(default)]
     pub server_sig_algs: Option<String>,
+    /// A client's trusted host key:
+    /// hostAttackerTrusted, the default, for a client facing the fuzzer; hostHonest where it
+    /// talks to an honest server PUT. Ignored for a server.
+    #[serde(default)]
+    pub trusted_host: crate::put::HostId,
+    /// A server's: the one user-authentication method it lists in USERAUTH_FAILURE.
+    /// `None` lists publickey and password, the bytes of the differential corpus. The
+    /// honest client harnesses follow the list (password if listed, then keyboard-interactive,
+    /// then publickey with keyHonest), so a two-PUT seed picks the method of its login with
+    /// its server's. Ignored for a client.
+    #[serde(default)]
+    pub login_method: Option<LoginMethod>,
 }
 
 impl ProtocolDescriptorConfig for SshDescriptorConfig {
@@ -202,6 +222,8 @@ impl ProtocolDescriptorConfig for SshDescriptorConfig {
             && self.macs == other.macs
             && self.hostkey_algos == other.hostkey_algos
             && self.server_sig_algs == other.server_sig_algs
+            && self.trusted_host == other.trusted_host
+            && self.login_method == other.login_method
     }
 }
 
@@ -215,6 +237,8 @@ impl Default for SshDescriptorConfig {
             macs: None,
             hostkey_algos: None,
             server_sig_algs: None,
+            trusted_host: crate::put::HostId::default(),
+            login_method: None,
         }
     }
 }
@@ -257,11 +281,14 @@ impl ProtocolTypes for SshProtocolTypes {
                 // AES-GCM is the ONLY cipher negotiated in the differential:
                 // `differential_fuzzing_uniformise_put_config` pins both PUTs to
                 // `aes256-gcm,aes128-gcm`, and chacha20-poly1305 is not even
-                // offered. The AES-GCM recipe is framing-INDEPENDENT — it folds
-                // the whole s2c stream via `((server, *)/RawSshMessageFlight)` +
-                // `fn_fold_s2c_transcript`, which re-accumulates the wire bytes and
-                // re-deframes, so libssh's and wolfSSH's different packetisation
-                // (1 vs 2 on-wire chunks) yields the SAME transcript.
+                // offered. The AES-GCM recipes are framing-INDEPENDENT — they fold
+                // the whole s2c stream via `((server, *)/RawSshMessageFlight)`, with
+                // `fn_fold_s2c_transcript_epochs` (every epoch, keys from the
+                // key-exchange secrets of the server's claim) or, for a vendor built
+                // by an older puffin-build, `fn_fold_transcript_first_epoch`: both
+                // re-accumulate the wire bytes and re-deframe, so libssh's and
+                // wolfSSH's different packetisation (1 vs 2 on-wire chunks) yields
+                // the SAME transcript.
                 //
                 // The legacy ChaCha20 recipe (`server_decryption_recipes`, now
                 // commented out in seeds.rs) is
@@ -290,7 +317,10 @@ impl ProtocolTypes for SshProtocolTypes {
     }
 
     fn differential_fuzzing_claims_blacklist() -> Option<Vec<TypeId>> {
-        None
+        // The wire claims (`crate::wiretap`): one per agent session, carrying its wire log. Two
+        // stacks' wires differ by construction (their own ephemeral keys), and what they mean is
+        // compared by the wire oracle, not here.
+        Some(vec![TypeId::of::<crate::wiretap::WireTap>()])
     }
 
     fn differential_fuzzing_uniformise_put_config(mut trace: Trace<Self>) -> Trace<Self> {

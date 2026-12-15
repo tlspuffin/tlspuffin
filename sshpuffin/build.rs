@@ -194,6 +194,9 @@ fn ensure_wolfssh_vendors(libssh: &[library::Library]) -> Vec<library::Library> 
 
     let existing: Vec<library::Library> =
         vendor.all().into_iter().filter(|l| is_wolfssh(l)).collect();
+    for lib in &existing {
+        warn_without_kex_secrets(lib, "puffin_wolfssh_get_kex_secret");
+    }
     if !existing.is_empty() {
         return existing;
     }
@@ -221,6 +224,43 @@ fn ensure_wolfssh_vendors(libssh: &[library::Library]) -> Vec<library::Library> 
     }
 
     vendor.all().into_iter().filter(|l| is_wolfssh(l)).collect()
+}
+
+/// Warns about a claim-instrumented vendor whose instrumentation predates its key-exchange-secret
+/// accessor (`vendors/<lib>/instrument_claims.cmake`): it is kept, but its claims carry no
+/// key-exchange secrets, so the differential decrypts its output up to its first rekey only. The
+/// `claimer` marker cannot tell (any claim accessor sets it), so its archives are searched for the
+/// accessor's name: an archive's symbol table names what it defines.
+fn warn_without_kex_secrets(lib: &library::Library, accessor: &str) {
+    if !lib
+        .metadata()
+        .instrumentation
+        .contains(&String::from("claimer"))
+    {
+        return;
+    }
+    let names_accessor = std::fs::read_dir(lib.path().join("lib"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "a"))
+        .any(|path| {
+            std::fs::read(&path).is_ok_and(|bytes| {
+                bytes
+                    .windows(accessor.len())
+                    .any(|w| w == accessor.as_bytes())
+            })
+        });
+    if !names_accessor {
+        println!(
+            "cargo:warning={} vendor '{}' was instrumented by an older puffin-build: its claims \
+             carry no key-exchange secrets, so the differential decrypts its output up to its \
+             first rekey only. Rebuild it with `just mk_vendor`",
+            lib.metadata().vendor,
+            lib.name()
+        );
+    }
 }
 
 /// Sorts the builds of `vendor` by preference, the first one being the default PUT when it is
@@ -282,6 +322,7 @@ fn ensure_libssh_vendors() -> Vec<library::Library> {
                 lib.name()
             );
         }
+        warn_without_kex_secrets(lib, "puffin_ssh_get_kex_secret");
     }
 
     if !existing.is_empty() {
@@ -357,7 +398,48 @@ fn fallback(
     library::Config::resolve_named(vendor, &name)
 }
 
+/// The capability of a PUT that serves keyboard-interactive (RFC 4256), server and client: the same
+/// name as `sshpuffin::put_registry::KEYBOARD_INTERACTIVE`.
+const KEYBOARD_INTERACTIVE: &str = "keyboard_interactive";
+
+/// `lib` with the PUT capabilities derived from the installed library, for builds whose `.metadata`
+/// predates them (puffin-build's `vendors/*/vendorinfo.sh` now records them): keyboard-interactive
+/// on every libssh, and on a wolfSSH whose generated `puffin_features.h` defines
+/// WOLFSSH_KEYBOARD_INTERACTIVE (`vendors/wolfssh/features_header.cmake`). Read once, here: the
+/// tests and the seeds ask the registry (`Factory::supports`), never the vendor directory.
+fn with_derived_capabilities(lib: library::Library) -> library::Library {
+    let kbdint = match lib.metadata().vendor.as_str() {
+        "libssh" => true,
+        "wolfssh" => {
+            let header = lib.path().join("include/wolfssh/puffin_features.h");
+            // a path that does not exist makes cargo rerun this script on every build (the wolfSSH
+            // builds before 1.6.0 have no such header): watch its directory then
+            if header.exists() {
+                println!("cargo:rerun-if-changed={}", header.display());
+            } else {
+                println!(
+                    "cargo:rerun-if-changed={}",
+                    lib.path().join("include/wolfssh").display()
+                );
+            }
+            std::fs::read_to_string(&header).is_ok_and(|h| {
+                h.lines()
+                    .any(|l| l.trim() == "#define WOLFSSH_KEYBOARD_INTERACTIVE")
+            })
+        }
+        _ => false,
+    };
+    // the header decides, both ways: a `.metadata` recording the capability for a library rebuilt
+    // without it does not keep it
+    if kbdint {
+        lib.with_capability(KEYBOARD_INTERACTIVE)
+    } else {
+        lib.without_capability(KEYBOARD_INTERACTIVE)
+    }
+}
+
 fn build_harness(lib: library::Library, out_bundle: &std::path::Path) -> Option<harness::Put> {
+    let lib = with_derived_capabilities(lib);
     let out_dir = out_bundle.join(format!("harness_{}", lib.id()));
     harness::Harness::harness_for("ssh", lib)
         .map(|h| h.wrap(out_dir).expect("failed to compile libssh C harness"))

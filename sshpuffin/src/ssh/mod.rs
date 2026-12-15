@@ -12,9 +12,11 @@
 use puffin::algebra::dynamic_function::FunctionAttributes;
 pub mod deframe;
 pub(crate) mod differential;
+pub mod identities;
 pub mod message;
 pub mod seeds;
 pub mod transcript;
+pub mod vulnerabilities;
 #[path = "."]
 pub mod fn_impl {
     pub mod fn_constants;
@@ -74,11 +76,9 @@ use crate::protocol::SshProtocolTypes;
 //   * [no_mutate] — the fuzzer never introduces it ANYWHERE (not a root, not a sub-term, not via
 //     ReplaceMatch), yet it stays in the signature's name registry so hand-authored probe /
 //     reproducer seeds that use it still (de)serialize and execute: the AES-GCM counter sentinel,
-//     the out-of-spec banner/version probes, the fixed unknown-message reproducer, the server
-//     host-key exchange-hash signer `fn_sign_exchange_hash` (it embeds a specific private key and
-//     has no ReplaceMatch sibling, so splicing it anywhere only yields useless terms), and the
-//     fixed KEXINIT builders `fn_{client,server}_kexinit_aesgcm` that the seeds used before they
-//     built the KEXINIT from its fields (F-41.1), kept so that stored traces still load;
+//     the out-of-spec banner/version probes, the fixed unknown-message reproducer, the server and
+//     the fixed KEXINIT builders `fn_{client,server}_kexinit_aesgcm` that the seeds used before
+//     they built the KEXINIT from its fields (F-41.1), kept so that stored traces still load;
 //   * [list]    — a list built one element at a time, like tlspuffin's (`fn_namelist_empty`,
 //     `fn_namelist_append`); puffin finds the appended element at the end of the list.
 define_signature!(
@@ -97,9 +97,15 @@ define_signature!(
     fn_ssh_connection
     fn_method_password
     fn_method_publickey
+    fn_method_publickey_hostbound
     fn_method_none
-    fn_username
-    fn_password
+    fn_method_keyboard_interactive
+    fn_auth_name_keyboard_interactive
+    fn_kbdint_auth_data
+    fn_kbdint_auth_data_with [opaque] // a length prefix before each field, see the legend
+    // The identities: the honest one's public data, and
+    // the attacker's own, with their secrets. No symbol holds an honest secret.
+    fn_username_honest
     fn_channel_session
     fn_algo_ssh_ed25519
     fn_algo_ecdsa_sha2_nistp256
@@ -115,6 +121,7 @@ define_signature!(
     fn_algo_hmac_sha1
     fn_algo_none
     fn_algo_dh_group14_sha256
+    fn_algo_dh_group16_sha512
     fn_algo_ssh_rsa
     fn_algo_rsa_sha2_512
     fn_algo_kex_strict_c
@@ -130,10 +137,10 @@ define_signature!(
     fn_username_long
     fn_password_empty
     fn_password_long
-    fn_username_b
-    fn_username_c
-    fn_password_b
-    fn_password_c
+    fn_username_attacker_authorized
+    fn_password_attacker_authorized
+    fn_username_attacker_unauthorized
+    fn_password_attacker_unauthorized
     fn_u32_7
     fn_u32_8
     fn_u32_9
@@ -177,6 +184,7 @@ define_signature!(
     fn_request_unknown
     // SSH message numbers selecting a message out of a decrypted flight.
     fn_msg_kexinit
+    fn_msg_kex_ecdh_init
     fn_msg_kex_ecdh_reply
     fn_msg_userauth_pk_ok
     fn_msg_channel_open
@@ -257,6 +265,11 @@ define_signature!(
     fn_user_auth_failure
     fn_user_auth_success
     fn_user_auth_banner
+    fn_info_request_password
+    fn_info_request_prompts [opaque] // the low byte of its u32, then the prompts after it
+    fn_info_response
+    fn_info_response_none
+    fn_info_response_two [opaque] // a length prefix before the second answer
     fn_global_request
     fn_request_success
     fn_request_failure
@@ -281,6 +294,7 @@ define_signature!(
     fn_banner_id [get] // the banner line without its CR-LF
     fn_kexinit_payload
     fn_server_ecdh_pubkey [get] // Q_S field of a KEX_ECDH_REPLY
+    fn_kex_ecdh_init_pubkey [get] // Q_C field of a KEX_ECDH_INIT
     fn_server_hostkey [get] // K_S field of a KEX_ECDH_REPLY
     fn_server_hostkey_raw [get] // K_S field, from the raw packet
     fn_kex_exchange_hash [opaque] // SHA-256
@@ -317,6 +331,12 @@ define_signature!(
     // server flight into one key-aligned `AlignedTranscript` (see
     // ssh/transcript.rs). `no_gen`: a comparison recipe, not for term generation.
     fn_fold_s2c_transcript [opaque] [no_gen] // decryption
+    // The same over every epoch of a PUT's output, with the keys of each key exchange of its
+    // last claim (also after a rekey), and the first epoch with keys from the wire for a PUT
+    // whose claims carry no such secrets. `no_gen`: comparison recipes.
+    fn_fold_s2c_transcript_epochs [opaque] [no_gen] // decryption
+    fn_fold_c2s_transcript_epochs [opaque] [no_gen] // decryption
+    fn_fold_transcript_first_epoch [opaque] [no_gen] // decryption
     // Joins two flights (not a list and one element, so not `[list]`).
     fn_concat_raw_flights
     fn_derive_ctr_key_c2s [opaque] [no_gen] // KDF
@@ -328,27 +348,31 @@ define_signature!(
     fn_encrypt_packet_ctr [opaque] [no_gen] // encryption + MAC
     fn_decrypt_packet_ctr [opaque] [no_gen] // decryption
     fn_algo_aes256_gcm
-    fn_server_rsa_pubkey
-    fn_server_rsa_pubkey_bytes
-    // Signs the exchange hash with the embedded server host key (server-attacker
-    // seeds). `no_mutate`: it embeds a specific host private key and has no
-    // ReplaceMatch sibling, so the fuzzer must never introduce it anywhere (root,
-    // sub-term, or ReplaceMatch); it stays in the name registry for seed load/exec
-    // only. (The userauth signers below keep `no_gen`: a/b/c ARE ReplaceMatch
-    // siblings, so swapping identities is a meaningful credential-confusion mutation.)
-    fn_sign_exchange_hash [opaque] [no_mutate] // RSA signature
+    fn_host_honest_pubkey
+    fn_host_honest_pubkey_bytes
+    fn_host_attacker_trusted_pubkey
+    fn_host_attacker_trusted_pubkey_bytes
+    fn_host_attacker_untrusted_pubkey
+    fn_host_attacker_untrusted_pubkey_bytes
+    // Sign the exchange hash with the attacker's host keys. `no_gen`: each needs its exchange hash,
+    // so the zoo does not root-generate them, but they stay mutable: ReplaceMatch swaps the trusted and
+    // the untrusted one (a host-key confusion mutation). The honest host key signs on the PUTs only.
+    fn_sign_exchange_hash_attacker_trusted [opaque] [no_gen] // RSA signature
+    fn_sign_exchange_hash_attacker_untrusted [opaque] [no_gen] // RSA signature
     fn_rsa_sha2_256_signature
-    fn_client_a_pubkey_blob
-    fn_client_b_pubkey_blob
-    fn_client_c_pubkey_blob
-    // Sign a USERAUTH_REQUEST for client identity A / B / C with that identity's
-    // private key. `no_gen`: each needs its matching key and the session's
-    // exchange hash, so the zoo does not root-generate them, but they stay
-    // mutable: ReplaceMatch swaps a / b / c (a credential-confusion mutation).
-    fn_sign_userauth [opaque] [no_gen] // RSA signature
-    fn_sign_userauth_b [opaque] [no_gen] // RSA signature
-    fn_sign_userauth_c [opaque] [no_gen] // RSA signature
+    fn_client_honest_pubkey_blob // public: the attacker can present it, not sign with it
+    fn_client_attacker_authorized_pubkey_blob
+    fn_client_attacker_unauthorized_pubkey_blob
+    // Sign a USERAUTH_REQUEST with the key of one of the attacker's accounts. `no_gen`: each needs its
+    // matching key and the session's exchange hash, so the zoo does not root-generate them, but they
+    // stay mutable: ReplaceMatch swaps them (a credential-confusion mutation).
+    fn_sign_userauth_attacker_authorized [opaque] [no_gen] // RSA signature
+    fn_sign_userauth_attacker_unauthorized [opaque] [no_gen] // RSA signature
+    // The host-bound variant (OpenSSH PROTOCOL §2.5): the signature binds the server host key, which a
+    // mutation can swap for another (UA7).
+    fn_sign_userauth_hostbound_attacker_authorized [opaque] [no_gen] // RSA signature
     fn_userauth_algo_rsa_sha2_256
     fn_publickey_auth_data [opaque] // a length prefix before each field, see the legend
+    fn_publickey_hostbound_auth_data [opaque] // a length prefix before each field, see the legend
     fn_publickey_query_data [opaque] // a length prefix before each field, see the legend
 );
