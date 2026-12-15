@@ -6,15 +6,30 @@
 //! - the session resumption seeds, whose trace resumes the session of its prior trace; only the
 //!   PUTs with `tls13_session_resumption` run them (not LibreSSL).
 
+use std::hash::{Hash, Hasher};
 use std::process::Command;
 
 use puffin::agent::AgentName;
-use puffin::algebra::TermType;
+use puffin::algebra::{Term, TermType};
+use puffin::fuzzer::bit_mutations::{
+    make_message_term, read_message_term, ByteFlipMutatorDY, MakeMessage, ReadMessage,
+};
+use puffin::fuzzer::mutations::{
+    apply_to_targets, scoped_targets, MutationConfig, ScopeWeights, ScopedTargets,
+};
+use puffin::fuzzer::utils::{find_all_term_filtered, find_term, TermConstraints, TracePath};
 use puffin::libafl::inputs::Input;
-use puffin::trace::{Action, ExecutionResult, Spawner, StepNumber, Trace, TraceContext};
+use puffin::libafl::mutators::{MutationResult, Mutator, MutatorsTuple};
+use puffin::libafl_bolts::tuples::NamedTuple;
+use puffin::term;
+use puffin::trace::{Action, ExecutionResult, Source, Spawner, StepNumber, Trace, TraceContext};
 use tlspuffin::protocol::{TLSProtocolBehavior, TLSProtocolTypes};
 use tlspuffin::test_utils::prelude::*;
-use tlspuffin::tls::seeds::seed_client_attacker;
+use tlspuffin::test_utils::{create_state, test_mutations};
+use tlspuffin::tls::fn_impl::*;
+use tlspuffin::tls::seeds::{
+    seed_client_attacker, seed_session_resumption_dhe, seed_session_resumption_dhe_full,
+};
 
 /// Two independent sessions: the prior trace is a TLS 1.3 handshake of the client attacker with
 /// a first server, the trace itself the same handshake with a second server.
@@ -173,4 +188,248 @@ fn binary_attack_writes_the_prior_traces_first() {
     let prior = inputs(&trace.prior_traces[0]);
     assert!(!prior.is_empty());
     assert_eq!(written, [prior, inputs(&trace)].concat());
+}
+
+/// A structural fingerprint: a clone draws new ids for its symbols, which the hash ignores.
+fn fingerprint(value: &impl Hash) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The knowledges of an execution are dated with the numbers the mutations address the steps
+/// with: each knowledge an agent gave is dated with a step of that agent.
+#[apply(test_puts, filter = all(tls13, tls13_session_resumption))]
+fn knowledges_are_dated_with_the_numbers_of_the_steps(put: &str) {
+    for trace in [two_sessions(), seed_session_resumption_dhe.build_trace()] {
+        let mut ctx = context(put);
+        trace.execute(&mut ctx, &mut 0, true).unwrap();
+        let dated: Vec<_> = ctx
+            .knowledge_store
+            .knowledges()
+            .iter()
+            .filter_map(|k| Some((k.step?, &k.source)))
+            .collect();
+        assert!(
+            dated.iter().any(|(n, _)| n.trace == 0),
+            "a prior trace's knowledge"
+        );
+        assert!(
+            dated.iter().any(|(n, _)| n.trace == 1),
+            "the trace's knowledge"
+        );
+        for (number, source) in dated {
+            let step = trace.step(&number).expect("a step of the trace");
+            if let Source::Agent(agent) = source {
+                assert_eq!(*agent, step.agent, "the knowledge of the {number}");
+            }
+        }
+    }
+}
+
+/// `MakeMessage`, then `ReadMessage`, on the recipes of the prior trace: the payload of a term is
+/// its encoding as the execution evaluates it (after the steps before it), so the trace still runs
+/// to a successful handshake.
+#[apply(test_puts, filter = all(tls13))]
+fn make_and_read_message_in_a_prior_trace(put: &str) {
+    let trace = two_sessions();
+    let runner = || default_runner_for(put);
+    let inputs: Vec<usize> = trace.prior_traces[0]
+        .steps
+        .iter()
+        .enumerate()
+        .filter(|(_, step)| matches!(step.action, Action::Input(_)))
+        .map(|(index, _)| index)
+        .collect();
+    assert!(
+        inputs.len() >= 2,
+        "test fixture: inputs after the first one"
+    );
+
+    for step in inputs {
+        let path: TracePath = (StepNumber::new(0, step), vec![]);
+        let mut mutant = trace.clone();
+        make_message_term(&mut mutant, &path, &mut context(put)).unwrap();
+        assert!(!find_term(&mutant, &path).unwrap().is_symbolic());
+        assert!(find_term(&mutant, &(trace.main_step_number(step), vec![]))
+            .unwrap()
+            .is_symbolic());
+        let ctx = runner().execute(&mutant, &mut 0).unwrap();
+        assert!(ctx.agents_successful(), "MakeMessage on the {}", path.0);
+
+        if step == 0 {
+            // the ClientHello reads back as a message
+            read_message_term(&mut mutant, &path, &mut context(put)).unwrap();
+            let ctx = runner().execute(&mutant, &mut 0).unwrap();
+            assert!(ctx.agents_successful(), "ReadMessage on the {}", path.0);
+        }
+    }
+}
+
+/// The mutators that need an execution, `MakeMessage` and `ReadMessage`, reach the prior trace
+/// through their usual selection.
+#[apply(test_puts, filter = all(tls13))]
+fn make_and_read_message_mutators_reach_a_prior_trace(put: &str) {
+    let registry = default_runner_for(put).registry;
+    let config = MutationConfig::default_with_bit();
+    let mut state = create_state();
+    let trace = two_sessions();
+    let prior = |t: &Trace<TLSProtocolTypes>| fingerprint(&t.prior_traces);
+
+    // MakeMessage gives a payload to a term of the prior trace
+    let mut make = MakeMessage::new(config, &registry);
+    let mut made = None;
+    for _ in 0..200 {
+        let mut mutant = trace.clone();
+        if make.mutate(&mut state, &mut mutant).unwrap() == MutationResult::Mutated
+            && !mutant.prior_traces[0].is_symbolic()
+        {
+            made = Some(mutant);
+            break;
+        }
+    }
+    let made = made.expect("MakeMessage never reached the prior trace");
+
+    // ReadMessage reads back a payload of the prior trace that a byte mutation changed
+    let mut flip = ByteFlipMutatorDY::new(config);
+    let mut read = ReadMessage::new(config, &registry);
+    let mut reached = false;
+    for _ in 0..500 {
+        let mut mutant = made.clone();
+        if flip.mutate(&mut state, &mut mutant).unwrap() != MutationResult::Mutated {
+            continue;
+        }
+        let flipped = prior(&mutant);
+        if read.mutate(&mut state, &mut mutant).unwrap() == MutationResult::Mutated {
+            assert_ne!(prior(&mutant), flipped);
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "ReadMessage never reached the prior trace");
+}
+
+/// The DY mutators (they need no execution) reach a prior trace and the trace itself, on a seed of
+/// the default corpus (`GenerateMutator` included, which the tests of `puffin` cannot build).
+#[test]
+fn dy_mutators_reach_a_prior_trace_of_a_seed() {
+    let registry = tls_registry();
+    let mut mutations = test_mutations(&registry, false, true);
+    let names = mutations.names();
+    let mut state = create_state();
+    let seed = seed_session_resumption_dhe.build_trace();
+    // the DY mutations come first
+    for idx in 0..7 {
+        let (mut in_prior, mut in_trace) = (false, false);
+        for _ in 0..3000 {
+            let mut mutant = seed.clone();
+            let result = mutations
+                .get_and_mutate(idx.into(), &mut state, &mut mutant)
+                .unwrap();
+            if result == MutationResult::Mutated {
+                in_prior |= fingerprint(&mutant.prior_traces) != fingerprint(&seed.prior_traces);
+                in_trace |= fingerprint(&mutant.steps) != fingerprint(&seed.steps);
+            }
+            if in_prior && in_trace {
+                break;
+            }
+        }
+        if names[idx] == "SkipMutator" {
+            // Skip leaves a session of `min_trace_length` (2) steps be
+            let shortens = |steps: usize| steps > MutationConfig::default().min_trace_length;
+            assert_eq!(
+                in_prior,
+                shortens(seed.prior_traces[0].steps.len()),
+                "{}",
+                names[idx]
+            );
+            assert_eq!(in_trace, shortens(seed.steps.len()), "{}", names[idx]);
+        } else {
+            assert!(in_prior, "{} never changed the prior trace", names[idx]);
+            assert!(in_trace, "{} never changed the trace itself", names[idx]);
+        }
+    }
+}
+
+/// The paths of the occurrences of `term` in the trace and in its prior traces.
+fn occurrences(trace: &Trace<TLSProtocolTypes>, term: &Term<TLSProtocolTypes>) -> Vec<TracePath> {
+    find_all_term_filtered(trace, |t| t == term, &TermConstraints::no_constraint())
+}
+
+/// A global mutation keeps a session resumption coherent: the key exchange group of the first
+/// session is replaced where the resumed one derives the PSK from that session too, so it still
+/// resumes it. The same replacement in the resumed session only does not resume: the PSK it
+/// derives from the first session with another group is not the one the server holds.
+#[apply(test_puts, filter = all(tls13, tls13_session_resumption))]
+fn global_replacement_keeps_a_resumption_coherent(put: &str) {
+    let secp384r1: Term<TLSProtocolTypes> = term! { fn_named_group_secp384r1 };
+    let x25519: Term<TLSProtocolTypes> = term! { fn_named_group_x25519 };
+    for seed in [
+        seed_session_resumption_dhe.build_trace(),
+        seed_session_resumption_dhe_full.build_trace(),
+    ] {
+        let all = occurrences(&seed, &secp384r1);
+        let main = seed.main_trace_number();
+        assert!(
+            all.iter().any(|(step, _)| step.trace != main),
+            "in the prior trace"
+        );
+        assert!(
+            all.iter().any(|(step, _)| step.trace == main),
+            "in the trace"
+        );
+
+        // a global mutation anchored in the trace rewrites the prior trace too
+        let targets = scoped_targets(
+            &seed,
+            all.iter().find(|(step, _)| step.trace == main).unwrap(),
+            &secp384r1,
+            &MutationConfig {
+                scope_weights: ScopeWeights::new(1, 0, 0),
+                ..MutationConfig::default()
+            },
+            &mut puffin::libafl_bolts::rands::StdRand::with_seed(0),
+        );
+        assert_eq!(targets.recipes.len(), all.len());
+        let mut global = seed.clone();
+        assert_eq!(
+            apply_to_targets(
+                &mut global,
+                &targets,
+                &x25519,
+                &secp384r1,
+                false,
+                &TermConstraints::default(),
+            ),
+            MutationResult::Mutated
+        );
+        assert!(occurrences(&global, &secp384r1).is_empty());
+        let ctx = default_runner_for(put).execute(&global, &mut 0).unwrap();
+        assert!(ctx.agents_successful(), "the global replacement resumes");
+
+        // the same replacement in the trace only
+        let mut local = seed.clone();
+        let in_trace = ScopedTargets {
+            recipes: all
+                .into_iter()
+                .filter(|(step, _)| step.trace == main)
+                .collect(),
+            precomputations: vec![],
+        };
+        apply_to_targets(
+            &mut local,
+            &in_trace,
+            &x25519,
+            &secp384r1,
+            false,
+            &TermConstraints::default(),
+        );
+        let resumed = default_runner_for(put)
+            .execute(&local, &mut 0)
+            .map(|ctx| ctx.agents_successful());
+        assert!(
+            !matches!(resumed, Ok(true)),
+            "the resumed session alone with another suite: {resumed:?}"
+        );
+    }
 }
