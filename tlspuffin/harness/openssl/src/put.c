@@ -13,6 +13,7 @@
 
 #include <claim-interface.h>
 #include <puffin/tls.h>
+#include <puffin/tls_config.h>
 
 #include "bindings.h"
 #include "rng.h"
@@ -371,57 +372,137 @@ void openssl_set_protocol_version(SSL_CTX *ssl_ctx, int version)
     }
 }
 
-// Settings that do not exist before OpenSSL 1.0.2 (1.1.1 for ciphersuites): they are ignored
-// on older versions.
-static void openssl_set_ciphersuites(SSL_CTX *ssl_ctx, const char *ciphersuites)
+// The setters of the lists of names of OpenSSL. Those that do not exist before OpenSSL 1.0.2 (1.1.1
+// for ciphersuites) refuse every list on older versions.
+static bool openssl_set_ciphersuites(void *ssl_ctx, const char *names)
 {
 #if OPENSSL_VERSION_NUMBER >= 0x10101000L
-    SSL_CTX_set_ciphersuites(ssl_ctx, ciphersuites);
+    return SSL_CTX_set_ciphersuites(ssl_ctx, names) == 1;
 #else
     (void)ssl_ctx;
-    (void)ciphersuites;
+    (void)names;
+    return false;
 #endif
 }
 
-static void openssl_set_groups_list(SSL_CTX *ssl_ctx, const char *groups)
+static bool openssl_set_cipher_list(void *ssl_ctx, const char *names)
+{
+    return SSL_CTX_set_cipher_list(ssl_ctx, names) == 1;
+}
+
+static bool openssl_set_groups_list(void *ssl_ctx, const char *names)
 {
 #if OPENSSL_VERSION_NUMBER >= 0x10101000L
-    SSL_CTX_set1_groups_list(ssl_ctx, groups);
+    return SSL_CTX_set1_groups_list(ssl_ctx, names) == 1;
 #elif OPENSSL_VERSION_NUMBER >= 0x10002000L
-    SSL_CTX_set1_curves_list(ssl_ctx, groups);
+    return SSL_CTX_set1_curves_list(ssl_ctx, names) == 1;
 #else
     (void)ssl_ctx;
-    (void)groups;
+    (void)names;
+    return false;
 #endif
 }
 
-// The groups of an agent: those of its descriptor, else, from OpenSSL 3.5 on, OpenSSL's default
-// before 3.5. OpenSSL 3.5 put the hybrid X25519MLKEM768 first, with a key share: the agents of a
-// trace would agree on a group tlspuffin's model does not compute (X25519, P-256 and P-384 only).
-// So a trace reaches OpenSSL's hybrid key-share code only with groups of its own that name it: the
-// default traces, and the campaigns from them, leave it unexercised.
-static void openssl_set_agent_groups(SSL_CTX *ssl_ctx, const char *groups)
-{
-    if (groups != NULL)
-    {
-        openssl_set_groups_list(ssl_ctx, groups);
-        return;
-    }
-#if OPENSSL_VERSION_NUMBER >= 0x30500000L
-    openssl_set_groups_list(ssl_ctx,
-                            "x25519:secp256r1:x448:secp521r1:secp384r1:ffdhe2048:ffdhe3072:"
-                            "ffdhe4096:ffdhe6144:ffdhe8192");
-#endif
-}
-
-static void openssl_set_sigalgs_list(SSL_CTX *ssl_ctx, const char *sigalgs)
+static bool openssl_set_sigalgs_list(void *ssl_ctx, const char *names)
 {
 #if OPENSSL_VERSION_NUMBER >= 0x10002000L
-    SSL_CTX_set1_sigalgs_list(ssl_ctx, sigalgs);
+    return SSL_CTX_set1_sigalgs_list(ssl_ctx, names) == 1;
 #else
     (void)ssl_ctx;
-    (void)sigalgs;
+    (void)names;
+    return false;
 #endif
+}
+
+// The options of the descriptor this harness handles (tls.h): role, version, the two
+// authentications, the four lists.
+PUFFIN_TLS_OPTIONS_HANDLED(8);
+
+// Applies the version and the lists of <descriptor> to <ssl_ctx> (see TLS_CODEPOINT_LIST). Returns
+// false when a list cannot be applied: the agent would not have its configuration.
+static bool openssl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    openssl_set_protocol_version(ssl_ctx, descriptor->tls_version);
+
+    // TLS 1.3 suites by their IANA names (OpenSSL >= 1.1.1 has TLS 1.3)
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L
+    if (descriptor->tls_version != V1_2 && !puffin_apply_names(ssl_ctx,
+                                                               &descriptor->cipher_suites_tls13,
+                                                               false,
+                                                               ':',
+                                                               openssl_set_ciphersuites,
+                                                               "TLS 1.3 cipher suites"))
+    {
+        return false;
+    }
+#endif
+
+    // TLS 1.2 suites by OpenSSL's names
+    if (descriptor->tls_version == V1_3)
+    {
+        SSL_CTX_set_cipher_list(ssl_ctx, ""); // empty cipher list to disable TLS1.2 ciphers
+    }
+    else if (!puffin_apply_names(ssl_ctx,
+                                 &descriptor->cipher_suites_tls12,
+                                 true,
+                                 ':',
+                                 openssl_set_cipher_list,
+                                 "TLS 1.2 cipher suites"))
+    {
+        return false;
+    }
+
+    // The groups of an agent: those of its descriptor, else, from OpenSSL 3.5 on, OpenSSL's
+    // default before 3.5. OpenSSL 3.5 put the hybrid X25519MLKEM768 first, with a key share: the
+    // agents of a trace would agree on a group tlspuffin's model does not compute. So a trace
+    // reaches OpenSSL's hybrid key-share code only with groups of its own that name it: the
+    // default traces, and the campaigns from them, leave it unexercised. OpenSSL 1.0.1 has no API
+    // for the groups: a list is ignored there.
+    if (descriptor->groups.is_set)
+    {
+#if OPENSSL_VERSION_NUMBER >= 0x10002000L
+        if (!puffin_apply_names(ssl_ctx,
+                                &descriptor->groups,
+                                true,
+                                ':',
+                                openssl_set_groups_list,
+                                "groups"))
+        {
+            return false;
+        }
+#else
+        _log(PUFFIN.warn, "OpenSSL < 1.0.2 cannot set the groups: the list is ignored");
+#endif
+    }
+    else
+    {
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+        openssl_set_groups_list(ssl_ctx,
+                                "x25519:secp256r1:x448:secp521r1:secp384r1:ffdhe2048:ffdhe3072:"
+                                "ffdhe4096:ffdhe6144:ffdhe8192");
+#endif
+    }
+
+    // The signature schemes: by their IANA names from OpenSSL 1.1.1 on, by OpenSSL's
+    // "ALGORITHM+HASH" names before (allow_setting_sigalgs: OpenSSL >= 1.0.2)
+    if (descriptor->signature_schemes.is_set)
+    {
+#if OPENSSL_VERSION_NUMBER >= 0x10002000L
+        if (!puffin_apply_names(ssl_ctx,
+                                &descriptor->signature_schemes,
+                                OPENSSL_VERSION_NUMBER < 0x10101000L,
+                                ':',
+                                openssl_set_sigalgs_list,
+                                "signature schemes"))
+        {
+            return false;
+        }
+#else
+        _log(PUFFIN.warn, "OpenSSL < 1.0.2 cannot set the signature schemes: the list is ignored");
+#endif
+    }
+
+    return true;
 }
 
 AGENT openssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
@@ -440,28 +521,10 @@ AGENT openssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
     SSL_CTX_clear_options(ssl_ctx, SSL_OP_ENABLE_MIDDLEBOX_COMPAT);
 #endif
 
-    openssl_set_protocol_version(ssl_ctx, descriptor->tls_version);
-
-    if (descriptor->tls_version == Both)
+    if (!openssl_apply_config(ssl_ctx, descriptor))
     {
-        openssl_set_ciphersuites(ssl_ctx, descriptor->cipher_string_tls13);
-        SSL_CTX_set_cipher_list(ssl_ctx, descriptor->cipher_string_tls12);
-    }
-    else if (descriptor->tls_version == V1_3)
-    {
-        openssl_set_ciphersuites(ssl_ctx, descriptor->cipher_string_tls13);
-        SSL_CTX_set_cipher_list(ssl_ctx, ""); // empty cipher list to disable TLS1.2 ciphers
-    }
-    else
-    {
-        SSL_CTX_set_cipher_list(ssl_ctx, descriptor->cipher_string_tls12);
-    }
-
-    openssl_set_agent_groups(ssl_ctx, descriptor->group_list);
-
-    if (descriptor->sigalgs_list != NULL)
-    {
-        openssl_set_sigalgs_list(ssl_ctx, descriptor->sigalgs_list);
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
     }
 
     SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL);
@@ -511,8 +574,6 @@ AGENT openssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
     SSL_CTX_clear_options(ssl_ctx, SSL_OP_ENABLE_MIDDLEBOX_COMPAT);
 #endif
 
-    openssl_set_protocol_version(ssl_ctx, descriptor->tls_version);
-
 #if OPENSSL_VERSION_NUMBER > 0x10002000L
     SSL_CTX_set_ecdh_auto(ssl_ctx, 1);
 #else
@@ -527,26 +588,10 @@ AGENT openssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
     RSA_free(rsa); // the context keeps a copy (RSAPrivateKey_dup)
 #endif
 
-    if (descriptor->tls_version == Both)
+    if (!openssl_apply_config(ssl_ctx, descriptor))
     {
-        openssl_set_ciphersuites(ssl_ctx, descriptor->cipher_string_tls13);
-        SSL_CTX_set_cipher_list(ssl_ctx, descriptor->cipher_string_tls12);
-    }
-    else if (descriptor->tls_version == V1_3)
-    {
-        openssl_set_ciphersuites(ssl_ctx, descriptor->cipher_string_tls13);
-        SSL_CTX_set_cipher_list(ssl_ctx, ""); // empty cipher list to disable TLS1.2 ciphers
-    }
-    else
-    {
-        SSL_CTX_set_cipher_list(ssl_ctx, descriptor->cipher_string_tls12);
-    }
-
-    openssl_set_agent_groups(ssl_ctx, descriptor->group_list);
-
-    if (descriptor->sigalgs_list != NULL)
-    {
-        openssl_set_sigalgs_list(ssl_ctx, descriptor->sigalgs_list);
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
     }
 
     SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL);
