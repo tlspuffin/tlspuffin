@@ -113,6 +113,9 @@ impl MessagePayload {
     }
 
     /// Extract multiple messages payloads from one ApplicationData message
+    ///
+    /// The payload of an application_data record is one message; a record of an unknown type
+    /// gives none (its reader would never move: the former loop did not end).
     pub fn multiple_new(
         typ: ContentType,
         vers: ProtocolVersion,
@@ -121,9 +124,12 @@ impl MessagePayload {
         let fallback_payload = &payload;
         let mut r = Reader::init(&payload.0);
         let mut parsed: Vec<Self> = vec![];
+        if typ == ContentType::ApplicationData {
+            return Ok(vec![Self::ApplicationData(payload.clone())]);
+        }
         while r.any_left() {
+            let before = r.left();
             let parsed_msg = match typ {
-                ContentType::ApplicationData => Some(Self::ApplicationData(payload.clone())),
                 ContentType::Alert => AlertMessagePayload::read(&mut r).map(MessagePayload::Alert),
                 ContentType::Handshake => {
                     HandshakeMessagePayload::read_version(&mut r, vers)
@@ -143,6 +149,9 @@ impl MessagePayload {
             };
             if let Some(msg) = parsed_msg {
                 parsed.push(msg);
+            }
+            if r.left() == before {
+                break;
             }
         }
 
