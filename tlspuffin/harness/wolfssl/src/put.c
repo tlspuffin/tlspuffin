@@ -103,6 +103,11 @@ struct AGENT_TYPE
     bool rx_alert_handshake_done;
     /* the randoms of the last handshake whose end was claimed, if any */
     bool done_claimed;
+    // whether the agent closed its side of this connection (option close_notify)
+    bool close_sent;
+    // whether its handshake was done when a shutdown completed: wolfSSL then clears the connection
+    // (wolfSSL_clear, OPENSSL_EXTRA), its handshake state with it
+    bool done_before_clear;
     uint8_t done_randoms[2 * RAN_LEN];
 };
 
@@ -145,6 +150,8 @@ static void forget_handshake(AGENT agent)
     memset(agent->server_app_traffic_secret, 0, sizeof(agent->server_app_traffic_secret));
     memset(agent->exporter_secret, 0, sizeof(agent->exporter_secret));
     agent->done_claimed = false;
+    agent->close_sent = false;
+    agent->done_before_clear = false;
     agent->rx_alert_pending = false;
 }
 
@@ -1477,7 +1484,7 @@ static RESULT wolfssl_reset(AGENT agent, uint8_t new_name, uint8_t use_clear)
 
 static inline bool wolfssl_is_successful(AGENT agent)
 {
-    return wolfSSL_get_state(agent->ssl) == HANDSHAKE_DONE;
+    return agent->done_before_clear || wolfSSL_get_state(agent->ssl) == HANDSHAKE_DONE;
 }
 
 static int MyTimeoutCallBack(TimeoutInfo *ti)
@@ -1501,7 +1508,7 @@ static int read_with_alert_claims(AGENT agent, uint8_t *buf, int length)
     ssl->toInfoOn = 1;
     agent->alerts_only = true;
 
-    int ret = wolfSSL_read(ssl, buf, length);
+    int ret = buf != NULL ? wolfSSL_read(ssl, buf, length) : wolfSSL_shutdown(ssl);
     claim_received_alert(agent);
 
     agent->alerts_only = false;
@@ -1512,10 +1519,37 @@ static int read_with_alert_claims(AGENT agent, uint8_t *buf, int length)
     return ret;
 }
 
+// Closes the agent's side of the connection (wolfSSL sends close_notify) when its option
+// close_notify says so, once per connection: after the peer's close_notify, or as soon as the
+// handshake is done. The close_notify is claimed (the callback is on as for a read).
+static void close_if_configured(AGENT agent, bool peer_closed)
+{
+    uint8_t when = agent->descriptor.close_notify;
+    if (agent->close_sent || when == CLOSE_NOTIFY_NEVER)
+    {
+        return;
+    }
+    if (!peer_closed &&
+        !(when == CLOSE_NOTIFY_AFTER_HANDSHAKE && wolfSSL_is_init_finished(agent->ssl)))
+    {
+        return;
+    }
+    agent->close_sent = true;
+    bool done = wolfssl_is_successful(agent);
+    int ret = read_with_alert_claims(agent, NULL, 0);
+    _log(PUFFIN.debug, "close_notify: wolfSSL_shutdown returned %d", ret);
+    if (ret == WOLFSSL_SUCCESS)
+    {
+        // the shutdown is complete (both close_notify): wolfSSL cleared the connection
+        agent->done_before_clear = done;
+    }
+}
+
 static RESULT wolfssl_progress(AGENT agent)
 {
     RESULT_CODE result_code = RESULT_ERROR_OTHER;
     RESULT result = NULL;
+    bool peer_closed;
 
     // fprintf(stderr, "agent: %2.2x progress\n", agent->name);
 
@@ -1524,6 +1558,7 @@ static RESULT wolfssl_progress(AGENT agent)
         // trigger another read
         uint8_t buf[128];
         int ret = read_with_alert_claims(agent, buf, sizeof(buf));
+        peer_closed = ret <= 0 && wolfSSL_get_error(agent->ssl, ret) == WOLFSSL_ERROR_ZERO_RETURN;
         if (ret > 0)
         {
             result = PUFFIN.make_result(RESULT_OK, NULL);
@@ -1554,6 +1589,8 @@ static RESULT wolfssl_progress(AGENT agent)
             ret = wolfSSL_connect_ex(agent->ssl, NULL, MyTimeoutCallBack, wi);
         }
         claim_received_alert(agent);
+        peer_closed = ret != WOLFSSL_SUCCESS &&
+                      wolfSSL_get_error(agent->ssl, ret) == WOLFSSL_ERROR_ZERO_RETURN;
         if (ret == WOLFSSL_SUCCESS)
         {
             agent->handshake_done = true;
@@ -1568,6 +1605,8 @@ static RESULT wolfssl_progress(AGENT agent)
             free(reason);
         }
     }
+
+    close_if_configured(agent, peer_closed);
 
     // the transcripts of the last message handled, if no callback came after it
     claim_tls13_transcripts(agent);
@@ -1637,6 +1676,8 @@ static void keep_descriptor(AGENT agent, const TLS_AGENT_DESCRIPTOR *descriptor)
         .tls_version = descriptor->tls_version,
         .client_authentication = descriptor->client_authentication,
         .server_authentication = descriptor->server_authentication,
+        // read by progress (the shutdown of the option close_notify)
+        .close_notify = descriptor->close_notify,
     };
     memcpy((void *)&agent->descriptor, &kept, sizeof(kept));
 }
@@ -1895,7 +1936,7 @@ static bool wolfssl_set_groups(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *des
 
 // The options of the descriptor this harness handles: role, version, the two authentications, the
 // four lists, the maximum fragment length, the largest record sent (logged: wolfSSL has no API).
-PUFFIN_TLS_OPTIONS_HANDLED(10);
+PUFFIN_TLS_OPTIONS_HANDLED(11);
 
 // Applies the lists of <descriptor> to <ctx> (see TLS_CODEPOINT_LIST). Returns false when a list
 // cannot be applied: the agent would not have its configuration.

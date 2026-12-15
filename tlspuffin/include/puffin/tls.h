@@ -60,7 +60,7 @@ extern "C"
  * certificates). Adding an option adds one: every harness declares the number it handles with
  * PUFFIN_TLS_OPTIONS_HANDLED, so that a harness that was not revisited does not compile.
  */
-#define PUFFIN_TLS_DESCRIPTOR_OPTIONS 10
+#define PUFFIN_TLS_DESCRIPTOR_OPTIONS 11
 
 #ifdef __cplusplus
 #define PUFFIN_TLS_OPTIONS_HANDLED(n)                                                              \
@@ -71,6 +71,10 @@ extern "C"
     _Static_assert((n) == PUFFIN_TLS_DESCRIPTOR_OPTIONS,                                           \
                    "this harness does not handle every option of TLS_AGENT_DESCRIPTOR")
 #endif
+
+#define CLOSE_NOTIFY_NEVER 0
+#define CLOSE_NOTIFY_REPLY 1
+#define CLOSE_NOTIFY_AFTER_HANDSHAKE 2
 
     typedef struct
     {
@@ -92,6 +96,13 @@ extern "C"
          * The largest record the agent sends, in bytes (512 to 16384); 0: the library's default.
          */
         uint16_t max_send_fragment;
+        /*
+         * When the harness closes the agent's side of the connection with the shutdown of its
+         * library (which sends close_notify), once per connection: CLOSE_NOTIFY_NEVER (never),
+         * CLOSE_NOTIFY_REPLY (once the peer's close_notify is received: SSL_ERROR_ZERO_RETURN),
+         * CLOSE_NOTIFY_AFTER_HANDSHAKE (as soon as the handshake is done).
+         */
+        uint8_t close_notify;
 
         const PEM *cert;
         const PEM *pkey;

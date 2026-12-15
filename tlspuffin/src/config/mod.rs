@@ -90,6 +90,36 @@ impl Choice for MaxSendFragment {
     ];
 }
 
+/// When the harness closes the agent's side of the connection, which makes its library send
+/// close_notify (RFC 9846 §6.1, RFC 5246 §7.2.1): libraries send it only when the application shuts
+/// the connection down. `Never`: the behaviour before the option.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CloseNotify {
+    /// The agent never closes: it sends no closure alert.
+    Never,
+    /// The agent closes once it has received close_notify (RFC 5246 §7.2.1: the other party MUST
+    /// respond with a close_notify of its own; RFC 9846 §6.1: MAY).
+    Reply,
+    /// The agent closes as soon as its handshake is done, and keeps reading.
+    AfterHandshake,
+}
+
+impl CloseNotify {
+    /// The value of the harness (`TLS_CLOSE_NOTIFY`).
+    #[must_use]
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Never => 0,
+            Self::Reply => 1,
+            Self::AfterHandshake => 2,
+        }
+    }
+}
+
+impl Choice for CloseNotify {
+    const ALL: &'static [Self] = &[Self::Never, Self::Reply, Self::AfterHandshake];
+}
+
 impl Choice for TLSVersion {
     const ALL: &'static [Self] = &[Self::V1_3, Self::V1_2, Self::Both];
 }
@@ -394,6 +424,9 @@ tls_config! {
         11 => max_send_fragment: MaxSendFragment = MaxSendFragment::Default,
             kind = choice, roles = Both, reuse = true, c = true,
             capability = Some("allow_setting_max_send_fragment");
+        /// When the agent closes its side of the connection (sends close_notify).
+        12 => close_notify: CloseNotify = CloseNotify::Never,
+            kind = choice, roles = Both, reuse = true, c = true, capability = None;
     }
 }
 

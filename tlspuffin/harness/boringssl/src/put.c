@@ -95,6 +95,8 @@ struct AGENT_TYPE
 
     // the randoms of the last handshake whose end was claimed (CLAIM_HANDSHAKE_DONE), if any
     bool done_claimed;
+    // whether the agent closed its side of this connection (option close_notify)
+    bool close_sent;
     uint8_t done_randoms[2 * SSL3_RANDOM_SIZE];
 };
 
@@ -381,7 +383,7 @@ static void boringssl_msg_callback(int write_p,
 // The options of the descriptor this harness handles: role, version, the two authentications, the
 // four lists, the maximum fragment length (logged: BoringSSL implements none), the largest record
 // sent.
-PUFFIN_TLS_OPTIONS_HANDLED(10);
+PUFFIN_TLS_OPTIONS_HANDLED(11);
 
 static bool boringssl_set_cipher_list(void *ssl_ctx, const char *names)
 {
@@ -713,6 +715,8 @@ static void keep_descriptor(AGENT agent, const TLS_AGENT_DESCRIPTOR *descriptor)
         .tls_version = descriptor->tls_version,
         .client_authentication = descriptor->client_authentication,
         .server_authentication = descriptor->server_authentication,
+        // read by progress (the shutdown of the option close_notify)
+        .close_notify = descriptor->close_notify,
     };
     memcpy((void *)&agent->descriptor, &kept, sizeof(kept));
 }
@@ -792,10 +796,32 @@ void boringssl_destroy(AGENT agent)
 // Progress — drives handshake and flushes deferred claims
 // ---------------------------------------------------------------------------
 
+// Closes the agent's side of the connection (its library sends close_notify) when its option
+// close_notify says so, once per connection: after the peer's close_notify, or as soon as the
+// handshake is done.
+static void close_if_configured(AGENT agent, bool peer_closed)
+{
+    uint8_t when = agent->descriptor.close_notify;
+    if (agent->close_sent || when == CLOSE_NOTIFY_NEVER)
+    {
+        return;
+    }
+    if (!peer_closed && !(when == CLOSE_NOTIFY_AFTER_HANDSHAKE && !SSL_in_init(agent->ssl)))
+    {
+        return;
+    }
+    agent->close_sent = true;
+    int ret = SSL_shutdown(agent->ssl);
+    _log(PUFFIN.debug, "close_notify: SSL_shutdown returned %d", ret);
+    // a shutdown during the handshake leaves an error the next result must not report
+    ERR_clear_error();
+}
+
 RESULT boringssl_progress(AGENT agent)
 {
     RESULT result;
 
+    bool peer_closed;
     if (!boringssl_is_successful(agent))
     {
         int ret = SSL_do_handshake(agent->ssl);
@@ -805,12 +831,14 @@ RESULT boringssl_progress(AGENT agent)
             // A zero-byte SSL_write flushes the pending flight (NewSessionTickets).
             SSL_write(agent->ssl, "", 0);
         }
+        peer_closed = SSL_get_error(agent->ssl, ret) == SSL_ERROR_ZERO_RETURN;
         result = get_result(agent, ret, true);
     }
     else
     {
         uint8_t buf[128];
         int ret = SSL_read(agent->ssl, &buf, sizeof(buf));
+        peer_closed = ret <= 0 && SSL_get_error(agent->ssl, ret) == SSL_ERROR_ZERO_RETURN;
         if (ret > 0)
         {
             result = get_result(agent, ret, false);
@@ -820,6 +848,8 @@ RESULT boringssl_progress(AGENT agent)
             result = get_result(agent, ret, true);
         }
     }
+    // before the claims are flushed: the claim of the close_notify sent goes with them
+    close_if_configured(agent, peer_closed);
 
     // Flush deferred claim queue.
     // Claims are emitted here (after SSL_do_handshake returns) when the
@@ -920,6 +950,7 @@ RESULT boringssl_reset(AGENT agent, uint8_t new_name, uint8_t use_clear)
     agent->stored_handshake_secret_len = 0;
     agent->secrets_snapped = false;
     agent->done_claimed = false;
+    agent->close_sent = false;
 
     if (use_clear)
     {
@@ -980,6 +1011,7 @@ static bool recreate_ssl_from_agent_ctx(AGENT agent)
     agent->stored_handshake_secret_len = 0;
     agent->secrets_snapped = false;
     agent->done_claimed = false;
+    agent->close_sent = false;
 
     boringssl_set_agent_for_ssl(agent->ssl, agent);
 
