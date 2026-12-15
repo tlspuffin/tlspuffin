@@ -1723,6 +1723,24 @@ static bool wolfssl_set_groups(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *des
         _log(PUFFIN.error, "wolfSSL_CTX_set_groups failed");
         return false;
     }
+#ifdef OPENSSL_EXTRA
+    // A server chooses the curve of a TLS 1.2 key exchange among its client's that are not disabled
+    // (TLSX_ValidateSupportedCurves): its own supported curves restrict nothing. Disable the curves
+    // the list leaves out, with the mask wolfSSL_CTX_set1_groups_list uses (which takes names).
+    word32 disabled = 0xFFFFFFFFUL;
+    for (int i = 0; i < count; ++i)
+    {
+        if (groups[i] < 32)
+        {
+            disabled &= ~(1U << groups[i]);
+        }
+        else if (groups[i] < 64)
+        {
+            disabled &= ~(1U << (groups[i] - 32));
+        }
+    }
+    ctx->disabledCurves = disabled;
+#endif
     return true;
 }
 
