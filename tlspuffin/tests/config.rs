@@ -390,25 +390,50 @@ fn overlap_and_disjoint(put: &str) {
     for (option, _) in options_of(put) {
         let (seed, known) = setup(option);
         let (x, y, z) = (known[0].clone(), known[1].clone(), known[2].clone());
+        // A suite or a group is chosen among those both agents have (RFC 9846 §4.2.1; a client
+        // aborts on one it did not offer, §4.2.3, §4.3.8). A signature scheme, the server signs
+        // with one the client offered (§4.5.2, a MUST on the sender); its own list is a
+        // preference of its library, which not every library applies to its signing:
+        // wolfSSL before 5.7.2 picks among the client's schemes without it (PickHashSigAlgo
+        // has no matchSuites before).
+        let schemes = option == "signature_schemes";
+
         // {Y, X} / {Y, Z}: Y. The client prefers Y: with {X, Y}, a TLS 1.3 client key-shares X, and
         // a server that prefers Y answers with a HelloRetryRequest, which the seed does not follow
         let mut trace = seed.clone();
         set_list(&mut trace, 0, 0, option, vec![y.clone(), x.clone()]);
         set_list(&mut trace, 0, 1, option, vec![y.clone(), z.clone()]);
-        assert_eq!(
-            outcome(put, &trace, option),
-            Outcome::Negotiated(y.clone()),
-            "{put} {option}: overlapping"
-        );
-        // {X} / {Z}: no agreement
+        let overlapping = outcome(put, &trace, option);
+        if schemes {
+            assert!(
+                [
+                    Outcome::Negotiated(y.clone()),
+                    Outcome::Negotiated(x.clone())
+                ]
+                .contains(&overlapping),
+                "{put} {option}: overlapping, a scheme the client offered: {overlapping:?}"
+            );
+        } else {
+            assert_eq!(
+                overlapping,
+                Outcome::Negotiated(y.clone()),
+                "{put} {option}: overlapping"
+            );
+        }
+        // {X} / {Z}: no agreement (or, for the schemes, the server signs with the client's)
         let mut trace = seed.clone();
         set_list(&mut trace, 0, 0, option, vec![x.clone()]);
         set_list(&mut trace, 0, 1, option, vec![z.clone()]);
-        assert_eq!(
-            outcome(put, &trace, option),
-            Outcome::Failed,
-            "{put} {option}: disjoint"
-        );
+        let disjoint = outcome(put, &trace, option);
+        if schemes {
+            assert!(
+                [Outcome::Failed, Outcome::Negotiated(x.clone())].contains(&disjoint),
+                "{put} {option}: disjoint: {disjoint:?}"
+            );
+        } else {
+            assert_eq!(disjoint, Outcome::Failed, "{put} {option}: disjoint");
+        }
+        println!("{put} {option}: overlapping {overlapping:?}, disjoint {disjoint:?}");
     }
 }
 
@@ -451,8 +476,22 @@ fn successful(put: &str, trace: &T) -> bool {
     )
 }
 
+/// How a PUT may react to a value of the attacker that its configuration no longer has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Local {
+    /// It must abort (a cipher suite or a group it did not offer, RFC 9846 §4.2.3, §4.3.8).
+    Fails,
+    /// It may accept: a client may verify a CertificateVerify whose scheme it did not offer (RFC
+    /// 9846 §4.5.2 puts the MUST on the sender). OpenSSL, BoringSSL and wolfSSL 5.8.4 abort;
+    /// wolfSSL before 5.8.4 does not check the scheme against its list.
+    MayAccept,
+}
+
 /// The value aligned with the terms, replaced in the configuration and the terms: the trace
-/// still succeeds; in the configuration only: it fails (and nothing crashes).
+/// still succeeds; in the configuration only: it fails, or, where the RFC lets the PUT accept
+/// (`local`), it succeeds with the PUT having accepted the value it did not offer (nothing
+/// crashes).
+#[allow(clippy::too_many_arguments)]
 fn check_coherent_and_local(
     put: &str,
     name: &str,
@@ -461,6 +500,7 @@ fn check_coherent_and_local(
     ty: TypeId,
     old: Encoded,
     new: Encoded,
+    local: Local,
 ) {
     let all: Vec<usize> = (0..seed.sub_trace_count()).collect();
     let aligned = mutated(seed, option, 0, ty, &old, &old, &[], false);
@@ -470,9 +510,35 @@ fn check_coherent_and_local(
     );
     let coherent = mutated(seed, option, 0, ty, &old, &new, &all, true);
     assert!(successful(put, &coherent), "{put} {name}: coherent");
-    let local = mutated(seed, option, 0, ty, &old, &new, &all, false);
-    assert!(!successful(put, &local), "{put} {name}: configuration only");
-    println!("{put} {name}: aligned ok, coherent ok, configuration only fails");
+    let configuration_only = mutated(seed, option, 0, ty, &old, &new, &all, false);
+    let accepted = match default_runner_for(put).execute(&configuration_only, &mut 0) {
+        Ok(ctx) if ctx.agents_successful() => {
+            assert!(
+                local == Local::MayAccept,
+                "{put} {name}: configuration only succeeds"
+            );
+            // the PUT (the client of the server attacker seed) verified the attacker's scheme,
+            // which it did not offer
+            let agent = configuration_only.descriptors[0].name;
+            if claims_give_scheme_code_points(put) {
+                assert_eq!(
+                    probe(option).unwrap()(&ctx, agent, AgentType::Client),
+                    Some(old.clone()),
+                    "{put} {name}: the scheme the PUT accepted"
+                );
+            }
+            true
+        }
+        _ => false,
+    };
+    println!(
+        "{put} {name}: aligned ok, coherent ok, configuration only {}",
+        if accepted {
+            "accepted by the PUT (permitted)"
+        } else {
+            "fails"
+        }
+    );
 }
 
 #[apply(test_puts, filter = all(tls12, tls13))]
@@ -500,6 +566,7 @@ fn coherent_and_local(put: &str) {
             suite13,
             aes128.clone(),
             aes256.clone(),
+            Local::Fails,
         );
     }
     let seed_full = seed_client_attacker_full.build_trace();
@@ -511,6 +578,7 @@ fn coherent_and_local(put: &str) {
         group,
         p384.clone(),
         x25519.clone(),
+        Local::Fails,
     );
 
     // server attacker, TLS 1.3: the client's signature schemes
@@ -523,6 +591,7 @@ fn coherent_and_local(put: &str) {
             scheme,
             pss256.clone(),
             pss384.clone(),
+            Local::MayAccept,
         );
     }
 
@@ -535,6 +604,7 @@ fn coherent_and_local(put: &str) {
         suite13,
         rsa128.clone(),
         rsa256.clone(),
+        Local::Fails,
     );
 
     // a resumption: the suite of both sessions, or of the resumed one only
@@ -548,6 +618,7 @@ fn coherent_and_local(put: &str) {
             suite13,
             aes128.clone(),
             aes256.clone(),
+            Local::Fails,
         );
         // the resumed session only, configuration and terms (the session scope): the server of
         // the resumed session is no longer the same configuration, so it is a new one
