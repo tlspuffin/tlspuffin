@@ -41,10 +41,8 @@ use puffin::put::{Put, PutDescriptor, PutOptions};
 use puffin::put_registry::{Factory, PutRegistry};
 use puffin::stream::Stream;
 use puffin::trace::{ConfigTrace, Spawner, Trace};
-use puffin::trace_helper::TraceHelper;
 use tlspuffin::protocol::{TLSProtocolBehavior, TLSProtocolTypes};
 use tlspuffin::put_registry::tls_registry;
-use tlspuffin::tls::seeds::seed_successful;
 
 type PB = TLSProtocolBehavior;
 
@@ -314,8 +312,24 @@ fn runner(registry: PutRegistry<PB>) -> Runner<PB> {
     Runner::new(registry.clone(), Spawner::new(registry))
 }
 
-fn successful_trace() -> Trace<TLSProtocolTypes> {
-    seed_successful.build_trace()
+/// A successful seed `put` supports, for the controls: `seed_successful`, else the first other
+/// successful seed of its corpus `default` (OpenSSL 1.0.1f has no TLS 1.3: its agents of
+/// `seed_successful` cannot be created, and nothing would be judged).
+fn successful_trace(put: &str) -> Trace<TLSProtocolTypes> {
+    let seeds = build_corpus(
+        &tls_registry(),
+        &[PutDescriptor::new(put, PutOptions::empty())],
+        &["default".to_string()],
+    );
+    let named = |wanted: &dyn Fn(&str) -> bool| {
+        seeds
+            .iter()
+            .find(|(_, name)| wanted(name.rsplit("::").next().unwrap_or(name)))
+            .map(|(trace, _)| trace.clone())
+    };
+    named(&|name| name == "seed_successful")
+        .or_else(|| named(&|name| name.starts_with("seed_successful") && !name.contains("mitm")))
+        .unwrap_or_else(|| panic!("{put} supports no successful seed of the corpus `default`"))
 }
 
 /// Runs `f` in a forked child whose stderr is captured; the child exits with 0 if `f` returns.
@@ -345,7 +359,7 @@ const LSAN_ERROR: &str = "ERROR: LeakSanitizer: detected memory leaks";
 fn leak_in_the_fuzzer_harness(put: &str) -> Result<String, String> {
     let registry = leaky_registry(put, Fate::Lost);
     let descriptor = PutDescriptor::new(put, PutOptions::empty());
-    let trace = successful_trace();
+    let trace = successful_trace(put);
     let (status, stderr) = in_child(|| {
         harness::<PB>(&registry, &descriptor, &trace);
     })?;
@@ -362,7 +376,7 @@ fn leak_in_the_fuzzer_harness(put: &str) -> Result<String, String> {
 fn leak_in_execute(put: &str) -> Result<String, String> {
     let runner = runner(leaky_registry(put, Fate::Lost));
     let forked = ForkedRunner::new(&runner).with_timeout(TIMEOUT);
-    match forked.execute(successful_trace(), &mut 0) {
+    match forked.execute(successful_trace(put), &mut 0) {
         Ok(ExecutionStatus::Crashed) => Ok(format!("{put}: crashed")),
         other => Err(format!("expected a crash, got {other:?}")),
     }
@@ -371,7 +385,7 @@ fn leak_in_execute(put: &str) -> Result<String, String> {
 /// `execute --outcome`: a crash whose ASan report is a memory leak.
 fn leak_in_execute_outcome(put: &str) -> Result<String, String> {
     let runner = runner(leaky_registry(put, Fate::Lost));
-    let report = outcome_of(&runner, successful_trace())?;
+    let report = outcome_of(&runner, successful_trace(put))?;
     match &report.0 {
         Outcome::Crash {
             signal: Some(signal),
@@ -408,7 +422,7 @@ fn outcome_of(
 /// block survives the trace), and finds it reachable.
 fn kept_block_is_no_leak(put: &str) -> Result<String, String> {
     let runner = runner(leaky_registry(put, Fate::Kept));
-    match outcome_of(&runner, successful_trace())? {
+    match outcome_of(&runner, successful_trace(put))? {
         (Outcome::None, _) => Ok(format!("{put}: no objective")),
         (other, stderr) => Err(format!("expected no objective, got {other}\n{stderr}")),
     }
@@ -438,7 +452,7 @@ fn loss_before_arming_is_not_blamed() -> Result<String, String> {
 fn loss_between_traces_is_not_blamed(put: &str) -> Result<String, String> {
     let registry = leaky_registry(put, Fate::Kept);
     let descriptor = PutDescriptor::new(put, PutOptions::empty());
-    let trace = successful_trace();
+    let trace = successful_trace(put);
     let (status, stderr) = in_child(|| {
         lose_a_block(Fate::Lost);
         harness::<PB>(&registry, &descriptor, &trace);
@@ -465,7 +479,7 @@ fn memory_of_a_later_thread_is_not_blamed(put: &str) -> Result<String, String> {
     });
     wait.recv().map_err(|e| e.to_string())?;
     let runner = runner(leaky_registry(put, Fate::Kept));
-    match outcome_of(&runner, successful_trace())? {
+    match outcome_of(&runner, successful_trace(put))? {
         (Outcome::None, _) => Ok(format!("{put}: no objective")),
         (other, stderr) => Err(format!("expected no objective, got {other}\n{stderr}")),
     }
