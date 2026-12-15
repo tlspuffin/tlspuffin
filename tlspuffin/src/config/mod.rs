@@ -1,9 +1,9 @@
 //! The configuration of a TLS agent: typed, mutable options, declared once.
 //!
-//! [`TLSDescriptorConfig`] is declared by [`tls_config!`]: one line per option gives its stable
-//! tag, its field, its type and default, its kind (fixed, choice, list of code points, single
-//! value), the roles it applies to, whether the reuse of agents compares it, whether it is passed
-//! to the harness, and the capability of a PUT that can apply it. From that line come:
+//! [`TLSDescriptorConfig`] is declared by [`tls_config!`](crate::tls_config): one line per option
+//! gives its stable tag, its field, its type and default, its kind (fixed, choice, list of code
+//! points, single value), the roles it applies to, whether the reuse of agents compares it, whether
+//! it is passed to the harness, and the capability of a PUT that can apply it. From that line come:
 //! - the field and its default;
 //! - the reuse rule: two agents are reusable for one another if every option that applies to their
 //!   role and that the reuse compares is equal;
