@@ -12,16 +12,15 @@ use crate::tls::key_schedule::*;
 use crate::tls::rustls::conn::Side;
 use crate::tls::rustls::hash_hs::HandshakeHash;
 use crate::tls::rustls::key::Certificate;
-use crate::tls::rustls::msgs::base::{Payload, PayloadU8};
+use crate::tls::rustls::msgs::base::{Payload, PayloadU16, PayloadU8};
 use crate::tls::rustls::msgs::enums::{CipherSuite, HandshakeType, NamedGroup, SignatureScheme};
 use crate::tls::rustls::msgs::handshake::{
     CertificateEntries, CertificateEntry, ClientECDHParams, DigitallySignedStruct,
-    ECDHEServerKeyExchange, HandshakeMessagePayload, HandshakePayload, Random, ServerECDHParams,
+    HandshakeMessagePayload, HandshakePayload, Random, ServerECDHParams,
 };
 use crate::tls::rustls::msgs::message::{Message, MessagePayload, OpaqueMessage, PlainMessage};
 use crate::tls::rustls::tls13;
 use crate::tls::rustls::tls13::key_schedule::KeyScheduleEarly;
-use crate::tls::sign::rsa_sign;
 
 // ----
 // seed_client_attacker()
@@ -687,31 +686,59 @@ pub fn fn_decode_client_ecdh_pubkey(data: &Vec<u8>) -> Result<Vec<u8>, FnError> 
     Ok(params.public.0)
 }
 
+/// The ServerECDHParams of a named curve (RFC 8422 §5.4): curve type `named_curve`, the group,
+/// and the point `public`.
+pub fn fn_ecdh_params12(group: &NamedGroup, public: &Vec<u8>) -> Result<Vec<u8>, FnError> {
+    let mut buf = Vec::new();
+    ServerECDHParams::new(*group, public).encode(&mut buf);
+    Ok(buf)
+}
+
+/// What the signature of a TLS 1.2 ServerKeyExchange signs (RFC 5246 §7.4.3, RFC 8422 §5.4):
+/// `client_random || server_random || params`.
+pub fn fn_server_key_exchange_signed_content12(
+    client_random: &Random,
+    server_random: &Random,
+    params: &Vec<u8>,
+) -> Result<Vec<u8>, FnError> {
+    let mut content = Vec::with_capacity(64 + params.len());
+    content.extend_from_slice(&client_random.0);
+    content.extend_from_slice(&server_random.0);
+    content.extend_from_slice(params);
+    Ok(content)
+}
+
+/// The body of a TLS 1.2 ServerKeyExchange: the key-exchange parameters, then the signature
+/// with its scheme (`DigitallySigned`, RFC 5246 §4.7).
+pub fn fn_server_key_exchange_body12(
+    params: &Vec<u8>,
+    scheme: &SignatureScheme,
+    signature: &PayloadU16,
+) -> Result<Vec<u8>, FnError> {
+    let mut body = params.clone();
+    DigitallySignedStruct {
+        scheme: *scheme,
+        sig: signature.clone(),
+    }
+    .encode(&mut body);
+    Ok(body)
+}
+
+/// Deprecated, kept to read the traces and witnesses that use it (`[no_mutate]`): the body of
+/// the ServerKeyExchange of the attacker's key for `group`, signed in `rsa_pkcs1_sha256`, which
+/// fn_ecdh_params12, fn_server_key_exchange_signed_content12, fn_sign and
+/// fn_server_key_exchange_body12 build with any group and scheme.
 pub fn fn_sign_rsa_ecdhe_server_key_exchange12(
     group: &NamedGroup,
     client_random: &Random,
     server_random: &Random,
     private_key: &Vec<u8>,
 ) -> Result<Vec<u8>, FnError> {
-    let public = tls12_public_key(group)?;
-    let params = ServerECDHParams::new(*group, &public);
-
-    // Assemble the TLS 1.2 signed data: client_random || server_random || ServerECDHParams
-    let mut params_bytes = Vec::new();
-    params.encode(&mut params_bytes);
-    let mut message = Vec::new();
-    message.extend_from_slice(&client_random.0);
-    message.extend_from_slice(&server_random.0);
-    message.extend_from_slice(&params_bytes);
-
+    let params = fn_ecdh_params12(group, &tls12_public_key(group)?)?;
     let scheme = SignatureScheme::RSA_PKCS1_SHA256;
-    let sig = rsa_sign(&message, private_key, &scheme)?;
-
-    let dss = DigitallySignedStruct::new(scheme, sig);
-    let ske = ECDHEServerKeyExchange { params, dss };
-    let mut buf = Vec::new();
-    ske.encode(&mut buf);
-    Ok(buf)
+    let content = fn_server_key_exchange_signed_content12(client_random, server_random, &params)?;
+    let signature = crate::tls::fn_impl::fn_sign(&scheme, private_key, &content)?;
+    fn_server_key_exchange_body12(&params, &scheme, &PayloadU16::new(signature))
 }
 
 pub fn fn_new_pubkey12(group: &NamedGroup) -> Result<Vec<u8>, FnError> {

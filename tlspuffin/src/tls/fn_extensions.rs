@@ -289,6 +289,26 @@ pub fn fn_sig_scheme_rsa_pss_sha256() -> Result<SignatureScheme, FnError> {
     Ok(SignatureScheme::RSA_PSS_SHA256)
 }
 
+pub fn fn_sig_scheme_rsa_pkcs1_sha384() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::RSA_PKCS1_SHA384)
+}
+
+pub fn fn_sig_scheme_rsa_pkcs1_sha512() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::RSA_PKCS1_SHA512)
+}
+
+pub fn fn_sig_scheme_rsa_pss_sha384() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::RSA_PSS_SHA384)
+}
+
+pub fn fn_sig_scheme_rsa_pss_sha512() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::RSA_PSS_SHA512)
+}
+
+pub fn fn_sig_scheme_ecdsa_secp256r1_sha256() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::ECDSA_NISTP256_SHA256)
+}
+
 nyi_fn! {
     /// UseSRTP => 0x000e,
 }
