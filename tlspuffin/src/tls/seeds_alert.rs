@@ -452,6 +452,478 @@ pub fn claims_tls13_alerts(
     !(name == "libressl" && version.as_slice() < &[4, 2, 1][..])
 }
 
+// ----
+// Probes: one alert record at one place of a handshake, to measure what a PUT does with it
+// ----
+
+/// Where a probe sends its alert record.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
+pub enum Position {
+    /// In plaintext, before the PUT reads protected records: TLS 1.3, after the ClientHello (a
+    /// server PUT, RFC 9846 §A.1) or before the ServerHello (a client PUT); TLS 1.2, before the
+    /// change_cipher_spec.
+    Clear,
+    /// Protected: TLS 1.3 with the handshake keys, before the Finished; TLS 1.2 after the
+    /// change_cipher_spec, before the Finished.
+    Protected,
+    /// Protected after the handshake (TLS 1.3: the application keys).
+    Application,
+}
+
+impl Position {
+    pub const ALL: [Self; 3] = [Self::Clear, Self::Protected, Self::Application];
+}
+
+fn empty_application_data() -> T {
+    term! { fn_opaque_message((fn_application_data(fn_empty_bytes_vec))) }
+}
+
+/// A TLS 1.3 client attacker that sends the plaintext record `record` (an alert, well formed or
+/// not) at `position` to the server PUT, then the rest of its handshake and an application data
+/// record. The probe of [`Position::Clear`] is the plaintext record after the ClientHello.
+pub fn probe_client_attacker13(
+    server: AgentName,
+    position: Position,
+    record: &T,
+) -> Trace<TLSProtocolTypes> {
+    let mut trace = seed_client_attacker(server);
+    let a = args(&recipe(&trace, 1), "fn_encrypt_handshake");
+    let (finished, sh, key_share, psk, group, client, random, suite) =
+        (&a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[7], &a[8]);
+    let server_finished = args(&args(finished, "fn_finished")[0], "fn_verify_data").remove(0);
+    let keys = term! { fn_handshake_keys13((@sh), (@key_share), (@psk), (@group), (@client), (@random), (@suite)) };
+    let app_keys = term! {
+        fn_application_keys13((@sh), (@server_finished), (@key_share), (@psk), (@group), (@client), (@random), (@suite))
+    };
+    let finished = term! { fn_opaque_message((@finished)) };
+    let (handshake, application) = match position {
+        Position::Clear => (
+            vec![protect13(&finished, &keys, term! { fn_seq_0 })],
+            vec![protect13(
+                &empty_application_data(),
+                &app_keys,
+                term! { fn_seq_0 },
+            )],
+        ),
+        Position::Protected => (
+            vec![
+                protect13(record, &keys, term! { fn_seq_0 }),
+                protect13(&finished, &keys, term! { fn_seq_1 }),
+            ],
+            vec![protect13(
+                &empty_application_data(),
+                &app_keys,
+                term! { fn_seq_0 },
+            )],
+        ),
+        Position::Application => (
+            vec![protect13(&finished, &keys, term! { fn_seq_0 })],
+            vec![
+                protect13(record, &app_keys, term! { fn_seq_0 }),
+                protect13(&empty_application_data(), &app_keys, term! { fn_seq_1 }),
+            ],
+        ),
+    };
+    set_recipe(&mut trace, 1, flight(&handshake));
+    let last = trace.steps.len() - 1;
+    trace
+        .steps
+        .insert(last, input(server, flight(&application)));
+    if position == Position::Clear {
+        trace
+            .steps
+            .insert(1, input(server, flight(&[record.clone()])));
+    }
+    trace
+}
+
+/// A TLS 1.2 client attacker that sends `record` at `position` to the server PUT (see
+/// [`probe_client_attacker13`]); [`Position::Clear`]: with its ClientKeyExchange.
+pub fn probe_client_attacker12(
+    server: AgentName,
+    position: Position,
+    record: &T,
+) -> Trace<TLSProtocolTypes> {
+    let (mut trace, _) = _seed_client_attacker12(server);
+    let a = args(&recipe(&trace, 3), "fn_encrypt12");
+    let (finished, server_random, peer_key, group, client, random, suite) =
+        (&a[0], &a[1], &a[2], &a[3], &a[4], &a[6], &a[7]);
+    let keys = term! { fn_record_keys12((@server_random), (@peer_key), (@group), (@client), (@random), (@suite)) };
+    let finished = term! { fn_opaque_message((@finished)) };
+    let protect = |record: &T, outer: T, sequence: T| {
+        term! { fn_protect_record((@record), (@outer), fn_record_padding_0, (@keys), (@sequence)) }
+    };
+    if position == Position::Clear {
+        let client_key_exchange = recipe(&trace, 1);
+        set_recipe(
+            &mut trace,
+            1,
+            flight(&[
+                record.clone(),
+                term! { fn_opaque_message((@client_key_exchange)) },
+            ]),
+        );
+    }
+    let (handshake, application) = match position {
+        Position::Clear => (
+            vec![protect(
+                &finished,
+                term! { fn_content_type_handshake },
+                term! { fn_seq_0 },
+            )],
+            vec![protect(
+                &empty_application_data(),
+                term! { fn_content_type_application_data },
+                term! { fn_seq_1 },
+            )],
+        ),
+        Position::Protected => (
+            vec![
+                protect(record, term! { fn_content_type_alert }, term! { fn_seq_0 }),
+                protect(
+                    &finished,
+                    term! { fn_content_type_handshake },
+                    term! { fn_seq_1 },
+                ),
+            ],
+            vec![protect(
+                &empty_application_data(),
+                term! { fn_content_type_application_data },
+                term! { fn_seq_2 },
+            )],
+        ),
+        Position::Application => (
+            vec![protect(
+                &finished,
+                term! { fn_content_type_handshake },
+                term! { fn_seq_0 },
+            )],
+            vec![
+                protect(record, term! { fn_content_type_alert }, term! { fn_seq_1 }),
+                protect(
+                    &empty_application_data(),
+                    term! { fn_content_type_application_data },
+                    term! { fn_seq_2 },
+                ),
+            ],
+        ),
+    };
+    set_recipe(&mut trace, 3, flight(&handshake));
+    trace.steps.push(input(server, flight(&application)));
+    trace.steps.push(OutputAction::new_step(server));
+    trace
+}
+
+/// A TLS 1.3 server attacker that sends `record` at `position` to the client PUT (see
+/// [`probe_client_attacker13`]); [`Position::Clear`]: before its ServerHello.
+pub fn probe_server_attacker13(
+    client: AgentName,
+    position: Position,
+    record: &T,
+) -> Trace<TLSProtocolTypes> {
+    let mut trace = seed_server_attacker_full_coalesced(client);
+    let a = args(&recipe(&trace, 2), "fn_encrypt_handshake_opaque");
+    let (coalesced, sh, key_share, psk, group, client_bool, random, suite) =
+        (&a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[7], &a[8]);
+    let keys = term! { fn_handshake_keys13((@sh), (@key_share), (@psk), (@group), (@client_bool), (@random), (@suite)) };
+    let messages = args(coalesced, "fn_coalesced_flight").remove(0);
+    let server_finished = args(&messages, "fn_append_flight").remove(1);
+    let signed = args(
+        &args(&server_finished, "fn_finished")[0],
+        "fn_verify_data_server",
+    )
+    .remove(0);
+    let finished_transcript = term! { fn_append_transcript((@signed), (@server_finished)) };
+    let app_keys = term! {
+        fn_application_keys13((@sh), (@finished_transcript), (@key_share), (@psk), (@group), (@client_bool), (@random), (@suite))
+    };
+    let (handshake, application) = match position {
+        Position::Clear => (
+            vec![protect13(coalesced, &keys, term! { fn_seq_0 })],
+            vec![protect13(
+                &empty_application_data(),
+                &app_keys,
+                term! { fn_seq_0 },
+            )],
+        ),
+        Position::Protected => (
+            vec![
+                protect13(record, &keys, term! { fn_seq_0 }),
+                protect13(coalesced, &keys, term! { fn_seq_1 }),
+            ],
+            vec![protect13(
+                &empty_application_data(),
+                &app_keys,
+                term! { fn_seq_0 },
+            )],
+        ),
+        Position::Application => (
+            vec![protect13(coalesced, &keys, term! { fn_seq_0 })],
+            vec![
+                protect13(record, &app_keys, term! { fn_seq_0 }),
+                protect13(&empty_application_data(), &app_keys, term! { fn_seq_1 }),
+            ],
+        ),
+    };
+    set_recipe(&mut trace, 2, flight(&handshake));
+    trace.steps.push(input(client, flight(&application)));
+    trace.steps.push(OutputAction::new_step(client));
+    if position == Position::Clear {
+        trace
+            .steps
+            .insert(1, input(client, flight(&[record.clone()])));
+    }
+    trace
+}
+
+/// A TLS 1.2 server attacker that sends `record` at `position` to the client PUT (see
+/// [`probe_client_attacker13`]); [`Position::Clear`]: before its ServerHello.
+pub fn probe_server_attacker12(
+    client: AgentName,
+    position: Position,
+    record: &T,
+) -> Trace<TLSProtocolTypes> {
+    let (mut trace, _) = _seed_server_attacker12(client);
+    let a = args(&recipe(&trace, 6), "fn_encrypt12");
+    let (finished, server_random, peer_key, group, client_bool, random, suite) =
+        (&a[0], &a[1], &a[2], &a[3], &a[4], &a[6], &a[7]);
+    let keys = term! { fn_record_keys12((@server_random), (@peer_key), (@group), (@client_bool), (@random), (@suite)) };
+    let finished = term! { fn_opaque_message((@finished)) };
+    let protect = |record: &T, outer: T, sequence: T| {
+        term! { fn_protect_record((@record), (@outer), fn_record_padding_0, (@keys), (@sequence)) }
+    };
+    let (handshake, application) = match position {
+        Position::Clear => (
+            vec![protect(
+                &finished,
+                term! { fn_content_type_handshake },
+                term! { fn_seq_0 },
+            )],
+            vec![protect(
+                &empty_application_data(),
+                term! { fn_content_type_application_data },
+                term! { fn_seq_1 },
+            )],
+        ),
+        Position::Protected => (
+            vec![
+                protect(record, term! { fn_content_type_alert }, term! { fn_seq_0 }),
+                protect(
+                    &finished,
+                    term! { fn_content_type_handshake },
+                    term! { fn_seq_1 },
+                ),
+            ],
+            vec![protect(
+                &empty_application_data(),
+                term! { fn_content_type_application_data },
+                term! { fn_seq_2 },
+            )],
+        ),
+        Position::Application => (
+            vec![protect(
+                &finished,
+                term! { fn_content_type_handshake },
+                term! { fn_seq_0 },
+            )],
+            vec![
+                protect(record, term! { fn_content_type_alert }, term! { fn_seq_1 }),
+                protect(
+                    &empty_application_data(),
+                    term! { fn_content_type_application_data },
+                    term! { fn_seq_2 },
+                ),
+            ],
+        ),
+    };
+    set_recipe(&mut trace, 6, flight(&handshake));
+    trace.steps.push(input(client, flight(&application)));
+    trace.steps.push(OutputAction::new_step(client));
+    if position == Position::Clear {
+        trace
+            .steps
+            .insert(1, input(client, flight(&[record.clone()])));
+    }
+    trace
+}
+
+// ----
+// Probes where the PUT protects an alert, and the keys that read it back
+// ----
+
+/// The terms of the keys that decrypt the records a PUT protects, as the `fn_decrypt_*` symbols
+/// take them (`client`: the attacker is the client, so the records are the server's).
+#[derive(Clone, Debug)]
+pub enum PutKeys {
+    /// TLS 1.3 handshake keys (`fn_decrypt_multiple_handshake_messages`).
+    Handshake13 {
+        server_hello: T,
+        key_share: T,
+        psk: T,
+        group: T,
+        client: T,
+        random: T,
+        suite: T,
+    },
+    /// TLS 1.3 application keys (`fn_decrypt_application`).
+    Application13 {
+        server_hello: T,
+        server_finished: T,
+        key_share: T,
+        psk: T,
+        group: T,
+        client: T,
+        random: T,
+        suite: T,
+    },
+    /// TLS 1.2 keys (`fn_decrypt12`).
+    Tls12 {
+        server_random: T,
+        peer_key: T,
+        group: T,
+        client: T,
+        random: T,
+        suite: T,
+    },
+}
+
+/// Which alert of a PUT a probe makes it protect.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PutAlert {
+    /// TLS 1.3 server: a Finished of no content from its client: its alert under its application
+    /// keys (it sent its Finished).
+    BadFinished13Server,
+    /// TLS 1.3 client: a Finished of no content from its server: its alert under its handshake
+    /// keys.
+    BadFinished13Client,
+    /// TLS 1.3 client closing after its handshake (option close_notify): under its application
+    /// keys.
+    CloseNotify13Client,
+    /// TLS 1.2 client closing after its handshake: protected after its change_cipher_spec.
+    CloseNotify12Client,
+    /// TLS 1.2 server: after the handshake, a record of a wrong sequence number (its MAC fails):
+    /// its alert protected.
+    BadMac12Server,
+}
+
+/// A probe where the PUT `agent` protects an alert, and the keys that decrypt it.
+pub fn probe_put_alert(agent: AgentName, which: PutAlert) -> (Trace<TLSProtocolTypes>, PutKeys) {
+    let flag = |b: bool| {
+        if b {
+            term! { fn_true }
+        } else {
+            term! { fn_false }
+        }
+    };
+    match which {
+        PutAlert::BadFinished13Server => {
+            let mut trace = seed_client_attacker(agent);
+            let a = args(&recipe(&trace, 1), "fn_encrypt_handshake");
+            let (finished, sh, key_share, psk, group, client, random, suite) =
+                (&a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[7], &a[8]);
+            let server_finished =
+                args(&args(finished, "fn_finished")[0], "fn_verify_data").remove(0);
+            let keys = term! { fn_handshake_keys13((@sh), (@key_share), (@psk), (@group), (@client), (@random), (@suite)) };
+            let bad = term! { fn_opaque_message((fn_finished(fn_empty_bytes_vec))) };
+            set_recipe(
+                &mut trace,
+                1,
+                flight(&[protect13(&bad, &keys, term! { fn_seq_0 })]),
+            );
+            let keys = PutKeys::Application13 {
+                server_hello: sh.clone(),
+                server_finished,
+                key_share: key_share.clone(),
+                psk: psk.clone(),
+                group: group.clone(),
+                client: flag(true),
+                random: random.clone(),
+                suite: suite.clone(),
+            };
+            (trace, keys)
+        }
+        PutAlert::BadFinished13Client | PutAlert::CloseNotify13Client => {
+            let mut trace = seed_server_attacker_full_coalesced(agent);
+            let a = args(&recipe(&trace, 2), "fn_encrypt_handshake_opaque");
+            let (coalesced, sh, key_share, psk, group, random, suite) =
+                (&a[0], &a[1], &a[2], &a[3], &a[4], &a[7], &a[8]);
+            let messages = args(coalesced, "fn_coalesced_flight").remove(0);
+            let server_finished = args(&messages, "fn_append_flight").remove(1);
+            let signed = args(
+                &args(&server_finished, "fn_finished")[0],
+                "fn_verify_data_server",
+            )
+            .remove(0);
+            trace.steps.push(OutputAction::new_step(agent));
+            if which == PutAlert::BadFinished13Client {
+                let bad = term! { fn_finished(fn_empty_bytes_vec) };
+                crate::tls::seeds_record::replace_everywhere(&mut trace, &server_finished, &bad);
+                let keys = PutKeys::Handshake13 {
+                    server_hello: sh.clone(),
+                    key_share: key_share.clone(),
+                    psk: psk.clone(),
+                    group: group.clone(),
+                    client: flag(false),
+                    random: random.clone(),
+                    suite: suite.clone(),
+                };
+                (trace, keys)
+            } else {
+                trace.descriptors[0].protocol_config.close_notify = CloseNotify::AfterHandshake;
+                let keys = PutKeys::Application13 {
+                    server_hello: sh.clone(),
+                    server_finished: term! { fn_append_transcript((@signed), (@server_finished)) },
+                    key_share: key_share.clone(),
+                    psk: psk.clone(),
+                    group: group.clone(),
+                    client: flag(false),
+                    random: random.clone(),
+                    suite: suite.clone(),
+                };
+                (trace, keys)
+            }
+        }
+        PutAlert::CloseNotify12Client => {
+            let (mut trace, _) = _seed_server_attacker12(agent);
+            let a = args(&recipe(&trace, 6), "fn_encrypt12");
+            trace.descriptors[0].protocol_config.close_notify = CloseNotify::AfterHandshake;
+            trace.steps.push(OutputAction::new_step(agent));
+            let keys = PutKeys::Tls12 {
+                server_random: a[1].clone(),
+                peer_key: a[2].clone(),
+                group: a[3].clone(),
+                client: a[4].clone(),
+                random: a[6].clone(),
+                suite: a[7].clone(),
+            };
+            (trace, keys)
+        }
+        PutAlert::BadMac12Server => {
+            let (mut trace, _) = _seed_client_attacker12(agent);
+            let a = args(&recipe(&trace, 3), "fn_encrypt12");
+            let (server_random, peer_key, group, client, random, suite) =
+                (&a[1], &a[2], &a[3], &a[4], &a[6], &a[7]);
+            let keys = term! { fn_record_keys12((@server_random), (@peer_key), (@group), (@client), (@random), (@suite)) };
+            let data = empty_application_data();
+            // sequence number 9 instead of 1: the MAC of the record fails
+            trace.steps.push(input(
+                agent,
+                flight(&[term! { fn_protect_record((@data), fn_content_type_application_data, fn_record_padding_0, (@keys), fn_seq_9) }]),
+            ));
+            trace.steps.push(OutputAction::new_step(agent));
+            let keys = PutKeys::Tls12 {
+                server_random: server_random.clone(),
+                peer_key: peer_key.clone(),
+                group: group.clone(),
+                client: client.clone(),
+                random: random.clone(),
+                suite: suite.clone(),
+            };
+            (trace, keys)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use puffin::agent::AgentName;
