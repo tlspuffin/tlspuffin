@@ -649,7 +649,17 @@ impl<PT: ProtocolTypes> Term<PT> {
                 }
                 .or_else(|| {
                     if let Some(Source::Agent(agent_name)) = &variable.query.source {
-                        ctx.find_claim(*agent_name, variable.typ.clone())
+                        let claim = ctx.find_claim(*agent_name, variable.typ.clone());
+                        if claim.is_some() && variable.query.counter != 0 {
+                            // A claim is resolved at the point of evaluation (by default, the
+                            // agent's last claim of that type): the counter does not select one.
+                            log::warn!(
+                                "variable {variable} resolves to a claim: its counter {} is \
+                                 ignored",
+                                variable.query.counter
+                            );
+                        }
+                        claim
                     } else {
                         // Claims doesn't have precomputations as source
                         None

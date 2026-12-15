@@ -289,6 +289,14 @@ define_signature!(
     fn_client_finished_transcript [opaque] [no_gen]
     fn_server_finished_transcript [opaque] [no_gen]
     fn_certificate_transcript [opaque] [no_gen]
+    // the transcript an agent claimed at a point of the handshake
+    fn_claimed_transcript [opaque] [no_gen]
+    fn_transcript_point_latest
+    fn_transcript_point_server_hello
+    fn_transcript_point_certificate
+    fn_transcript_point_certificate_verify
+    fn_transcript_point_server_finished
+    fn_transcript_point_client_finished
     // certificate functions
     fn_bob_cert
     fn_bob_key

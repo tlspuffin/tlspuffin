@@ -45,11 +45,15 @@ puffin_label_matches(const unsigned char *label, size_t labellen, const char *ex
 
 static inline ClaimType puffin_hkdf_claim_type(const unsigned char *label, size_t labellen)
 {
+    /* The binder keys hash the empty string, not a transcript. */
     if (puffin_label_matches(label, labellen, "ext binder") ||
-        puffin_label_matches(label, labellen, "res binder") ||
-        puffin_label_matches(label, labellen, "c e traffic") ||
+        puffin_label_matches(label, labellen, "res binder"))
+        return CLAIM_TRANSCRIPT_UNKNOWN;
+
+    /* The early secrets hash the ClientHello. */
+    if (puffin_label_matches(label, labellen, "c e traffic") ||
         puffin_label_matches(label, labellen, "e exp master"))
-        return CLAIM_TRANSCRIPT_CH_SH;
+        return CLAIM_TRANSCRIPT_CH;
 
     if (puffin_label_matches(label, labellen, "c hs traffic") ||
         puffin_label_matches(label, labellen, "s hs traffic"))
@@ -93,7 +97,10 @@ static inline ClaimType puffin_hkdf_claim_type(const unsigned char *label, size_
 ClaimType puffin_read_claim_type(int hand_state);
 ClaimType puffin_write_claim_type(int hand_state);
 
-/* Claim emitted after a message has been processed (read side). */
+/* Claim emitted after a message has been processed (read side): the transcript fill_claim takes
+ * includes the message. In TLS 1.3, the client that reads the server's Certificate also claims
+ * that transcript as CLAIM_TRANSCRIPT_CH_CERT (the server claims the client's with
+ * PUFFIN_CLAIM_CERT_TRANSCRIPT). */
 #define PUFFIN_CLAIM_READ(s, st, ret)                                                              \
     do                                                                                             \
     {                                                                                              \
@@ -104,16 +111,27 @@ ClaimType puffin_write_claim_type(int hand_state);
             claim.typ = puffin_read_claim_type((st)->hand_state);                                  \
             fill_claim(PUFFIN_SSL_OF(s), &claim);                                                  \
             (s)->claim(claim, (s)->claim_ctx);                                                     \
+            if ((st)->hand_state == TLS_ST_CR_CERT &&                                              \
+                SSL_version(PUFFIN_SSL_OF(s)) == TLS1_3_VERSION)                                   \
+            {                                                                                      \
+                claim.typ = CLAIM_TRANSCRIPT_CH_CERT;                                              \
+                (s)->claim(claim, (s)->claim_ctx);                                                 \
+            }                                                                                      \
         }                                                                                          \
     } while (0)
 
-/* Claim emitted after a message has been constructed (write side). */
+/* Claim emitted after a message has been constructed (write side), before the message is added to
+ * the transcript. In TLS 1.3, the transcript a written CertificateVerify claims is so the one it
+ * signs, up to the Certificate: it is claimed as CLAIM_TRANSCRIPT_CH_CERT. */
 #define PUFFIN_CLAIM_WRITE(s, st)                                                                  \
     do                                                                                             \
     {                                                                                              \
         Claim claim = {-1};                                                                        \
         claim.write = 1;                                                                           \
         claim.typ = puffin_write_claim_type((st)->hand_state);                                     \
+        if (claim.typ == CLAIM_CERTIFICATE_VERIFY &&                                               \
+            SSL_version(PUFFIN_SSL_OF(s)) == TLS1_3_VERSION)                                       \
+            claim.typ = CLAIM_TRANSCRIPT_CH_CERT;                                                  \
         fill_claim(PUFFIN_SSL_OF(s), &claim);                                                      \
         (s)->claim(claim, (s)->claim_ctx);                                                         \
     } while (0)

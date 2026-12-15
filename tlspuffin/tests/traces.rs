@@ -359,8 +359,8 @@ fn seed_successful_12_then_13(server: AgentName) -> Trace<TLSProtocolTypes> {
     let client_finished13 = term! {
         fn_finished(
             (fn_verify_data(
-                (fn_server_finished_transcript(((server, 1)))),
-                (fn_server_hello_transcript(((server, 1)))),
+                (fn_server_finished_transcript(((server, 0)))),
+                (fn_server_hello_transcript(((server, 0)))),
                 (fn_get_server_key_share(((server, 1)))),
                 fn_no_psk,
                 fn_named_group_secp384r1,
@@ -428,7 +428,7 @@ fn seed_successful_12_then_13(server: AgentName) -> Trace<TLSProtocolTypes> {
                 action: Action::Input(input_action! { term! {
                         fn_encrypt_handshake(
                             (@client_finished13),
-                            (fn_server_hello_transcript(((server, 1)))),
+                            (fn_server_hello_transcript(((server, 0)))),
                             (fn_get_server_key_share(((server, 1)))),
                             fn_no_psk,
                             fn_named_group_secp384r1,

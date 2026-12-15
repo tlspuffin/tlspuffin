@@ -24,6 +24,41 @@ pub trait Claim: EvaluatedTerm<Self::PT> + Debug + Comparable + PartialEq {
     fn inner(&self) -> Box<dyn EvaluatedTerm<Self::PT>>;
     fn set_step(&mut self, step: Option<StepNumber>);
     fn get_step(&self) -> Option<StepNumber>;
+
+    /// The value of a variable of type `shape` whose source is `Source::Agent(agent)`, when no
+    /// knowledge matches the variable ([`crate::trace::TraceContext::find_claim`]).
+    ///
+    /// `claims` are the claims of the execution so far, oldest first: those of the steps already
+    /// executed, of this trace and of its prior traces. A term reads them when it is evaluated, so
+    /// a term of a step sees the claims of the steps before it, not those its own step causes.
+    ///
+    /// By default, the inner value of the agent's last claim of that type. A protocol overrides
+    /// this to resolve a type that gathers several claims of an agent (e.g. every transcript it
+    /// claimed so far), and falls back to this default for the other types.
+    fn resolve(
+        claims: &[Self],
+        agent: AgentName,
+        shape: &TypeShape<Self::PT>,
+    ) -> Option<Box<dyn EvaluatedTerm<Self::PT>>>
+    where
+        Self: Sized,
+    {
+        last_claim(claims, agent, shape).map(Claim::inner)
+    }
+}
+
+/// The last of `claims` that `agent` emitted and whose type is `shape`: the default of
+/// [`Claim::resolve`].
+#[must_use]
+pub fn last_claim<'a, C: Claim>(
+    claims: &'a [C],
+    agent: AgentName,
+    shape: &TypeShape<C::PT>,
+) -> Option<&'a C> {
+    claims
+        .iter()
+        .rev()
+        .find(|claim| claim.id() == *shape && claim.agent_name() == agent)
 }
 
 /// Which violations a fuzzing campaign keeps as objectives.
@@ -86,10 +121,7 @@ impl<C: Claim> ClaimList<C> {
 
     #[must_use]
     pub fn find_last_claim(&self, agent_name: AgentName, shape: TypeShape<C::PT>) -> Option<&C> {
-        self.claims
-            .iter()
-            .rev()
-            .find(|claim| claim.id() == shape && claim.agent_name() == agent_name)
+        last_claim(&self.claims, agent_name, &shape)
     }
 
     #[must_use]

@@ -106,6 +106,7 @@ void boringssl_register_claimer(AGENT agent, const CLAIMER_CB *claimer);
 static RESULT get_result(AGENT agent, int retcode, bool allow_would_block);
 static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor);
 static bool recreate_ssl_from_agent_ctx(AGENT agent);
+static void forget_patch_transcript(SSL *ssl);
 static void setup_msg_callback(AGENT agent);
 static void boringssl_set_protocol_version(SSL_CTX *ssl_ctx, TLS_VERSION version);
 
@@ -902,6 +903,7 @@ void boringssl_destroy(AGENT agent)
     }
     if (agent->ssl)
     {
+        forget_patch_transcript(agent->ssl);
         SSL_free(agent->ssl);
     }
     if (agent->ctx)
@@ -1008,6 +1010,7 @@ RESULT boringssl_reset(AGENT agent, uint8_t new_name, uint8_t use_clear)
 
     if (use_clear)
     {
+        forget_patch_transcript(agent->ssl);
         int ret = SSL_clear(agent->ssl);
         if (ret == 0)
         {
@@ -1025,8 +1028,23 @@ RESULT boringssl_reset(AGENT agent, uint8_t new_name, uint8_t use_clear)
     return PUFFIN.make_result(RESULT_OK, NULL);
 }
 
+// The transcript patch keeps the CH..SH transcript hash and the handshake secret of the last
+// connection that derived them, keyed by its SSL pointer (thread-local, in ssl_lib.cc), and hands
+// them to any connection with that pointer: a connection reset with SSL_clear, or a new one
+// allocated at the same address, whose handshake derives none (TLS 1.2), would claim the old ones.
+// Forget them before the connection is cleared or freed.
+static void forget_patch_transcript(SSL *ssl)
+{
+    if (ssl != NULL)
+    {
+        PUFFIN_clear_ch_sh_transcript(ssl);
+        PUFFIN_clear_handshake_secret(ssl);
+    }
+}
+
 static bool recreate_ssl_from_agent_ctx(AGENT agent)
 {
+    forget_patch_transcript(agent->ssl);
     SSL_free(agent->ssl);
     agent->ssl = NULL;
     agent->in = NULL;

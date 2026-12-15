@@ -17,8 +17,9 @@ use puffin::{atom_extract_knowledge, codec, dummy_codec, dummy_extract_knowledge
 use serde::{Deserialize, Serialize};
 
 use crate::claims::{
-    TlsClaim, TranscriptCertificate, TranscriptClientFinished, TranscriptClientHello,
-    TranscriptPartialClientHello, TranscriptServerFinished, TranscriptServerHello,
+    ClaimedTranscripts, TlsClaim, TranscriptCertificate, TranscriptClientFinished,
+    TranscriptClientHello, TranscriptPartialClientHello, TranscriptPoint, TranscriptServerFinished,
+    TranscriptServerHello,
 };
 use crate::debug::{debug_message_with_info, debug_opaque_message_with_info};
 use crate::query::TlsQueryMatcher;
@@ -275,6 +276,8 @@ atom_extract_knowledge!(TLSProtocolTypes, CertificateRequestPayloadTLS13);
 atom_extract_knowledge!(TLSProtocolTypes, CertificateStatus);
 atom_extract_knowledge!(TLSProtocolTypes, DigitallySignedStruct);
 atom_extract_knowledge!(TLSProtocolTypes, HandshakeHash);
+atom_extract_knowledge!(TLSProtocolTypes, ClaimedTranscripts);
+atom_extract_knowledge!(TLSProtocolTypes, TranscriptPoint);
 atom_extract_knowledge!(TLSProtocolTypes, HelloRetryExtension);
 atom_extract_knowledge!(TLSProtocolTypes, NewSessionTicketExtension);
 atom_extract_knowledge!(TLSProtocolTypes, NewSessionTicketPayloadTLS13);
@@ -686,7 +689,7 @@ impl ProtocolTypes for TLSProtocolTypes {
                 fn_seq_0,  // sequence 0
                 (fn_finished_get_client_random(((server, 0)))),
                 (fn_finished_get_cipher(((server, 0)))),
-                (fn_finished_get_handshake_secret(((server, 2))))
+                (fn_finished_get_handshake_secret(((server, 0))))
             )
             });
         }

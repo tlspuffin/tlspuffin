@@ -487,6 +487,9 @@ pub struct TraceContext<PB: ProtocolBehavior> {
     phantom: PhantomData<PB>,
     /// The number of steps that have been successfully executed
     pub executed_until: usize,
+    /// When set, a variable resolved on the claims sees only the claims of the steps before this
+    /// one: a term evaluated after the trace reads the claims it read when its step ran.
+    claims_before: Option<StepNumber>,
 }
 
 impl<PB: ProtocolBehavior> TraceContext<PB> {
@@ -539,6 +542,7 @@ impl<PB: ProtocolBehavior> TraceContext<PB> {
             spawner,
             phantom: Default::default(),
             executed_until: 0,
+            claims_before: None,
         }
     }
 
@@ -576,16 +580,31 @@ impl<PB: ProtocolBehavior> TraceContext<PB> {
             .number_matching_message(type_id, tls_message_type)
     }
 
+    /// The value of a variable of type `query_type_shape` whose source is the agent `agent_name`,
+    /// from the claims of the execution so far: see [`Claim::resolve`] (by default, the agent's
+    /// last claim of that type).
     #[must_use]
     pub fn find_claim(
         &self,
         agent_name: AgentName,
         query_type_shape: TypeShape<PB::ProtocolTypes>,
     ) -> Option<Box<dyn EvaluatedTerm<PB::ProtocolTypes>>> {
-        self.claims
-            .deref_borrow()
-            .find_last_claim(agent_name, query_type_shape)
-            .map(super::claims::Claim::inner)
+        let claims = self.claims.deref_borrow();
+        let mut claims = claims.slice();
+        if let Some(before) = &self.claims_before {
+            // the claims come in the order of the steps that made them, so those before a step
+            // are a prefix
+            let end = claims
+                .iter()
+                .position(|claim| {
+                    claim.get_step().map_or(true, |step| {
+                        (step.trace, step.step) >= (before.trace, before.step)
+                    })
+                })
+                .unwrap_or(claims.len());
+            claims = &claims[..end];
+        }
+        PB::Claim::resolve(claims, agent_name, &query_type_shape)
     }
 
     /// Returns the variable which matches best -> highest specificity
@@ -901,15 +920,20 @@ impl<PT: ProtocolTypes> TraceExecution<PT> {
                 None
             };
 
+            // the recipe reads the claims it read when its step ran
+            ctx.claims_before = Some(StepNumber::new(trace_number, idx));
+            let action = ActionType::from(
+                step.action.clone(),
+                executed.steps.get(idx).map(|s| &s.action),
+                export_terms,
+                export_raw,
+                ctx,
+            );
+            ctx.claims_before = None;
+
             steps.push(StepExecution {
                 step_number: idx,
-                action: ActionType::from(
-                    step.action.clone(),
-                    executed.steps.get(idx).map(|s| &s.action),
-                    export_terms,
-                    export_raw,
-                    ctx,
-                ),
+                action,
                 agent: step.agent,
                 knowledges,
                 claims,
