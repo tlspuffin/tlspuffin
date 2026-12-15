@@ -37,7 +37,9 @@ extern const TLS_PUT_INTERFACE *REGISTER();
 //     emit full claims (fill_claim) when SSL state is stable.
 // ---------------------------------------------------------------------------
 
-#define CLAIM_QUEUE_SIZE 8
+// A handshake enqueues 6 claims at most (TLS 1.3 with client authentication); a flight that holds
+// more (a renegotiation, messages the fuzzer added) is logged as an error when the queue is full.
+#define CLAIM_QUEUE_SIZE 32
 
 struct AGENT_TYPE
 {
@@ -85,6 +87,10 @@ struct AGENT_TYPE
     size_t stored_ch_sh_transcript_len;
     uint8_t stored_handshake_secret[EVP_MAX_MD_SIZE];
     size_t stored_handshake_secret_len;
+
+    // the randoms of the last handshake whose end was claimed (CLAIM_HANDSHAKE_DONE), if any
+    bool done_claimed;
+    uint8_t done_randoms[2 * SSL3_RANDOM_SIZE];
 };
 
 // ---------------------------------------------------------------------------
@@ -108,6 +114,7 @@ static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor
 static bool recreate_ssl_from_agent_ctx(AGENT agent);
 static void forget_patch_transcript(SSL *ssl);
 static void setup_msg_callback(AGENT agent);
+static void claim_handshake_done(AGENT agent);
 static void boringssl_set_protocol_version(SSL_CTX *ssl_ctx, TLS_VERSION version);
 
 // ---------------------------------------------------------------------------
@@ -224,6 +231,10 @@ static void boringssl_msg_callback(int write_p,
                 (agent)->claimQueue[_idx].transcript,                                              \
                 sizeof((agent)->claimQueue[_idx].transcript));                                     \
         }                                                                                          \
+        else                                                                                       \
+        {                                                                                          \
+            _log(PUFFIN.error, "claim queue full: the claim %d is lost", (int)(ctype));            \
+        }                                                                                          \
     } while (0)
 
 #define ENQUEUE_CLAIM_WITH_STORED_TRANSCRIPT(agent, ctype)                                         \
@@ -250,6 +261,10 @@ static void boringssl_msg_callback(int write_p,
                     (agent)->claimQueue[_idx].transcript,                                          \
                     sizeof((agent)->claimQueue[_idx].transcript));                                 \
             }                                                                                      \
+        }                                                                                          \
+        else                                                                                       \
+        {                                                                                          \
+            _log(PUFFIN.error, "claim queue full: the claim %d is lost", (int)(ctype));            \
         }                                                                                          \
     } while (0)
 
@@ -278,6 +293,10 @@ static void boringssl_msg_callback(int write_p,
             {
                 boringssl_extract_ch_sh_and_secrets(agent);
             }
+            // The secrets as they are at the last Finished of the handshake, while hs is alive: a
+            // server derives its master secret after it sends its Finished, a client after it
+            // reads the server's.
+            boringssl_snapshot_secrets(agent);
             if (agent->descriptor.role == CLIENT)
             {
                 ENQUEUE_CLAIM(agent, CLAIM_TRANSCRIPT_CH_SERVER_FIN);
@@ -313,11 +332,8 @@ static void boringssl_msg_callback(int write_p,
             {
                 ENQUEUE_CLAIM(agent, CLAIM_TRANSCRIPT_CH_CLIENT_FIN);
             }
-            // Snapshot TLS 1.3 secrets while hs is still alive
-            if (!agent->secrets_snapped)
-            {
-                boringssl_snapshot_secrets(agent);
-            }
+            // Snapshot TLS 1.3 secrets while hs is still alive (again at the next Finished)
+            boringssl_snapshot_secrets(agent);
             break;
         default:
             break;
@@ -800,7 +816,34 @@ RESULT boringssl_progress(AGENT agent)
         agent->claimQueueLen = 0;
     }
 
+    // after the claims of the messages: the end of the handshake comes last
+    claim_handshake_done(agent);
+
     return result;
+}
+
+// Claims the end of the handshake (CLAIM_HANDSHAKE_DONE) once, when the library says it is
+// finished: a handshake is told apart from the previous one by its randoms (a renegotiation).
+static void claim_handshake_done(AGENT agent)
+{
+    if (SSL_in_init(agent->ssl) || agent->claimer == NULL || agent->claimer->notify == NULL)
+    {
+        return;
+    }
+
+    uint8_t randoms[sizeof(agent->done_randoms)];
+    SSL_get_client_random(agent->ssl, randoms, SSL3_RANDOM_SIZE);
+    SSL_get_server_random(agent->ssl, randoms + SSL3_RANDOM_SIZE, SSL3_RANDOM_SIZE);
+    if (agent->done_claimed && memcmp(randoms, agent->done_randoms, sizeof(randoms)) == 0)
+    {
+        return;
+    }
+    memcpy(agent->done_randoms, randoms, sizeof(randoms));
+    agent->done_claimed = true;
+
+    struct Claim claim = {};
+    boringssl_fill_done_claim(agent, &claim);
+    agent->claimer->notify(agent->claimer->context, &claim);
 }
 
 // ---------------------------------------------------------------------------
@@ -817,6 +860,7 @@ RESULT boringssl_reset(AGENT agent, uint8_t new_name, uint8_t use_clear)
     agent->stored_ch_sh_transcript_len = 0;
     agent->stored_handshake_secret_len = 0;
     agent->secrets_snapped = false;
+    agent->done_claimed = false;
 
     if (use_clear)
     {
@@ -876,6 +920,7 @@ static bool recreate_ssl_from_agent_ctx(AGENT agent)
     agent->stored_ch_sh_transcript_len = 0;
     agent->stored_handshake_secret_len = 0;
     agent->secrets_snapped = false;
+    agent->done_claimed = false;
 
     boringssl_set_agent_for_ssl(agent->ssl, agent);
 

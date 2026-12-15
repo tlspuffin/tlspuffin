@@ -38,6 +38,8 @@ extern "C"
     /** Populate a Claim struct from the current SSL state.
      *  agent_opaque is the AGENT pointer (struct AGENT_TYPE *). */
     void boringssl_fill_claim(void *agent_opaque, Claim *claim);
+    /** The claim of the end of a handshake (CLAIM_HANDSHAKE_DONE), see claims.cc. */
+    void boringssl_fill_done_claim(void *agent_opaque, Claim *claim);
 
     /** Extract transcript hash safely (returns 0 if not initialised). */
     int boringssl_extract_transcript_safe(const SSL *ssl, uint8_t *out, size_t out_max);
