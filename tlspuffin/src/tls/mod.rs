@@ -12,6 +12,8 @@ use puffin::error::Error;
 
 use crate::protocol::TLSProtocolTypes;
 
+#[cfg(test)]
+mod agility_tests;
 pub mod crypto;
 pub mod crypto_tables;
 mod key_exchange;

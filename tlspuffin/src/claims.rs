@@ -805,15 +805,12 @@ mod tests {
         let at = |point| fn_claimed_transcript(&transcripts, &point);
 
         let server_hello = at(ServerHello).unwrap();
-        assert_eq!(server_hello.get_current_hash_raw(), [3u8; 32]);
-        assert_eq!(server_hello.get_current_hash().as_ref().len(), 32); // SHA-256
+        assert_eq!(server_hello.current_hash(), [3u8; 32]);
+        assert_eq!(server_hello.hint().output_len(), 32); // SHA-256
         let latest = at(Latest).unwrap();
-        assert_eq!(latest.get_current_hash_raw(), [5u8; 48]);
-        assert_eq!(latest.get_current_hash().as_ref().len(), 48); // SHA-384
-        assert_eq!(
-            at(ServerFinished).unwrap().get_current_hash_raw(),
-            [4u8; 32]
-        );
+        assert_eq!(latest.current_hash(), [5u8; 48]);
+        assert_eq!(latest.hint().output_len(), 48); // SHA-384
+        assert_eq!(at(ServerFinished).unwrap().current_hash(), [4u8; 32]);
         assert!(at(Certificate).is_err());
         assert!(at(ClientFinished).is_err());
         assert!(at(Unknown(42)).is_err());
@@ -826,10 +823,7 @@ mod tests {
             assert!(fn_claimed_transcript(&odd, &ServerHello).is_err());
             // the symbols of a single claim keep their hash, clamped, and do not panic
             let old = fn_server_hello_transcript(&TranscriptServerHello(hash(9, length))).unwrap();
-            assert_eq!(
-                old.get_current_hash_raw().len(),
-                length.clamp(0, 64) as usize
-            );
+            assert_eq!(old.current_hash().len(), length.clamp(0, 64) as usize);
         }
     }
 }

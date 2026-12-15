@@ -28,7 +28,7 @@ pub fn tls13_handshake_traffic_secret(
     let key_schedule = dhe_key_schedule(params, group, server_key_share, psk)?;
 
     let (hs, client_secret, server_secret) = key_schedule.derive_handshake_secrets(
-        &server_hello.get_current_hash_raw(),
+        &server_hello.hash(params.hash),
         &NoKeyLog {},
         &client_random.0,
     )?;
@@ -49,7 +49,7 @@ pub fn tls13_handshake_traffic_secret_from_shared_secret(
     let key_schedule =
         KeyScheduleHandshakeStart::new_with_secret(params.hash, extracted_shared_secret);
     let (hs, client_secret, server_secret) = key_schedule.derive_handshake_secrets(
-        &server_hello_transcript.get_current_hash_raw(),
+        &server_hello_transcript.hash(params.hash),
         &NoKeyLog {},
         &client_random.0,
     )?;
@@ -79,7 +79,7 @@ pub fn tls13_application_traffic_secret(
 
     let (pending, client_secret, server_secret) = key_schedule
         .into_traffic_with_client_finished_pending_raw(
-            &server_finished.get_current_hash_raw(),
+            &server_finished.hash(params.hash),
             &NoKeyLog {},
             &client_random.0,
         )?;
@@ -108,9 +108,9 @@ pub fn tls13_derive_psk(
     )?;
 
     let (traffic, _tag, _client_secret) =
-        pending.sign_client_finish_raw(&server_finished.get_current_hash_raw())?;
+        pending.sign_client_finish_raw(&server_finished.hash(params.hash))?;
     let psk = traffic.resumption_master_secret_and_derive_ticket_psk_raw(
-        &client_finished.get_current_hash_raw(),
+        &client_finished.hash(params.hash),
         new_ticket_nonce,
     )?;
 

@@ -28,7 +28,7 @@ use crate::tls::sign::rsa_sign;
 // ----
 
 pub fn fn_new_transcript() -> Result<HandshakeHash, FnError> {
-    let transcript = HandshakeHash::new(&ring::digest::SHA256);
+    let transcript = HandshakeHash::new();
     Ok(transcript)
 }
 
@@ -42,7 +42,7 @@ pub fn fn_append_transcript(
 }
 
 pub fn fn_new_hrr_transcript(original_client_hello: &Message) -> Result<HandshakeHash, FnError> {
-    let mut transcript = HandshakeHash::new(&ring::digest::SHA256);
+    let mut transcript = HandshakeHash::new();
     transcript.add_message(original_client_hello);
     transcript.rollup_for_hrr();
     Ok(transcript)
@@ -669,7 +669,7 @@ pub fn fn_get_ticket_nonce(new_ticket: &Message) -> Result<Vec<u8>, FnError> {
 // ----
 
 pub fn fn_new_transcript12() -> Result<HandshakeHash, FnError> {
-    let transcript = HandshakeHash::new(&ring::digest::SHA256);
+    let transcript = HandshakeHash::new();
     Ok(transcript)
 }
 

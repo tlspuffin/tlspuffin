@@ -137,20 +137,20 @@ pub fn fn_verify_data(
     let key_schedule = dhe_key_schedule(&params, group, server_key_share, psk)?;
 
     let (hs, _client_secret, _server_secret) = key_schedule.derive_handshake_secrets(
-        &server_hello.get_current_hash_raw(),
+        &server_hello.hash(params.hash),
         &NoKeyLog,
         &client_random.0,
     )?;
 
     let (pending, _client_secret, _server_secret) = hs
         .into_traffic_with_client_finished_pending_raw(
-            &server_hello.get_current_hash_raw(),
+            &server_hello.hash(params.hash),
             &NoKeyLog,
             &client_random.0,
         )?;
 
     let (_traffic, tag, _client_secret) =
-        pending.sign_client_finish_raw(&server_finished.get_current_hash_raw())?;
+        pending.sign_client_finish_raw(&server_finished.hash(params.hash))?;
     Ok(tag)
 }
 
@@ -168,12 +168,12 @@ pub fn fn_verify_data_server(
     let key_schedule = dhe_key_schedule(&params, group, server_key_share, psk)?;
 
     let (hs, _client_secret, _server_secret) = key_schedule.derive_handshake_secrets(
-        &server_hello.get_current_hash_raw(),
+        &server_hello.hash(params.hash),
         &NoKeyLog,
         &client_random.0,
     )?;
 
-    Ok(hs.sign_server_finish_raw(&server_finished.get_current_hash_raw())?)
+    Ok(hs.sign_server_finish_raw(&server_finished.hash(params.hash))?)
 }
 
 // ----
@@ -198,8 +198,9 @@ pub fn fn_client_sign_transcript(
         params,
     )?;
 
-    let vh = transcript.get_current_hash();
-    Ok(secrets.client_verify_data(vh.as_ref()))
+    // the transcript hash with the PRF hash of the suite (RFC 5246 §7.4.9), or the digest read
+    // from a claim or a payload
+    Ok(secrets.client_verify_data(&transcript.hash(params.hash)))
 }
 
 pub fn fn_server_sign_transcript(
@@ -220,8 +221,7 @@ pub fn fn_server_sign_transcript(
         params,
     )?;
 
-    let vh = transcript.get_current_hash();
-    Ok(secrets.server_verify_data(vh.as_ref()))
+    Ok(secrets.server_verify_data(&transcript.hash(params.hash)))
 }
 
 // ----

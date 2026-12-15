@@ -93,7 +93,7 @@ pub fn fn_rsa_sign_client(
     scheme: &SignatureScheme,
 ) -> Result<Vec<u8>, FnError> {
     sign::rsa_sign(
-        &construct_tls13_client_verify_message_raw(&transcript.get_current_hash_raw()),
+        &construct_tls13_client_verify_message_raw(&transcript.current_hash()),
         private_key,
         scheme,
     )
@@ -105,7 +105,7 @@ pub fn fn_rsa_sign_server(
     scheme: &SignatureScheme,
 ) -> Result<Vec<u8>, FnError> {
     sign::rsa_sign(
-        &construct_tls13_server_verify_message_raw(&transcript.get_current_hash_raw()),
+        &construct_tls13_server_verify_message_raw(&transcript.current_hash()),
         private_key,
         scheme,
     )
@@ -115,7 +115,7 @@ pub fn fn_ecdsa_sign_client(
     transcript: &HandshakeHash,
     private_key: &Vec<u8>,
 ) -> Result<Vec<u8>, FnError> {
-    let message = construct_tls13_client_verify_message_raw(&transcript.get_current_hash_raw());
+    let message = construct_tls13_client_verify_message_raw(&transcript.current_hash());
     sign::ecdsa_sign(&message, private_key)
 }
 
@@ -123,7 +123,7 @@ pub fn fn_ecdsa_sign_server(
     transcript: &HandshakeHash,
     private_key: &Vec<u8>,
 ) -> Result<Vec<u8>, FnError> {
-    let message = construct_tls13_server_verify_message_raw(&transcript.get_current_hash_raw());
+    let message = construct_tls13_server_verify_message_raw(&transcript.current_hash());
     sign::ecdsa_sign(&message, private_key)
 }
 
