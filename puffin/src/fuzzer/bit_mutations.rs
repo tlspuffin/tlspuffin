@@ -130,6 +130,7 @@ pub type AllMutations<'harness, PT, PB, S> = tuple_list_type!(
     RemoveAndLiftMutator<S>,
     GenerateMutator<'harness, S, PB>,
     SwapMutator<S>,
+    crate::fuzzer::config_mutations::ConfigMutator<S, PT>,
     MakeMessage<'harness, PB>,
     ReadMessage<'harness, PB>,
     BitFlipMutatorDY<S, PT>,

@@ -64,9 +64,27 @@ impl From<AgentName> for u8 {
 pub trait ProtocolDescriptorConfig:
     Default + Debug + Clone + Serialize + Hash + for<'a> Deserialize<'a>
 {
-    /// Indicates wheter a agent is reusable, ie. it's configuration is compatible with the new
-    /// agent to spawn
+    /// Whether an agent created with this configuration can serve a descriptor of configuration
+    /// `other` (see [`crate::trace::Trace::spawn_agents`]).
     fn is_reusable_with(&self, other: &Self) -> bool;
+
+    /// Whether a descriptor of this configuration may take over a compatible agent of an earlier
+    /// sub-trace rather than get a new one. Defaults to `true`.
+    fn allows_reuse(&self) -> bool {
+        true
+    }
+
+    /// Whether this configuration and `other` are the two ends of a connection (a client and a
+    /// server), for the configuration mutations of a pair. Defaults to `false`.
+    fn is_peer_of(&self, _other: &Self) -> bool {
+        false
+    }
+
+    /// The mutable options of this configuration (see [`crate::options`]), those that apply to its
+    /// role only. Defaults to none: the configuration mutators leave the configuration alone.
+    fn options_mut(&mut self) -> Vec<crate::options::ConfigOption<'_>> {
+        Vec::new()
+    }
 }
 
 /// [`AgentDescriptor`]s act like a blueprint to spawn [`Agent`]s with a corresponding server or
@@ -146,9 +164,14 @@ impl<PB: ProtocolBehavior> Agent<PB> {
         self.put.progress()
     }
 
-    pub fn reset(&mut self, new_name: AgentName) -> Result<(), Error> {
-        self.descriptor.name = new_name;
-        self.put.reset(new_name)
+    /// Makes the agent serve `descriptor`, whose configuration it is reusable with: it takes the
+    /// descriptor's name and configuration, and its PUT starts a new session.
+    pub fn reset(
+        &mut self,
+        descriptor: &AgentDescriptor<<PB::ProtocolTypes as ProtocolTypes>::PUTConfig>,
+    ) -> Result<(), Error> {
+        self.descriptor = descriptor.clone();
+        self.put.reset(descriptor.name)
     }
 
     /// Shut down the agent by consuming it and returning a string that summarizes the execution.

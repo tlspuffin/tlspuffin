@@ -39,6 +39,7 @@ pub fn format_title<PB: ProtocolBehavior>(
         with_bit_level,
         with_dy,
         with_focus,
+        with_config,
         ..
     } = mutation_config;
     let num_cores = Cores::from_cmdline(core_definition.as_str())
@@ -51,6 +52,7 @@ pub fn format_title<PB: ProtocolBehavior>(
     let with_bit_level = if *with_bit_level { "_with-bit" } else { "" };
     let without_dy_mutations = if !*with_dy { "_wo-dy" } else { "" };
     let without_focus = if !*with_focus { "_wo-focus" } else { "" };
+    let without_config = if !*with_config { "_wo-config" } else { "" };
     let with_truncation = if *with_truncation { "_with-trunc" } else { "" };
     let step_lock = if *step_locked_stacking {
         "_steplock"
@@ -80,7 +82,7 @@ pub fn format_title<PB: ProtocolBehavior>(
         .join("-");
     format!(
         "{date}\
-        --{default_put}-{num_cores}c{with_bit_level}{without_dy_mutations}{without_focus}{with_truncation}{step_lock}{minimizer}{with_put_options}\
+        --{default_put}-{num_cores}c{with_bit_level}{without_dy_mutations}{without_config}{without_focus}{with_truncation}{step_lock}{minimizer}{with_put_options}\
         {title}--{hour}--{index}",
         date = date,
         title = title.unwrap_or(&puffin::git_ref().unwrap_or_default()),

@@ -2,6 +2,7 @@ use core::panic;
 
 use puffin::algebra::dynamic_function::TypeShape;
 use puffin::trace::Query;
+use tlspuffin::config::ListSetting;
 use tlspuffin::test_utils::prelude::*;
 use tlspuffin::tls::rustls::msgs::enums::{CipherSuite, NamedGroup};
 
@@ -12,9 +13,7 @@ fn test_group_selection_secp384r1(put: &str) {
     let runner = default_runner_for(put);
     let mut trace = seed_successful.build_trace();
 
-    trace.descriptors[0].protocol_config.groups = Some(
-        String::from("P-384"), // secp384r1
-    );
+    trace.descriptors[0].protocol_config.groups = ListSetting::of(&[NamedGroup::secp384r1]);
 
     let ctx_1 = runner.execute(&trace, &mut 0).unwrap();
 
@@ -48,9 +47,7 @@ fn test_group_selection_secp256r1(put: &str) {
 
     // Test with secp256r1
 
-    trace.descriptors[0].protocol_config.groups = Some(
-        String::from("P-256"), // secp256r1
-    );
+    trace.descriptors[0].protocol_config.groups = ListSetting::of(&[NamedGroup::secp256r1]);
 
     let ctx_1 = runner.execute(&trace, &mut 0).unwrap();
 
@@ -77,7 +74,7 @@ fn test_group_selection_secp256r1(put: &str) {
 
 /// Named group of the ECDHE ServerKeyExchange of a TLS 1.2 handshake where both agents are
 /// configured with `groups`.
-fn server_group_tls12(put: &str, groups: &str) -> u16 {
+fn server_group_tls12(put: &str, groups: &[NamedGroup]) -> u16 {
     use tlspuffin::tls::rustls::msgs::handshake::{KeyExchangeAlgorithm, ServerKeyExchangePayload};
     use tlspuffin::tls::seeds::seed_successful12_forward;
 
@@ -85,7 +82,7 @@ fn server_group_tls12(put: &str, groups: &str) -> u16 {
     let mut trace = seed_successful12_forward.build_trace();
 
     for descriptor in trace.descriptors.iter_mut() {
-        descriptor.protocol_config.groups = Some(String::from(groups));
+        descriptor.protocol_config.groups = ListSetting::of(groups);
     }
 
     let ctx_1 = runner.execute(&trace, &mut 0).unwrap();
@@ -120,7 +117,7 @@ fn server_group_tls12(put: &str, groups: &str) -> u16 {
 #[apply(test_puts, attrs = [ignore], filter = all(tls12, openssl, not(openssl101f)))]
 fn test_group_selection_tls12_secp384r1(put: &str) {
     assert_eq!(
-        server_group_tls12(put, "P-384"),
+        server_group_tls12(put, &[NamedGroup::secp384r1]),
         24 // secp384r1
     );
 }
@@ -131,7 +128,7 @@ fn test_group_selection_tls12_secp384r1(put: &str) {
 #[apply(test_puts, attrs = [ignore], filter = all(tls12, openssl, not(openssl101f)))]
 fn test_group_selection_tls12_secp521r1(put: &str) {
     assert_eq!(
-        server_group_tls12(put, "P-521"),
+        server_group_tls12(put, &[NamedGroup::secp521r1]),
         25 // secp521r1
     );
 }
@@ -145,7 +142,7 @@ fn test_cipher_selection_tls13_aes_256_gcm_sha384(put: &str) {
 
     trace.descriptors[0]
         .protocol_config
-        .set_cipher_string(String::from("TLS_AES_256_GCM_SHA384"));
+        .set_cipher_suites(&[CipherSuite::TLS13_AES_256_GCM_SHA384]);
 
     let ctx_1 = runner.execute(&trace, &mut 0).unwrap();
 
@@ -176,7 +173,7 @@ fn test_cipher_selection_tls13_chacha20_poly1305_sha256(put: &str) {
 
     trace.descriptors[0]
         .protocol_config
-        .set_cipher_string(String::from("TLS_CHACHA20_POLY1305_SHA256"));
+        .set_cipher_suites(&[CipherSuite::TLS13_CHACHA20_POLY1305_SHA256]);
 
     let ctx_1 = runner.execute(&trace, &mut 0).unwrap();
 
@@ -207,10 +204,10 @@ fn test_cipher_selection_tls12_ecdhe_rsa_with_aes_128_gcm_sha256(put: &str) {
 
     trace.descriptors[0]
         .protocol_config
-        .set_cipher_string(String::from("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"));
+        .set_cipher_suites(&[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256]);
     trace.descriptors[1]
         .protocol_config
-        .set_cipher_string(String::from("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"));
+        .set_cipher_suites(&[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256]);
 
     let ctx_1 = runner.execute(&trace, &mut 0).unwrap();
 
@@ -241,10 +238,10 @@ fn test_cipher_selection_tls12_ecdhe_rsa_with_aes_256_gcm_sha384(put: &str) {
 
     trace.descriptors[0]
         .protocol_config
-        .set_cipher_string(String::from("TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"));
+        .set_cipher_suites(&[CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384]);
     trace.descriptors[1]
         .protocol_config
-        .set_cipher_string(String::from("TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"));
+        .set_cipher_suites(&[CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384]);
 
     let ctx_1 = runner.execute(&trace, &mut 0).unwrap();
 

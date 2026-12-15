@@ -1,3 +1,4 @@
+use std::any::TypeId;
 use std::borrow::Cow;
 
 use libafl::prelude::*;
@@ -9,10 +10,12 @@ use super::utils::{
     find_precomputation_term_mut, find_term, find_term_mut, reservoir_sample, Choosable,
     PrecomputationPath, TermConstraints, TracePath,
 };
+use crate::agent::ProtocolDescriptorConfig;
 use crate::algebra::atoms::Function;
 use crate::algebra::signature::Signature;
 use crate::algebra::{DYTerm, Subterms, Term, TermType};
 use crate::fuzzer::term_zoo::TermZoo;
+use crate::options::Encoded;
 use crate::protocol::{ProtocolBehavior, ProtocolTypes};
 use crate::put_registry::PutRegistry;
 use crate::trace::{Action, Spawner, StepNumber, Trace, TraceContext};
@@ -33,6 +36,10 @@ pub struct MutationConfig {
     /// Relative weights for the scope at which a *replacement* mutation is applied, see
     /// [`ScopeWeights`] and [`MutationScope`].
     pub scope_weights: ScopeWeights,
+    /// Mutate the agent configurations too (the [`ConfigMutator`] among the DY mutations).
+    ///
+    /// [`ConfigMutator`]: crate::fuzzer::config_mutations::ConfigMutator
+    pub with_config: bool,
 }
 
 impl Default for MutationConfig {
@@ -47,19 +54,24 @@ impl Default for MutationConfig {
             with_dy: true,
             with_focus: true,
             scope_weights: ScopeWeights::default(),
+            with_config: true,
         }
     }
 }
 
 /// Relative weights for picking a [`MutationScope`] when applying a replacement mutation.
 ///
-/// The default weights the scope inverse to its breadth (`global:1, step:2, individual:3`) so that
-/// surgical edits dominate. Setting them allows ablation studies and reproducing historical
+/// The default weights the scope inverse to its breadth (`global:1, session:1, step:2,
+/// individual:3`) so that surgical edits dominate. The session weight counts only for a trace with
+/// prior traces: for a trace without, a session is the whole trace, and the draw is the one of the
+/// other three weights. Setting them allows ablation studies and reproducing historical
 /// behaviours, e.g. `(0, 0, 1)` is purely individual replacements (behaviour before global
 /// mutations existed).
 #[derive(Clone, Copy, Debug)]
 pub struct ScopeWeights {
     pub global: usize,
+    /// See [`MutationScope::Session`]; drawn only in a trace with prior traces.
+    pub session: usize,
     pub step: usize,
     pub individual: usize,
 }
@@ -73,6 +85,7 @@ impl Default for ScopeWeights {
             // grammar/DY fuzzing we want surgical edits to dominate, so global is the least likely.
             // (AFL-style broad stacking suits flat byte inputs, not deep protocol structures.)
             global: 1,
+            session: 1,
             step: 2,
             individual: 3,
         }
@@ -80,19 +93,28 @@ impl Default for ScopeWeights {
 }
 
 impl ScopeWeights {
+    /// The weights of the global, step and individual scopes; the session scope gets none (see
+    /// [`Self::with_session`]).
     #[must_use]
     pub const fn new(global: usize, step: usize, individual: usize) -> Self {
         Self {
             global,
+            session: 0,
             step,
             individual,
         }
+    }
+
+    #[must_use]
+    pub const fn with_session(self, session: usize) -> Self {
+        Self { session, ..self }
     }
 
     /// Saturating, so that absurdly large weights keep a meaningful (if degenerate) distribution
     /// instead of overflowing: the dominant weight simply wins.
     const fn total(self) -> usize {
         self.global
+            .saturating_add(self.session)
             .saturating_add(self.step)
             .saturating_add(self.individual)
     }
@@ -104,6 +126,10 @@ pub enum MutationScope {
     /// Replace *every* occurrence structurally equal to the chosen term, in the whole trace: its
     /// steps and those of its prior traces, including the recipes of the precomputations.
     Global,
+    /// Replace every such occurrence in the sub-trace of the chosen term (the trace itself or one
+    /// of its prior traces: one session), its precomputations included, and the values of the
+    /// configurations of that sub-trace's agents. Drawn only in a trace with prior traces.
+    Session,
     /// Replace every such occurrence, but only within the step of the chosen term (which may be a
     /// step of a prior trace).
     Step,
@@ -112,17 +138,27 @@ pub enum MutationScope {
 }
 
 impl MutationScope {
-    /// Draw a scope at random according to `weights`. Falls back to [`Self::Individual`] when all
-    /// weights are zero.
-    fn choose<R: Rand>(weights: ScopeWeights, rand: &mut R) -> Self {
+    /// Draw a scope at random according to `weights`, for a trace of `sub_traces` sub-traces (see
+    /// [`Trace::sub_trace_count`]): [`Self::Session`] only with more than one. Falls back to
+    /// [`Self::Individual`] when all weights are zero.
+    pub fn choose<R: Rand>(weights: ScopeWeights, sub_traces: usize, rand: &mut R) -> Self {
+        let weights = if sub_traces > 1 {
+            weights
+        } else {
+            weights.with_session(0)
+        };
         let total = weights.total();
         if total == 0 {
             return Self::Individual;
         }
         let draw = rand.between(0, total - 1);
-        if draw < weights.global {
+        let global = weights.global;
+        let session = global.saturating_add(weights.session);
+        if draw < global {
             Self::Global
-        } else if draw < weights.global.saturating_add(weights.step) {
+        } else if draw < session {
+            Self::Session
+        } else if draw < session.saturating_add(weights.step) {
             Self::Step
         } else {
             Self::Individual
@@ -387,10 +423,73 @@ pub fn apply_to_targets<PT: ProtocolTypes>(
     }
 
     if mutated {
+        if !targets.descriptors.is_empty() {
+            replace_constant_in_configs(trace, &targets.descriptors, representative, new_term);
+        }
         MutationResult::Mutated
     } else {
         MutationResult::Skipped
     }
+}
+
+/// The value of `term` when it is a constant (a symbol without argument), with its type.
+pub fn constant_value<PT: ProtocolTypes>(term: &Term<PT>) -> Option<(TypeId, Encoded)> {
+    match &term.term {
+        DYTerm::Application(function, arguments) if arguments.is_empty() => {
+            let value = (function.dynamic_fn())(&vec![]).ok()?;
+            Some((
+                crate::protocol::AsAny::as_any(value.as_ref()).type_id(),
+                crate::codec::CodecP::get_encoding(value.as_ref()),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// When `old` and `new` are constants of the same type, replaces the value of `old` by the value of
+/// `new` in the options of the agent configurations of the sub-traces `sub_traces` that hold values
+/// of that type. Returns how many values changed.
+pub fn replace_constant_in_configs<PT: ProtocolTypes>(
+    trace: &mut Trace<PT>,
+    sub_traces: &[usize],
+    old: &Term<PT>,
+    new: &Term<PT>,
+) -> usize {
+    let (Some((old_type, old_value)), Some((new_type, new_value))) =
+        (constant_value(old), constant_value(new))
+    else {
+        return 0;
+    };
+    if old_type != new_type {
+        return 0;
+    }
+    replace_value_in_configs(trace, sub_traces, old_type, &old_value, &new_value)
+}
+
+/// Replaces the value `old` of type `ty` by `new` in the options of the agent configurations of the
+/// sub-traces `sub_traces`. Returns how many values changed.
+pub fn replace_value_in_configs<PT: ProtocolTypes>(
+    trace: &mut Trace<PT>,
+    sub_traces: &[usize],
+    ty: TypeId,
+    old: &[u8],
+    new: &[u8],
+) -> usize {
+    let mut changed = 0;
+    for number in sub_traces {
+        let Some(sub_trace) = trace.sub_trace_mut(*number) else {
+            continue;
+        };
+        for descriptor in &mut sub_trace.descriptors {
+            for mut option in descriptor.protocol_config.options_mut() {
+                changed += option.replace_value(ty, old, new);
+            }
+        }
+    }
+    if changed > 0 {
+        log::debug!("[Mutation] {changed} value(s) of the agent configurations follow");
+    }
+    changed
 }
 
 /// The occurrences a replacement mutation rewrites, see [`scoped_targets`].
@@ -398,11 +497,17 @@ pub fn apply_to_targets<PT: ProtocolTypes>(
 pub struct ScopedTargets {
     /// Occurrences in the step recipes, the chosen one included.
     pub recipes: Vec<TracePath>,
-    /// Occurrences in the recipes of the precomputations. Only [`MutationScope::Global`] has any:
-    /// a precomputation is never chosen as a mutation anchor, but a value it derives from a term
-    /// of the trace must follow when that term is replaced everywhere (e.g. a key exchange hash
-    /// computed over a message that a step sends).
+    /// Occurrences in the recipes of the precomputations. Only [`MutationScope::Global`] and
+    /// [`MutationScope::Session`] have any: a precomputation is never chosen as a mutation anchor,
+    /// but a value it derives from a term of the trace must follow when that term is replaced
+    /// everywhere (e.g. a key exchange hash computed over a message that a step sends).
     pub precomputations: Vec<PrecomputationPath>,
+    /// The sub-traces (see [`Trace::sub_traces`]) whose agent configurations follow the
+    /// replacement: when the replaced term and its replacement are constants of a type that an
+    /// option of a configuration holds, that value is replaced in the configurations too (see
+    /// [`apply_to_targets`]). All sub-traces for [`MutationScope::Global`], the chosen one for
+    /// [`MutationScope::Session`], none otherwise.
+    pub descriptors: Vec<usize>,
 }
 
 /// Draw a [`MutationScope`] and return *all* the occurrences to replace, see
@@ -420,8 +525,9 @@ pub fn scoped_targets<PT: ProtocolTypes, R: Rand>(
     config: &MutationConfig,
     rand: &mut R,
 ) -> ScopedTargets {
-    let scope = MutationScope::choose(config.scope_weights, rand);
+    let scope = MutationScope::choose(config.scope_weights, trace.sub_trace_count(), rand);
     let (chosen_step, _) = to_mutate_path;
+    let in_session = |number: &StepNumber| number.trace == chosen_step.trace;
 
     // the type shape is only compared first to speed up the comparison
     let filter = |term: &Term<PT>| {
@@ -444,6 +550,10 @@ pub fn scoped_targets<PT: ProtocolTypes, R: Rand>(
             }
             _ => vec![],
         },
+        MutationScope::Session => find_all_term_filtered(trace, filter, &constraints)
+            .into_iter()
+            .filter(|(number, _)| in_session(number))
+            .collect(),
         MutationScope::Global => find_all_term_filtered(trace, filter, &constraints),
     };
     // the chosen occurrence is added last, make sure it is not replaced twice
@@ -452,6 +562,17 @@ pub fn scoped_targets<PT: ProtocolTypes, R: Rand>(
 
     let precomputations = match scope {
         MutationScope::Global => find_all_precomputation_term_filtered(trace, filter, &constraints),
+        MutationScope::Session => {
+            find_all_precomputation_term_filtered(trace, filter, &constraints)
+                .into_iter()
+                .filter(|(number, _, _)| in_session(number))
+                .collect()
+        }
+        MutationScope::Step | MutationScope::Individual => vec![],
+    };
+    let descriptors = match scope {
+        MutationScope::Global => (0..trace.sub_trace_count()).collect(),
+        MutationScope::Session => vec![chosen_step.trace],
         MutationScope::Step | MutationScope::Individual => vec![],
     };
 
@@ -463,6 +584,7 @@ pub fn scoped_targets<PT: ProtocolTypes, R: Rand>(
     ScopedTargets {
         recipes: targets,
         precomputations,
+        descriptors,
     }
 }
 
@@ -484,6 +606,7 @@ pub type DyMutations<'harness, PT, PB, S> = tuple_list_type!(
     RemoveAndLiftMutator<S>,
     GenerateMutator<'harness, S, PB>,
     SwapMutator<S>,
+    crate::fuzzer::config_mutations::ConfigMutator<S, PT>,
 );
 
 #[must_use]
@@ -520,6 +643,7 @@ where
             mutation_config,
         ), /* Refresh zoo after 100000M mutations */
         SwapMutator::new(term_constraints, with_dy),
+        crate::fuzzer::config_mutations::ConfigMutator::new(mutation_config, signature),
     )
 }
 
@@ -1515,6 +1639,7 @@ mod tests {
         let targets = ScopedTargets {
             recipes: vec![],
             precomputations: vec![(StepNumber::new(0, 0), 0, vec![1])],
+            descriptors: vec![],
         };
         assert_eq!(
             apply_to_targets(
@@ -1840,7 +1965,7 @@ mod tests {
         let draw = |w: ScopeWeights, rand: &mut _| {
             let mut seen = std::collections::HashSet::new();
             for _ in 0..200 {
-                seen.insert(MutationScope::choose(w, rand));
+                seen.insert(MutationScope::choose(w, 1, rand));
             }
             seen
         };
@@ -2241,6 +2366,7 @@ mod tests {
         let targets = ScopedTargets {
             recipes: vec![in_prior.clone()],
             precomputations: vec![],
+            descriptors: vec![],
         };
         let cap = |max| TermConstraints {
             max_result_term_size: max,

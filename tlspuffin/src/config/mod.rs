@@ -1,0 +1,477 @@
+//! The configuration of a TLS agent: typed, mutable options, declared once.
+//!
+//! [`TLSDescriptorConfig`] is declared by [`tls_config!`](crate::tls_config): one line per option
+//! gives its stable tag, its field, its type and default, its kind (fixed, choice, list of code
+//! points, single value), the roles it applies to, whether the reuse of agents compares it, whether
+//! it is passed to the harness, and the capability of a PUT that can apply it. From that line come:
+//! - the field and its default;
+//! - the reuse rule: two agents are reusable for one another if every option that applies to their
+//!   role and that the reuse compares is equal;
+//! - the views the configuration mutators use (`puffin::options`);
+//! - the stable serialization: a trace stores `(2, [(tag, bytes)])`; an option absent from a trace
+//!   takes its default, so adding an option breaks no trace; an unknown tag is an error. Traces
+//!   written before this format (a tuple of strings) are still read (see [`legacy`]);
+//! - the description of the option ([`OptionInfo`]), for the tests and the oracles.
+//!
+//! See `docs/docs/developer/agent-configuration.md`, and the recipe to add an option there.
+
+pub mod legacy;
+pub mod options;
+pub mod probes;
+pub mod tables;
+#[cfg(test)]
+mod tests;
+
+use std::marker::PhantomData;
+
+use puffin::agent::ProtocolDescriptorConfig;
+use puffin::options::ConfigOption;
+use serde::de::{Error as _, SeqAccess, Visitor};
+use serde::ser::SerializeTuple;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+pub use self::options::{
+    Choice, CipherSuites12, CipherSuites13, CodePoint, Groups, ListSetting, ListSpec, OptionInfo,
+    Roles, SignatureSchemes, ValueSpec,
+};
+use crate::protocol::{AgentType, TLSVersion};
+use crate::tls::rustls::msgs::enums::{CipherSuite, NamedGroup, SignatureScheme};
+
+/// The first element of a serialized configuration: the format. The configurations serialized
+/// before the format had a number started with the role, 0 or 1.
+pub const FORMAT: u32 = 2;
+
+/// Whether a later sub-trace may take over the agent of this descriptor (see
+/// `puffin::trace::Trace::spawn_agents`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AgentReuse {
+    /// An agent of an earlier sub-trace whose configuration is equal (the options that the reuse
+    /// compares) serves the descriptor: what a session resumption needs, the same server.
+    IfCompatible,
+    /// The descriptor always gets a new agent.
+    Never,
+}
+
+impl Choice for AgentReuse {
+    const ALL: &'static [Self] = &[Self::IfCompatible, Self::Never];
+}
+
+impl Choice for TLSVersion {
+    const ALL: &'static [Self] = &[Self::V1_3, Self::V1_2, Self::Both];
+}
+
+impl Choice for AgentType {
+    const ALL: &'static [Self] = &[Self::Server, Self::Client];
+}
+
+/// The role of an agent configuration, which decides the options that apply to it.
+pub trait HasRole {
+    fn role(&self) -> AgentType;
+}
+
+/// What `tls_config!` gives a configuration, for the code (tests, oracles) that works on any
+/// declared configuration.
+pub trait Declared: Sized + Default + Clone + PartialEq + std::fmt::Debug + HasRole {
+    /// The options, as declared.
+    fn options_info() -> &'static [OptionInfo];
+    /// Whether every option that applies to the role of `self` and that the reuse compares is
+    /// equal in `other`.
+    fn options_reusable_with(&self, other: &Self) -> bool;
+    /// The views of the mutable options that apply to the role of `self`.
+    fn mutable_options(&mut self) -> Vec<ConfigOption<'_>>;
+    /// The stable encoding of every option, by tag.
+    fn encode_options(&self) -> Vec<(u16, Vec<u8>)>;
+    /// The configuration of `entries`; an option without an entry takes its default.
+    fn decode_options(entries: &[(u16, Vec<u8>)]) -> Result<Self, String>;
+    /// The readable form: the options by name.
+    fn to_json(&self) -> serde_json::Value;
+    /// The configuration of a readable form; an option it does not name takes its default.
+    fn from_json(value: &serde_json::Value) -> Result<Self, String>;
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __tls_option_view {
+    (fixed, $field:expr) => {
+        None
+    };
+    (choice, $field:expr) => {
+        Some(puffin::options::OptionKind::Choice(Box::new(
+            $crate::config::options::ChoiceRef($field),
+        )))
+    };
+    (list($spec:ty), $field:expr) => {
+        Some(puffin::options::OptionKind::List(Box::new(
+            $crate::config::options::ListRef::<$spec>($field, std::marker::PhantomData),
+        )))
+    };
+    (value($spec:ty), $field:expr) => {
+        Some(puffin::options::OptionKind::Value(Box::new(
+            $crate::config::options::ValueRef::<$spec>($field, std::marker::PhantomData),
+        )))
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __tls_option_codec {
+    (encode,fixed, $v:expr) => {
+        $crate::config::options::encode_choice($v)
+    };
+    (encode,choice, $v:expr) => {
+        $crate::config::options::encode_choice($v)
+    };
+    (encode,list($spec:ty), $v:expr) => {
+        $crate::config::options::encode_list($v)
+    };
+    (encode,value($spec:ty), $v:expr) => {
+        $crate::config::options::encode_value($v)
+    };
+    (decode,fixed, $b:expr) => {
+        $crate::config::options::decode_choice($b)
+    };
+    (decode,choice, $b:expr) => {
+        $crate::config::options::decode_choice($b)
+    };
+    (decode,list($spec:ty), $b:expr) => {
+        $crate::config::options::decode_list($b)
+    };
+    (decode,value($spec:ty), $b:expr) => {
+        $crate::config::options::decode_value($b)
+    };
+    (to_json,fixed, $v:expr) => {
+        serde_json::to_value($v).unwrap_or_default()
+    };
+    (to_json,choice, $v:expr) => {
+        serde_json::to_value($v).unwrap_or_default()
+    };
+    (to_json,list($spec:ty), $v:expr) => {
+        $crate::config::options::list_to_json($v)
+    };
+    (to_json,value($spec:ty), $v:expr) => {
+        $crate::config::options::value_to_json($v)
+    };
+    (from_json,fixed, $j:expr) => {
+        serde_json::from_value($j.clone()).ok()
+    };
+    (from_json,choice, $j:expr) => {
+        serde_json::from_value($j.clone()).ok()
+    };
+    (from_json,list($spec:ty), $j:expr) => {
+        $crate::config::options::list_from_json($j)
+    };
+    (from_json,value($spec:ty), $j:expr) => {
+        $crate::config::options::value_from_json($j)
+    };
+    (mutable,fixed) => {
+        false
+    };
+    (mutable, $($kind:tt)*) => {
+        true
+    };
+}
+
+/// Declares an agent configuration, see the [module documentation](self).
+///
+/// ```text
+/// tls_config! {
+///     pub struct Name {
+///         /// documentation
+///         <tag> => <field>: <type> = <default>,
+///             kind = fixed | choice | list(<ListSpec>) | value(<ValueSpec>),
+///             roles = Both | Client | Server,
+///             reuse = true | false,
+///             c = true | false,
+///             capability = None | Some("<capability>");
+///     }
+/// }
+/// ```
+#[macro_export]
+macro_rules! tls_config {
+    (
+        $(#[$smeta:meta])*
+        pub struct $name:ident {
+            $(
+                $(#[$fmeta:meta])*
+                $tag:literal => $field:ident : $ty:ty = $default:expr,
+                    kind = $kind:ident $( ( $spec:ty ) )?,
+                    roles = $roles:ident,
+                    reuse = $reuse:literal,
+                    c = $c:literal,
+                    capability = $cap:expr;
+            )*
+        }
+    ) => {
+        $(#[$smeta])*
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        pub struct $name {
+            $( $(#[$fmeta])* pub $field: $ty, )*
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self { $( $field: $default, )* }
+            }
+        }
+
+        impl $name {
+            /// The options, as declared.
+            pub const OPTIONS: &'static [$crate::config::OptionInfo] = &[
+                $( $crate::config::OptionInfo {
+                    tag: $tag,
+                    name: stringify!($field),
+                    roles: $crate::config::Roles::$roles,
+                    in_reuse: $reuse,
+                    in_c: $c,
+                    mutable: $crate::__tls_option_codec!(mutable, $kind $(($spec))?),
+                    capability: $cap,
+                }, )*
+            ];
+        }
+
+        impl $crate::config::Declared for $name {
+            fn options_info() -> &'static [$crate::config::OptionInfo] {
+                Self::OPTIONS
+            }
+
+            /// Whether every option that applies to the role of `self` and that the reuse
+            /// compares is equal in `other`.
+            fn options_reusable_with(&self, other: &Self) -> bool {
+                let role = $crate::config::HasRole::role(self);
+                true $(
+                    && (!$reuse
+                        || !$crate::config::Roles::$roles.applies_to(role)
+                        || self.$field == other.$field)
+                )*
+            }
+
+            /// The views of the mutable options that apply to the role of `self`.
+            fn mutable_options(&mut self) -> Vec<puffin::options::ConfigOption<'_>> {
+                let role = $crate::config::HasRole::role(self);
+                let mut options = Vec::new();
+                $(
+                    if $crate::config::Roles::$roles.applies_to(role) {
+                        let kind: Option<puffin::options::OptionKind<'_>> =
+                            $crate::__tls_option_view!($kind $(($spec))?, &mut self.$field);
+                        if let Some(kind) = kind {
+                            options.push(puffin::options::ConfigOption {
+                                name: stringify!($field),
+                                kind,
+                            });
+                        }
+                    }
+                )*
+                options
+            }
+
+            /// The stable encoding of every option, by tag.
+            fn encode_options(&self) -> Vec<(u16, Vec<u8>)> {
+                vec![ $( ($tag, $crate::__tls_option_codec!(encode, $kind $(($spec))?, &self.$field)), )* ]
+            }
+
+            /// The configuration of `entries`; an option without an entry takes its default.
+            fn decode_options(entries: &[(u16, Vec<u8>)]) -> Result<Self, String> {
+                let mut config = Self::default();
+                for (tag, bytes) in entries {
+                    match *tag {
+                        $( $tag => {
+                            config.$field = $crate::__tls_option_codec!(decode, $kind $(($spec))?, bytes)
+                                .ok_or_else(|| format!(
+                                    "option {} (tag {}) does not decode: {:?}",
+                                    stringify!($field), $tag, bytes
+                                ))?;
+                        } )*
+                        other => return Err(format!("unknown option tag {other}")),
+                    }
+                }
+                Ok(config)
+            }
+
+            /// The readable form: the options by name.
+            fn to_json(&self) -> serde_json::Value {
+                let mut map = serde_json::Map::new();
+                $( map.insert(
+                    stringify!($field).to_string(),
+                    $crate::__tls_option_codec!(to_json, $kind $(($spec))?, &self.$field),
+                ); )*
+                serde_json::Value::Object(map)
+            }
+
+            /// The configuration of a readable form; an option it does not name takes its
+            /// default.
+            fn from_json(value: &serde_json::Value) -> Result<Self, String> {
+                let map = value.as_object().ok_or("a configuration is an object")?;
+                let mut config = Self::default();
+                for (name, value) in map {
+                    match name.as_str() {
+                        $( stringify!($field) => {
+                            config.$field = $crate::__tls_option_codec!(from_json, $kind $(($spec))?, value)
+                                .ok_or_else(|| format!("option {name}: {value}"))?;
+                        } )*
+                        other => return Err(format!("unknown option {other}")),
+                    }
+                }
+                Ok(config)
+            }
+        }
+    };
+}
+
+tls_config! {
+    /// The configuration of a TLS agent. See the [module documentation](self).
+    pub struct TLSDescriptorConfig {
+        /// Whether the agent is a server or a client. Not mutable: a server's steps make no sense
+        /// to a client.
+        1 => typ: AgentType = AgentType::Server,
+            kind = fixed, roles = Both, reuse = true, c = true, capability = None;
+        /// The versions of TLS the agent accepts.
+        2 => tls_version: TLSVersion = TLSVersion::V1_3,
+            kind = choice, roles = Both, reuse = true, c = true, capability = None;
+        /// A server requires a certificate of the client; a client sends its certificate.
+        3 => client_authentication: bool = false,
+            kind = choice, roles = Both, reuse = true, c = true, capability = None;
+        /// A client requires the server to authenticate (servers always send a certificate).
+        4 => server_authentication: bool = true,
+            kind = choice, roles = Client, reuse = true, c = true, capability = None;
+        /// Whether a later sub-trace may take over the agent.
+        5 => reuse: AgentReuse = AgentReuse::IfCompatible,
+            kind = choice, roles = Both, reuse = false, c = false, capability = None;
+        /// The TLS 1.3 cipher suites, in order of preference.
+        6 => cipher_suites_tls13: ListSetting<CipherSuite> = ListSetting::Default,
+            kind = list(CipherSuites13), roles = Both, reuse = true, c = true,
+            capability = Some("allow_setting_tls13_ciphers");
+        /// The TLS 1.2 cipher suites, in order of preference.
+        7 => cipher_suites_tls12: ListSetting<CipherSuite> = ListSetting::Default,
+            kind = list(CipherSuites12), roles = Both, reuse = true, c = true,
+            capability = Some("allow_setting_tls12_ciphers");
+        /// The supported groups, in order of preference; default: the library's.
+        8 => groups: ListSetting<NamedGroup> = ListSetting::Default,
+            kind = list(Groups), roles = Both, reuse = true, c = true, capability = None;
+        /// The signature schemes, in order of preference; default: the library's.
+        9 => signature_schemes: ListSetting<SignatureScheme> = ListSetting::Default,
+            kind = list(SignatureSchemes), roles = Both, reuse = true, c = true,
+            capability = Some("allow_setting_sigalgs");
+    }
+}
+
+impl HasRole for TLSDescriptorConfig {
+    fn role(&self) -> AgentType {
+        self.typ
+    }
+}
+
+impl ProtocolDescriptorConfig for TLSDescriptorConfig {
+    fn is_reusable_with(&self, other: &Self) -> bool {
+        self.options_reusable_with(other)
+    }
+
+    fn allows_reuse(&self) -> bool {
+        self.reuse == AgentReuse::IfCompatible
+    }
+
+    fn is_peer_of(&self, other: &Self) -> bool {
+        self.typ != other.typ
+    }
+
+    fn options_mut(&mut self) -> Vec<ConfigOption<'_>> {
+        self.mutable_options()
+    }
+}
+
+impl TLSDescriptorConfig {
+    pub fn new_client(
+        name: puffin::agent::AgentName,
+        tls_version: TLSVersion,
+    ) -> puffin::agent::AgentDescriptor<Self> {
+        puffin::agent::AgentDescriptor {
+            name,
+            protocol_config: Self {
+                tls_version,
+                typ: AgentType::Client,
+                ..Self::default()
+            },
+        }
+    }
+
+    pub fn new_server(
+        name: puffin::agent::AgentName,
+        tls_version: TLSVersion,
+    ) -> puffin::agent::AgentDescriptor<Self> {
+        puffin::agent::AgentDescriptor {
+            name,
+            protocol_config: Self {
+                tls_version,
+                typ: AgentType::Server,
+                ..Self::default()
+            },
+        }
+    }
+
+    /// Sets the cipher suites of the agent to exactly `suites`: the TLS 1.3 suites of `suites` and
+    /// the others, in their order (a version of which `suites` names none gets an empty list).
+    pub fn set_cipher_suites(&mut self, suites: &[CipherSuite]) {
+        let (tls13, tls12): (Vec<CipherSuite>, Vec<CipherSuite>) = suites
+            .iter()
+            .partition(|s| options::CipherSuites13::domain().contains(s));
+        self.cipher_suites_tls13 = ListSetting::Explicit(tls13);
+        self.cipher_suites_tls12 = ListSetting::Explicit(tls12);
+    }
+
+    /// The options of the configuration that a PUT with these capabilities cannot apply (their
+    /// capability is declared and the PUT does not have it): those of its effective configuration
+    /// are their defaults.
+    pub fn options_not_applicable(supports: impl Fn(&str) -> bool) -> Vec<&'static OptionInfo> {
+        Self::OPTIONS
+            .iter()
+            .filter(|o| o.capability.is_some_and(|c| !supports(c)))
+            .collect()
+    }
+}
+
+impl Serialize for TLSDescriptorConfig {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            return self.to_json().serialize(serializer);
+        }
+        let mut tuple = serializer.serialize_tuple(2)?;
+        tuple.serialize_element(&FORMAT)?;
+        tuple.serialize_element(&self.encode_options())?;
+        tuple.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for TLSDescriptorConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            let value = serde_json::Value::deserialize(deserializer)?;
+            return Self::from_json(&value).map_err(D::Error::custom);
+        }
+        // the longest of the two formats: the legacy one, 9 elements
+        deserializer.deserialize_tuple(9, CompactVisitor(PhantomData))
+    }
+}
+
+struct CompactVisitor(PhantomData<TLSDescriptorConfig>);
+
+impl<'de> Visitor<'de> for CompactVisitor {
+    type Value = TLSDescriptorConfig;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "a TLS agent configuration")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let missing = || A::Error::custom("truncated TLS agent configuration");
+        let first: u32 = seq.next_element()?.ok_or_else(missing)?;
+        match first {
+            FORMAT => {
+                let entries: Vec<(u16, Vec<u8>)> = seq.next_element()?.ok_or_else(missing)?;
+                TLSDescriptorConfig::decode_options(&entries).map_err(A::Error::custom)
+            }
+            0 | 1 => legacy::read(first, &mut seq),
+            other => Err(A::Error::custom(format!(
+                "unknown format {other} of a TLS agent configuration"
+            ))),
+        }
+    }
+}

@@ -50,6 +50,7 @@ where
         .arg(arg!(--"with-trunc" "Enables failed trace steps truncation"))
         .arg(arg!(--"step-lock" "Enable step-locked mutation stacking (disabled by default)"))
         .arg(arg!(--"wo-dy" "Disable DY mutations"))
+        .arg(arg!(--"wo-config" "Disable the mutations of the agent configurations"))
         .arg(arg!(--"wo-focus" "Disables focus bit-level mutational stage"))
         .arg(arg!(-v --verbosity [l] "Verbosity level for (quick) experiments")
             .value_parser(value_parser!(LevelFilter)))
@@ -217,6 +218,7 @@ where
     let put_use_clear = matches.get_flag("put-use-clear");
     let with_bit_level = matches.get_flag("with-bit");
     let without_dy_mutations = matches.get_flag("wo-dy");
+    let without_config_mutations = matches.get_flag("wo-config");
     let with_truncation = matches.get_flag("with-trunc");
     let step_lock = matches.get_flag("step-lock");
     let without_focus = matches.get_flag("wo-focus");
@@ -300,6 +302,9 @@ where
     if without_dy_mutations {
         config.mutation_config.with_dy = false;
         config.mutation_config.term_constraints.must_be_root = true;
+    }
+    if without_config_mutations {
+        config.mutation_config.with_config = false;
     }
     if without_focus {
         config.mutation_config.with_focus = false;

@@ -428,6 +428,7 @@ fn global_replacement_keeps_a_resumption_coherent(put: &str) {
                 .filter(|(step, _)| step.trace == main)
                 .collect(),
             precomputations: vec![],
+            descriptors: vec![],
         };
         apply_to_targets(
             &mut local,

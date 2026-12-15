@@ -5,13 +5,14 @@ use puffin::put_registry::Factory;
 use puffin::trace::{Action, InputAction, OutputAction, Step, Trace};
 use puffin::{input_action, term};
 
+use crate::config::ListSetting;
 use crate::protocol::{
     AgentType, MessageFlight, TLSDescriptorConfig, TLSProtocolBehavior, TLSProtocolTypes,
     TLSVersion,
 };
 use crate::query::TlsQueryMatcher;
 use crate::tls::fn_impl::*;
-use crate::tls::rustls::msgs::enums::HandshakeType;
+use crate::tls::rustls::msgs::enums::{CipherSuite, HandshakeType, NamedGroup};
 
 /// The `differential_rfc` corpus: reproducers for RFC violations found via differential
 /// fuzzing.
@@ -157,9 +158,11 @@ pub fn rfc_violation_alert_unsupported_cipher_suite(
         ..TLSDescriptorConfig::default()
     };
 
-    descriptor_config.set_cipher_string(String::from(
-        "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256",
-    ));
+    descriptor_config.set_cipher_suites(&[
+        CipherSuite::TLS13_AES_128_GCM_SHA256,
+        CipherSuite::TLS13_AES_256_GCM_SHA384,
+        CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+    ]);
 
     Trace {
         prior_traces: vec![],
@@ -787,7 +790,7 @@ pub fn rfc_violation_incorrect_keyshare_after_hrr(server: AgentName) -> Trace<TL
             TLSDescriptorConfig {
                 tls_version: TLSVersion::V1_3,
                 typ: AgentType::Server,
-                groups: Some(String::from("P-256:P-384")),
+                groups: ListSetting::of(&[NamedGroup::secp256r1, NamedGroup::secp384r1]),
                 ..TLSDescriptorConfig::default()
             },
         )],
@@ -922,7 +925,7 @@ pub fn rfc_violation_missing_supported_group(server: AgentName) -> Trace<TLSProt
             TLSDescriptorConfig {
                 tls_version: TLSVersion::V1_3,
                 typ: AgentType::Server,
-                groups: Some(String::from("P-256:P-384")),
+                groups: ListSetting::of(&[NamedGroup::secp256r1, NamedGroup::secp384r1]),
                 ..TLSDescriptorConfig::default()
             },
         )],
@@ -1220,7 +1223,7 @@ pub fn rfc_violation_client_changing_cipher_hrr(server: AgentName) -> Trace<TLSP
             TLSDescriptorConfig {
                 tls_version: TLSVersion::V1_3,
                 typ: AgentType::Server,
-                groups: Some(String::from("P-256:P-384")),
+                groups: ListSetting::of(&[NamedGroup::secp256r1, NamedGroup::secp384r1]),
                 ..TLSDescriptorConfig::default()
             },
         )],

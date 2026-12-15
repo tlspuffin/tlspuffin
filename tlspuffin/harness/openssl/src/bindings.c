@@ -5,9 +5,62 @@
 
 #include <openssl/conf.h>
 
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+#include <pthread.h>
+#include <stdlib.h>
+
+#include <openssl/crypto.h>
+
+// OpenSSL before 1.1.0 is thread-safe only when the application installs locking callbacks
+// (threads(3) of OpenSSL 1.0.x); without them, two agents created at once in two threads (the
+// tests run in parallel) race on OpenSSL's global tables, e.g. in SSL_CTX_new. The locks live as
+// long as the program.
+static pthread_mutex_t *openssl_locks = NULL;
+
+static void openssl_locking_callback(int mode, int n, const char *file, int line)
+{
+    (void)file;
+    (void)line;
+    if (mode & CRYPTO_LOCK)
+    {
+        pthread_mutex_lock(&openssl_locks[n]);
+    }
+    else
+    {
+        pthread_mutex_unlock(&openssl_locks[n]);
+    }
+}
+
+static void openssl_threadid_callback(CRYPTO_THREADID *id)
+{
+    CRYPTO_THREADID_set_numeric(id, (unsigned long)pthread_self());
+}
+
+static void openssl_set_locking_callbacks()
+{
+    if (openssl_locks != NULL)
+    {
+        return;
+    }
+    int count = CRYPTO_num_locks();
+    openssl_locks = malloc((size_t)count * sizeof(pthread_mutex_t));
+    if (openssl_locks == NULL)
+    {
+        return;
+    }
+    for (int i = 0; i < count; ++i)
+    {
+        pthread_mutex_init(&openssl_locks[i], NULL);
+    }
+    CRYPTO_THREADID_set_callback(openssl_threadid_callback);
+    CRYPTO_set_locking_callback(openssl_locking_callback);
+}
+#endif
+
 void openssl_init()
 {
 #if OPENSSL_VERSION_NUMBER < 0x10100000L
+    openssl_set_locking_callbacks();
     OPENSSL_config(NULL);
     SSL_library_init();
 #else

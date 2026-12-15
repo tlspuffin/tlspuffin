@@ -709,6 +709,23 @@ pub fn find_all_precomputation_term_filtered<PT: ProtocolTypes, P: Fn(&Term<PT>)
 }
 
 /// The sub-term of a precomputation at `path`, see [`PrecomputationPath`].
+/// The sub-term at `path` of a precomputation, see [`PrecomputationPath`].
+pub fn find_precomputation_term<'a, PT: ProtocolTypes>(
+    trace: &'a Trace<PT>,
+    path: &PrecomputationPath,
+) -> Option<&'a Term<PT>> {
+    let (step_number, index, term_path) = path;
+    let Action::Input(input) = &trace.step(step_number)?.action else {
+        return None;
+    };
+    input
+        .precomputations
+        .get(*index)?
+        .recipe
+        .get(term_path)
+        .ok()
+}
+
 pub fn find_precomputation_term_mut<'a, PT: ProtocolTypes>(
     trace: &'a mut Trace<PT>,
     path: &PrecomputationPath,
