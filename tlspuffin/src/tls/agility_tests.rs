@@ -11,10 +11,13 @@ use crate::tls::crypto_tables::SCHEMES;
 use crate::tls::fn_impl::*;
 use crate::tls::rustls::hash_hs::HandshakeHash;
 use crate::tls::rustls::msgs::base::PayloadU16;
-use crate::tls::rustls::msgs::enums::{CipherSuite, NamedGroup, SignatureScheme};
+use crate::tls::rustls::msgs::enums::{CipherSuite, NamedGroup, ProtocolVersion, SignatureScheme};
 use crate::tls::rustls::msgs::handshake::{
-    DigitallySignedStruct, ECDHEServerKeyExchange, ServerECDHParams,
+    CipherSuites, ClientExtension, ClientExtensions, DigitallySignedStruct, ECDHEServerKeyExchange,
+    HandshakePayload, PresharedKeyIdentity, PresharedKeyOffer, ServerECDHParams,
 };
+use crate::tls::rustls::msgs::message::MessagePayload;
+use crate::tls::rustls::tls13::key_schedule::KeyScheduleEarly;
 
 fn transcript(messages: &[&[u8]]) -> HandshakeHash {
     let mut t = HandshakeHash::new();
@@ -183,4 +186,47 @@ fn server_key_exchange12_pieces() {
         assert_eq!(decoded.public.0, fn_new_pubkey12(&group).unwrap());
     }
     let _ = DigitallySignedStruct::new(SignatureScheme::RSA_PKCS1_SHA256, vec![]);
+}
+
+/// The binder of a PSK has the length of the suite's hash, and is the binder of the ClientHello
+/// fn_fill_binder makes: the one the server checks (RFC 9846 §4.3.11.2). With a SHA-384 suite, the
+/// binder used to be computed over a ClientHello with a 32-byte placeholder, whose lengths differ
+/// from those of the ClientHello sent.
+#[test_log::test]
+fn binder_follows_the_suite() {
+    let psk = vec![9u8; 48];
+    let offer = ClientExtension::PresharedKey(PresharedKeyOffer::new(
+        PresharedKeyIdentity::new(vec![1; 40], 7),
+        vec![0; 32],
+    ));
+    let client_hello = fn_client_hello(
+        &ProtocolVersion::TLSv1_2,
+        &fn_new_random().unwrap(),
+        &fn_empty_session_id().unwrap(),
+        &CipherSuites(vec![CipherSuite::TLS13_AES_256_GCM_SHA384]),
+        &fn_compressions().unwrap(),
+        &ClientExtensions(vec![offer]),
+    )
+    .unwrap();
+    for (suite, hash) in [
+        (CipherSuite::TLS13_AES_128_GCM_SHA256, HashAlg::Sha256),
+        (CipherSuite::TLS13_AES_256_GCM_SHA384, HashAlg::Sha384),
+    ] {
+        let binder = fn_derive_binder(&client_hello, &psk, &suite).unwrap();
+        assert_eq!(binder.len(), hash.output_len(), "{suite:?}");
+        let filled = fn_fill_binder(&client_hello, &binder).unwrap();
+        let MessagePayload::Handshake(sent) = &filled.payload else {
+            panic!("a handshake message")
+        };
+        let HandshakePayload::ClientHello(ch) = &sent.payload else {
+            panic!("a ClientHello")
+        };
+        assert!(ch.check_psk_ext_is_last());
+        let expected = KeyScheduleEarly::new(hash, &psk)
+            .resumption_psk_binder_key_and_sign_verify_data(
+                &hash.digest(&sent.get_encoding_for_binder_signing()),
+            )
+            .unwrap();
+        assert_eq!(binder, expected, "{suite:?}");
+    }
 }

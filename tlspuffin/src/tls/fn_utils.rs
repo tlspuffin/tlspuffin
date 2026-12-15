@@ -581,7 +581,8 @@ pub fn fn_derive_binder(
     psk: &Vec<u8>,
     suite: &CipherSuite,
 ) -> Result<Vec<u8>, FnError> {
-    let client_hello_payload: HandshakeMessagePayload = match full_client_hello.payload.clone() {
+    let mut client_hello_payload: HandshakeMessagePayload = match full_client_hello.payload.clone()
+    {
         MessagePayload::Handshake(payload) => Some(payload),
         _ => None,
     }
@@ -590,6 +591,14 @@ pub fn fn_derive_binder(
     })?;
 
     let params = SuiteParams::tls13(suite)?;
+
+    // The lengths of the truncated ClientHello are "set as if binders of the correct lengths were
+    // present" (RFC 9846 §4.3.11.2): a binder of the suite's hash length, as fn_fill_binder puts
+    // in, whatever the placeholder of the ClientHello (fn_preshared_keys_extension_empty_binder
+    // gives a SHA-256 one).
+    if let HandshakePayload::ClientHello(ch) = &mut client_hello_payload.payload {
+        ch.set_psk_binder(vec![0u8; params.hash.output_len()]);
+    }
 
     // RFC: The "pre_shared_key" extension MUST be the last extension in the ClientHello
     // The binder is calculated over the clienthello, but doesn't include itself or its
