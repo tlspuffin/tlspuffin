@@ -14,9 +14,11 @@
 //!   installed: whatever other threads allocate is ignored (`__lsan_ignore_object`).
 //! - **Windows** ([`LeakWindow`]): around one execution of a trace, from before its agents are
 //!   spawned to after they are dropped. In a window, the trace thread is enabled and the hooks
-//!   track the blocks it allocates and frees. At the end, LSan checks only if one of these blocks
-//!   is still allocated: most traces give back all their memory and cost no check. A block that a
-//!   library keeps in a cache is still reached and is no leak.
+//!   track the blocks it allocates and frees. At the end, LSan checks only if the trace kept more
+//!   of its blocks than it freed of older ones: a check costs about ten executions, and most traces
+//!   free all their memory, or replace older blocks (the oldest entry of an error queue, a state
+//!   reseeded at each trace). A block that a library keeps in a cache is still reached and is no
+//!   leak. A leak is missed only if its trace also frees more older blocks than it keeps.
 //! - **Fork**: a child inherits the state. Memory that only another thread of the parent reached
 //!   would look lost in the child, but every block of the other threads is ignored since the
 //!   arming, which happened while the process had one thread.
@@ -64,8 +66,10 @@ impl fmt::Display for OracleState {
 pub enum Verdict {
     /// The oracle does not judge this execution (see [`OracleState`])
     NotJudged,
-    /// Every block the trace allocated was freed: no check was needed
-    AllFreed,
+    /// The trace kept no more of its blocks than it freed of older ones: no check was needed. It
+    /// freed all its blocks, or replaced older ones (the oldest entry of an error queue, a state
+    /// reseeded at each trace)
+    NotGrown,
     /// Some blocks of the trace were still allocated, and LSan found them all reachable (a cache
     /// of the library, for instance)
     NoLeak,
@@ -83,6 +87,9 @@ pub struct Stats {
     /// Of these, those whose check found a leak
     pub leaks: u64,
 }
+
+/// The oracle logs its [`stats`] every this many windows (at info level).
+const SUMMARY_EVERY: u64 = 10_000;
 
 /// [`stats`] of this process.
 static WINDOWS: AtomicU64 = AtomicU64::new(0);
@@ -131,19 +138,29 @@ impl LeakWindow {
         LeakWindow { open }
     }
 
-    /// Closes the window and checks for leaks if a block allocated in it is still allocated.
+    /// Closes the window and checks for leaks if the trace kept more of its blocks than it freed
+    /// of older ones.
     pub fn close(mut self) -> Verdict {
         if !self.open {
             return Verdict::NotJudged;
         }
         self.open = false;
         let verdict = imp::close(true);
-        WINDOWS.fetch_add(1, Ordering::Relaxed);
-        if verdict != Verdict::AllFreed {
+        let windows = WINDOWS.fetch_add(1, Ordering::Relaxed) + 1;
+        if verdict != Verdict::NotGrown {
             CHECKS.fetch_add(1, Ordering::Relaxed);
         }
         if verdict == Verdict::Leaked {
             LEAKS.fetch_add(1, Ordering::Relaxed);
+        }
+        if windows % SUMMARY_EVERY == 0 {
+            let stats = stats();
+            log::info!(
+                "leak oracle: {} traces judged, {} checked by LeakSanitizer, {} leaks",
+                stats.windows,
+                stats.checks,
+                stats.leaks
+            );
         }
         verdict
     }
@@ -330,22 +347,31 @@ mod imp {
         true
     }
 
-    /// Stops tracking and, if `judge` and a tracked block is still allocated, runs LSan's check.
+    /// Stops tracking and, if `judge` and the trace kept more of its blocks than it freed of older
+    /// ones, runs LSan's check.
     pub(super) fn close(judge: bool) -> Verdict {
         let runtime = RUNTIME.get().expect("a window is open only once armed");
         ROLE.set(TRACE_IDLE);
         // SAFETY: balanced with the `enable` of `open`
         unsafe { (runtime.disable)() };
         // SAFETY: the trace thread is no longer in a window: no hook uses the set
-        let (live, overflowed) = unsafe { (LIVE.live(), LIVE.overflowed()) };
+        let (live, old_freed, overflowed) =
+            unsafe { (LIVE.live(), LIVE.old_freed(), LIVE.overflowed()) };
         if !judge {
             return Verdict::NotJudged;
         }
-        if live == 0 && !overflowed {
-            return Verdict::AllFreed;
+        // A trace whose blocks still allocated are no more than the older blocks it freed has not
+        // grown the heap: it freed all its memory, or replaced older blocks with new ones, as a
+        // library does at each connection (the oldest entry of OpenSSL's error queue, BoringSSL's
+        // RNG state reseeded): no check, which costs tenfold the execution in a fuzzer. A leak adds
+        // a block to the replacements and is checked; it is missed only if the trace also frees
+        // more older blocks than it keeps (a cache it empties).
+        if live <= old_freed && !overflowed {
+            return Verdict::NotGrown;
         }
         log::debug!(
-            "leak oracle: {}{live} blocks of the trace still allocated: LeakSanitizer checks",
+            "leak oracle: {}{live} blocks of the trace still allocated, {old_freed} older ones \
+             freed: LeakSanitizer checks",
             if overflowed {
                 "too many blocks to track, "
             } else {
@@ -453,6 +479,8 @@ mod imp {
         generation: Cell<u64>,
         used: Cell<usize>,
         live: Cell<usize>,
+        /// Blocks allocated before the window (or not by this thread) and freed in it
+        old_freed: Cell<usize>,
         overflowed: Cell<bool>,
     }
 
@@ -473,6 +501,7 @@ mod imp {
         generation: Cell::new(1),
         used: Cell::new(0),
         live: Cell::new(0),
+        old_freed: Cell::new(0),
         overflowed: Cell::new(false),
     };
 
@@ -492,6 +521,7 @@ mod imp {
             self.generation.set(generation);
             self.used.set(0);
             self.live.set(0);
+            self.old_freed.set(0);
             self.overflowed.set(false);
         }
 
@@ -533,10 +563,17 @@ mod imp {
                 i = (i + 1) % LIVE_SLOTS;
             }
             // not a block of this window: allocated before it, or by another thread
+            if pointer != 0 {
+                self.old_freed.set(self.old_freed.get() + 1);
+            }
         }
 
         unsafe fn live(&self) -> usize {
             self.live.get()
+        }
+
+        unsafe fn old_freed(&self) -> usize {
+            self.old_freed.get()
         }
 
         /// The first `limit` blocks of the current window still allocated.
@@ -583,9 +620,10 @@ mod imp {
                 set.insert(0x3010);
                 assert_eq!(set.live(), 3);
                 set.remove(0x2000);
-                // a block of an earlier window, or of another thread: not counted
+                // a block of an earlier window, or of another thread: counted apart
                 set.remove(0x9000);
                 assert_eq!(set.live(), 2);
+                assert_eq!(set.old_freed(), 1);
                 set.remove(0x1000);
                 set.remove(0x3010);
                 assert_eq!(set.live(), 0);
@@ -594,8 +632,14 @@ mod imp {
                 set.insert(0x4000);
                 set.reset();
                 assert_eq!(set.live(), 0);
+                assert_eq!(set.old_freed(), 0);
                 set.remove(0x4000);
                 assert_eq!(set.live(), 0);
+                assert_eq!(
+                    set.old_freed(),
+                    1,
+                    "a block of the last window is an older one"
+                );
             }
         }
 
