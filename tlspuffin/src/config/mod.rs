@@ -31,11 +31,13 @@ use serde::ser::SerializeTuple;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub use self::options::{
-    Choice, CipherSuites12, CipherSuites13, CodePoint, Groups, ListSetting, ListSpec, OptionInfo,
-    Roles, SignatureSchemes, ValueSpec,
+    Choice, CipherSuites12, CipherSuites13, CodePoint, Groups, ListSetting, ListSpec,
+    MaxFragmentLengths, OptionInfo, Roles, SignatureSchemes, ValueSpec,
 };
 use crate::protocol::{AgentType, TLSVersion};
-use crate::tls::rustls::msgs::enums::{CipherSuite, NamedGroup, SignatureScheme};
+use crate::tls::rustls::msgs::enums::{
+    CipherSuite, MaxFragmentLength, NamedGroup, SignatureScheme,
+};
 
 /// The first element of a serialized configuration: the format. The configurations serialized
 /// before the format had a number started with the role, 0 or 1.
@@ -54,6 +56,38 @@ pub enum AgentReuse {
 
 impl Choice for AgentReuse {
     const ALL: &'static [Self] = &[Self::IfCompatible, Self::Never];
+}
+
+/// The largest record an agent sends (`max_send_fragment` of OpenSSL, BoringSSL and LibreSSL):
+/// its own records only, nothing is negotiated. `Default`: the library's (2^14).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MaxSendFragment {
+    Default,
+    Bytes512,
+    Bytes1024,
+    Bytes4096,
+}
+
+impl MaxSendFragment {
+    /// The number of bytes, 0 for the library's default.
+    #[must_use]
+    pub fn bytes(self) -> u16 {
+        match self {
+            Self::Default => 0,
+            Self::Bytes512 => 512,
+            Self::Bytes1024 => 1024,
+            Self::Bytes4096 => 4096,
+        }
+    }
+}
+
+impl Choice for MaxSendFragment {
+    const ALL: &'static [Self] = &[
+        Self::Default,
+        Self::Bytes512,
+        Self::Bytes1024,
+        Self::Bytes4096,
+    ];
 }
 
 impl Choice for TLSVersion {
@@ -351,6 +385,15 @@ tls_config! {
         9 => signature_schemes: ListSetting<SignatureScheme> = ListSetting::Default,
             kind = list(SignatureSchemes), roles = Both, reuse = true, c = true,
             capability = Some("allow_setting_sigalgs");
+        /// The maximum fragment length a client requests (RFC 6066 §4); `None`: no request. A
+        /// server accepts what a client requests: OpenSSL and wolfSSL have no setting for it.
+        10 => max_fragment_length: Option<MaxFragmentLength> = None,
+            kind = value(MaxFragmentLengths), roles = Client, reuse = true, c = true,
+            capability = Some("max_fragment_length");
+        /// The largest record the agent sends.
+        11 => max_send_fragment: MaxSendFragment = MaxSendFragment::Default,
+            kind = choice, roles = Both, reuse = true, c = true,
+            capability = Some("allow_setting_max_send_fragment");
     }
 }
 

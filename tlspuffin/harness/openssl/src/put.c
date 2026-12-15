@@ -456,8 +456,8 @@ static bool openssl_set_sigalgs_list(void *ssl_ctx, const char *names)
 }
 
 // The options of the descriptor this harness handles (tls.h): role, version, the two
-// authentications, the four lists.
-PUFFIN_TLS_OPTIONS_HANDLED(8);
+// authentications, the four lists, the maximum fragment length, the largest record sent.
+PUFFIN_TLS_OPTIONS_HANDLED(10);
 
 // Applies the version and the lists of <descriptor> to <ssl_ctx> (see TLS_CODEPOINT_LIST). Returns
 // false when a list cannot be applied: the agent would not have its configuration.
@@ -541,6 +541,33 @@ static bool openssl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *d
 #else
         _log(PUFFIN.warn, "OpenSSL < 1.0.2 cannot set the signature schemes: the list is ignored");
 #endif
+    }
+
+    // The maximum fragment length a client requests (RFC 6066 §4), from 1.1.1 on; a server
+    // accepts what a client requests
+    if (descriptor->role == CLIENT && descriptor->max_fragment_length != 0)
+    {
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L
+        if (SSL_CTX_set_tlsext_max_fragment_length(ssl_ctx, descriptor->max_fragment_length) != 1)
+        {
+            _log(PUFFIN.error,
+                 "OpenSSL does not know the maximum fragment length %u",
+                 descriptor->max_fragment_length);
+            return false;
+        }
+#else
+        _log(PUFFIN.warn, "OpenSSL < 1.1.1 has no max_fragment_length: the option is ignored");
+#endif
+    }
+
+    // The largest record the agent sends
+    if (descriptor->max_send_fragment != 0 &&
+        SSL_CTX_set_max_send_fragment(ssl_ctx, descriptor->max_send_fragment) != 1)
+    {
+        _log(PUFFIN.error,
+             "OpenSSL does not accept the largest record %u",
+             descriptor->max_send_fragment);
+        return false;
     }
 
     return true;

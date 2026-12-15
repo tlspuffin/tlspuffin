@@ -73,5 +73,6 @@ pub fn read<'de, A: SeqAccess<'de>>(
         signature_schemes: sigalgs.map_or(ListSetting::Default, |s| {
             list_of_names::<SignatureSchemes>(&s)
         }),
+        ..TLSDescriptorConfig::default()
     })
 }

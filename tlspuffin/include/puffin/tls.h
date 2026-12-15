@@ -60,7 +60,7 @@ extern "C"
  * certificates). Adding an option adds one: every harness declares the number it handles with
  * PUFFIN_TLS_OPTIONS_HANDLED, so that a harness that was not revisited does not compile.
  */
-#define PUFFIN_TLS_DESCRIPTOR_OPTIONS 8
+#define PUFFIN_TLS_DESCRIPTOR_OPTIONS 10
 
 #ifdef __cplusplus
 #define PUFFIN_TLS_OPTIONS_HANDLED(n)                                                              \
@@ -83,6 +83,15 @@ extern "C"
         TLS_CODEPOINT_LIST cipher_suites_tls12;
         TLS_CODEPOINT_LIST groups;
         TLS_CODEPOINT_LIST signature_schemes;
+        /*
+         * The maximum fragment length a client requests (RFC 6066 §4): its code, 1 to 4 (2^9 to
+         * 2^12 bytes); 0: no request. Servers ignore it (they accept what a client requests).
+         */
+        uint8_t max_fragment_length;
+        /*
+         * The largest record the agent sends, in bytes (512 to 16384); 0: the library's default.
+         */
+        uint16_t max_send_fragment;
 
         const PEM *cert;
         const PEM *pkey;
