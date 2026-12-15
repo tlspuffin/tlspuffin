@@ -691,7 +691,7 @@ static void fill_done_claim(AGENT agent, struct Claim *claim)
 #endif
     if (tls13)
     {
-        // a server keeps the group of the key share it took from 5.x on only (5.1.0 does not):
+        // a server keeps the group of the key share it took from 5.7.2 on (measured: not 5.5.2):
         // 0 is then unknown, not "no key exchange" (psk_ke)
         if (named_group != 0)
         {

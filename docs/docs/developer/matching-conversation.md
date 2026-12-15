@@ -86,11 +86,11 @@ What the claim of the end tells, measured on the builds of the CI matrix
 (`every_completed_handshake_is_claimed_with_its_fields` checks it on the client-server seeds: a
 harness that stops filling a field fails it). "yes": both roles, TLS 1.2 and 1.3.
 
-| Field | OpenSSL 1.1.1k, 3.1.2, 3.4.0, 4.1.1 | BoringSSL 20260508, 20261208 | LibreSSL 3.3.3, 4.2.1, 4.4.1 | wolfSSL 4.3.0, 5.1.0, 5.8.4, 5.9.4 |
+| Field | OpenSSL 1.1.1k, 3.1.2, 3.4.0, 4.1.1 | BoringSSL 20260508, 20261208 | LibreSSL 3.3.3, 4.2.1, 4.4.1 | wolfSSL 4.3.0 to 5.9.4 (every preset) |
 |---|---|---|---|---|
 | version, randoms, suite, resumption, certificate of the peer | yes | yes | yes | yes |
-| group | yes (1.1.1: TLS 1.3 only) | yes | yes from 4.0 | yes (4.3.0, 5.1.0: no TLS 1.3 server) |
-| signature scheme made / verified | yes | yes | yes from 4.0 | yes (4.3.0, 5.1.0: no TLS 1.2 client verified) |
+| group | yes (1.1.1: TLS 1.3 only) | yes | yes from 4.0 | yes (a TLS 1.3 server from 5.7.2 on) |
+| signature scheme made / verified | yes | yes | yes from 4.0 | yes (verified by a TLS 1.2 client from 5.7.0 on) |
 | early secret | yes | no (not kept) | yes | yes from 4.4.0 (secret callback) |
 | handshake, master, application traffic, resumption secrets | yes | yes | yes | yes from 4.4.0 |
 | exporter secret | yes | yes | yes | no (the builds derive none: `HAVE_KEYING_MATERIAL`) |
@@ -99,10 +99,12 @@ harness that stops filling a field fails it). "yes": both roles, TLS 1.2 and 1.3
 OpenSSL 1.0.1 and 1.0.2 are not instrumented: no claim, the oracle checks nothing there.
 
 **Deviations of the PUTs** the oracle reports with the configuration patterns, asserted one by one in
-`configuration_patterns_violate_nothing` (`KNOWN_DEVIATIONS`), behaviours the RFC forbids: with client
-authentication, a wolfSSL 5.1.0 or 5.8.4 (not 5.9.4) client signs its CertificateVerify with
-RSA-PSS-SHA256, a scheme the server's CertificateRequest did not offer; a wolfSSL 5.1.0 TLS 1.2
-server takes a group outside its list.
+`configuration_patterns_violate_nothing` (`KNOWN_DEVIATIONS`, by library version), behaviours the RFC
+forbids, measured on every wolfSSL preset: with client authentication, a wolfSSL 5.1.0 to 5.8.4 (not
+5.9.4) client signs its CertificateVerify with RSA-PSS-SHA256, a scheme the server's
+CertificateRequest did not offer; a wolfSSL 5.1.0 to 5.5.2 TLS 1.2 server takes a group outside its
+list. The expectations of a test go by the version of the library (`versions()`), not by the name
+of a build.
 
 ## Recipe: add a checked parameter
 

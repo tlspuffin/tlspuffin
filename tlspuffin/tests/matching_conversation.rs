@@ -136,77 +136,101 @@ fn patterns(x: u16, y: u16, z: u16) -> Vec<(&'static str, Vec<u16>, Vec<u16>)> {
     ]
 }
 
-/// The deviations of the PUTs the oracle reports in the configuration patterns: `(PUT, seed,
-/// option, pattern, violation)`. Each is asserted: a new one, or one that disappears, fails the
-/// test. They are behaviours of the libraries the RFC forbids:
+/// A deviation of a library the oracle reports in the configuration patterns, on the versions
+/// `from..until` (`until` excluded): its seed, option, pattern and violation.
+struct Deviation {
+    library: &'static str,
+    from: [u32; 3],
+    until: [u32; 3],
+    seed: &'static str,
+    option: &'static str,
+    pattern: &'static str,
+    violation: &'static str,
+}
+
+/// The deviations of the libraries the oracle reports in the configuration patterns, asserted
+/// one by one: a new one, or one that disappears, fails the test. They are behaviours the RFC
+/// forbids, measured on every wolfSSL version of `presets.toml` (4.4.0 to 5.9.4; none before
+/// 5.1.0 sets its schemes, `allow_setting_sigalgs`):
 ///
-/// - wolfSSL 5.1.0 and 5.8.4 (not 5.9.4), client authentication: the client signs its
-///   CertificateVerify with RSA-PSS-SHA256, a scheme the server's CertificateRequest did not offer
-///   (RFC 9846 §4.5.2, a MUST on the signer), whatever its own list; the server refuses it.
-/// - wolfSSL 5.1.0, TLS 1.2: a server takes a group outside its list (the curves the harness
-///   disables restrict it from a later version on).
+/// - with client authentication, the client signs its CertificateVerify with RSA-PSS-SHA256, a
+///   scheme the server's CertificateRequest did not offer (RFC 9846 §4.5.2, a MUST on the signer),
+///   whatever its own list, and the server refuses it: 5.1.0 to 5.8.4 (not 5.9.4); with disjoint
+///   lists 5.1.0 to 5.5.2 only (from 5.7.2 the client refuses the server's scheme first);
+/// - TLS 1.2: a server takes a group outside its list: 5.1.0 to 5.5.2 (not 4.4.0 nor 5.7.2: the
+///   curves the harness disables restrict it).
 ///
 /// Not deviations: a server that signs with a scheme the client offered but its own list does not
 /// hold (wolfSSL before 5.7.2: its list is a preference), a client that accepts a scheme it did not
 /// offer (wolfSSL before 5.8.4: the MUST is on the signer).
-const KNOWN_DEVIATIONS: &[(&str, &str, &str, &str, &str)] = &[
-    (
-        "wolfssl510",
-        "seed_successful12_forward",
-        "groups",
-        "disjoint",
-        "Negotiated group is not in agent's configured groups list",
-    ),
-    (
-        "wolfssl510",
-        "seed_successful_client_auth",
-        "signature_schemes",
-        "aligned Y",
-        "Signature scheme not offered by the peer",
-    ),
-    (
-        "wolfssl510",
-        "seed_successful_client_auth",
-        "signature_schemes",
-        "aligned Z",
-        "Signature scheme not offered by the peer",
-    ),
-    (
-        "wolfssl510",
-        "seed_successful_client_auth",
-        "signature_schemes",
-        "overlapping",
-        "Signature scheme not offered by the peer",
-    ),
-    (
-        "wolfssl510",
-        "seed_successful_client_auth",
-        "signature_schemes",
-        "disjoint",
-        "Signature scheme not offered by the peer",
-    ),
-    (
-        "wolfssl584",
-        "seed_successful_client_auth",
-        "signature_schemes",
-        "aligned Y",
-        "Signature scheme not offered by the peer",
-    ),
-    (
-        "wolfssl584",
-        "seed_successful_client_auth",
-        "signature_schemes",
-        "aligned Z",
-        "Signature scheme not offered by the peer",
-    ),
-    (
-        "wolfssl584",
-        "seed_successful_client_auth",
-        "signature_schemes",
-        "overlapping",
-        "Signature scheme not offered by the peer",
-    ),
+const KNOWN_DEVIATIONS: &[Deviation] = &[
+    Deviation {
+        library: "wolfssl",
+        from: [5, 1, 0],
+        until: [5, 7, 2],
+        seed: "seed_successful12_forward",
+        option: "groups",
+        pattern: "disjoint",
+        violation: "Negotiated group is not in agent's configured groups list",
+    },
+    Deviation {
+        library: "wolfssl",
+        from: [5, 1, 0],
+        until: [5, 9, 4],
+        seed: "seed_successful_client_auth",
+        option: "signature_schemes",
+        pattern: "aligned Y",
+        violation: "Signature scheme not offered by the peer",
+    },
+    Deviation {
+        library: "wolfssl",
+        from: [5, 1, 0],
+        until: [5, 9, 4],
+        seed: "seed_successful_client_auth",
+        option: "signature_schemes",
+        pattern: "aligned Z",
+        violation: "Signature scheme not offered by the peer",
+    },
+    Deviation {
+        library: "wolfssl",
+        from: [5, 1, 0],
+        until: [5, 9, 4],
+        seed: "seed_successful_client_auth",
+        option: "signature_schemes",
+        pattern: "overlapping",
+        violation: "Signature scheme not offered by the peer",
+    },
+    Deviation {
+        library: "wolfssl",
+        from: [5, 1, 0],
+        until: [5, 7, 2],
+        seed: "seed_successful_client_auth",
+        option: "signature_schemes",
+        pattern: "disjoint",
+        violation: "Signature scheme not offered by the peer",
+    },
 ];
+
+/// The name and version of the library of `put` (`("wolfssl", [5, 4, 0])`).
+fn library(put: &str) -> (String, Vec<u32>) {
+    let (_, library) = tls_registry()
+        .find_by_id(put)
+        .expect("PUT not found")
+        .versions()
+        .into_iter()
+        .find(|(component, _)| component == "library")
+        .expect("the version of the library");
+    let (name, version) = library.split_once(' ').expect("a name and a version");
+    let version = version
+        .split('.')
+        .map(|n| {
+            n.trim_end_matches(|c: char| !c.is_ascii_digit())
+                .parse()
+                .unwrap_or(0)
+        })
+        .collect();
+    (name.to_lowercase(), version)
+}
 
 /// The client-server seeds with the patterns of each list option the PUT applies: no violation
 /// (a handshake that fails, a value the PUT does not know: still none), except the deviations of
@@ -289,19 +313,25 @@ fn configuration_patterns_violate_nothing(put: &str) {
             log::info!("{put} {name} {option} {pattern}: {outcome}");
         }
     }
-    let expected: Vec<(String, String, String, String)> = KNOWN_DEVIATIONS
+    let (name, version) = library(put);
+    let mut expected: Vec<(String, String, String, String)> = KNOWN_DEVIATIONS
         .iter()
-        // the build of that version with any modifier (`wolfssl584-asan`)
-        .filter(|(build, ..)| put.split('-').next() == Some(*build))
-        .map(|(_, seed, option, pattern, violation)| {
+        .filter(|d| {
+            d.library == name
+                && version.as_slice() >= &d.from[..]
+                && version.as_slice() < &d.until[..]
+        })
+        .map(|d| {
             (
-                seed.to_string(),
-                option.to_string(),
-                pattern.to_string(),
-                violation.to_string(),
+                d.seed.to_string(),
+                d.option.to_string(),
+                d.pattern.to_string(),
+                d.violation.to_string(),
             )
         })
         .collect();
+    expected.sort();
+    violations.sort();
     assert_eq!(
         violations, expected,
         "{put}: the violations of the patterns"
@@ -425,42 +455,40 @@ fn expected_fields(put: &str, tls13: bool, role: AgentType) -> BTreeSet<&'static
             fields.remove(field);
         }
     };
-    if put.starts_with("boringssl") {
+    let (name, version) = library(put);
+    let before = |v: &[u32]| version.as_slice() < v;
+    match name.as_str() {
         // BoringSSL keeps no early secret
-        remove(&["early"]);
-    }
-    if put.starts_with("openssl111") && !tls13 {
+        "boringssl" => remove(&["early"]),
         // OpenSSL 1.1.1 keeps the group of a TLS 1.3 key share only
-        remove(&["group"]);
-    }
-    if put.starts_with("libressl3") {
+        "openssl" if before(&[3, 0, 0]) && !tls13 => remove(&["group"]),
         // the harness reads the schemes and the group from LibreSSL 4.0 on
-        remove(&["group", "sigalg", "peer_sigalg"]);
-    }
-    if put.starts_with("wolfssl") {
-        // the builds of wolfSSL derive no exporter secret (HAVE_KEYING_MATERIAL)
-        remove(&["exporter"]);
-    }
-    if put == "wolfssl430" && tls13 {
-        // no secret callback before 4.4.0
-        remove(&[
-            "early",
-            "handshake",
-            "master",
-            "client_traffic",
-            "server_traffic",
-            "resumption",
-        ]);
-    }
-    if ["wolfssl430", "wolfssl510"].contains(&put) {
-        if tls13 && role == AgentType::Server {
-            // a server keeps the group of the key share it took from 5.x only
-            remove(&["group"]);
+        "libressl" if before(&[4, 0, 0]) => remove(&["group", "sigalg", "peer_sigalg"]),
+        "wolfssl" => {
+            // the builds of wolfSSL derive no exporter secret (HAVE_KEYING_MATERIAL)
+            remove(&["exporter"]);
+            if before(&[4, 4, 0]) && tls13 {
+                // no secret callback
+                remove(&[
+                    "early",
+                    "handshake",
+                    "master",
+                    "client_traffic",
+                    "server_traffic",
+                    "resumption",
+                ]);
+            }
+            if before(&[5, 7, 2]) && tls13 && role == AgentType::Server {
+                // a server keeps the group of the key share it took (`namedGroup`) from 5.7.2 on:
+                // measured, not by 5.5.2, by 5.7.2 (no preset between)
+                remove(&["group"]);
+            }
+            if before(&[5, 7, 0]) && !tls13 && role == AgentType::Client {
+                // the scheme a TLS 1.2 client verified is kept apart from 5.7.0 on (`peerSigAlgo`)
+                remove(&["peer_sigalg"]);
+            }
         }
-        if !tls13 && role == AgentType::Client {
-            // the scheme a TLS 1.2 client verified is kept apart from 5.7.0 on
-            remove(&["peer_sigalg"]);
-        }
+        _ => {}
     }
     fields
 }
