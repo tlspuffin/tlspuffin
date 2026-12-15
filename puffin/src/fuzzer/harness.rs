@@ -3,6 +3,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use libafl::executors::ExitKind;
 use rand::Rng;
 
+use crate::agent::AgentName;
 use crate::algebra::TermType;
 use crate::error::Error;
 use crate::execution::{DifferentialRunner, Runner, TraceRunner};
@@ -17,6 +18,40 @@ use crate::put::PutDescriptor;
 use crate::put_registry::PutRegistry;
 use crate::trace::{Action, ConfigTrace, Spawner, Trace};
 
+/// Maps every agent of `input`, those of its prior traces included, to `put`: an agent the
+/// spawner does not map silently falls back to the registry's default PUT.
+fn agents_on<PT: ProtocolTypes>(
+    input: &Trace<PT>,
+    put: &PutDescriptor,
+) -> Vec<(AgentName, PutDescriptor)> {
+    input
+        .all_descriptors()
+        .iter()
+        .map(|d| (d.name, put.clone()))
+        .collect()
+}
+
+/// The statistics of an input: its steps, payloads and recipes, those of its prior traces
+/// included.
+fn record_input_stats<PT: ProtocolTypes>(input: &Trace<PT>) {
+    TRACE_LENGTH.update(input.total_steps());
+
+    if cfg!(feature = "introspection") {
+        NB_PAYLOAD.update(input.all_payloads().len());
+        for payload in input.all_payloads() {
+            PAYLOAD_LENGTH.update(payload.len());
+        }
+        for (_, step) in input.numbered_steps() {
+            match &step.action {
+                Action::Input(input) => {
+                    TERM_SIZE.update(input.recipe.size());
+                }
+                Action::Output(_) => {}
+            }
+        }
+    }
+}
+
 pub fn harness<PB: ProtocolBehavior + 'static>(
     put_registry: &PutRegistry<PB>,
     put_descriptor: &PutDescriptor,
@@ -26,33 +61,12 @@ pub fn harness<PB: ProtocolBehavior + 'static>(
 
     // Stats
     HARNESS_EXEC.increment();
-    TRACE_LENGTH.update(input.steps.len());
+    record_input_stats(input);
 
-    if cfg!(feature = "introspection") {
-        NB_PAYLOAD.update(input.all_payloads().len());
-        for payload in input.all_payloads() {
-            PAYLOAD_LENGTH.update(payload.len());
-        }
-        for step in &input.steps {
-            match &step.action {
-                Action::Input(input) => {
-                    TERM_SIZE.update(input.recipe.size());
-                }
-                Action::Output(_) => {}
-            }
-        }
-    }
-
-    // Execute the trace
+    // Execute the trace, every agent (including those of the prior traces) on the PUT
     let runner = Runner::new(
         put_registry.clone(),
-        Spawner::new(put_registry.clone()).with_mapping(
-            &input
-                .descriptors
-                .iter()
-                .map(|d| (d.name, put_descriptor.clone()))
-                .collect::<Vec<_>>(),
-        ),
+        Spawner::new(put_registry.clone()).with_mapping(&agents_on(input, put_descriptor)),
     );
     let mut fail_at_step = 0;
     // the leak oracle judges the memory of the execution: the window closes once its agents are
@@ -99,41 +113,14 @@ pub fn differential_harness<PB: ProtocolBehavior + 'static>(
     );
 
     // Map ALL agents in the trace (including prior traces) to the specified PUT.
-    // Without this, agents in prior traces silently fall back to the default PUT.
-    let first_mappings: Vec<_> = input
-        .all_descriptors()
-        .iter()
-        .map(|d| (d.name, first_put.clone()))
-        .collect();
-    let second_mappings: Vec<_> = input
-        .all_descriptors()
-        .iter()
-        .map(|d| (d.name, second_put.clone()))
-        .collect();
-
     let runner = DifferentialRunner::new(
         put_registry.clone(),
-        Spawner::new(put_registry.clone()).with_mapping(&first_mappings),
-        Spawner::new(put_registry.clone()).with_mapping(&second_mappings),
+        Spawner::new(put_registry.clone()).with_mapping(&agents_on(&input, first_put)),
+        Spawner::new(put_registry.clone()).with_mapping(&agents_on(&input, second_put)),
     );
 
     HARNESS_EXEC.increment();
-    TRACE_LENGTH.update(input.steps.len());
-
-    if cfg!(feature = "introspection") {
-        NB_PAYLOAD.update(input.all_payloads().len());
-        for payload in input.all_payloads() {
-            PAYLOAD_LENGTH.update(payload.len());
-        }
-        for step in &input.steps {
-            match &step.action {
-                Action::Input(input) => {
-                    TERM_SIZE.update(input.recipe.size());
-                }
-                Action::Output(_) => {}
-            }
-        }
-    }
+    record_input_stats(&input);
 
     let input_len = input.steps.len();
     let input_size = input.size();
@@ -215,4 +202,31 @@ pub fn dummy_harness<PB: ProtocolBehavior + 'static>(
         return ExitKind::Timeout;
     }
     ExitKind::Ok // Everything other than Ok is recorded in the crash corpus
+}
+
+#[cfg(test)]
+mod tests {
+    use super::agents_on;
+    use crate::agent::{AgentDescriptor, AgentName};
+    use crate::algebra::test_signature::*;
+    use crate::put::{PutDescriptor, PutOptions};
+
+    /// The single-PUT harness puts the agents of the prior traces on its PUT too, as the
+    /// differential harness does.
+    #[test]
+    fn the_agents_of_the_prior_traces_run_on_the_put() {
+        let (first, second) = (AgentName::first(), AgentName::first().next());
+        let mut prior = setup_simple_trace();
+        prior.descriptors = vec![AgentDescriptor::from_name(first)];
+        let mut trace = setup_simple_trace();
+        trace.descriptors = vec![AgentDescriptor::from_name(second)];
+        trace.prior_traces = vec![prior];
+
+        let put = PutDescriptor::new("the_put", PutOptions::empty());
+        let mapping = agents_on(&trace, &put);
+        assert_eq!(mapping.len(), 2);
+        for agent in [first, second] {
+            assert!(mapping.contains(&(agent, put.clone())), "{agent}");
+        }
+    }
 }
