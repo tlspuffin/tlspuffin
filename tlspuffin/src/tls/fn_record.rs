@@ -29,7 +29,8 @@ use crate::tls::rustls::hash_hs::HandshakeHash;
 use crate::tls::rustls::msgs::alert::AlertMessagePayload;
 use crate::tls::rustls::msgs::base::Payload;
 use crate::tls::rustls::msgs::enums::{
-    AlertDescription, AlertLevel, CipherSuite, ContentType, NamedGroup, ProtocolVersion,
+    AlertDescription, AlertLevel, CipherSuite, ContentType, MaxFragmentLength, NamedGroup,
+    ProtocolVersion,
 };
 use crate::tls::rustls::msgs::handshake::{HandshakeMessagePayload, Random};
 use crate::tls::rustls::msgs::message::{Message, MessagePayload, OpaqueMessage, PlainMessage};
@@ -191,6 +192,16 @@ constants! { RecordPadding:
     fn_record_padding_16640 => RecordPadding(16640),
 }
 
+constants! { MaxFragmentLength:
+    fn_max_fragment_length_512 => MaxFragmentLength::Size512,
+    fn_max_fragment_length_1024 => MaxFragmentLength::Size1024,
+    fn_max_fragment_length_2048 => MaxFragmentLength::Size2048,
+    fn_max_fragment_length_4096 => MaxFragmentLength::Size4096,
+    // invalid: 0 is "disabled" and 255 "unspecified" in OpenSSL's tls1.h
+    fn_max_fragment_length_0 => MaxFragmentLength::Unknown(0),
+    fn_max_fragment_length_255 => MaxFragmentLength::Unknown(255),
+}
+
 constants! { AlertLevel:
     fn_alert_level_warning => AlertLevel::Warning,
     fn_alert_level_fatal => AlertLevel::Fatal,
@@ -198,6 +209,21 @@ constants! { AlertLevel:
 
 constants! { AlertDescription:
     fn_alert_description_user_canceled => AlertDescription::UserCanceled,
+}
+
+/// The number of bytes of a maximum fragment length: 2^(8 + code) for the codes 1 to 4 of RFC
+/// 6066 §4, and for wolfSSL's own codes (5: 2^13, 6: 2^8); 2^14 for any other value.
+pub fn fn_max_fragment_length_bytes(mfl: &MaxFragmentLength) -> Result<FragmentLength, FnError> {
+    Ok(FragmentLength(max_fragment_length_bytes(*mfl)))
+}
+
+#[must_use]
+pub fn max_fragment_length_bytes(mfl: MaxFragmentLength) -> u16 {
+    match mfl.get_u8() {
+        code @ 1..=5 => 1 << (8 + code),
+        6 => 1 << 8,
+        _ => 1 << 14,
+    }
 }
 
 // ----
@@ -606,6 +632,23 @@ mod tests {
         for k in keys {
             assert_eq!(RecordKeys::read_bytes(&k.get_encoding()), Some(k));
         }
+        for code in 0..=255u8 {
+            let mfl = MaxFragmentLength::from(code);
+            assert_eq!(
+                MaxFragmentLength::read_bytes(&mfl.get_encoding()),
+                Some(mfl)
+            );
+        }
+        assert_eq!(max_fragment_length_bytes(MaxFragmentLength::Size512), 512);
+        assert_eq!(max_fragment_length_bytes(MaxFragmentLength::Size4096), 4096);
+        assert_eq!(
+            max_fragment_length_bytes(MaxFragmentLength::Unknown(6)),
+            256
+        );
+        assert_eq!(
+            max_fragment_length_bytes(MaxFragmentLength::Unknown(0)),
+            16384
+        );
     }
 
     #[test]

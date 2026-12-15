@@ -146,6 +146,19 @@ enum_builder! {
 }
 
 enum_builder! {
+    /// The `MaxFragmentLength` of the `max_fragment_length` extension (RFC 6066 §4): the codes
+    /// of 2^9, 2^10, 2^11 and 2^12 bytes; any other value is `Unknown`.
+    @U8
+    EnumName: MaxFragmentLength;
+    EnumVal{
+        Size512 => 0x01,
+        Size1024 => 0x02,
+        Size2048 => 0x03,
+        Size4096 => 0x04
+    }
+}
+
+enum_builder! {
     /// The `AlertDescription` TLS protocol enum.
     ///
     /// Values in this enum are taken from the various RFCs covering TLS, and are listed by IANA. The `Unknown` item is used when processing unrecognised ordinals.

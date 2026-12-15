@@ -145,6 +145,14 @@ define_signature!(
     fn_new_session_ticket_extensions_append
     fn_server_name_extension
     fn_server_name_server_extension
+    fn_max_fragment_length_extension
+    fn_max_fragment_length_server_extension
+    fn_max_fragment_length_512
+    fn_max_fragment_length_1024
+    fn_max_fragment_length_2048
+    fn_max_fragment_length_4096
+    fn_max_fragment_length_0
+    fn_max_fragment_length_255
     fn_status_request_extension
     fn_status_request_server_extension
     fn_status_request_certificate_extension
@@ -264,6 +272,7 @@ define_signature!(
     fn_application_keys13 [opaque]
     fn_record_keys12 [opaque]
     fn_protect_record [opaque]
+    fn_max_fragment_length_bytes [opaque]
     fn_content_type_invalid
     fn_content_type_change_cipher_spec
     fn_content_type_alert
