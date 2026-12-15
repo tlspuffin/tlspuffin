@@ -21,7 +21,7 @@ use puffin::trace::{InputAction, Spawner, Trace, TraceContext};
 use sshpuffin::claim::SshClaimInner;
 use sshpuffin::protocol::{SshProtocolBehavior, SshProtocolTypes};
 use sshpuffin::put::set_wire_tap;
-use sshpuffin::put_registry::{put_names, ssh_registry};
+use sshpuffin::put_registry::{library_version, put_names, ssh_registry};
 use sshpuffin::ssh::fn_impl::*;
 use sshpuffin::ssh::seeds::{
     aborts, create_with_divergent_corpus, seed_client_attacker_full_ctr,
@@ -50,6 +50,15 @@ fn puts() -> Vec<String> {
 /// (`-only-<ID>`).
 fn is_build_of(put: &str, release: &str) -> bool {
     (put == release || put.starts_with(&format!("{release}-"))) && !put.contains("-only-")
+}
+
+/// Whether `put` is a build of wolfSSH 1.6.0 or later, its development branch's (`wolfsshmaster`)
+/// included, read from its library version rather than its name; no `-only-<ID>` build, as
+/// `is_build_of`.
+fn is_wolfssh_from_160(put: &str) -> bool {
+    put_names("wolfssh").iter().any(|p| p == put)
+        && library_version(put).is_some_and(|v| v >= vec![1, 6])
+        && !put.contains("-only-")
 }
 
 fn run(
@@ -152,10 +161,10 @@ fn seeds_pass_the_wire_oracle() {
                 proven += r.justified.len();
                 // The one expected finding: wolfSSH 1.4.20-1.5.0 answers a client that starts a
                 // rekey before authentication and goes on authenticating, from
-                // inside its own rekey window (RFC 4253 section 7.1); wolfSSH 1.6.0
-                // and libssh do not.
+                // inside its own rekey window (RFC 4253 section 7.1); wolfSSH from 1.6.0
+                // on and libssh do not.
                 let expected = put.starts_with("wolfssh")
-                    && !is_build_of(&put, "wolfssh160")
+                    && !is_wolfssh_from_160(&put)
                     && *name == "seed_client_attacker_kexinit_injection";
                 if expected {
                     let rekey = |f: &Finding| {
@@ -200,7 +209,7 @@ fn seeds_pass_the_wire_oracle() {
             }
             // and the whole policy, approach 2 included, on the final claims
             let expected = put.starts_with("wolfssh")
-                && !is_build_of(&put, "wolfssh160")
+                && !is_wolfssh_from_160(&put)
                 && *name == "seed_client_attacker_kexinit_injection";
             let change = put.starts_with("libssh")
                 && !put.starts_with("libssh083")
@@ -243,7 +252,7 @@ fn dev_witnesses_rows() {
     // so 1.4.20 fix-all still has it); the libssh clients reject the three witnesses.
     let fixed = |put: &str| {
         put.starts_with("libssh")
-            || is_build_of(put, "wolfssh160")
+            || is_wolfssh_from_160(put)
             || (is_build_of(put, "wolfssh150") && put.ends_with("-fix-all"))
             || (is_build_of(put, "wolfssh1421") && put.ends_with("-fix-all"))
     };
@@ -691,7 +700,7 @@ fn keyboard_interactive_is_a_put_capability() {
     let puts = puts();
     assert!(!puts.is_empty());
     for put in &puts {
-        if put.starts_with("libssh") || is_build_of(put, "wolfssh160") {
+        if put.starts_with("libssh") || is_wolfssh_from_160(put) {
             assert!(has_kbdint(put), "{put}");
         }
     }

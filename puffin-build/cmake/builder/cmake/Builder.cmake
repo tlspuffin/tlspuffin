@@ -2,6 +2,8 @@ include_guard(GLOBAL)
 
 include(CheckLanguage)
 
+set(PUFFIN_BUILDER_CMAKE_DIR "${CMAKE_CURRENT_LIST_DIR}")
+
 # use_languages(<lang>...)
 #
 # For a list of support languages, see: https://cmake.org/cmake/help/latest/command/enable_language.html
@@ -27,6 +29,8 @@ endmacro()
 
 # patch(PATTERN "s@foo@bar@" <source>...)
 # patch(FILE xyz.patch [DIR <source_dir>])
+# patch(FIRST_OF a.patch b.patch...): the first that applies, the variants of one patch for the
+#   generations of the sources (e.g. before and after an API change); none applying fails the build
 macro(patch)
   set(_ARGS ${ARGN})
   list(POP_FRONT _ARGS _ARG_PATCH_KIND)
@@ -50,6 +54,14 @@ macro(patch)
 
     unset(_ARG_FILE)
     unset(_ARG_DIR)
+
+  elseif(_ARG_PATCH_KIND STREQUAL "FIRST_OF")
+
+    string(JOIN "|" _ARG_FILES ${_ARGS})
+    list(APPEND PATCH_COMMANDS COMMAND ${CMAKE_COMMAND} -DDIR=<SOURCE_DIR> "-DPATCHES=${_ARG_FILES}"
+         -P "${PUFFIN_BUILDER_CMAKE_DIR}/apply_first_of.cmake")
+
+    unset(_ARG_FILES)
 
   elseif(_ARG_PATCH_KIND STREQUAL "PATTERN")
 

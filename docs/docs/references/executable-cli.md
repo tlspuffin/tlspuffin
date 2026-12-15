@@ -55,6 +55,11 @@ You can precede any command with `RUST_LOG=<info|debug|trace>` to get more logs.
 | `-h, --help`    | Print help.                                         |
 | `-V, --version` | Print the version.                                  |
 
+`-T` may come before or after the subcommand. It is refused where it would be ignored: on the subcommands that take
+their PUTs as arguments or run none of the registry's (`differential-execute`, `differential`,
+`differential-experiment`, `plot`, `mapper`, `tcp`), and with `seed --puts`. `catalogue -T <put>` covers that PUT
+only.
+
 ### Fuzzing
 
 | Option                 | Description                                                                                                                    |
@@ -68,6 +73,7 @@ You can precede any command with `RUST_LOG=<info|debug|trace>` to get more logs.
 | `--put-use-clear`      | Use the clearing functionality instead of recreating PUTs.                                                                     |
 | `--stats-interval <n>` | Minimum milliseconds between writes per client (core) for `stats.json` and broker logs (default: `250`, range: `1..=3600000`). |
 | `-v, --verbosity <l>`  | Verbosity level for (quick) experiments (default: `Info`).                                                                     |
+| `--greedy`             | Every violation is an objective, minor ones (conformance) included. By default only security violations are, and the protocol's policy logs the minor ones, so the trace runs on and may enter the corpus. |
 
 ### Mutations
 
@@ -85,8 +91,8 @@ You can precede any command with `RUST_LOG=<info|debug|trace>` to get more logs.
 
 :::
 
-`--with-bit` also controls whether payloads created through bit-level mutations are evaluated by `execute` and
-`display-execute`.
+`execute` and `display-execute` evaluate the payloads of bit-level mutations unless `--wo-bit`, so that an objective of
+a bit-level campaign replays as it was found.
 
 ## `seed`
 
@@ -189,7 +195,15 @@ executions).
 | `-n, --number <n>` | Number of files to execute, starting at the index.                       |
 | `-i, --index <i>`  | Index of the first file to execute (default: `0`).                       |
 | `-s, --sort`       | Sort files in ascending order by creation date before executing.         |
-| `--wo-bit`         | Disable the evaluation of payloads created through bit-level mutations.  |
+| `--wo-bit`         | Do not evaluate the payloads of bit-level mutations (evaluated by default). |
+| `-u, --uniformise` | Apply the differential PUT-config uniformisation to each trace first, as `differential-execute` does (to triage differential objectives on one PUT). |
+| `--outcome <file>` | Write the outcome of each execution to `<file>` (JSON: objective kind, signal, ASan report, claim violation). |
+| `--timeout <s>`    | With `--outcome`: the time an execution may take before it is a timeout (default: 30, `0`: none). |
+| `--time`           | Print, per trace, the time spent in the PUTs and in the whole execution: `vendor=<x>ms total=<y>ms <file>` (not with `--outcome`). |
+
+Each execution logs how far the trace ran (`the trace ran to step <n> of <m>`) and the final state of each agent: whether
+its PUT counts it as successful, the PUT's state, and what it did where its protocol can tell (for SSH: whether a
+USERAUTH_SUCCESS was sent or received, and its last messages). An execution that crashes or times out first says so.
 
 The exit code describes whether more files are available: `0` if the end of the list was reached, `1` otherwise. This
 allows to run large corpora by batches. The modification time (in ms) of the first executed file is printed on the
@@ -218,6 +232,8 @@ Executes a trace and displays information about its execution.
 | `-p, --differential_post_computations` | Evaluate the post-execution terms used in differential fuzzing (e.g. decryptions). |
 | `-j, --json`                           | Export the trace execution as JSON.                                                |
 | `-C, --disable_security_oracle`        | Disable the protocol security oracle.                                              |
+| `-u, --uniformise`                     | Apply the differential PUT-config uniformisation first, as `differential-execute` does. |
+| `--wo-bit`                             | Do not evaluate the payloads of bit-level mutations (evaluated by default).        |
 
 The exit code is `0` if the execution succeeded, `1` otherwise.
 
@@ -256,6 +272,22 @@ Executes a trace against an external TCP client or server. The first agent of th
 | `-a, --args [a]`   | The arguments of the program.                                         |
 | `-t, --host [h]`   | The host to connect to, or the server host (default: `127.0.0.1`).    |
 | `-p, --port [n]`   | The client port to connect to, or the server port (default: `44338`). |
+
+## Vulnerability catalogue
+
+### `witness`
+
+Runs the witness traces of a vulnerability catalogue entry on the PUT and reports their outcomes.
+
+```man
+`tlspuffin [-T <put>] witness [--runs <n>] [--outcome <file>] [--timeout <s>] <ID>`
+```
+
+### `catalogue`
+
+Lists the state of every known vulnerability in each PUT of the binary, and the witnesses (`--json` for JSON).
+`catalogue check [--report <file>]` runs every witness on every PUT and checks the outcomes against the catalogue (the
+catalogue test). With `-T <put>`, both cover that PUT only.
 
 ## Trace inspection
 

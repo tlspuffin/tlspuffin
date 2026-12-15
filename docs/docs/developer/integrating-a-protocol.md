@@ -52,7 +52,7 @@ These two trait impls (in `sshpuffin/src/protocol.rs`) are the contract with
 |---|---|---|
 | `ProtocolTypes` | `SshProtocolTypes` | matcher, signature, PUT config (below) |
 | `Claim` | `SshClaim` | security-relevant state captured at a claim point |
-| `SecurityViolationPolicy` | `SshSecurityViolationPolicy` | the objective oracle (a stub in sshpuffin, see §5) |
+| `SecurityViolationPolicy` | `SshSecurityViolationPolicy` | the objective oracle (sshpuffin's: entity-authentication flags and the wire oracle, see §5) |
 | `ProtocolMessage` / `OpaqueProtocolMessage` | `SshMessage` / `RawSshMessage` | parsed vs. opaque wire message |
 | `ProtocolMessageFlight` / `OpaqueProtocolMessageFlight` | `SshMessageFlight` / `RawSshMessageFlight` | a flight = one output drain |
 
@@ -171,8 +171,10 @@ role, and:
   session-id symbol so the build records the library as claim-instrumented (§10).
 - **`SecurityViolationPolicy`** (`sshpuffin/src/violation.rs`) — `check_violation`
   turns claims into objectives. It may start as a `None` stub and be filled in as you
-  discover what a violation looks like for your protocol. sshpuffin's still is one: its
-  objectives come from crashes, ASan and the differential.
+  discover what a violation looks like for your protocol. sshpuffin's reports the
+  entity-authentication flags the harnesses raise (C1, C2, S1: a state reached without the
+  check that must precede it), then the findings of the wire oracle (`sshpuffin/src/wire_oracle.rs`)
+  on each session's wire log; crashes, ASan and the differential add their own objectives.
 
 ### 6. Query matcher
 

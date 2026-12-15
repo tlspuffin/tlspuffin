@@ -162,6 +162,18 @@ impl<PB: ProtocolBehavior> Agent<PB> {
         self.put.is_state_successful()
     }
 
+    /// The PUT's own description of its state.
+    #[must_use]
+    pub fn describe_state(&self) -> String {
+        self.put.describe_state()
+    }
+
+    /// What the PUT did in its session, if its protocol can tell ([`Put::describe_outcome`]).
+    #[must_use]
+    pub fn describe_outcome(&self) -> Option<String> {
+        self.put.describe_outcome()
+    }
+
     /// Checks whether the agent is reusable with the descriptor.
     #[must_use]
     pub fn is_reusable_with(

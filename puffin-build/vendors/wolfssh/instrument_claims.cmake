@@ -8,7 +8,8 @@
 #   keys;
 # - puffin_wolfssh_get_kex_secret(): the exchange hash H and the shared secret K of the key exchange
 #   behind the outbound keys (ssh->h / hSz, ssh->k / kSz), from which the differential derives the
-#   keys of every epoch of the PUT's output, also after a rekey;
+#   keys of every epoch of the PUT's output, also after a rekey; where wolfSSH has wiped K already
+#   (wolfSSL/wolfssh#1275, after 1.6.0), from the copy instrument_keylog.cmake keeps;
 # - the safety accessors of the entity-authentication oracle (below).
 # The first two mirror the libssh instrument (puffin_ssh_get_session_id, puffin_ssh_get_kex_secret);
 # together they let the differential source the key material from each PUT instead of
@@ -93,7 +94,18 @@ set(kex_secret_accessor "
  * are only given once SendNewKeys has cleared WOLFSSH_SELF_IS_KEYING: then the outbound keys are
  * derived from them. Each rekey overwrites them (its H is not the session id), so the harness reads
  * them again each time the outbound keys may have switched, and keeps every epoch's. -1 before the
- * first key exchange (hSz is 0; kSz starts as the buffer's size in wolfSSH 1.5.0) and during one. */
+ * first key exchange (hSz is 0; kSz starts as the buffer's size in wolfSSH 1.5.0) and during one.
+ * From wolfSSL/wolfssh#1275 on (after 1.6.0), K is wiped as soon as the keys are derived (kSz 0):
+ * then it comes from the copy of the last derivation the key log keeps (src/internal.c,
+ * instrument_keylog.cmake), while ssh->h is still its H. Weak, for a version without the key log. */
+extern int puffin_wolfssh_kex_derived(WOLFSSH *ssh, const unsigned char **h, unsigned int *h_len,
+                                      const unsigned char **k, unsigned int *k_len)
+    __attribute__((weak));
+/* K of a hybrid post-quantum exchange (GenerateKeys' doKeyPad 0) is hashed as a string, while the
+ * claims derive the keys with K as an mpint: none is given then, as libssh's accessor gives none for
+ * its hybrid exchanges. Known from the key log (weak, as above); without it, K is given. */
+extern int puffin_wolfssh_kex_k_is_mpint(WOLFSSH *ssh) __attribute__((weak));
+
 __attribute__((visibility(\"default\")))
 int puffin_wolfssh_get_kex_secret(WOLFSSH *ssh, const unsigned char **h, unsigned int *h_len,
                                   const unsigned char **k, unsigned int *k_len)
@@ -109,8 +121,15 @@ int puffin_wolfssh_get_kex_secret(WOLFSSH *ssh, const unsigned char **h, unsigne
      * and DoNewKeys clears: the whole key exchange, both directions, so never too early either. */
     self_keying = ssh->isKeying != 0;
 #endif
-    if (self_keying || ssh->hSz == 0 || ssh->kSz == 0) {
+    if (self_keying || ssh->hSz == 0) {
         return -1;
+    }
+    if (puffin_wolfssh_kex_k_is_mpint != NULL && puffin_wolfssh_kex_k_is_mpint(ssh) == 0) {
+        return -1;
+    }
+    if (ssh->kSz == 0) {
+        return puffin_wolfssh_kex_derived != NULL ? puffin_wolfssh_kex_derived(ssh, h, h_len, k, k_len)
+                                                  : -1;
     }
     *h = ssh->h;
     *h_len = ssh->hSz;

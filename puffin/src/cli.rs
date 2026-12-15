@@ -1033,11 +1033,30 @@ fn execute<PB: ProtocolBehavior, P: AsRef<Path>>(
             crate::execution::TimedRunner::new(runner, input.as_ref().display().to_string());
         ForkedRunner::new(timed).execute_config(trace, config_trace, &mut 0)
     } else {
-        ForkedRunner::new(runner).execute_config(trace, config_trace, &mut 0)
+        ForkedRunner::new(crate::execution::ReportingRunner::new(runner)).execute_config(
+            trace,
+            config_trace,
+            &mut 0,
+        )
     };
 
     match status {
-        Ok(s) => log::info!("execution finished with status {s:?}"),
+        Ok(s) => {
+            log::info!("execution finished with status {s:?}");
+            // the child reports how far the trace ran and the agents' states when the trace ends;
+            // killed before (a crash, a timeout), it reported nothing
+            if matches!(
+                s,
+                crate::execution::ExecutionStatus::Crashed
+                    | crate::execution::ExecutionStatus::Timeout
+                    | crate::execution::ExecutionStatus::Interrupted
+            ) {
+                log::info!(
+                    "no final state: the execution ended ({s:?}) before reporting how far the \
+                     trace ran; see the crash report above"
+                );
+            }
+        }
         Err(reason) => panic!("failed to execute trace: {reason}"),
     }
 }

@@ -22,6 +22,8 @@ use sshpuffin::ssh::fn_impl::*;
 use sshpuffin::ssh::message::{OnWireData, RawSshMessage, SshBytes, SshMessage, Username};
 use sshpuffin::ssh::seeds::*;
 use sshpuffin::ssh::transcript::AlignedTranscript;
+use sshpuffin::wire_crypto::{decrypt, message_types};
+use sshpuffin::wiretap::{Dir, WireTap};
 
 /// Serialises the tests that EXECUTE PUTs, which `cargo test` runs on parallel threads. The
 /// harnesses keep their RNG state per thread, but the libraries share process-wide state
@@ -84,27 +86,11 @@ fn has_strict_kex(put: &str) -> bool {
     version >= vec![1, 6]
 }
 
-/// The version of the library of `put`, e.g. `[1, 6, 0]` for wolfSSH 1.6.0.
+/// The version of the library of `put`, e.g. `[1, 6, 0]` for wolfSSH 1.6.0; a development branch's
+/// build (`libsshmaster`) is newer than every release (`put_registry::library_version`).
 fn library_version(put: &str) -> Vec<u32> {
-    let version = ssh_registry()
-        .puts()
-        .find(|(name, _)| *name == put)
-        .and_then(|(_, factory)| {
-            factory
-                .versions()
-                .into_iter()
-                .find(|(component, _)| component == "library")
-        })
-        .map(|(_, version)| version)
-        .unwrap_or_else(|| panic!("PUT {put} has no library version"));
-    // "wolfssh 1.6.0"
-    version
-        .split(' ')
-        .nth(1)
-        .unwrap_or_default()
-        .split('.')
-        .map(|n| n.parse().unwrap_or(0))
-        .collect()
+    sshpuffin::put_registry::library_version(put)
+        .unwrap_or_else(|| panic!("PUT {put} has no library version"))
 }
 
 /// Whether two peers on `put` negotiate chacha20-poly1305, the cipher the sequence number keys:
@@ -319,6 +305,354 @@ fn corpus_seeds_run_on_every_put() {
     );
 }
 
+// The messages the designed ends name (RFC 4250 §4.1.2).
+const SERVICE_ACCEPT: u8 = 6;
+const EXT_INFO: u8 = 7;
+const KEXINIT: u8 = 20;
+const NEWKEYS: u8 = 21;
+const KEX_ECDH_REPLY: u8 = 31;
+const USERAUTH_REQUEST: u8 = 50;
+const USERAUTH_FAILURE: u8 = 51;
+const USERAUTH_SUCCESS: u8 = 52;
+/// USERAUTH_PK_OK, or keyboard-interactive's INFO_REQUEST.
+const USERAUTH_60: u8 = 60;
+const USERAUTH_INFO_RESPONSE: u8 = 61;
+const REQUEST_SUCCESS: u8 = 81;
+const REQUEST_FAILURE: u8 = 82;
+const CHANNEL_OPEN: u8 = 90;
+const CHANNEL_OPEN_CONFIRMATION: u8 = 91;
+const CHANNEL_WINDOW_ADJUST: u8 = 93;
+const CHANNEL_EOF: u8 = 96;
+const CHANNEL_CLOSE: u8 = 97;
+const CHANNEL_REQUEST: u8 = 98;
+const CHANNEL_SUCCESS: u8 = 99;
+
+/// How a seed ends for one agent, as designed. Judged on what the agent sent, its cleartext packets
+/// and those decrypted from its wire log: the harness's own verdict (`is_state_successful`) is
+/// narrower than acceptance, since a server is DONE only once a channel carries a session request.
+/// It is required too where the seed is designed to get there: a session seed.
+#[derive(Debug, Clone, Copy)]
+enum End {
+    /// The trace runs to its last step, the agent was accepted, and its last messages are these.
+    /// Accepted means that a server sent USERAUTH_SUCCESS, and that a client went on to open its
+    /// channel, which it does only after a USERAUTH_SUCCESS. A session seed's PUT (a server whose
+    /// last message is CHANNEL_SUCCESS, a client whose last is its CHANNEL_REQUEST) also reaches
+    /// the harness's success state: the session request was answered.
+    Accepted(&'static [u8]),
+    /// The trace runs to its last step, the server's last message is a USERAUTH_FAILURE, and it
+    /// sent no USERAUTH_SUCCESS.
+    Refused,
+    /// The PUT stops the trace with an error of its own, after its session started (it sent its
+    /// KEXINIT) and before it accepted.
+    PutError,
+}
+
+/// The designed end of the seed `seed` on `put`, for its (client, server); `None` for an agent the
+/// seed does not run on a PUT. Measured on libssh 0.11.4, 0.12.2 and master, and on wolfSSH 1.5.0,
+/// 1.6.0 and master; `None` overall for a seed without one, which fails the test.
+fn designed_end(seed: &str, put: &str) -> Option<(Option<End>, Option<End>)> {
+    use End::*;
+    let libssh = put_names("libssh").iter().any(|p| p == put);
+    let version = library_version(put);
+    let session: &[u8] = &[USERAUTH_SUCCESS, CHANNEL_OPEN_CONFIRMATION, CHANNEL_SUCCESS];
+    let rekey: &[u8] = &[USERAUTH_SUCCESS, KEXINIT, KEX_ECDH_REPLY, NEWKEYS];
+    let closed: &[u8] = &[
+        USERAUTH_SUCCESS,
+        CHANNEL_OPEN_CONFIRMATION,
+        CHANNEL_WINDOW_ADJUST,
+        CHANNEL_EOF,
+        CHANNEL_CLOSE,
+    ];
+    let server = |end| Some((None, Some(end)));
+    let client = |end| Some((Some(end), None));
+    let both = |c, s| Some((Some(c), Some(s)));
+    match seed {
+        "seed_client_attacker_full_aesgcm"
+        | "seed_client_attacker_pubkey_aesgcm"
+        | "seed_client_attacker_strict_kex" => server(Accepted(session)),
+        "seed_client_attacker_forwarding" => server(Accepted(&[
+            USERAUTH_SUCCESS,
+            REQUEST_SUCCESS,
+            CHANNEL_OPEN_CONFIRMATION,
+        ])),
+        "seed_client_attacker_channel_data" | "seed_client_attacker_flow_control" => {
+            server(Accepted(closed))
+        }
+        "seed_client_attacker_rekey" | "seed_client_attacker_rekey_auto" => server(Accepted(rekey)),
+        "seed_client_attacker_rekey_channel_auto" => server(Accepted(&[
+            USERAUTH_SUCCESS,
+            CHANNEL_OPEN_CONFIRMATION,
+            KEXINIT,
+            KEX_ECDH_REPLY,
+            NEWKEYS,
+        ])),
+        // the global request under the new keys is one the server does not know: any answer shows
+        // that it decrypted it
+        "seed_client_attacker_rekey_complete" => server(Accepted(&[
+            USERAUTH_SUCCESS,
+            KEXINIT,
+            KEX_ECDH_REPLY,
+            NEWKEYS,
+            CHANNEL_OPEN_CONFIRMATION,
+            REQUEST_FAILURE,
+        ])),
+        "seed_client_attacker_ext_info" => {
+            server(Accepted(&[EXT_INFO, SERVICE_ACCEPT, USERAUTH_SUCCESS]))
+        }
+        "seed_client_attacker_session_requests" => server(Accepted(&[
+            USERAUTH_SUCCESS,
+            CHANNEL_OPEN_CONFIRMATION,
+            CHANNEL_SUCCESS,
+            REQUEST_FAILURE,
+            CHANNEL_EOF,
+            CHANNEL_CLOSE,
+        ])),
+        "seed_client_attacker_pubkey_query" => server(Accepted(&[
+            USERAUTH_60,
+            USERAUTH_SUCCESS,
+            CHANNEL_OPEN_CONFIRMATION,
+        ])),
+        "seed_client_attacker_kbdint" => server(Accepted(&[USERAUTH_60, USERAUTH_SUCCESS])),
+        "seed_client_attacker_impersonate_honest" | "seed_client_attacker_unauthorized_key" => {
+            server(Refused)
+        }
+        // wolfSSH has no password change (RFC 4252 §8), libssh takes it as a login (UA6)
+        "seed_client_attacker_passwd_change" if libssh => server(Accepted(&[USERAUTH_SUCCESS])),
+        "seed_client_attacker_passwd_change" => server(Refused),
+        // a KEXINIT inside the key exchange: refused under strict KEX (libssh, wolfSSH from 1.6.0)
+        "seed_client_attacker_kexinit_injection" if !libssh && version < vec![1, 6] => {
+            server(Accepted(&[
+                KEXINIT,
+                SERVICE_ACCEPT,
+                USERAUTH_SUCCESS,
+                CHANNEL_OPEN_CONFIRMATION,
+                CHANNEL_SUCCESS,
+            ]))
+        }
+        "seed_client_attacker_kexinit_injection" => server(PutError),
+        // publickey-hostbound-v00@openssh.com: libssh from 0.12.0 on, not wolfSSH
+        "seed_client_attacker_pubkey_hostbound" if libssh && version >= vec![0, 12] => {
+            server(Accepted(session))
+        }
+        "seed_client_attacker_pubkey_hostbound" => server(PutError),
+        "seed_server_attacker_full_aesgcm" => client(Accepted(&[USERAUTH_REQUEST, CHANNEL_OPEN])),
+        "seed_server_attacker_session_aesgcm" | "seed_server_attacker_strict_kex" => {
+            client(Accepted(&[USERAUTH_REQUEST, CHANNEL_OPEN, CHANNEL_REQUEST]))
+        }
+        "seed_server_attacker_kbdint" => client(Accepted(&[USERAUTH_INFO_RESPONSE, CHANNEL_OPEN])),
+        // the client refuses the host key
+        "seed_server_attacker_session_aesgcm_untrusted" => client(PutError),
+        "seed_handshake_two_party_packet_complete"
+        | "seed_handshake_two_party_publickey"
+        | "seed_handshake_two_party_key_first" => both(
+            Accepted(&[USERAUTH_REQUEST, CHANNEL_OPEN, CHANNEL_REQUEST]),
+            Accepted(session),
+        ),
+        "seed_handshake_two_party_kbdint" => both(
+            Accepted(&[USERAUTH_INFO_RESPONSE, CHANNEL_OPEN, CHANNEL_REQUEST]),
+            Accepted(session),
+        ),
+        _ => None,
+    }
+}
+
+/// The types of the messages `agent` sent, decrypted from its wire log; `None` without a log.
+fn sent_types(ctx: &TraceContext<SshProtocolBehavior>, agent: AgentName) -> Option<Vec<u8>> {
+    let inner = ctx.find_claim(agent, TypeShape::of::<WireTap>())?;
+    let tap = (*inner).as_any().downcast_ref::<WireTap>()?.clone();
+    let log = tap.log();
+    Some(message_types(&log, &decrypt(&log), Dir::Out))
+}
+
+/// Whether the designed ends of the seeds were measured on `put`: libssh from 0.11.4, wolfSSH from
+/// 1.5.0.
+fn ends_measured(put: &str) -> bool {
+    let libssh = put_names("libssh").iter().any(|p| p == put);
+    library_version(put) >= if libssh { vec![0, 11, 4] } else { vec![1, 5] }
+}
+
+/// Whether `agent` (the server if `is_server`) ended an execution as `end` says.
+fn ends_as(
+    end: End,
+    is_server: bool,
+    res: &Result<(), puffin::error::Error>,
+    ctx: &TraceContext<SshProtocolBehavior>,
+    agent: AgentName,
+    steps: usize,
+) -> bool {
+    let sent = sent_types(ctx, agent).unwrap_or_default();
+    let to_the_end = res.is_ok() && ctx.executed_until == steps;
+    let accepted = if is_server {
+        sent.contains(&USERAUTH_SUCCESS)
+    } else {
+        sent.contains(&CHANNEL_OPEN)
+    };
+    match end {
+        End::Accepted(tail) => {
+            let session = tail.last()
+                == Some(if is_server {
+                    &CHANNEL_SUCCESS
+                } else {
+                    &CHANNEL_REQUEST
+                });
+            to_the_end
+                && accepted
+                && sent.ends_with(tail)
+                && (!session || ctx.find_agent(agent).is_ok_and(|a| a.is_state_successful()))
+        }
+        End::Refused => {
+            to_the_end
+                && !sent.contains(&USERAUTH_SUCCESS)
+                && sent.last() == Some(&USERAUTH_FAILURE)
+        }
+        End::PutError => {
+            matches!(res, Err(puffin::error::Error::Put(_))) && sent.contains(&KEXINIT) && !accepted
+        }
+    }
+}
+
+/// Every seed of the `default` and `with-divergent` corpora ends as designed ([`designed_end`]) on
+/// every PUT: the honest flows are accepted and reach the replies they were written for, the
+/// designed refusals are refused. A seed that only runs to its last step proves little: a
+/// development branch that stopped accepting would still run it. Measured on libssh 0.11.4 and
+/// later and wolfSSH 1.5.0 and later; an older PUT is skipped, with a note.
+#[test]
+fn every_seed_ends_as_designed() {
+    let client = AgentName::first();
+    let server = client.next();
+    let registry = ssh_registry();
+    let (_, factory) = registry.puts().next().expect("no PUT");
+    let seeds = create_with_divergent_corpus(factory);
+    let _exec = put_exec_lock();
+    let mut failures = Vec::new();
+    let (mut measured, mut checked) = (0, 0);
+    for put in all_puts() {
+        if !ends_measured(&put) {
+            eprintln!(
+                "skipped, no designed ends measured before libssh 0.11.4 / wolfSSH 1.5.0: {put}"
+            );
+            continue;
+        }
+        measured += 1;
+        for (trace, name) in &seeds {
+            if aborts(name, &put) || (name.contains("kbdint") && !has_kbdint(&put)) {
+                continue;
+            }
+            let Some((client_end, server_end)) = designed_end(name, &put) else {
+                failures.push(format!("{name}: no designed end"));
+                continue;
+            };
+            let (res, ctx) = execute_on(&put, &[client, server], trace);
+            for (agent, end) in [(client, client_end), (server, server_end)] {
+                let Some(end) = end else { continue };
+                checked += 1;
+                if !ends_as(end, agent == server, &res, &ctx, agent, trace.steps.len()) {
+                    failures.push(format!(
+                        "{name} on {put}, {agent}: want {end:?}, got {res:?} at step {} of {}, \
+                         sent {:?}, {:?}",
+                        ctx.executed_until,
+                        trace.steps.len(),
+                        sent_types(&ctx, agent).unwrap_or_default(),
+                        ctx.find_agent(agent)
+                    ));
+                }
+            }
+        }
+    }
+    if measured == 0 {
+        eprintln!("skipped: no PUT of libssh 0.11.4 or later, or of wolfSSH 1.5.0 or later");
+    } else if checked == 0 {
+        failures.push(format!(
+            "no seed end checked on the {measured} PUTs measured"
+        ));
+    }
+    assert!(failures.is_empty(), "seed ends:\n{}", failures.join("\n"));
+}
+
+/// A client that offers its key first logs in by publickey where its library asks for the key
+/// first: libssh's client harness, and wolfSSH's development branch (wolfSSL/wolfssh#1391, after
+/// 1.6.0); by password where it asks for the password first (wolfSSH up to 1.6.0). The server lists
+/// both, as by default: with the default client, every PUT logs in by password (audit F-13).
+#[test]
+fn a_client_that_offers_its_key_first_logs_in_by_publickey() {
+    let client = AgentName::first();
+    let server = client.next();
+    let _exec = put_exec_lock();
+    for put in all_puts() {
+        if !ends_measured(&put) {
+            continue;
+        }
+        let wolfssh = put_names("wolfssh").contains(&put);
+        let key_first = !wolfssh || library_version(&put) > vec![1, 6, 0];
+        for (trace, method) in [
+            (
+                seed_handshake_two_party_key_first(client, server),
+                if key_first { "publickey" } else { "password" },
+            ),
+            (
+                seed_handshake_two_party_packet_complete(client, server),
+                "password",
+            ),
+        ] {
+            let (res, ctx) = execute_on(&put, &[client, server], &trace);
+            assert!(res.is_ok(), "{put}: {res:?}");
+            assert_eq!(
+                last_claim(&ctx, server, &put).auth_method,
+                method,
+                "{put}: the method the server authenticated, key first: {}",
+                trace.descriptors[0].protocol_config.client_key_first
+            );
+        }
+    }
+}
+
+/// The client of a session seed whose server leaves its session request unanswered (an IGNORE where
+/// the seed's server sends CHANNEL_SUCCESS) does not end as designed, though it sent all the seed's
+/// client sends (audit F-04): its PUT is not in its success state.
+#[test]
+fn an_unanswered_session_request_is_not_the_designed_end() {
+    let client = AgentName::first();
+    let puts: Vec<String> = all_puts()
+        .into_iter()
+        .filter(|p| ends_measured(p))
+        .collect();
+    if puts.is_empty() {
+        eprintln!("skipped: no PUT of libssh 0.11.4 or later, or of wolfSSH 1.5.0 or later");
+        return;
+    }
+    let mut trace = seed_server_attacker_session_aesgcm(client);
+    let last_input = trace
+        .steps
+        .iter()
+        .rposition(|s| matches!(s.action, Action::Input(_)))
+        .unwrap();
+    let Action::Input(input) = &mut trace.steps[last_input].action else {
+        unreachable!()
+    };
+    let DYTerm::Application(_, args) = &mut input.recipe.term else {
+        panic!("the last input of seed_server_attacker_session_aesgcm is no sealed packet");
+    };
+    args[0] = term! { fn_ignore((fn_ssh_bytes_empty)) };
+    let designed = &[USERAUTH_REQUEST, CHANNEL_OPEN, CHANNEL_REQUEST];
+    let _exec = put_exec_lock();
+    for put in &puts {
+        let (res, ctx) = execute_on(put, &[client], &trace);
+        let sent = sent_types(&ctx, client).unwrap_or_default();
+        assert!(sent.ends_with(designed), "{put}: sent {sent:?}");
+        assert!(
+            !ends_as(
+                End::Accepted(designed),
+                false,
+                &res,
+                &ctx,
+                client,
+                trace.steps.len()
+            ),
+            "{put}: an unanswered session request taken for the designed end"
+        );
+    }
+}
+
 /// Whether `agent` answered the input step `step`: an input step's reply is the flight read right
 /// after it.
 fn answered(ctx: &TraceContext<SshProtocolBehavior>, agent: AgentName, step: usize) -> bool {
@@ -391,6 +725,14 @@ fn transcript_of(
     );
     let t = &transcripts[0];
     t.order.iter().map(|key| t.by_key[key].clone()).collect()
+}
+
+/// The key exchange `agent` negotiated first, read off its wire.
+fn negotiated_kex(ctx: &TraceContext<SshProtocolBehavior>, agent: AgentName) -> Option<String> {
+    let inner = ctx.find_claim(agent, TypeShape::of::<WireTap>())?;
+    let tap = (*inner).as_any().downcast_ref::<WireTap>()?.clone();
+    let log = tap.log();
+    decrypt(&log).algorithms.first().map(|a| a.kex.clone())
 }
 
 /// The last claim of `agent`: the one the decryption recipes read (`((agent, 0))` resolves to it).
@@ -588,10 +930,12 @@ fn a_key_exchange_batched_with_the_authentication_gives_its_secrets_to_the_claim
 /// A rekey that never completes: the attacker sends the KEXINIT and KEX_ECDH_INIT of its rekey,
 /// not its NEWKEYS, then opens a channel under the first keys. The server's outbound keys switch
 /// at its own NEWKEYS all the same, and its last claim carries the secrets of both key exchanges
-/// from then on. wolfSSH answers the channel open in that window (the RFC 4253 §7.1 divergence of
-/// `seed_client_attacker_rekey_channel_auto`): the differential decrypts its
+/// from then on. wolfSSH up to 1.6.0 answers the channel open in that window (the RFC 4253 §7.1
+/// divergence of `seed_client_attacker_rekey_channel_auto`): the differential decrypts its
 /// CHANNEL_OPEN_CONFIRMATION, after the server's second NEWKEYS, with the keys of the rekey.
-/// libssh refuses it, and ends the session there ("Packet filter: rejected packet").
+/// libssh refuses it, and ends the session there ("Packet filter: rejected packet"); so does
+/// wolfSSH after 1.6.0, which keeps a rekey window to transport messages (wolfSSL/wolfssh#1383:
+/// "message ID not allowed at this point in the connection").
 #[test]
 fn the_differential_decrypts_the_server_in_a_rekey_that_never_completes() {
     let server = AgentName::first();
@@ -612,11 +956,17 @@ fn the_differential_decrypts_the_server_in_a_rekey_that_never_completes() {
     let _exec = put_exec_lock();
     for put in all_puts() {
         let (res, ctx) = execute_on(&put, &[server], &trace);
-        if wolfssh.contains(&put) {
+        let answers = wolfssh.contains(&put) && library_version(&put) <= vec![1, 6, 0];
+        if answers {
             assert!(res.is_ok(), "{put}: {res:?}");
         } else {
+            let refusal = if wolfssh.contains(&put) {
+                "message ID not allowed"
+            } else {
+                "Packet filter"
+            };
             assert!(
-                matches!(&res, Err(puffin::error::Error::Put(e)) if e.contains("Packet filter")),
+                matches!(&res, Err(puffin::error::Error::Put(e)) if e.contains(refusal)),
                 "{put}: {res:?}"
             );
             assert_eq!(ctx.executed_until, moved_open, "{put}");
@@ -624,7 +974,7 @@ fn the_differential_decrypts_the_server_in_a_rekey_that_never_completes() {
         assert_kex_secrets(&last_claim(&ctx, server, &put), 2, &put);
         let messages = decrypted_transcript(&ctx, server, &put);
         let after_rekey = after_rekey_newkeys(&messages, &put);
-        if wolfssh.contains(&put) {
+        if answers {
             assert!(
                 after_rekey
                     .iter()
@@ -664,27 +1014,48 @@ fn the_differential_decrypts_the_client_after_its_rekey() {
 /// ML-KEM (K in `hybrid_shared_secret`). As an mpint, a K starting with 0 or 0x80 and more would
 /// derive wrong keys; without secrets, the differential decrypts the first epoch from the wire. In
 /// the same trace, curve25519-sha256 gives its secrets to both claims, and the differential
-/// decrypts what each peer sends from them.
+/// decrypts what each peer sends from them. wolfSSH (1.6 on, mlkem768x25519-sha256) likewise.
 #[test]
 fn a_hybrid_key_exchange_gives_no_secrets_to_the_claims() {
     let client = AgentName::first();
     let server = client.next();
-    let libssh_hybrid: Vec<String> = put_names("libssh")
+    // libssh from 0.12 has the hybrid exchanges. wolfSSH has mlkem768x25519-sha256 from 1.6 when
+    // its wolfSSL has ML-KEM (its claims then know it from the key log's record of
+    // GenerateKeys' doKeyPad, audit F-14); the vendor builds of wolfSSL have none so far, and
+    // wolfSSH then negotiates another exchange: checked where it negotiated the hybrid only
+    let mut cases: Vec<(String, Vec<(&str, usize)>)> = put_names("libssh")
         .into_iter()
         .filter(|put| library_version(put) >= vec![0, 12])
+        .map(|put| {
+            (
+                put,
+                vec![
+                    ("sntrup761x25519-sha512", 0),
+                    ("sntrup761x25519-sha512@openssh.com", 0),
+                    ("mlkem768x25519-sha256", 0),
+                    ("curve25519-sha256", 1),
+                ],
+            )
+        })
         .collect();
-    if libssh_hybrid.is_empty() {
-        eprintln!("skipped: no libssh PUT from 0.12 on");
+    cases.extend(
+        put_names("wolfssh")
+            .into_iter()
+            .filter(|put| library_version(put) >= vec![1, 6])
+            .map(|put| {
+                (
+                    put,
+                    vec![("mlkem768x25519-sha256", 0), ("curve25519-sha256", 1)],
+                )
+            }),
+    );
+    if cases.is_empty() {
+        eprintln!("skipped: no libssh PUT from 0.12 on, no wolfSSH PUT from 1.6 on");
         return;
     }
     let _exec = put_exec_lock();
-    for put in &libssh_hybrid {
-        for (kex, secrets) in [
-            ("sntrup761x25519-sha512", 0),
-            ("sntrup761x25519-sha512@openssh.com", 0),
-            ("mlkem768x25519-sha256", 0),
-            ("curve25519-sha256", 1),
-        ] {
+    for (put, kexes) in &cases {
+        for &(kex, secrets) in kexes {
             let mut trace = seed_handshake_two_party_packet_complete(client, server);
             for agent in &mut trace.descriptors {
                 agent.protocol_config.kex = Some(kex.into());
@@ -692,6 +1063,11 @@ fn a_hybrid_key_exchange_gives_no_secrets_to_the_claims() {
             }
             let (res, ctx) = execute_on(put, &[client, server], &trace);
             assert!(res.is_ok(), "{put}, {kex}: {res:?}");
+            let negotiated = negotiated_kex(&ctx, client);
+            if put_names("wolfssh").contains(put) && negotiated.as_deref() != Some(kex) {
+                eprintln!("skipped {put}, {kex}: it negotiated {negotiated:?}, a build without it");
+                continue;
+            }
             for agent in [client, server] {
                 assert_eq!(
                     last_claim(&ctx, agent, put).kex_secrets.len(),

@@ -15,11 +15,15 @@
 //! latest = "5.8.4"                                # the newest release, one of [versions] (what "the latest
 //!                                                 # version" of the vendor means: its versions' names
 //!                                                 # need not sort, e.g. BoringSSL's 1.1.1g+git.… then
-//!                                                 # 0.20260508.0)
+//!                                                 # 0.20260508.0); `mk_vendor check-latest` compares it
+//!                                                 # with the newest tag of the ref template (or archive
+//!                                                 # of the url template)
+//! upstream = "master"                             # the development branch: a version of that name
+//!                                                 # (or { repo = "<url>", ref = "<branch>" })
 //!
 //! [versions]                                      # tested with the harness
 //! "5.4.0" = {}
-//! "master" = { ref = "master" }                   # its own ref, commit, repo, url, hash or name
+//! "5.8.4" = { ref = "v5.8.4" }                    # its own ref, commit, repo, url, hash or name
 //!
 //! [modifiers]                                     # the modifiers of this vendor's names, their value
 //! asan = { default = false, doc = "…" }           # in a build of a version (sancov on, the rest as
@@ -39,6 +43,13 @@
 //! see [`crate::catalogue::spec`]): presets.toml lists only versions and the builds named for
 //! benchmarks.
 //!
+//! `[library] upstream` is the vendor's development branch, a version named after it (`master`,
+//! `main`) that `upstream` also names in every vendor (`libssh:upstream`, `wolfssh:upstream,asan`).
+//! It is built as the branch is when built (`mk_vendor make --force` fetches it again; the commit
+//! is in the build's `src/git.<branch>.commit`): a development head, newer than every release, so
+//! no catalogue entry affects it. The CI of pull requests never builds it; the weekly workflow
+//! `upstream` does, and blocks no merge. Its harness may not build: it is the newest code there is.
+//!
 //! (Format 1, one table per build, each a whole configuration, is no longer read: the tests keep
 //! the last files of that format to check that each of their names still gives the same build.)
 
@@ -50,6 +61,7 @@ use serde::Deserialize;
 use super::builder::Builder;
 use super::config::Config;
 use super::options::Options;
+use super::releases::Releases;
 use super::sources::Sources;
 use crate::catalogue::{self, spec, Version, VersionRange};
 use crate::utils::git;
@@ -67,6 +79,8 @@ pub struct Presets {
     pub versions: BTreeMap<String, String>,
     /// The newest release of the vendor (`[library] latest`, one of `[versions]`), when given
     pub latest: Option<String>,
+    /// Where the vendor's releases are: the tags of its repository or the archives of its url
+    pub releases: Option<Releases>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -188,6 +202,28 @@ struct LibraryV2 {
     name: Option<String>,
     #[serde(default)]
     latest: Option<String>,
+    #[serde(default)]
+    upstream: Option<UpstreamV2>,
+}
+
+/// The name of the development branch's version in every vendor (`[library] upstream`).
+pub const UPSTREAM: &str = "upstream";
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum UpstreamV2 {
+    /// A branch of `[library] repo`
+    Branch(String),
+    /// A branch of another repository (LibreSSL: releases are archives, the branch is portable's)
+    Repo(UpstreamRepo),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpstreamRepo {
+    repo: String,
+    #[serde(rename = "ref")]
+    reference: String,
 }
 
 #[derive(Deserialize)]
@@ -205,7 +241,7 @@ struct RefRange {
     reference: String,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
 struct VersionV2 {
     #[serde(default)]
@@ -274,10 +310,42 @@ fn parse_v2(
         name: file.library.builder.clone(),
     };
 
+    // [versions] and the development branch, a version of its name
+    let mut all_versions = file.versions.clone();
+    if let Some(upstream) = &file.library.upstream {
+        if let Some(head) = file
+            .versions
+            .keys()
+            .find(|v| v.parse::<Version>().is_ok_and(|v| v.is_head()))
+        {
+            return Err(format!(
+                "version {head}: the development branch is [library] upstream"
+            ));
+        }
+        let (repo, reference) = match upstream {
+            UpstreamV2::Branch(branch) => (None, branch.clone()),
+            UpstreamV2::Repo(r) => (Some(r.repo.clone()), r.reference.clone()),
+        };
+        if !reference.parse::<Version>().is_ok_and(|v| v.is_head()) {
+            return Err(format!(
+                "[library] upstream = '{reference}': a branch whose name has no digits (it names a \
+                 development head, newer than every release)"
+            ));
+        }
+        all_versions.insert(
+            reference.clone(),
+            VersionV2 {
+                reference: Some(reference),
+                repo,
+                ..VersionV2::default()
+            },
+        );
+    }
+
     let mut configs = BTreeMap::new();
     let mut versions = BTreeMap::new();
     let mut name_of_version = BTreeMap::new();
-    for (version, entry) in &file.versions {
+    for (version, entry) in &all_versions {
         let name = match &entry.name {
             Some(name) => name.clone(),
             None => expand(
@@ -300,11 +368,14 @@ fn parse_v2(
                 tree: git::Tree::new(git::Repo::new(repo()?), git::Head::commit(commit)),
                 version: version.clone(),
             }
-        } else if let Some(url) = entry
-            .url
-            .clone()
-            .or_else(|| file.library.url.as_ref().map(|t| expand(t, version)))
-        {
+        } else if let Some(url) = entry.url.clone().or_else(|| {
+            // a version with its own ref is a branch or tag, even of a vendor of archives
+            entry
+                .reference
+                .is_none()
+                .then(|| file.library.url.as_ref().map(|t| expand(t, version)))
+                .flatten()
+        }) {
             Sources::Url {
                 url,
                 hash: entry.hash.clone(),
@@ -395,12 +466,25 @@ fn parse_v2(
         configs.insert(alias.clone(), config);
     }
 
+    let templates = match &file.library.reference {
+        Some(RefRule::One(template)) => vec![(None, template.clone())],
+        Some(RefRule::ByVersions(rules)) => rules
+            .iter()
+            .map(|r| (Some(r.versions.clone()), r.reference.clone()))
+            .collect(),
+        None => vec![],
+    };
     Ok(Presets {
         configs,
         patches: file.patches,
         modifiers: file.modifiers,
         versions,
         latest: file.library.latest,
+        releases: Releases::of(
+            file.library.repo.as_deref(),
+            file.library.url.as_deref(),
+            templates,
+        ),
     })
 }
 
@@ -518,6 +602,93 @@ why = "claims"
             checked += 1;
         }
         assert!(checked > 0);
+    }
+
+    #[test]
+    fn every_vendor_reads_its_latest_release_back_from_its_name() {
+        // every vendor of this repository: the tag (or archive) of its latest release is a
+        // release name of its presets, read back as that version (what `check-latest` compares)
+        let mut checked = 0;
+        for vendor in catalogue::vendors() {
+            let presets = load(&vendor).unwrap();
+            let latest = presets.latest.as_deref().unwrap();
+            let releases = presets
+                .releases
+                .as_ref()
+                .unwrap_or_else(|| panic!("{vendor}: no releases (repo and ref, or url)"));
+            let version = latest.parse::<Version>().unwrap();
+            let name = match releases {
+                Releases::Tags { templates, .. } => templates
+                    .iter()
+                    .find(|(range, _)| range.as_ref().is_none_or(|r| r.contains(&version)))
+                    .map(|(_, template)| expand(template, latest))
+                    .unwrap_or_else(|| panic!("{vendor}: no ref template for {latest}")),
+                Releases::Archives { file, .. } => expand(file, latest),
+            };
+            let found = releases.newest(&[name.as_str(), "master", "main"]).unwrap();
+            assert_eq!(
+                found.map(|r| (r.version.to_string(), r.name)),
+                Some((latest.to_string(), name)),
+                "{vendor}"
+            );
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn every_vendor_builds_its_upstream() {
+        // every vendor of this repository: a development head, a branch of a git repository
+        let mut checked = 0;
+        for vendor in catalogue::vendors() {
+            let presets = load(&vendor).unwrap();
+            let heads: Vec<&String> = presets
+                .versions
+                .iter()
+                .filter(|(_, v)| v.parse::<Version>().is_ok_and(|v| v.is_head()))
+                .map(|(name, _)| name)
+                .collect();
+            let [name] = heads.as_slice() else {
+                panic!("{vendor}: one development head ([library] upstream), not {heads:?}")
+            };
+            let toml = toml::to_string(&presets.configs[*name]).unwrap();
+            assert!(
+                toml.contains("branch = "),
+                "{vendor}: upstream is not a git branch: {toml}"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 6, "{checked} vendors");
+    }
+
+    #[test]
+    fn upstream_is_the_only_development_head() {
+        let file = V2.replace(
+            "latest = \"3.4.1\"",
+            "latest = \"3.4.1\"\nupstream = { repo = \"https://example.org/x.git\", ref = \"dev\" }",
+        );
+        // V2 has a head of its own, master
+        let error = parse("lib", &file, &defaults()).unwrap_err();
+        assert!(error.contains("[library] upstream"), "{error}");
+
+        let file = file.replace("\"master\" = { ref = \"master\" }\n", "");
+        let presets = parse("lib", &file, &defaults()).unwrap();
+        assert_eq!(presets.versions["libdev"], "dev");
+        let toml = toml::to_string(&presets.configs["libdev"]).unwrap();
+        assert!(
+            toml.contains("branch = \"dev\"") && toml.contains("example.org/x.git"),
+            "{toml}"
+        );
+        // the claims patch of ">= 3.0.0, < master" is not for it: every head is as new
+        assert!(presets.patches_for(Path::new("."), "dev").is_empty());
+
+        let error = parse(
+            "lib",
+            &file.replace("ref = \"dev\"", "ref = \"dev-2\""),
+            &defaults(),
+        )
+        .unwrap_err();
+        assert!(error.contains("no digits"), "{error}");
     }
 
     #[test]

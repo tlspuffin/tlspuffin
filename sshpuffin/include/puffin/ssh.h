@@ -167,6 +167,13 @@ extern "C"
         size_t host_key_pin_len;
         /* A server's listed method (SSH_LOGIN_METHOD above); ignored for a client. */
         SSH_LOGIN_METHOD login_method;
+        /*
+         * A client: 1 to offer its key (keyHonest) wherever the server lists publickey, first
+         * where the library asks for it first (the libssh client harness's choice, wolfSSH's
+         * development branch from wolfSSL/wolfssh#1391); 0, the default: a password or
+         * keyboard-interactive login wherever the server lists one. Ignored for a server.
+         */
+        uint8_t client_key_first;
     } SSH_AGENT_DESCRIPTOR;
 
     typedef struct SSH_PUT_INTERFACE
