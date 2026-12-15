@@ -16,8 +16,16 @@ set(require_user_ticks "${CPUT}")
 # built with ASAN. The constraint is fixed in every version that has it (present in 4.3.0 and 5.x).
 patch(PATTERN [===[s/"=r"\\((\\*\\w+)\\), "=qm"\\(ok\\)/"=&r"($1), "=qm"(ok)/]===] <SOURCE_DIR>/wolfcrypt/src/random.c)
 
+# The jobs of make: wolfSSL's configure gives its sub-makes `-j<CPUs + 1>` (AX_AM_JOBSERVER), a -j13
+# that `cmake --build`'s limit does not reach (make warns "-j13 forced in submake"). With
+# CMAKE_BUILD_PARALLEL_LEVEL set at configure time, its sub-makes get that number instead.
+if(NOT "$ENV{CMAKE_BUILD_PARALLEL_LEVEL}" STREQUAL "")
+  set(WOLFSSL_JOBSERVER "--enable-jobserver=$ENV{CMAKE_BUILD_PARALLEL_LEVEL}")
+endif()
+
 autotools_builder(
   FEATURES
+    ${WOLFSSL_JOBSERVER}
     --enable-static
     --disable-shared
     --enable-debug
