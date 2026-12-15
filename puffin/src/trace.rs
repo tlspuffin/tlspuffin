@@ -576,16 +576,20 @@ impl<PB: ProtocolBehavior> TraceContext<PB> {
             .number_matching_message(type_id, tls_message_type)
     }
 
+    /// The value of a variable of type `query_type_shape` whose source is the agent `agent_name`,
+    /// from the claims of the execution so far: see [`Claim::resolve`] (by default, the agent's
+    /// last claim of that type).
     #[must_use]
     pub fn find_claim(
         &self,
         agent_name: AgentName,
         query_type_shape: TypeShape<PB::ProtocolTypes>,
     ) -> Option<Box<dyn EvaluatedTerm<PB::ProtocolTypes>>> {
-        self.claims
-            .deref_borrow()
-            .find_last_claim(agent_name, query_type_shape)
-            .map(super::claims::Claim::inner)
+        PB::Claim::resolve(
+            self.claims.deref_borrow().slice(),
+            agent_name,
+            &query_type_shape,
+        )
     }
 
     /// Returns the variable which matches best -> highest specificity
