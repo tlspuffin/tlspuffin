@@ -78,6 +78,11 @@ struct AGENT_TYPE
         enum ClaimType type;
         uint8_t transcript[EVP_MAX_MD_SIZE];
         int transcript_len;
+        // CLAIM_ALERT: the alert, its direction, and the state when the library read or wrote it
+        uint8_t alert[2];
+        int alert_write;
+        bool alert_handshake_done;
+        TLSVersion alert_version;
     } claimQueue[CLAIM_QUEUE_SIZE];
     int claimQueueLen;
 
@@ -755,6 +760,27 @@ static void libressl_msg_callback(int write_p,
         return;
     }
 
+    // An alert LibreSSL read or wrote: in TLS 1.2 every alert of two bytes; in TLS 1.3 the alerts
+    // it sends, and the closure alerts and fatal alerts it receives (tls13_legacy_alert_cb).
+    if (content_type == SSL3_RT_ALERT && len == 2)
+    {
+        if (agent->claimQueueLen < CLAIM_QUEUE_SIZE)
+        {
+            int idx = agent->claimQueueLen++;
+            agent->claimQueue[idx].type = CLAIM_ALERT;
+            agent->claimQueue[idx].transcript_len = 0;
+            memcpy(agent->claimQueue[idx].alert, buf, 2);
+            agent->claimQueue[idx].alert_write = write_p;
+            agent->claimQueue[idx].alert_handshake_done = SSL_is_init_finished(ssl);
+            agent->claimQueue[idx].alert_version = openssl_get_tls_version(ssl);
+        }
+        else
+        {
+            _log(PUFFIN.error, "claim queue full: the claim of an alert is lost");
+        }
+        return;
+    }
+
     uint8_t type = 0;
     // content_type 22 = handshake
     if (content_type == 22 && len >= 1)
@@ -1070,6 +1096,20 @@ RESULT openssl_progress(AGENT agent)
         {
             enum ClaimType ct = agent->claimQueue[i].type;
             int tlen = agent->claimQueue[i].transcript_len;
+
+            if (ct == CLAIM_ALERT)
+            {
+                struct Claim claim = {};
+                claim.typ = CLAIM_ALERT;
+                claim.write = agent->claimQueue[i].alert_write;
+                claim.server = agent->descriptor.role == SERVER;
+                claim.version.data = agent->claimQueue[i].alert_version;
+                claim.alert_level = agent->claimQueue[i].alert[0];
+                claim.alert_description = agent->claimQueue[i].alert[1];
+                claim.handshake_done = agent->claimQueue[i].alert_handshake_done ? 1 : 0;
+                agent->claimer->notify(agent->claimer->context, &claim);
+                continue;
+            }
 
             // For Finished-related transcripts, also emit a CLAIM_FINISHED first
             if (ct == CLAIM_TRANSCRIPT_CH_CLIENT_FIN || ct == CLAIM_TRANSCRIPT_CH_SERVER_FIN)
