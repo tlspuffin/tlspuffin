@@ -1,6 +1,5 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::ffi::CString;
 use std::io::Read;
 use std::rc::Rc;
 
@@ -199,47 +198,15 @@ impl CAgent {
         let server_store = [&client_cert as *const _, &other_cert];
         let client_store = [&server_cert as *const _, &other_cert];
         let protocol_config = &config.descriptor.protocol_config;
-        let suites13 = effective_list::<CipherSuites13>(&protocol_config.cipher_suites_tls13)
-            .unwrap_or_default();
-        let suites12 = effective_list::<CipherSuites12>(&protocol_config.cipher_suites_tls12)
-            .unwrap_or_default();
-        // the names of the TLS 1.2 suites in both forms: some libraries know one of them only
-        let names12 = format!("{}:{}", names(&suites12, false), names(&suites12, true));
-        let ciphers_tls13 = CString::new(names(&suites13, false)).unwrap();
-        let ciphers_tls12 = CString::new(names12.clone()).unwrap();
-        let ciphers_tlsboth =
-            CString::new(format!("{}:{}", names(&suites13, false), names12)).unwrap();
-        let groups = effective_list::<Groups>(&protocol_config.groups)
-            .map(|groups| CString::new(names(&groups, true)).unwrap());
-        let sigalgs = effective_list::<SignatureSchemes>(&protocol_config.signature_schemes)
-            .map(|schemes| CString::new(names(&schemes, true)).unwrap());
         let lists = CodePointLists::of(protocol_config);
 
         let descriptor = match config.descriptor.protocol_config.typ {
-            AgentType::Server => make_descriptor(
-                &config,
-                &server_cert,
-                &server_pkey,
-                &server_store,
-                &ciphers_tls13,
-                &ciphers_tls12,
-                &ciphers_tlsboth,
-                &groups,
-                &sigalgs,
-                &lists,
-            ),
-            AgentType::Client => make_descriptor(
-                &config,
-                &client_cert,
-                &client_pkey,
-                &client_store,
-                &ciphers_tls13,
-                &ciphers_tls12,
-                &ciphers_tlsboth,
-                &groups,
-                &sigalgs,
-                &lists,
-            ),
+            AgentType::Server => {
+                make_descriptor(&config, &server_cert, &server_pkey, &server_store, &lists)
+            }
+            AgentType::Client => {
+                make_descriptor(&config, &client_cert, &client_pkey, &client_store, &lists)
+            }
         };
 
         let c_agent = unsafe { (put.interface.create.unwrap())(&descriptor as *const _) };
@@ -462,30 +429,11 @@ impl CodePointLists {
     }
 }
 
-/// The names of `values` separated by `:`: their aliases if `alias` and they have one, their IANA
-/// names otherwise.
-fn names<T: CodePoint>(values: &[T], alias: bool) -> String {
-    values
-        .iter()
-        .filter_map(|v| v.row())
-        .map(|row| {
-            let name = if alias { row.alias.unwrap_or(row.name) } else { row.name };
-            name.to_string_lossy().into_owned()
-        })
-        .collect::<Vec<_>>()
-        .join(":")
-}
-
 fn make_descriptor(
     config: &TlsPutConfig,
     cert: *const PEM,
     pkey: *const PEM,
     store: &[*const PEM],
-    ciphers_tls13: &CString,
-    ciphers_tls12: &CString,
-    ciphers_tlsboth: &CString,
-    groups: &Option<CString>,
-    sigalgs: &Option<CString>,
     lists: &CodePointLists,
 ) -> TLS_AGENT_DESCRIPTOR {
     // eprintln!("{:?}", cert);
@@ -507,20 +455,6 @@ fn make_descriptor(
         },
         client_authentication: config.descriptor.protocol_config.client_authentication,
         server_authentication: config.descriptor.protocol_config.server_authentication,
-        cipher_string_tls13: ciphers_tls13.as_ptr(),
-        cipher_string_tls12: ciphers_tls12.as_ptr(),
-        cipher_string_tlsboth: ciphers_tlsboth.as_ptr(),
-        group_list: if let Some(group_list) = groups {
-            group_list.as_ref().as_ptr()
-        } else {
-            std::ptr::null()
-        },
-        sigalgs_list: if let Some(sigalgs_list) = sigalgs {
-            sigalgs_list.as_ref().as_ptr()
-        } else {
-            std::ptr::null()
-        },
-
         cipher_suites_tls13: lists.cipher_suites_tls13.c(),
         cipher_suites_tls12: lists.cipher_suites_tls12.c(),
         groups: lists.groups.c(),

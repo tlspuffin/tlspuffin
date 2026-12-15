@@ -79,12 +79,6 @@ extern "C"
         TLS_VERSION tls_version;
         bool client_authentication;
         bool server_authentication;
-        const char *cipher_string_tls13;
-        const char *cipher_string_tls12;
-        const char *cipher_string_tlsboth;
-        const char *group_list;
-        const char *sigalgs_list;
-
         TLS_CODEPOINT_LIST cipher_suites_tls13;
         TLS_CODEPOINT_LIST cipher_suites_tls12;
         TLS_CODEPOINT_LIST groups;
