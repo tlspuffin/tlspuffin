@@ -16,6 +16,8 @@ use puffin::stream::Stream;
 use security_claims::Claim;
 
 use crate::claims::TlsClaim;
+use crate::config::options::{effective_list, CodePoint};
+use crate::config::{CipherSuites12, CipherSuites13, Groups, SignatureSchemes};
 use crate::protocol::{
     AgentType, OpaqueMessageFlight, TLSDescriptorConfig, TLSProtocolBehavior, TLSProtocolTypes,
     TLSVersion,
@@ -193,24 +195,21 @@ impl CAgent {
 
         let server_store = [&client_cert as *const _, &other_cert];
         let client_store = [&server_cert as *const _, &other_cert];
-        let ciphers_tls13 =
-            CString::new(config.descriptor.protocol_config.get_cipher_string_13()).unwrap();
-        let ciphers_tls12 =
-            CString::new(config.descriptor.protocol_config.get_cipher_string_12()).unwrap();
+        let protocol_config = &config.descriptor.protocol_config;
+        let suites13 = effective_list::<CipherSuites13>(&protocol_config.cipher_suites_tls13)
+            .unwrap_or_default();
+        let suites12 = effective_list::<CipherSuites12>(&protocol_config.cipher_suites_tls12)
+            .unwrap_or_default();
+        // the names of the TLS 1.2 suites in both forms: some libraries know one of them only
+        let names12 = format!("{}:{}", names(&suites12, false), names(&suites12, true));
+        let ciphers_tls13 = CString::new(names(&suites13, false)).unwrap();
+        let ciphers_tls12 = CString::new(names12.clone()).unwrap();
         let ciphers_tlsboth =
-            CString::new(config.descriptor.protocol_config.get_cipher_string_both()).unwrap();
-        let groups = config
-            .descriptor
-            .protocol_config
-            .groups
-            .clone()
-            .map(|x| CString::new(x.clone()).unwrap());
-        let sigalgs = config
-            .descriptor
-            .protocol_config
-            .sigalgs
-            .clone()
-            .map(|x| CString::new(x.clone()).unwrap());
+            CString::new(format!("{}:{}", names(&suites13, false), names12)).unwrap();
+        let groups = effective_list::<Groups>(&protocol_config.groups)
+            .map(|groups| CString::new(names(&groups, true)).unwrap());
+        let sigalgs = effective_list::<SignatureSchemes>(&protocol_config.signature_schemes)
+            .map(|schemes| CString::new(names(&schemes, true)).unwrap());
 
         let descriptor = match config.descriptor.protocol_config.typ {
             AgentType::Server => make_descriptor(
@@ -394,6 +393,20 @@ impl Drop for CAgent {
             ccall!(self.put, destroy, self.c_agent);
         }
     }
+}
+
+/// The names of `values` separated by `:`: their aliases if `alias` and they have one, their IANA
+/// names otherwise.
+fn names<T: CodePoint>(values: &[T], alias: bool) -> String {
+    values
+        .iter()
+        .filter_map(|v| v.row())
+        .map(|row| {
+            let name = if alias { row.alias.unwrap_or(row.name) } else { row.name };
+            name.to_string_lossy().into_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 fn make_descriptor(

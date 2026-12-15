@@ -133,6 +133,7 @@
 //! ```
 
 pub mod claims;
+pub mod config;
 pub mod debug;
 pub mod protocol;
 pub mod put;

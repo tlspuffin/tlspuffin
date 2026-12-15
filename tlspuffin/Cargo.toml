@@ -53,6 +53,8 @@ itertools = { workspace = true }
 libc = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+# the readable form of the agent configurations (src/config)
+serde_json = { workspace = true }
 smallvec = { workspace = true }
 once_cell = { workspace = true }
 comparable = { workspace = true, features = ["derive"] }
@@ -80,7 +82,8 @@ sha2 = "0.11"
 signature = "3"
 test-log = { workspace = true }
 env_logger = { workspace = true }
-serde_json = { workspace = true }
+# the tests of the serialized agent configurations (src/config); the version puffin uses
+postcard = { version = "*", features = ["alloc"] }
 criterion = { workspace = true }
 
 # NOTE force `test-utils` feature in tests/benchmarks/examples

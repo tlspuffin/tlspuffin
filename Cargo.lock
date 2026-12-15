@@ -3975,6 +3975,7 @@ dependencies = [
  "libc",
  "log",
  "once_cell",
+ "postcard",
  "puffin",
  "puffin-build",
  "puffin-macros",
