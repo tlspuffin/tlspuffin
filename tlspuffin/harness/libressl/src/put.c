@@ -23,6 +23,7 @@
 
 #include <claim-interface.h>
 #include <puffin/tls.h>
+#include <puffin/tls_config.h>
 
 // LibreSSL internal headers (installed by builder.cmake).
 // These macros are normally defined by LibreSSL's own CMakeLists.txt.
@@ -67,9 +68,6 @@ struct AGENT_TYPE
 // Queue of pending claims for deferred emission
 #define CLAIM_QUEUE_SIZE 8
 
-// Maximum size of a colon-separated cipher list string.
-// TLS_DEFAULT_CIPHER in protocol.rs is ~4910 bytes; 8192 leaves headroom.
-#define CIPHER_LIST_MAX 8192
     struct
     {
         enum ClaimType type;
@@ -106,330 +104,81 @@ static bool recreate_ssl_from_agent_ctx(AGENT agent);
 static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor);
 static void release_claimer(AGENT agent);
 
-static bool is_numeric_token(const char *token)
+void openssl_set_protocol_version(SSL_CTX *ssl_ctx, int version);
+
+// The setters of the lists of names of LibreSSL.
+static bool libressl_set_ciphersuites(void *ssl_ctx, const char *names)
 {
-    if (token == NULL || token[0] == '\0')
-    {
-        return false;
-    }
-
-    for (const unsigned char *p = (const unsigned char *)token; *p != '\0'; ++p)
-    {
-        if (!isdigit(*p))
-        {
-            return false;
-        }
-    }
-
-    return true;
+    return SSL_CTX_set_ciphersuites(ssl_ctx, names) == 1;
 }
 
-static bool append_str(char *out, size_t out_len, size_t *offset, const char *s)
+static bool libressl_set_cipher_list(void *ssl_ctx, const char *names)
 {
-    size_t s_len = strlen(s);
-    if (*offset + s_len + 1 > out_len)
-    {
-        return false;
-    }
-    memcpy(out + *offset, s, s_len);
-    *offset += s_len;
-    out[*offset] = '\0';
-    return true;
+    return SSL_CTX_set_cipher_list(ssl_ctx, names) == 1;
 }
 
-static bool append_char(char *out, size_t out_len, size_t *offset, char c)
+static bool libressl_set_groups_list(void *ssl_ctx, const char *names)
 {
-    if (*offset + 2 > out_len)
-    {
-        return false;
-    }
-    out[*offset] = c;
-    *offset += 1;
-    out[*offset] = '\0';
-    return true;
+    return SSL_CTX_set1_groups_list(ssl_ctx, names) == 1;
 }
 
-// Convert a TLS 1.2 IANA cipher name (e.g. TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
-// into the OpenSSL/LibreSSL cipher alias (e.g. ECDHE-RSA-AES128-GCM-SHA256).
-static bool map_tls12_iana_cipher_name(const char *iana, char *out, size_t out_len)
+// The options of the descriptor this harness handles: role, version, the two authentications, the
+// four lists (the signature schemes: by ignoring them, see below).
+PUFFIN_TLS_OPTIONS_HANDLED(8);
+
+// Applies the version and the lists of <descriptor> to <ssl_ctx> (see TLS_CODEPOINT_LIST). Returns
+// false when a list cannot be applied: the agent would not have its configuration.
+static bool libressl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
 {
-    if (iana == NULL || out == NULL || out_len == 0)
+    openssl_set_protocol_version(ssl_ctx, descriptor->tls_version);
+
+    // TLS 1.3 suites by their IANA names, TLS 1.2 suites by OpenSSL's names
+    if (descriptor->tls_version != V1_2 && !puffin_apply_names(ssl_ctx,
+                                                               &descriptor->cipher_suites_tls13,
+                                                               false,
+                                                               ':',
+                                                               libressl_set_ciphersuites,
+                                                               "TLS 1.3 cipher suites"))
+    {
+        return false;
+    }
+    if (descriptor->tls_version != V1_3 && !puffin_apply_names(ssl_ctx,
+                                                               &descriptor->cipher_suites_tls12,
+                                                               true,
+                                                               ':',
+                                                               libressl_set_cipher_list,
+                                                               "TLS 1.2 cipher suites"))
     {
         return false;
     }
 
-    const char *prefix = "TLS_";
-    const char *with_sep = "_WITH_";
-    if (strncmp(iana, prefix, strlen(prefix)) != 0)
+    if (descriptor->groups.is_set)
     {
-        return false;
-    }
-
-    const char *with_pos = strstr(iana, with_sep);
-    if (with_pos == NULL)
-    {
-        return false;
-    }
-
-    size_t lhs_len = (size_t)(with_pos - (iana + strlen(prefix)));
-    const char *rhs = with_pos + strlen(with_sep);
-    if (lhs_len == 0 || rhs[0] == '\0' || lhs_len >= 128)
-    {
-        return false;
-    }
-
-    char lhs[128] = {0};
-    memcpy(lhs, iana + strlen(prefix), lhs_len);
-
-    char rhs_copy[256] = {0};
-    if (strlen(rhs) >= sizeof(rhs_copy))
-    {
-        return false;
-    }
-    memcpy(rhs_copy, rhs, strlen(rhs));
-
-    out[0] = '\0';
-    size_t offset = 0;
-
-    // Key-exchange/auth part: ECDHE_RSA -> ECDHE-RSA
-    for (size_t i = 0; i < lhs_len; ++i)
-    {
-        char ch = lhs[i] == '_' ? '-' : lhs[i];
-        if (!append_char(out, out_len, &offset, ch))
+        if (!puffin_apply_names(ssl_ctx,
+                                &descriptor->groups,
+                                true,
+                                ':',
+                                libressl_set_groups_list,
+                                "groups"))
         {
             return false;
         }
-    }
-    if (!append_char(out, out_len, &offset, '-'))
-    {
-        return false;
-    }
-
-    char *tokens[32] = {0};
-    size_t token_count = 0;
-    char *saveptr = NULL;
-    for (char *tok = strtok_r(rhs_copy, "_", &saveptr); tok != NULL;
-         tok = strtok_r(NULL, "_", &saveptr))
-    {
-        if (token_count >= (sizeof(tokens) / sizeof(tokens[0])))
-        {
-            return false;
-        }
-        tokens[token_count++] = tok;
-    }
-
-    if (token_count == 0)
-    {
-        return false;
-    }
-
-    size_t i = 0;
-    if (token_count >= 2 &&
-        ((strcmp(tokens[0], "AES") == 0) || (strcmp(tokens[0], "CAMELLIA") == 0) ||
-         (strcmp(tokens[0], "ARIA") == 0)) &&
-        is_numeric_token(tokens[1]))
-    {
-        // AES_128 -> AES128, CAMELLIA_256 -> CAMELLIA256, etc.
-        if (!append_str(out, out_len, &offset, tokens[0]) ||
-            !append_str(out, out_len, &offset, tokens[1]))
-        {
-            return false;
-        }
-        i = 2;
     }
     else
     {
-        if (!append_str(out, out_len, &offset, tokens[0]))
-        {
-            return false;
-        }
-        i = 1;
+        // LibreSSL 4.x may offer post-quantum or non-standard groups by default.
+        // Constrain to groups the fuzzer's Rust code supports.
+        SSL_CTX_set1_groups_list(ssl_ctx, "X25519:P-256:P-384");
     }
 
-    for (; i < token_count; ++i)
+    // LibreSSL does not provide SSL_CTX_set1_sigalgs_list (or SSL_CTX_set1_sigalgs), in no
+    // version: the signature schemes of the descriptor are ignored (no allow_setting_sigalgs).
+    // Their preference is instead patched at build time (see patch_sigalgs.cmake).
+    if (descriptor->signature_schemes.is_set)
     {
-        if (strcmp(tokens[i], "CCM") == 0 && (i + 1) < token_count &&
-            strcmp(tokens[i + 1], "8") == 0)
-        {
-            if (!append_str(out, out_len, &offset, "-CCM8"))
-            {
-                return false;
-            }
-            ++i;
-            continue;
-        }
-
-        if (!append_char(out, out_len, &offset, '-') ||
-            !append_str(out, out_len, &offset, tokens[i]))
-        {
-            return false;
-        }
+        _log(PUFFIN.debug, "LibreSSL cannot set the signature schemes: the list is ignored");
     }
-
     return true;
-}
-
-static bool map_tls13_cipher_name(const char *in, char *out, size_t out_len)
-{
-    if (in == NULL || out == NULL || out_len == 0)
-    {
-        return false;
-    }
-
-    if (strcmp(in, "TLS_AES_256_GCM_SHA384") == 0 || strcmp(in, "TLS13-AES-256-GCM-SHA384") == 0)
-    {
-        snprintf(out, out_len, "%s", "TLS_AES_256_GCM_SHA384");
-        return true;
-    }
-    if (strcmp(in, "TLS_CHACHA20_POLY1305_SHA256") == 0 ||
-        strcmp(in, "TLS13-CHACHA20-POLY1305-SHA256") == 0)
-    {
-        snprintf(out, out_len, "%s", "TLS_CHACHA20_POLY1305_SHA256");
-        return true;
-    }
-    if (strcmp(in, "TLS_AES_128_GCM_SHA256") == 0 || strcmp(in, "TLS13-AES-128-GCM-SHA256") == 0)
-    {
-        snprintf(out, out_len, "%s", "TLS_AES_128_GCM_SHA256");
-        return true;
-    }
-    if (strcmp(in, "TLS_AES_128_CCM_SHA256") == 0 || strcmp(in, "TLS13-AES-128-CCM-SHA256") == 0)
-    {
-        snprintf(out, out_len, "%s", "TLS_AES_128_CCM_SHA256");
-        return true;
-    }
-    if (strcmp(in, "TLS_AES_128_CCM_8_SHA256") == 0 ||
-        strcmp(in, "TLS13-AES-128-CCM-8-SHA256") == 0)
-    {
-        snprintf(out, out_len, "%s", "TLS_AES_128_CCM_8_SHA256");
-        return true;
-    }
-
-    return false;
-}
-
-// Translate a colon-separated TLS1.2 cipher list; unknown entries are preserved as-is.
-static void map_tls12_iana_cipher_list(const char *input, char *output, size_t output_len)
-{
-    if (output_len == 0)
-    {
-        return;
-    }
-
-    output[0] = '\0';
-    if (input == NULL)
-    {
-        return;
-    }
-
-    char input_copy[CIPHER_LIST_MAX] = {0};
-    size_t input_len = strlen(input);
-    if (input_len >= sizeof(input_copy))
-    {
-        // Fall back to the original input if it does not fit in the temp buffer.
-        snprintf(output, output_len, "%s", input);
-        return;
-    }
-    memcpy(input_copy, input, input_len);
-
-    size_t out_off = 0;
-    bool first = true;
-    char *saveptr = NULL;
-    for (char *tok = strtok_r(input_copy, ":", &saveptr); tok != NULL;
-         tok = strtok_r(NULL, ":", &saveptr))
-    {
-        if (tok[0] == '\0')
-        {
-            continue;
-        }
-
-        char mapped[256] = {0};
-        const char *chosen = tok;
-        if (map_tls12_iana_cipher_name(tok, mapped, sizeof(mapped)))
-        {
-            chosen = mapped;
-        }
-
-        if (!first)
-        {
-            if (!append_char(output, output_len, &out_off, ':'))
-            {
-                break;
-            }
-        }
-        if (!append_str(output, output_len, &out_off, chosen))
-        {
-            break;
-        }
-        first = false;
-    }
-
-    if (output[0] == '\0')
-    {
-        snprintf(output, output_len, "%s", input);
-    }
-}
-
-// Normalize a colon-separated TLS 1.3 cipher list to names accepted by LibreSSL.
-// Non-TLS1.3 entries are skipped so mixed lists (e.g. when tls_version=Both) do not
-// make SSL_CTX_set_ciphersuites fail.
-static void map_tls13_cipher_list(const char *input, char *output, size_t output_len)
-{
-    if (output_len == 0)
-    {
-        return;
-    }
-
-    output[0] = '\0';
-    if (input == NULL)
-    {
-        return;
-    }
-
-    char input_copy[CIPHER_LIST_MAX] = {0};
-    size_t input_len = strlen(input);
-    if (input_len >= sizeof(input_copy))
-    {
-        snprintf(output, output_len, "%s", input);
-        return;
-    }
-    memcpy(input_copy, input, input_len);
-
-    size_t out_off = 0;
-    bool first = true;
-    char *saveptr = NULL;
-    for (char *tok = strtok_r(input_copy, ":", &saveptr); tok != NULL;
-         tok = strtok_r(NULL, ":", &saveptr))
-    {
-        if (tok[0] == '\0')
-        {
-            continue;
-        }
-
-        char mapped[128] = {0};
-        if (!map_tls13_cipher_name(tok, mapped, sizeof(mapped)))
-        {
-            continue;
-        }
-
-        if (!first)
-        {
-            if (!append_char(output, output_len, &out_off, ':'))
-            {
-                break;
-            }
-        }
-        if (!append_str(output, output_len, &out_off, mapped))
-        {
-            break;
-        }
-        first = false;
-    }
-
-    // Keep behavior permissive if we could not normalize anything.
-    if (output[0] == '\0')
-    {
-        snprintf(output, output_len, "%s", input);
-    }
 }
 
 // Detect Hello Retry Request by checking the ServerRandom against the
@@ -1374,37 +1123,11 @@ AGENT openssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
     SSL_CTX_clear_options(ssl_ctx, SSL_OP_ENABLE_MIDDLEBOX_COMPAT);
 #endif
 
-    openssl_set_protocol_version(ssl_ctx, descriptor->tls_version);
-
-    if (descriptor->tls_version == V1_3 || descriptor->tls_version == Both)
+    if (!libressl_apply_config(ssl_ctx, descriptor))
     {
-        char mapped_tls13[CIPHER_LIST_MAX] = {0};
-        map_tls13_cipher_list(descriptor->cipher_string_tls13, mapped_tls13, sizeof(mapped_tls13));
-        SSL_CTX_set_ciphersuites(ssl_ctx, mapped_tls13);
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
     }
-    if (descriptor->tls_version == V1_2 || descriptor->tls_version == Both)
-    {
-        char mapped_cipher_list[CIPHER_LIST_MAX] = {0};
-        map_tls12_iana_cipher_list(descriptor->cipher_string_tls12,
-                                   mapped_cipher_list,
-                                   sizeof(mapped_cipher_list));
-        SSL_CTX_set_cipher_list(ssl_ctx, mapped_cipher_list);
-    }
-
-    if (descriptor->group_list != NULL)
-    {
-        SSL_CTX_set1_groups_list(ssl_ctx, descriptor->group_list);
-    }
-    else
-    {
-        // LibreSSL 4.x may offer post-quantum or non-standard groups by default.
-        // Constrain to groups the fuzzer's Rust code supports.
-        SSL_CTX_set1_groups_list(ssl_ctx, "X25519:P-256:P-384");
-    }
-
-    // LibreSSL does not provide SSL_CTX_set1_sigalgs_list (or SSL_CTX_set1_sigalgs).
-    // The sigalgs_list field from the descriptor is therefore ignored here.
-    // Sigalgs preference is instead patched at build time (see patch_sigalgs.cmake).
 
     SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL);
 
@@ -1455,39 +1178,15 @@ AGENT openssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
     SSL_CTX_clear_options(ssl_ctx, SSL_OP_ENABLE_MIDDLEBOX_COMPAT);
 #endif
 
-    openssl_set_protocol_version(ssl_ctx, descriptor->tls_version);
-
 #ifdef SSL_CTX_set_ecdh_auto
     SSL_CTX_set_ecdh_auto(ssl_ctx, 1);
 #endif
 
-    if (descriptor->tls_version == V1_3 || descriptor->tls_version == Both)
+    if (!libressl_apply_config(ssl_ctx, descriptor))
     {
-        char mapped_tls13[CIPHER_LIST_MAX] = {0};
-        map_tls13_cipher_list(descriptor->cipher_string_tls13, mapped_tls13, sizeof(mapped_tls13));
-        SSL_CTX_set_ciphersuites(ssl_ctx, mapped_tls13);
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
     }
-    if (descriptor->tls_version == V1_2 || descriptor->tls_version == Both)
-    {
-        char mapped_cipher_list[CIPHER_LIST_MAX] = {0};
-        map_tls12_iana_cipher_list(descriptor->cipher_string_tls12,
-                                   mapped_cipher_list,
-                                   sizeof(mapped_cipher_list));
-        SSL_CTX_set_cipher_list(ssl_ctx, mapped_cipher_list);
-    }
-
-    if (descriptor->group_list != NULL)
-    {
-        SSL_CTX_set1_groups_list(ssl_ctx, descriptor->group_list);
-    }
-    else
-    {
-        SSL_CTX_set1_groups_list(ssl_ctx, "X25519:P-256:P-384");
-    }
-
-    // LibreSSL does not provide SSL_CTX_set1_sigalgs_list (or SSL_CTX_set1_sigalgs).
-    // The sigalgs_list field from the descriptor is therefore ignored here.
-    // Sigalgs preference is instead patched at build time (see patch_sigalgs.cmake).
 
     SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL);
 
