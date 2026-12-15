@@ -461,6 +461,12 @@ pub trait ProtocolBehavior: 'static {
     const ZOO_MAX_SIZE: usize = term_zoo::DEFAULT_MAX_SIZE;
     const ZOO_MAX_TRIES: usize = term_zoo::DEFAULT_MAX_TRIES;
 
+    /// Whether the leak oracle judges the executions of this protocol's traces
+    /// ([`crate::fuzzer::sanitizer::lsan`]): with the ASan runtime and `detect_leaks=1`, memory a
+    /// trace allocated and lost is an objective. Off by default: a protocol turns it on once the
+    /// seeds of its PUTs are known not to leak.
+    const LEAK_ORACLE: bool = false;
+
     /// Named corpus builders offered by this protocol.
     ///
     /// Each entry maps a corpus name (as accepted by the `seed --corpus` CLI

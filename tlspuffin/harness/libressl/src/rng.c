@@ -3,6 +3,7 @@
 #include <openssl/rand.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #define USE_CUSTOM_PRNG
 
 #ifndef thread_local
@@ -115,7 +116,8 @@ void rng_reseed(const uint8_t *buffer, size_t length)
         return;
     }
 
-    seed = *((uint64_t *)buffer);
+    // through memcpy: the buffer need not be aligned for a uint64_t
+    memcpy(&seed, buffer, sizeof(uint64_t));
     put_rng_reseed(buffer, length);
 }
 

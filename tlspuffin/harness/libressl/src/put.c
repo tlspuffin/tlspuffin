@@ -104,6 +104,7 @@ static RESULT get_result(AGENT agent, int retcode, bool allow_would_block);
 
 static bool recreate_ssl_from_agent_ctx(AGENT agent);
 static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor);
+static void release_claimer(AGENT agent);
 
 static bool is_numeric_token(const char *token)
 {
@@ -589,9 +590,11 @@ static void fill_claim(AGENT agent, struct Claim *claim)
     X509 *peer_cert = SSL_get_peer_certificate(agent->ssl);
     claim->peer_authentication = (peer_cert != NULL);
 
-    // Session ID
+    // Session ID (LibreSSL's SSL_SESSION_get_id dereferences the session without checking it)
     unsigned int sess_id_len = 0;
-    const unsigned char *sess_id = SSL_SESSION_get_id(SSL_get_session(agent->ssl), &sess_id_len);
+    const SSL_SESSION *current_session = SSL_get_session(agent->ssl);
+    const unsigned char *sess_id =
+        current_session != NULL ? SSL_SESSION_get_id(current_session, &sess_id_len) : NULL;
     if (sess_id != NULL && sess_id_len > 0)
     {
         claim->session_id.length = MIN(sess_id_len, CLAIM_SESSION_ID_LENGTH);
@@ -1105,15 +1108,15 @@ AGENT openssl_create(const TLS_AGENT_DESCRIPTOR *descriptor)
 
 void openssl_destroy(AGENT agent)
 {
-    if (agent->claimer != NULL)
-    {
-        agent->claimer->destroy(agent->claimer->context);
-        free(agent->claimer);
-    }
+    release_claimer(agent);
 
     SSL_CTX_free(agent->ctx);
     SSL_free(agent->ssl);
     free(agent);
+    // the errors of the agent's calls stay in the thread's error queue until it is cleared: it is
+    // emptied with the agent, so that they reach neither the messages of the next trace nor the
+    // memory the leak oracle must check (one entry kept per trace made LeakSanitizer check it)
+    ERR_clear_error();
 }
 
 RESULT openssl_progress(AGENT agent)
@@ -1280,17 +1283,34 @@ bool openssl_is_successful(AGENT agent)
     return (strstr(openssl_describe_state(agent), "SSL negotiation finished successfully") != NULL);
 }
 
-void openssl_register_claimer(AGENT agent, const CLAIMER_CB *claimer)
+// Destroys the claimer of the agent, unless it is the static default one, which takes its place.
+static void release_claimer(AGENT agent)
 {
-    if (agent->claimer != NULL)
+    if (agent->claimer != NULL && agent->claimer != &DEFAULT_CLAIMER_CB)
     {
         agent->claimer->destroy(agent->claimer->context);
-        free(agent->claimer);
+        free((void *)agent->claimer);
     }
+    agent->claimer = &DEFAULT_CLAIMER_CB;
+}
 
-    CLAIMER_CB *new_claimer = malloc(sizeof(CLAIMER_CB));
-    memcpy(new_claimer, claimer, sizeof(CLAIMER_CB));
-    agent->claimer = new_claimer;
+void openssl_register_claimer(AGENT agent, const CLAIMER_CB *claimer)
+{
+    release_claimer(agent);
+
+    if (claimer != &DEFAULT_CLAIMER_CB)
+    {
+        CLAIMER_CB *new_claimer = malloc(sizeof(CLAIMER_CB));
+        if (new_claimer == NULL)
+        {
+            // the agent owns the claimer it is given: destroy it rather than lose it
+            _log(PUFFIN.error, "cannot allocate the claimer: the claims of the agent are lost");
+            claimer->destroy(claimer->context);
+            return;
+        }
+        memcpy(new_claimer, claimer, sizeof(CLAIMER_CB));
+        agent->claimer = new_claimer;
+    }
 }
 
 RESULT openssl_add_inbound(AGENT agent, const uint8_t *bytes, size_t length, size_t *written)
@@ -1345,6 +1365,10 @@ void openssl_set_protocol_version(SSL_CTX *ssl_ctx, int version)
 AGENT openssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     SSL_CTX *ssl_ctx = SSL_CTX_new(TLS_method());
+    if (ssl_ctx == NULL)
+    {
+        return NULL;
+    }
 
 #ifdef SSL_OP_ENABLE_MIDDLEBOX_COMPAT
     SSL_CTX_clear_options(ssl_ctx, SSL_OP_ENABLE_MIDDLEBOX_COMPAT);
@@ -1419,6 +1443,10 @@ AGENT openssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
 AGENT openssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     SSL_CTX *ssl_ctx = SSL_CTX_new(TLS_method());
+    if (ssl_ctx == NULL)
+    {
+        return NULL;
+    }
 
 #ifdef SSL_OP_ALLOW_NO_DHE_KEX
     SSL_CTX_set_options(ssl_ctx, SSL_OP_ALLOW_NO_DHE_KEX);
@@ -1492,34 +1520,43 @@ AGENT openssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
     return agent;
 }
 
+// The agent keeps the scalar fields of its descriptor only: the pointers of the caller's
+// descriptor (certificates, keys, cipher, group and signature algorithm strings) do not outlive the
+// call to create (tls.h), and no later call reads them. Through a copy: the descriptor of a reset
+// may be the agent's own.
+static void keep_descriptor(AGENT agent, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    const TLS_AGENT_DESCRIPTOR kept = {
+        .name = descriptor->name,
+        .role = descriptor->role,
+        .tls_version = descriptor->tls_version,
+        .client_authentication = descriptor->client_authentication,
+        .server_authentication = descriptor->server_authentication,
+    };
+    memcpy((void *)&agent->descriptor, &kept, sizeof(kept));
+}
+
+// Makes the agent of <ssl_ctx>, which it owns: the context is freed if the agent cannot be made.
 static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     SSL *ssl = SSL_new(ssl_ctx);
-    if (ssl == NULL)
-    {
-        return NULL;
-    }
-
     AGENT agent = malloc(sizeof(struct AGENT_TYPE));
-    if (agent == NULL)
+    BIO *in = BIO_new(BIO_s_mem());
+    BIO *out = BIO_new(BIO_s_mem());
+    if (ssl == NULL || agent == NULL || in == NULL || out == NULL)
     {
+        BIO_free(in);
+        BIO_free(out);
         SSL_free(ssl);
+        free(agent);
+        SSL_CTX_free(ssl_ctx);
         return NULL;
     }
 
     agent->name = descriptor->name;
     agent->ssl = ssl;
-    agent->in = BIO_new(BIO_s_mem());
-    agent->out = BIO_new(BIO_s_mem());
-
-    if (agent->in == NULL || agent->out == NULL)
-    {
-        BIO_free(agent->in);
-        BIO_free(agent->out);
-        SSL_free(ssl);
-        free(agent);
-        return NULL;
-    }
+    agent->in = in;
+    agent->out = out;
 
     agent->claimer = NULL;
     openssl_register_claimer(agent, &DEFAULT_CLAIMER_CB);
@@ -1530,7 +1567,7 @@ static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor
     memset(agent->cached_client_random, 0, SSL3_RANDOM_SIZE);
 
     SSL_set_bio(agent->ssl, agent->in, agent->out);
-    memcpy(&(agent->descriptor), descriptor, sizeof(TLS_AGENT_DESCRIPTOR));
+    keep_descriptor(agent, descriptor);
 
     agent->ctx = ssl_ctx;
 

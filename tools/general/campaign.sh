@@ -63,6 +63,6 @@ if [ "$corpus" = seeds ]; then
   desc="$desc, resumed from $(find seeds -maxdepth 1 -name '*.trace' | wc -l) traces"
 fi
 # TMPDIR=/tmp: nix-shell removes its own TMPDIR when it exits, and the campaign outlives it
-nohup timeout $((hours * 3600)) env TMPDIR=/tmp ASAN_OPTIONS=abort_on_error=1:detect_leaks=0 "${ack_env[@]}" \
+nohup timeout $((hours * 3600)) env TMPDIR=/tmp ASAN_OPTIONS=abort_on_error=1:detect_leaks=1:leak_check_at_exit=0:malloc_context_size=2 "${ack_env[@]}" \
   "$bin" "${bit_args[@]}" -T "$put" -c "$cores" -p "$port" experiment -t "$title" -d "$desc" "${corpus_args[@]}" > "$log" 2>&1 &
 echo "started $title (pid $!), log $log"

@@ -10,6 +10,7 @@
 
 #include <claim-interface.h>
 
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
@@ -434,7 +435,9 @@ static void fill_claim(AGENT agent, struct Claim *claim)
         //_log(PUFFIN.warn, "wolfSSL_get_peer_certificate return NULL");
     }
 
-    int32_t secret_size = agent->ssl->specs.hash_size;
+    // the secrets of wolfSSL are SECRET_LEN (48) bytes long, those of the claims
+    // CLAIM_MAX_SECRET_SIZE (64): a longer hash would read past them
+    int32_t secret_size = MIN(agent->ssl->specs.hash_size, SECRET_LEN);
 
     if (agent->ssl->arrays != NULL)
     {
@@ -675,10 +678,9 @@ static int wolfssl_tls13secrets_callback(WOLFSSL *ssl,
             }
             fprintf(stderr, "\n");
 #endif
-            agent->secret_size = secret_size;
-            memcpy(agent->handshake_secret,
-                   ssl->arrays->preMasterSecret,
-                   MIN(secret_size, SECRET_LEN));
+            // the size of what is stored: fill_claim copies that many bytes of handshake_secret
+            agent->secret_size = MIN(secret_size, SECRET_LEN);
+            memcpy(agent->handshake_secret, ssl->arrays->preMasterSecret, agent->secret_size);
         }
         else
         {
@@ -1026,6 +1028,22 @@ static void wolfssl_destroy(AGENT agent)
     agent = NULL;
 }
 
+// The agent keeps the scalar fields of its descriptor only: the pointers of the caller's
+// descriptor (certificates, keys, cipher, group and signature algorithm strings) do not outlive the
+// call to create (tls.h), and no later call reads them. Through a copy: the descriptor of a reset
+// may be the agent's own.
+static void keep_descriptor(AGENT agent, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    const TLS_AGENT_DESCRIPTOR kept = {
+        .name = descriptor->name,
+        .role = descriptor->role,
+        .tls_version = descriptor->tls_version,
+        .client_authentication = descriptor->client_authentication,
+        .server_authentication = descriptor->server_authentication,
+    };
+    memcpy((void *)&agent->descriptor, &kept, sizeof(kept));
+}
+
 static AGENT make_agent(AGENT agent, TLS_AGENT_DESCRIPTOR const *descriptor)
 {
     char error_msg[128] = {};
@@ -1120,7 +1138,7 @@ static AGENT make_agent(AGENT agent, TLS_AGENT_DESCRIPTOR const *descriptor)
     agent->secret_size = 0;
     memset(agent->handshake_secret, 0, SECRET_LEN);
 
-    memset((void *)&agent->claimer, 0, sizeof(CLAIMER_CB));
+    // the claimer in place is destroyed, not overwritten: it may hold the closure of the Rust side
     wolfssl_register_claimer(agent, &DEFAULT_CLAIMER_CB);
 
     wolfSSL_set_bio(agent->ssl, agent->in, agent->out);
@@ -1134,7 +1152,7 @@ static AGENT make_agent(AGENT agent, TLS_AGENT_DESCRIPTOR const *descriptor)
         wolfSSL_set_connect_state(agent->ssl);
     }
 
-    memcpy(&(agent->descriptor), descriptor, sizeof(TLS_AGENT_DESCRIPTOR));
+    keep_descriptor(agent, descriptor);
 
     return agent;
 
@@ -1432,15 +1450,16 @@ static AGENT wolfssl_create_agent(TLS_AGENT_DESCRIPTOR const *descriptor,
                      128,
                      "wolfSSL_BIO_write failed to write descriptor->cert: %d",
                      int_retval);
+            wolfSSL_BIO_free(bio);
             goto ERROR__wolfssl_create_agent;
         }
         x509 = wolfSSL_PEM_read_bio_X509(bio, NULL, NULL, NULL);
+        wolfSSL_BIO_free(bio);
         if (x509 == NULL)
         {
             snprintf(error_msg, 128, "wolfSSL_PEM_read_bio_X509 failed to create certificat");
             goto ERROR__wolfssl_create_agent;
         }
-        wolfSSL_BIO_free(bio);
         int_retval = wolfSSL_CTX_use_certificate(agent->ctx, x509);
         wolfSSL_X509_free(x509);
 #else
@@ -1587,15 +1606,10 @@ static void wolfssl_rng_reseed(uint8_t const *buffer, size_t length)
     if ((buffer != NULL) && (length > 0))
     {
         clock_value = CLOCKVALUE_DEFAULT;
+        // the first bytes of the buffer, at most those of the seed: a shorter buffer was read past
+        // its end (and through an unaligned pointer)
         unsigned int seed = 0;
-        if (length <= sizeof(unsigned int))
-        {
-            seed = *((unsigned int *)buffer);
-        }
-        else
-        {
-            memcpy(&seed, buffer, sizeof(unsigned int));
-        }
+        memcpy(&seed, buffer, MIN(length, sizeof(unsigned int)));
 #ifdef __linux__
         srand48_r(seed, &rng_states);
 #else
@@ -1699,7 +1713,8 @@ static void AnalyseLogLevel()
     {
         if ((logLevel[i] == '=') || (logLevel[i] == ','))
         {
-            if ((i + 1) < logLevelSz)
+            // start[] keeps the first 255 directives: a longer RUST_LOG overflowed it
+            if ((i + 1) < logLevelSz && curIndex + 1 < sizeof(start) / sizeof(start[0]))
             {
                 curIndex++;
                 start[curIndex] = &(logLevel[i + 1]);

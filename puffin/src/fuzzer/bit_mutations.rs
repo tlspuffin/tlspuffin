@@ -21,6 +21,7 @@ use super::utils::{
     TracePath,
 };
 use crate::algebra::{Term, TermType};
+use crate::fuzzer::sanitizer::lsan::LeakWindow;
 use crate::fuzzer::utils::choose_term_filtered_mut;
 use crate::protocol::{ProtocolBehavior, ProtocolTypes};
 use crate::trace::{Action, ConfigTrace, Spawner, Trace, TraceContext};
@@ -411,6 +412,9 @@ where
                 "[Mutation-bit] Mutate MakeMessage on term\n{}",
                 find_term(trace, &trace_path).expect("make_message_term - Should never happen.")
             );
+            // the leak oracle does not judge this execution, but remembers the libraries' state
+            // it leaves (declared first: dropped after the agents of `ctx`)
+            let _observed = LeakWindow::observe::<PB>();
             let spawner = Spawner::new(self.put_registry.clone());
             // log::trace!("Using self.put_registry {:?} to compute ctx",
             // self.put_registry.default().name());
@@ -647,6 +651,9 @@ where
             return Ok(MutationResult::Skipped);
         }
 
+        // the leak oracle does not judge this execution, but remembers the libraries' state it
+        // leaves (declared first: dropped after the agents of `ctx`)
+        let _observed = LeakWindow::observe::<PB>();
         let spawner = Spawner::new(self.put_registry.clone());
         // log::trace!("Using self.put_registry {:?} to compute ctx",
         // self.put_registry.default().name());

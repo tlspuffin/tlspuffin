@@ -10,6 +10,7 @@ use nix::sys::wait::{waitpid, WaitPidFlag};
 use nix::unistd::{fork, ForkResult, Pid};
 
 use crate::error::Error;
+use crate::fuzzer::sanitizer::lsan::{self, abort_on_leak, LeakWindow};
 use crate::protocol::{ProtocolBehavior, ProtocolTypes};
 use crate::put_registry::PutRegistry;
 use crate::trace::{ConfigTrace, Spawner, Trace, TraceContext};
@@ -259,8 +260,12 @@ impl<T: TraceRunner + Clone> TraceRunner for &ForkedRunner<T> {
     {
         let runner = self.runner.clone();
 
+        // armed in the parent, while it may still have a single thread: the child inherits it
+        lsan::arm::<T::PB>();
         run_in_subprocess(
             || {
+                // the leak oracle judges the memory of the execution, once its agents are dropped
+                let leak_window = LeakWindow::open::<T::PB>();
                 let ret = match runner.execute_config(trace, config_trace, executed_until) {
                     Ok(_) => 0,
                     Err(e) => {
@@ -268,6 +273,7 @@ impl<T: TraceRunner + Clone> TraceRunner for &ForkedRunner<T> {
                         1
                     }
                 };
+                abort_on_leak(leak_window.close(), "the trace");
 
                 std::process::exit(ret);
             },

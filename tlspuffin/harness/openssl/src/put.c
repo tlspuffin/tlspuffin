@@ -52,6 +52,7 @@ static TLSVersion openssl_get_tls_version(SSL *ssl);
 static RESULT get_result(AGENT agent, int retcode, bool allow_would_block);
 
 static bool recreate_ssl_from_agent_ctx(AGENT agent);
+static void release_claimer(AGENT agent);
 static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor);
 
 static void default_claimer_notify(void *context, Claim *claim)
@@ -154,15 +155,15 @@ AGENT openssl_create(const TLS_AGENT_DESCRIPTOR *descriptor)
 
 void openssl_destroy(AGENT agent)
 {
-    if (agent->claimer != NULL)
-    {
-        agent->claimer->destroy(agent->claimer->context);
-        free(agent->claimer);
-    }
+    release_claimer(agent);
 
     SSL_CTX_free(agent->ctx);
     SSL_free(agent->ssl);
     free(agent);
+    // the errors of the agent's calls stay in the thread's error queue until it is cleared: it is
+    // emptied with the agent, so that they reach neither the messages of the next trace nor the
+    // memory the leak oracle must check (one entry kept per trace made LeakSanitizer check it)
+    ERR_clear_error();
 }
 
 RESULT openssl_progress(AGENT agent)
@@ -285,17 +286,36 @@ void _inner_claimer(Claim claim, void *ctx)
 }
 #endif
 
-void openssl_register_claimer(AGENT agent, const CLAIMER_CB *claimer)
+// Destroys the claimer of the agent, unless it is the static default one, which takes its place.
+static void release_claimer(AGENT agent)
 {
-    if (agent->claimer != NULL)
+    if (agent->claimer != NULL && agent->claimer != &DEFAULT_CLAIMER_CB)
     {
         agent->claimer->destroy(agent->claimer->context);
-        free(agent->claimer);
+        free((void *)agent->claimer);
     }
+    agent->claimer = &DEFAULT_CLAIMER_CB;
+}
 
-    CLAIMER_CB *new_claimer = malloc(sizeof(CLAIMER_CB));
-    memcpy(new_claimer, claimer, sizeof(CLAIMER_CB));
-    agent->claimer = new_claimer;
+void openssl_register_claimer(AGENT agent, const CLAIMER_CB *claimer)
+{
+    release_claimer(agent);
+
+    if (claimer != &DEFAULT_CLAIMER_CB)
+    {
+        CLAIMER_CB *new_claimer = malloc(sizeof(CLAIMER_CB));
+        if (new_claimer == NULL)
+        {
+            // the agent owns the claimer it is given: destroy it rather than lose it
+            _log(PUFFIN.error, "cannot allocate the claimer: the claims of the agent are lost");
+            claimer->destroy(claimer->context);
+        }
+        else
+        {
+            memcpy(new_claimer, claimer, sizeof(CLAIMER_CB));
+            agent->claimer = new_claimer;
+        }
+    }
 
 #ifdef HAS_CLAIMS
     register_claimer(agent->ssl, _inner_claimer, agent);
@@ -407,6 +427,10 @@ static void openssl_set_sigalgs_list(SSL_CTX *ssl_ctx, const char *sigalgs)
 AGENT openssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     SSL_CTX *ssl_ctx = SSL_CTX_new(TLS_method());
+    if (ssl_ctx == NULL)
+    {
+        return NULL;
+    }
 
 #if OPENSSL_VERSION_NUMBER >= 0x10101000L
     // Not sure whether we want this disabled or enabled:
@@ -477,6 +501,10 @@ AGENT openssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
 AGENT openssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     SSL_CTX *ssl_ctx = SSL_CTX_new(TLS_method());
+    if (ssl_ctx == NULL)
+    {
+        return NULL;
+    }
 
 #if OPENSSL_VERSION_NUMBER >= 0x10101000L
     SSL_CTX_set_options(ssl_ctx, SSL_OP_ALLOW_NO_DHE_KEX);
@@ -490,11 +518,13 @@ AGENT openssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
 #else
     EC_KEY *ecdh = EC_KEY_new_by_curve_name(NID_secp384r1);
     SSL_CTX_set_tmp_ecdh(ssl_ctx, ecdh);
+    EC_KEY_free(ecdh); // the context keeps a copy (EC_KEY_dup)
 #endif
 
 #if OPENSSL_VERSION_NUMBER < 0x10100000L
     RSA *rsa = RSA_generate_key(512, RSA_F4, NULL, NULL);
     SSL_CTX_set_tmp_rsa(ssl_ctx, rsa);
+    RSA_free(rsa); // the context keeps a copy (RSAPrivateKey_dup)
 #endif
 
     if (descriptor->tls_version == Both)
@@ -550,29 +580,49 @@ AGENT openssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
     return agent;
 }
 
+// The agent keeps the scalar fields of its descriptor only: the pointers of the caller's
+// descriptor (certificates, keys, cipher, group and signature algorithm strings) do not outlive the
+// call to create (tls.h), and no later call reads them. Through a copy: the descriptor of a reset
+// may be the agent's own.
+static void keep_descriptor(AGENT agent, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    const TLS_AGENT_DESCRIPTOR kept = {
+        .name = descriptor->name,
+        .role = descriptor->role,
+        .tls_version = descriptor->tls_version,
+        .client_authentication = descriptor->client_authentication,
+        .server_authentication = descriptor->server_authentication,
+    };
+    memcpy((void *)&agent->descriptor, &kept, sizeof(kept));
+}
+
+// Makes the agent of <ssl_ctx>, which it owns: the context is freed if the agent cannot be made.
 static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     SSL *ssl = SSL_new(ssl_ctx);
-
     AGENT agent = malloc(sizeof(struct AGENT_TYPE));
-    agent->name = descriptor->name;
-    agent->ssl = ssl;
-    agent->in = BIO_new(BIO_s_mem());
-    agent->out = BIO_new(BIO_s_mem());
-    if (agent->in == NULL || agent->out == NULL)
+    BIO *in = BIO_new(BIO_s_mem());
+    BIO *out = BIO_new(BIO_s_mem());
+    if (ssl == NULL || agent == NULL || in == NULL || out == NULL)
     {
-        BIO_free(agent->in);
-        BIO_free(agent->out);
+        BIO_free(in);
+        BIO_free(out);
         SSL_free(ssl);
         free(agent);
+        SSL_CTX_free(ssl_ctx);
         return NULL;
     }
+
+    agent->name = descriptor->name;
+    agent->ssl = ssl;
+    agent->in = in;
+    agent->out = out;
 
     agent->claimer = NULL;
     openssl_register_claimer(agent, &DEFAULT_CLAIMER_CB);
 
     SSL_set_bio(agent->ssl, agent->in, agent->out);
-    memcpy(&(agent->descriptor), descriptor, sizeof(TLS_AGENT_DESCRIPTOR));
+    keep_descriptor(agent, descriptor);
 
     agent->ctx = ssl_ctx;
 
@@ -653,7 +703,7 @@ static RESULT get_result(AGENT agent, int retcode, bool allow_would_block)
         break;
     default:
         error_type = malloc(32 * sizeof(char));
-        snprintf(error_type, sizeof(error_type), "UNKNOWN SSL ERROR %d", ssl_ecode);
+        snprintf(error_type, 32, "UNKNOWN SSL ERROR %d", ssl_ecode); // not sizeof: a pointer
         res = RESULT_ERROR_OTHER;
     }
 

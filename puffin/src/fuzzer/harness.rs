@@ -7,6 +7,7 @@ use crate::algebra::TermType;
 use crate::error::Error;
 use crate::execution::{DifferentialRunner, Runner, TraceRunner};
 use crate::fuzzer::feedback::{FAIL_AT_STEP, OBJECTIVE_HASH, OBJECTIVE_TRIGGERED};
+use crate::fuzzer::sanitizer::lsan::{abort_on_leak, LeakWindow};
 use crate::fuzzer::stats_stage::{
     HARNESS_EXEC, HARNESS_EXEC_AGENT_SUCCESS, HARNESS_EXEC_SUCCESS, NB_PAYLOAD, PAYLOAD_LENGTH,
     TERM_SIZE, TRACE_LENGTH,
@@ -54,6 +55,9 @@ pub fn harness<PB: ProtocolBehavior + 'static>(
         ),
     );
     let mut fail_at_step = 0;
+    // the leak oracle judges the memory of the execution: the window closes once its agents are
+    // dropped (the end of the `match`), the runner, made before, is not part of it
+    let leak_window = LeakWindow::open::<PB>();
     match runner.execute(input, &mut fail_at_step) {
         Ok(ctx) => {
             HARNESS_EXEC_SUCCESS.increment();
@@ -67,6 +71,7 @@ pub fn harness<PB: ProtocolBehavior + 'static>(
         }
         Err(_) => {}
     }
+    abort_on_leak(leak_window.close(), "the trace");
 
     // Update FAIL_AT_STEP
     log::trace!(
@@ -133,8 +138,10 @@ pub fn differential_harness<PB: ProtocolBehavior + 'static>(
     let input_len = input.steps.len();
     let input_size = input.size();
 
-    // Execute the trace
+    // Execute the trace; the leak oracle judges the memory of both executions (the window closes
+    // once their agents are dropped, at the end of the `match` on the result)
     let mut fail_at_step = 0;
+    let leak_window = LeakWindow::open::<PB>();
     let exec_res = runner.execute_config(
         input,
         ConfigTrace {
@@ -190,6 +197,7 @@ pub fn differential_harness<PB: ProtocolBehavior + 'static>(
             _ => (),
         },
     }
+    abort_on_leak(leak_window.close(), "the differential trace");
 
     ExitKind::Ok
 }

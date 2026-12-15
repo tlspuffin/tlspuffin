@@ -789,6 +789,9 @@ impl ProtocolBehavior for TLSProtocolBehavior {
     type ProtocolTypes = TLSProtocolTypes;
     type SecurityViolationPolicy = TlsSecurityViolationPolicy;
 
+    /// The seeds of the four libraries leak nothing (`tlspuffin/tests/leak_oracle.rs`): a leak of a
+    /// trace is an objective.
+    const LEAK_ORACLE: bool = true;
     /// The TLS signature is deep: a message is built through a chain of wrappers (`fn_message` ->
     /// ... -> the payload struct), and a `ClientHello` carrying one extension needs depth 9.
     const ZOO_MAX_DEPTH: u16 = 14;

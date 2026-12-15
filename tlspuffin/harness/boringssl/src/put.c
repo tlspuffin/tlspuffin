@@ -829,6 +829,22 @@ static AGENT boringssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
 // Agent lifecycle helpers
 // ---------------------------------------------------------------------------
 
+// The agent keeps the scalar fields of its descriptor only: the pointers of the caller's
+// descriptor (certificates, keys, cipher, group and signature algorithm strings) do not outlive the
+// call to create (tls.h), and no later call reads them. Through a copy: the descriptor of a reset
+// may be the agent's own.
+static void keep_descriptor(AGENT agent, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    const TLS_AGENT_DESCRIPTOR kept = {
+        .name = descriptor->name,
+        .role = descriptor->role,
+        .tls_version = descriptor->tls_version,
+        .client_authentication = descriptor->client_authentication,
+        .server_authentication = descriptor->server_authentication,
+    };
+    memcpy((void *)&agent->descriptor, &kept, sizeof(kept));
+}
+
 static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     AGENT agent = calloc(1, sizeof(struct AGENT_TYPE));
@@ -838,7 +854,7 @@ static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor
     }
 
     agent->name = descriptor->name;
-    memcpy(&agent->descriptor, descriptor, sizeof(TLS_AGENT_DESCRIPTOR));
+    keep_descriptor(agent, descriptor);
     agent->claimer = &DEFAULT_CLAIMER_CB;
     agent->claimQueueLen = 0;
     agent->has_cached_server_random = false;
@@ -893,6 +909,10 @@ void boringssl_destroy(AGENT agent)
         SSL_CTX_free(agent->ctx);
     }
     free(agent);
+    // the errors of the agent's calls stay in the thread's error queue until it is cleared: it is
+    // emptied with the agent, so that they reach neither the messages of the next trace nor the
+    // memory the leak oracle must check (one entry kept per trace made LeakSanitizer check it)
+    ERR_clear_error();
 }
 
 // ---------------------------------------------------------------------------
@@ -1101,6 +1121,14 @@ void boringssl_register_claimer(AGENT agent, const CLAIMER_CB *claimer)
     {
         // Copy the CLAIMER_CB — the caller's struct may be stack-allocated.
         CLAIMER_CB *new_claimer = malloc(sizeof(CLAIMER_CB));
+        if (new_claimer == NULL)
+        {
+            // the agent owns the claimer it is given: destroy it rather than lose it
+            _log(PUFFIN.error, "cannot allocate the claimer: the claims of the agent are lost");
+            claimer->destroy(claimer->context);
+            agent->claimer = &DEFAULT_CLAIMER_CB;
+            return;
+        }
         memcpy(new_claimer, claimer, sizeof(CLAIMER_CB));
         agent->claimer = new_claimer;
     }

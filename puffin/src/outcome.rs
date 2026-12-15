@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
 use crate::execution::{run_in_subprocess_raw, ForkError, RawStatus, Runner, TraceRunner};
+use crate::fuzzer::sanitizer::lsan::{self, abort_on_leak, LeakWindow};
 use crate::protocol::ProtocolBehavior;
 use crate::trace::{ConfigTrace, Trace};
 
@@ -276,6 +277,8 @@ pub fn execute_outcome<PB: ProtocolBehavior>(
     let mut result_file = tempfile::tempfile().map_err(fork_error)?;
     let mut stderr_file = tempfile::tempfile().map_err(fork_error)?;
 
+    // armed in the parent, while it may still have a single thread: the child inherits it
+    lsan::arm::<PB>();
     let status = run_in_subprocess_raw(
         || {
             use std::os::fd::AsRawFd;
@@ -287,31 +290,42 @@ pub fn execute_outcome<PB: ProtocolBehavior>(
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 for (n, execution) in executions.iter().enumerate() {
                     let last = n + 1 == executions.len();
-                    match runner.execute_config(&execution.trace, execution.config, &mut 0) {
-                        Ok(_) => (),
-                        Err(e @ Error::SecurityClaim(message)) if last => {
-                            // the line the bench's replays have always parsed
-                            log::info!("{e}");
-                            return ChildResult::Violation {
-                                message: message.to_string(),
-                            };
-                        }
-                        Err(e) => {
-                            // the line the bench's replays have always parsed
-                            log::info!("{e}");
-                            return ChildResult::Error {
-                                message: if last {
-                                    e.to_string()
-                                } else {
-                                    format!(
-                                        "execution {} of {} failed: {e}",
-                                        n + 1,
-                                        executions.len()
-                                    )
-                                },
-                                setup: !last,
-                            };
-                        }
+                    // the leak oracle judges the memory of each execution, once its agents are
+                    // dropped: a leak aborts, whatever the execution's own result
+                    let leak_window = LeakWindow::open::<PB>();
+                    let result =
+                        match runner.execute_config(&execution.trace, execution.config, &mut 0) {
+                            Ok(_) => None,
+                            Err(e @ Error::SecurityClaim(message)) if last => {
+                                // the line the bench's replays have always parsed
+                                log::info!("{e}");
+                                Some(ChildResult::Violation {
+                                    message: message.to_string(),
+                                })
+                            }
+                            Err(e) => {
+                                // the line the bench's replays have always parsed
+                                log::info!("{e}");
+                                Some(ChildResult::Error {
+                                    message: if last {
+                                        e.to_string()
+                                    } else {
+                                        format!(
+                                            "execution {} of {} failed: {e}",
+                                            n + 1,
+                                            executions.len()
+                                        )
+                                    },
+                                    setup: !last,
+                                })
+                            }
+                        };
+                    abort_on_leak(
+                        leak_window.close(),
+                        &format!("execution {} of {}", n + 1, executions.len()),
+                    );
+                    if let Some(result) = result {
+                        return result;
                     }
                 }
                 ChildResult::Ok
@@ -390,15 +404,30 @@ fn outcome_of(status: RawStatus, child_result: Option<ChildResult>, stderr: &str
     }
 }
 
-/// Parse the first AddressSanitizer report of `stderr` (see [`AsanReport`]).
+/// The type of the report of LeakSanitizer (`ERROR: LeakSanitizer: detected memory leaks`), which
+/// the leak oracle triggers ([`crate::fuzzer::sanitizer::lsan`]).
+pub const LEAK_REPORT_TYPE: &str = "memory-leak";
+
+/// Parse the first AddressSanitizer report of `stderr` (see [`AsanReport`]); a report of
+/// LeakSanitizer is one, of type [`LEAK_REPORT_TYPE`].
 fn parse_asan_report(stderr: &str) -> Option<AsanReport> {
-    const MAX_FRAMES: usize = 8;
-
     let lines: Vec<&str> = stderr.lines().collect();
-    let error_line = lines
+    let asan = lines
         .iter()
-        .position(|l| l.contains("ERROR: AddressSanitizer: "))?;
+        .position(|l| l.contains("ERROR: AddressSanitizer: "));
+    let lsan = lines
+        .iter()
+        .position(|l| l.contains("ERROR: LeakSanitizer: "));
+    match (asan, lsan) {
+        (Some(asan), Some(lsan)) if lsan < asan => parse_leak_report(&lines, lsan),
+        (Some(asan), _) => parse_error_report(&lines, asan),
+        (None, Some(lsan)) => parse_leak_report(&lines, lsan),
+        (None, None) => None,
+    }
+}
 
+/// The report of an ASan error starting at `lines[error_line]`.
+fn parse_error_report(lines: &[&str], error_line: usize) -> Option<AsanReport> {
     let summary_kind = lines
         .iter()
         .skip(error_line)
@@ -417,6 +446,52 @@ fn parse_asan_report(stderr: &str) -> Option<AsanReport> {
         })
     };
     let kind = summary_kind.or_else(error_kind)?;
+    let interceptors = [
+        "memcpy", "memmove", "memset", "memcmp", "strlen", "strcpy", "strncpy", "strcmp",
+        "strncmp", "strcat", "bcmp",
+    ];
+    Some(AsanReport {
+        kind,
+        frames: frames_after(lines, error_line, &interceptors),
+    })
+}
+
+/// The report of LeakSanitizer starting at `lines[error_line]`: its frames are the allocation stack
+/// of the first leak it lists (direct leaks come first), without the allocator. Its summary
+/// (`SUMMARY: AddressSanitizer: 64 byte(s) leaked in 1 allocation(s).`) gives no type.
+fn parse_leak_report(lines: &[&str], error_line: usize) -> Option<AsanReport> {
+    let first_leak = lines[error_line..]
+        .iter()
+        .position(|l| {
+            let l = l.trim_start();
+            l.starts_with("Direct leak of") || l.starts_with("Indirect leak of")
+        })
+        .map_or(error_line, |i| error_line + i);
+    let allocators = [
+        "malloc",
+        "calloc",
+        "realloc",
+        "reallocarray",
+        "posix_memalign",
+        "aligned_alloc",
+        "memalign",
+        "valloc",
+        "pvalloc",
+        "strdup",
+        "strndup",
+        // "operator new(unsigned long)"
+        "operator",
+    ];
+    Some(AsanReport {
+        kind: LEAK_REPORT_TYPE.to_string(),
+        frames: frames_after(lines, first_leak, &allocators),
+    })
+}
+
+/// The first frames of the stack that follows `lines[start]`, outside the sanitizer runtime and
+/// the `interceptors`.
+fn frames_after(lines: &[&str], start: usize, interceptors: &[&str]) -> Vec<String> {
+    const MAX_FRAMES: usize = 8;
 
     let skip = |f: &str| {
         let runtime = [
@@ -427,16 +502,12 @@ fn parse_asan_report(stderr: &str) -> Option<AsanReport> {
             "__ubsan",
             "___interceptor",
         ];
-        let interceptors = [
-            "memcpy", "memmove", "memset", "memcmp", "strlen", "strcpy", "strncpy", "strcmp",
-            "strncmp", "strcat", "bcmp",
-        ];
         runtime.iter().any(|p| f.starts_with(p)) || interceptors.contains(&f)
     };
 
     let mut frames = vec![];
     let mut seen = false;
-    for line in &lines[error_line + 1..] {
+    for line in &lines[start + 1..] {
         let trimmed = line.trim_start();
         let is_frame = trimmed.starts_with('#')
             && trimmed[1..].starts_with(|c: char| c.is_ascii_digit())
@@ -468,8 +539,7 @@ fn parse_asan_report(stderr: &str) -> Option<AsanReport> {
             frames.push(frame);
         }
     }
-
-    Some(AsanReport { kind, frames })
+    frames
 }
 
 /// The message of the first Rust panic in `stderr`: `thread 'x' panicked at <location>:\n<message>`
@@ -524,6 +594,80 @@ allocated by thread T0 here:
     #1 0x555555cbdf04 in wolfSSL_Malloc cryptocb.c
 SUMMARY: AddressSanitizer: heap-buffer-overflow (/nix/store/x/libclang_rt.asan-x86_64.so+0x1079a4) in __asan_memcpy
 ";
+
+    /// A report of LeakSanitizer (`malloc_context_size=30`), from the leak of OpenSSL 1.0.2u's
+    /// harness before it was fixed (its temporary RSA key), the paths shortened.
+    const LSAN_STACK: &str = "\
+=================================================================
+==721043==ERROR: LeakSanitizer: detected memory leaks
+
+Direct leak of 168 byte(s) in 1 object(s) allocated from:
+    #0 0x7fb731d0987f in malloc (/nix/store/x-clang-wrapper-14.0.6/resource-root/lib/linux/libclang_rt.asan-x86_64.so+0x10987f)
+    #1 0x47999bb in CRYPTO_malloc vendor/openssl102u-asan/src/vendor/crypto/mem.c:346:11
+    #2 0x48accff in RSA_new_method vendor/openssl102u-asan/src/vendor/crypto/rsa/rsa_lib.c:141:18
+    #3 0x48bc8a7 in RSA_generate_key vendor/openssl102u-asan/src/vendor/crypto/rsa/rsa_depr.c:78:16
+    #4 0x478d23d in openssl_create_server tlspuffin/harness/openssl/src/put.c:496:16
+
+Indirect leak of 40 byte(s) in 1 object(s) allocated from:
+    #0 0x7fb731d0987f in malloc (/nix/store/x-clang-wrapper-14.0.6/resource-root/lib/linux/libclang_rt.asan-x86_64.so+0x10987f)
+    #1 0x47999bb in CRYPTO_malloc vendor/openssl102u-asan/src/vendor/crypto/mem.c:346:11
+
+SUMMARY: AddressSanitizer: 656 byte(s) leaked in 17 allocation(s).
+";
+
+    /// The same leak with the default options of puffin (`malloc_context_size=2`, unsymbolized):
+    /// the allocator and its caller only.
+    const LSAN_CALLER: &str = "\
+==721163==ERROR: LeakSanitizer: detected memory leaks
+
+Direct leak of 168 byte(s) in 1 object(s) allocated from:
+    #0 0x7f41087098d8  (/nix/store/x-clang-wrapper-14.0.6/resource-root/lib/linux/libclang_rt.asan-x86_64.so+0x1098d8)
+    #1 0x47999bb  (/home/user/tlspuffin/target/debug/tlspuffin+0x47999bb)
+
+SUMMARY: AddressSanitizer: 656 byte(s) leaked in 17 allocation(s).
+";
+
+    #[test]
+    fn leak_reports_are_memory_leaks_with_their_allocation_stack() {
+        let report = parse_asan_report(LSAN_STACK).unwrap();
+        assert_eq!(report.kind, LEAK_REPORT_TYPE);
+        // the first leak's stack, without the allocator
+        assert_eq!(
+            report.frames,
+            vec![
+                "CRYPTO_malloc",
+                "RSA_new_method",
+                "RSA_generate_key",
+                "openssl_create_server"
+            ]
+        );
+        let report = parse_asan_report(LSAN_CALLER).unwrap();
+        assert_eq!(report.kind, LEAK_REPORT_TYPE);
+        assert_eq!(report.frames, vec!["tlspuffin"]);
+        // the first report decides: an ASan error ends the process, a leak report before it was
+        // the oracle's
+        let both = format!("{LSAN_CALLER}{ASAN_HEAP}");
+        assert_eq!(parse_asan_report(&both).unwrap().kind, LEAK_REPORT_TYPE);
+        let both = format!("{ASAN_HEAP}{LSAN_CALLER}");
+        assert_eq!(
+            parse_asan_report(&both).unwrap().kind,
+            "heap-buffer-overflow"
+        );
+    }
+
+    /// A leak found by the oracle aborts the child: a crash whose ASan report is a memory leak.
+    #[test]
+    fn a_leak_is_a_crash_of_type_memory_leak() {
+        let outcome = outcome_of(RawStatus::Signaled("SIGABRT".into()), None, LSAN_STACK);
+        assert!(outcome.is_objective());
+        let signature = outcome.signature().unwrap();
+        assert_eq!(signature.kind, OracleKind::Crash);
+        assert_eq!(signature.signal.as_deref(), Some("SIGABRT"));
+        assert_eq!(signature.asan.as_deref(), Some(LEAK_REPORT_TYPE));
+        assert!(outcome
+            .to_string()
+            .starts_with("crash (SIGABRT), ASan memory-leak in CRYPTO_malloc"));
+    }
 
     #[test]
     fn asan_reports_give_their_type_and_first_frames() {
