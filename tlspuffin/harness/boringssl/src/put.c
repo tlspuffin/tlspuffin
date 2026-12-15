@@ -1,4 +1,3 @@
-#include <ctype.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -16,6 +15,7 @@
 
 #include <claim-interface.h>
 #include <puffin/tls.h>
+#include <puffin/tls_config.h>
 
 #include "bindings.h"
 #include "claims.h"
@@ -329,232 +329,21 @@ static void boringssl_msg_callback(int write_p,
 }
 
 // ---------------------------------------------------------------------------
-// IANA cipher name mapping (same pattern as the LibreSSL harness).
-//
-// BoringSSL's SSL_CTX_set_cipher_list() silently ignores IANA-format TLS 1.2
-// cipher names like "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384".  We must convert
-// them to OpenSSL-style names like "ECDHE-RSA-AES256-GCM-SHA384".
+// Configuration of the agent: the lists of code points of the descriptor (tls.h)
 // ---------------------------------------------------------------------------
 
-#define CIPHER_LIST_MAX 8192
+// The options of the descriptor this harness handles: role, version, the two authentications, the
+// four lists.
+PUFFIN_TLS_OPTIONS_HANDLED(8);
 
-static bool is_numeric_token(const char *token)
+static bool boringssl_set_cipher_list(void *ssl_ctx, const char *names)
 {
-    if (token == NULL || token[0] == '\0')
-    {
-        return false;
-    }
-
-    for (const unsigned char *p = (const unsigned char *)token; *p != '\0'; ++p)
-    {
-        if (!isdigit(*p))
-        {
-            return false;
-        }
-    }
-
-    return true;
+    return SSL_CTX_set_cipher_list(ssl_ctx, names) == 1;
 }
 
-static bool bssl_append_str(char *out, size_t out_len, size_t *offset, const char *s)
+static bool boringssl_set_groups_list(void *ssl_ctx, const char *names)
 {
-    size_t s_len = strlen(s);
-    if (*offset + s_len + 1 > out_len)
-    {
-        return false;
-    }
-    memcpy(out + *offset, s, s_len);
-    *offset += s_len;
-    out[*offset] = '\0';
-    return true;
-}
-
-static bool bssl_append_char(char *out, size_t out_len, size_t *offset, char c)
-{
-    if (*offset + 2 > out_len)
-    {
-        return false;
-    }
-    out[*offset] = c;
-    *offset += 1;
-    out[*offset] = '\0';
-    return true;
-}
-
-// Convert a TLS 1.2 IANA cipher name (e.g. TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
-// into the OpenSSL cipher alias (e.g. ECDHE-RSA-AES128-GCM-SHA256).
-static bool map_tls12_iana_cipher_name(const char *iana, char *out, size_t out_len)
-{
-    if (iana == NULL || out == NULL || out_len == 0)
-    {
-        return false;
-    }
-
-    const char *prefix = "TLS_";
-    const char *with_sep = "_WITH_";
-    if (strncmp(iana, prefix, strlen(prefix)) != 0)
-    {
-        return false;
-    }
-
-    const char *with_pos = strstr(iana, with_sep);
-    if (with_pos == NULL)
-    {
-        return false;
-    }
-
-    size_t lhs_len = (size_t)(with_pos - (iana + strlen(prefix)));
-    const char *rhs = with_pos + strlen(with_sep);
-    if (lhs_len == 0 || rhs[0] == '\0' || lhs_len >= 128)
-    {
-        return false;
-    }
-
-    char lhs[128] = {0};
-    memcpy(lhs, iana + strlen(prefix), lhs_len);
-
-    char rhs_copy[256] = {0};
-    if (strlen(rhs) >= sizeof(rhs_copy))
-    {
-        return false;
-    }
-    memcpy(rhs_copy, rhs, strlen(rhs));
-
-    out[0] = '\0';
-    size_t offset = 0;
-
-    // Key-exchange/auth part: ECDHE_RSA -> ECDHE-RSA
-    for (size_t i = 0; i < lhs_len; ++i)
-    {
-        char ch = lhs[i] == '_' ? '-' : lhs[i];
-        if (!bssl_append_char(out, out_len, &offset, ch))
-        {
-            return false;
-        }
-    }
-    if (!bssl_append_char(out, out_len, &offset, '-'))
-    {
-        return false;
-    }
-
-    char *tokens[32] = {0};
-    size_t token_count = 0;
-    char *saveptr = NULL;
-    for (char *tok = strtok_r(rhs_copy, "_", &saveptr); tok != NULL;
-         tok = strtok_r(NULL, "_", &saveptr))
-    {
-        if (token_count >= (sizeof(tokens) / sizeof(tokens[0])))
-        {
-            return false;
-        }
-        tokens[token_count++] = tok;
-    }
-
-    if (token_count == 0)
-    {
-        return false;
-    }
-
-    size_t i = 0;
-    if (token_count >= 2 &&
-        ((strcmp(tokens[0], "AES") == 0) || (strcmp(tokens[0], "CAMELLIA") == 0) ||
-         (strcmp(tokens[0], "ARIA") == 0)) &&
-        is_numeric_token(tokens[1]))
-    {
-        // AES_128 -> AES128, CAMELLIA_256 -> CAMELLIA256, etc.
-        if (!bssl_append_str(out, out_len, &offset, tokens[0]) ||
-            !bssl_append_str(out, out_len, &offset, tokens[1]))
-        {
-            return false;
-        }
-        i = 2;
-    }
-    else
-    {
-        if (!bssl_append_str(out, out_len, &offset, tokens[0]))
-        {
-            return false;
-        }
-        i = 1;
-    }
-
-    for (; i < token_count; ++i)
-    {
-        if (strcmp(tokens[i], "CCM") == 0 && (i + 1) < token_count &&
-            strcmp(tokens[i + 1], "8") == 0)
-        {
-            if (!bssl_append_str(out, out_len, &offset, "-CCM8"))
-            {
-                return false;
-            }
-            ++i;
-            continue;
-        }
-
-        if (!bssl_append_char(out, out_len, &offset, '-') ||
-            !bssl_append_str(out, out_len, &offset, tokens[i]))
-        {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-// Translate a colon-separated TLS 1.2 cipher list; unknown entries are preserved as-is.
-static void map_tls12_iana_cipher_list(const char *input, char *output, size_t output_len)
-{
-    if (output_len == 0)
-    {
-        return;
-    }
-
-    output[0] = '\0';
-    if (input == NULL)
-    {
-        return;
-    }
-
-    char input_copy[CIPHER_LIST_MAX] = {0};
-    size_t input_len = strlen(input);
-    if (input_len >= sizeof(input_copy))
-    {
-        snprintf(output, output_len, "%s", input);
-        return;
-    }
-    memcpy(input_copy, input, input_len);
-
-    size_t out_off = 0;
-    bool first = true;
-    char *saveptr = NULL;
-    for (char *tok = strtok_r(input_copy, ":", &saveptr); tok != NULL;
-         tok = strtok_r(NULL, ":", &saveptr))
-    {
-        if (tok[0] == '\0')
-        {
-            continue;
-        }
-
-        char mapped[256] = {0};
-        const char *chosen = tok;
-        if (map_tls12_iana_cipher_name(tok, mapped, sizeof(mapped)))
-        {
-            chosen = mapped;
-        }
-
-        if (!first)
-        {
-            if (!bssl_append_char(output, output_len, &out_off, ':'))
-            {
-                break;
-            }
-        }
-        if (!bssl_append_str(output, output_len, &out_off, chosen))
-        {
-            break;
-        }
-        first = false;
-    }
+    return SSL_CTX_set1_groups_list(ssl_ctx, names) == 1;
 }
 
 #ifdef SSL_CIPHER_FLAG_EQUAL_PREFERENCE_WITH_NEXT
@@ -562,73 +351,38 @@ static void map_tls12_iana_cipher_list(const char *input, char *output, size_t o
 // came with SSL_CIPHER_FLAG_EQUAL_PREFERENCE_WITH_NEXT; BORINGSSL_API_VERSION did not change).
 // Before, BoringSSL used its default list only, and its builder does not declare
 // allow_setting_tls13_ciphers.
-
-// The protocol ID of a TLS 1.3 suite named as in cipher_string_tls13 (IANA name or OpenSSL's TLS13-
-// alias), 0 for any other name: the TLS 1.2 suites of a mixed list, the suites BoringSSL lacks
-// (CCM).
-static uint16_t tls13_cipher_id(const char *name)
-{
-    static const struct
-    {
-        const char *iana;
-        const char *alias;
-        uint16_t id;
-    } TLS13_CIPHERS[] = {
-        {"TLS_AES_128_GCM_SHA256", "TLS13-AES-128-GCM-SHA256", SSL_CIPHER_AES_128_GCM_SHA256},
-        {"TLS_AES_256_GCM_SHA384", "TLS13-AES-256-GCM-SHA384", SSL_CIPHER_AES_256_GCM_SHA384},
-        {"TLS_CHACHA20_POLY1305_SHA256",
-         "TLS13-CHACHA20-POLY1305-SHA256",
-         SSL_CIPHER_CHACHA20_POLY1305_SHA256},
-    };
-
-    for (size_t i = 0; i < sizeof(TLS13_CIPHERS) / sizeof(TLS13_CIPHERS[0]); ++i)
-    {
-        if (strcmp(name, TLS13_CIPHERS[i].iana) == 0 || strcmp(name, TLS13_CIPHERS[i].alias) == 0)
-        {
-            return TLS13_CIPHERS[i].id;
-        }
-    }
-    return 0;
-}
-
-// Sets the TLS 1.3 suites of <ssl_ctx> to those of the descriptor's cipher_string_tls13, in its
-// order, each once. A client offers them in that order. A server puts them all in one
-// equal-preference group: it accepts any of them and follows the client's order, as OpenSSL's
+//
+// Sets the TLS 1.3 suites of <ssl_ctx> to those of the descriptor that BoringSSL has, in order,
+// each once; the others are logged. A client offers them in that order. A server puts them all in
+// one equal-preference group: it accepts any of them and follows the client's order, as OpenSSL's
 // server does by default (and BoringSSL's default list for AES-128 and AES-256); without the flags
-// it would impose its own order. A list without any TLS 1.3 suite keeps BoringSSL's default list
-// (patched at build time: AES-256-GCM first). Returns false when the list is too long or BoringSSL
-// refuses it.
+// it would impose its own order. Returns false when BoringSSL has none of them, or refuses them.
 static bool boringssl_set_tls13_ciphers(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
 {
-    const char *list = descriptor->cipher_string_tls13;
-    if (list == NULL)
+    const TLS_CODEPOINT_LIST *list = &descriptor->cipher_suites_tls13;
+    if (!list->is_set)
     {
         return true;
     }
 
-    char list_copy[CIPHER_LIST_MAX] = {0};
-    size_t list_len = strlen(list);
-    if (list_len >= sizeof(list_copy))
-    {
-        _log(PUFFIN.error, "TLS 1.3 cipher list too long (%zu bytes)", list_len);
-        return false;
-    }
-    memcpy(list_copy, list, list_len);
-
     uint16_t ids[8] = {0};
     uint32_t flags[8] = {0};
     size_t count = 0;
-    char *saveptr = NULL;
-    for (char *tok = strtok_r(list_copy, ":", &saveptr); tok != NULL;
-         tok = strtok_r(NULL, ":", &saveptr))
+    for (size_t i = 0; i < list->length; ++i)
     {
-        uint16_t id = tls13_cipher_id(tok);
-        bool seen = false;
-        for (size_t i = 0; i < count; ++i)
+        uint16_t id = list->items[i].id;
+        const SSL_CIPHER *cipher = SSL_get_cipher_by_value(id);
+        if (cipher == NULL || SSL_CIPHER_get_min_version(cipher) < TLS1_3_VERSION)
         {
-            seen = seen || ids[i] == id;
+            _log(PUFFIN.debug, "BoringSSL has no TLS 1.3 suite 0x%04x: left out", id);
+            continue;
         }
-        if (id == 0 || seen || count == sizeof(ids) / sizeof(ids[0]))
+        bool seen = false;
+        for (size_t j = 0; j < count; ++j)
+        {
+            seen = seen || ids[j] == id;
+        }
+        if (seen || count == sizeof(ids) / sizeof(ids[0]))
         {
             continue;
         }
@@ -639,19 +393,105 @@ static bool boringssl_set_tls13_ciphers(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRI
 
     if (count == 0)
     {
-        _log(PUFFIN.debug, "no TLS 1.3 suite in '%s': BoringSSL's default list", list);
-        return true;
+        _log(PUFFIN.error, "TLS 1.3 cipher suites: BoringSSL has none of the list");
+        return false;
     }
     flags[count - 1] = 0; // the last suite ends the group
 
     if (!SSL_CTX_set1_tls13_ciphers(ssl_ctx, ids, descriptor->role == SERVER ? flags : NULL, count))
     {
-        _log(PUFFIN.error, "SSL_CTX_set1_tls13_ciphers failed for '%s'", list);
+        _log(PUFFIN.error, "SSL_CTX_set1_tls13_ciphers failed");
         return false;
     }
     return true;
 }
 #endif
+
+// Sets the signature schemes of <ssl_ctx>, those it verifies and those it signs with, to those of
+// <list> that BoringSSL takes, by code point; the others are logged. Returns false when it takes
+// none.
+static bool boringssl_set_signature_schemes(SSL_CTX *ssl_ctx, const TLS_CODEPOINT_LIST *list)
+{
+    uint16_t ids[64] = {0};
+    size_t count = 0;
+    for (size_t i = 0; i < list->length; ++i)
+    {
+        uint16_t id = list->items[i].id;
+        // a scheme BoringSSL does not take, alone, is left out
+        if (count == sizeof(ids) / sizeof(ids[0]) ||
+            !SSL_CTX_set_verify_algorithm_prefs(ssl_ctx, &id, 1) ||
+            !SSL_CTX_set_signing_algorithm_prefs(ssl_ctx, &id, 1))
+        {
+            _log(PUFFIN.debug, "BoringSSL does not take the signature scheme 0x%04x: left out", id);
+            continue;
+        }
+        ids[count++] = id;
+    }
+    if (count == 0 || !SSL_CTX_set_verify_algorithm_prefs(ssl_ctx, ids, count) ||
+        !SSL_CTX_set_signing_algorithm_prefs(ssl_ctx, ids, count))
+    {
+        _log(PUFFIN.error, "signature schemes: BoringSSL takes none of the list");
+        return false;
+    }
+    return true;
+}
+
+// Applies the lists of <descriptor> to <ssl_ctx> (see TLS_CODEPOINT_LIST). Returns false when a
+// list cannot be applied: the agent would not have its configuration.
+static bool boringssl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    // Both lists of suites, whatever the versions of the agent (as before the lists), but an empty
+    // list of a version the agent does not enable; only a list of a version the agent enables
+    // makes the creation fail when BoringSSL knows none of it.
+    // TLS 1.2 suites by OpenSSL's names (BoringSSL ignores the IANA names)
+    bool tls12 = descriptor->tls_version != V1_3;
+    if ((tls12 || descriptor->cipher_suites_tls12.length > 0) &&
+        !puffin_apply_names(ssl_ctx,
+                            &descriptor->cipher_suites_tls12,
+                            true,
+                            ':',
+                            boringssl_set_cipher_list,
+                            "TLS 1.2 cipher suites") &&
+        tls12)
+    {
+        return false;
+    }
+
+#ifdef SSL_CIPHER_FLAG_EQUAL_PREFERENCE_WITH_NEXT
+    bool tls13 = descriptor->tls_version != V1_2;
+    if ((tls13 || descriptor->cipher_suites_tls13.length > 0) &&
+        !boringssl_set_tls13_ciphers(ssl_ctx, descriptor) && tls13)
+    {
+        return false;
+    }
+#else
+    _log(PUFFIN.debug, "this BoringSSL cannot set the TLS 1.3 suites: its default list is used");
+#endif
+
+    if (descriptor->groups.is_set)
+    {
+        if (!puffin_apply_names(ssl_ctx,
+                                &descriptor->groups,
+                                true,
+                                ':',
+                                boringssl_set_groups_list,
+                                "groups"))
+        {
+            return false;
+        }
+    }
+    else
+    {
+        SSL_CTX_set1_groups_list(ssl_ctx, "X25519:P-256:P-384");
+    }
+
+    if (descriptor->signature_schemes.is_set &&
+        !boringssl_set_signature_schemes(ssl_ctx, &descriptor->signature_schemes))
+    {
+        return false;
+    }
+    return true;
+}
 
 // ---------------------------------------------------------------------------
 // Agent creation
@@ -695,40 +535,10 @@ static SSL_CTX *configure_common(const TLS_AGENT_DESCRIPTOR *descriptor)
     // on the first execution (they would be absent on reset runs, shifting RNG).
     SSL_CTX_set_tlsext_ticket_keys(ssl_ctx, FIXED_TICKET_KEYS, sizeof(FIXED_TICKET_KEYS));
 
-    // Cipher configuration.
-    // BoringSSL's SSL_CTX_set_cipher_list() silently ignores IANA-format TLS 1.2
-    // cipher names.  We map them to OpenSSL-style names first.
-    if (descriptor->cipher_string_tls12 != NULL)
-    {
-        char mapped_cipher_list[CIPHER_LIST_MAX] = {0};
-        map_tls12_iana_cipher_list(descriptor->cipher_string_tls12,
-                                   mapped_cipher_list,
-                                   sizeof(mapped_cipher_list));
-        SSL_CTX_set_cipher_list(ssl_ctx, mapped_cipher_list);
-    }
-
-#ifdef SSL_CIPHER_FLAG_EQUAL_PREFERENCE_WITH_NEXT
-    if (!boringssl_set_tls13_ciphers(ssl_ctx, descriptor))
+    if (!boringssl_apply_config(ssl_ctx, descriptor))
     {
         SSL_CTX_free(ssl_ctx);
         return NULL;
-    }
-#endif
-
-    // Groups / curves
-    if (descriptor->group_list != NULL)
-    {
-        SSL_CTX_set1_groups_list(ssl_ctx, descriptor->group_list);
-    }
-    else
-    {
-        SSL_CTX_set1_groups_list(ssl_ctx, "X25519:P-256:P-384");
-    }
-
-    // Signature algorithms
-    if (descriptor->sigalgs_list != NULL)
-    {
-        SSL_CTX_set1_sigalgs_list(ssl_ctx, descriptor->sigalgs_list);
     }
 
     return ssl_ctx;
