@@ -724,12 +724,16 @@ pub fn _seed_server_attacker_full_transcripts(
 
     let certificate_verify = term! {
         fn_certificate_verify(
-            fn_rsa_pss_signature_algorithm,
+            fn_sig_scheme_rsa_pss_sha256,
             (fn_payload_u16(
-                (fn_rsa_sign_server(
-                    (@certificate_transcript),
+                (fn_sign(
+                    fn_sig_scheme_rsa_pss_sha256,
                     fn_alice_key,
-                    fn_rsa_pss_signature_algorithm
+                    (fn_certificate_verify_content13(
+                        (@certificate_transcript),
+                        fn_cipher_suite13_aes_128_gcm_sha256,
+                        fn_false
+                    ))
                 ))
             ))
         )
@@ -928,12 +932,16 @@ pub fn seed_server_attacker(client: AgentName) -> Trace<TLSProtocolTypes> {
 
     let certificate_verify = term! {
         fn_certificate_verify(
-            fn_rsa_pss_signature_algorithm,
+            fn_sig_scheme_rsa_pss_sha256,
             (fn_payload_u16(
-                (fn_rsa_sign_server(
-                    (fn_claimed_transcript(((client, 0)), fn_transcript_point_certificate)),
+                (fn_sign(
+                    fn_sig_scheme_rsa_pss_sha256,
                     fn_alice_key,
-                    fn_rsa_pss_signature_algorithm
+                    (fn_certificate_verify_content13(
+                        (fn_claimed_transcript(((client, 0)), fn_transcript_point_certificate)),
+                        fn_cipher_suite13_aes_128_gcm_sha256,
+                        fn_false
+                    ))
                 ))
             ))
         )
@@ -1066,12 +1074,16 @@ pub fn seed_server_attacker_full_coalesced(client: AgentName) -> Trace<TLSProtoc
 
     let certificate_verify = term! {
         fn_certificate_verify(
-            fn_rsa_pss_signature_algorithm,
+            fn_sig_scheme_rsa_pss_sha256,
             (fn_payload_u16(
-                (fn_rsa_sign_server(
-                    (@certificate_transcript),
+                (fn_sign(
+                    fn_sig_scheme_rsa_pss_sha256,
                     fn_alice_key,
-                    fn_rsa_pss_signature_algorithm
+                    (fn_certificate_verify_content13(
+                        (@certificate_transcript),
+                        fn_cipher_suite13_aes_128_gcm_sha256,
+                        fn_false
+                    ))
                 ))
             ))
         )
@@ -1257,12 +1269,16 @@ pub fn seed_server_attacker_with_hello_retry_request(client: AgentName) -> Trace
 
     let certificate_verify = term! {
         fn_certificate_verify(
-            fn_rsa_pss_signature_algorithm,
+            fn_sig_scheme_rsa_pss_sha256,
             (fn_payload_u16(
-                (fn_rsa_sign_server(
-                    (@certificate_transcript),
+                (fn_sign(
+                    fn_sig_scheme_rsa_pss_sha256,
                     fn_alice_key,
-                    fn_rsa_pss_signature_algorithm
+                    (fn_certificate_verify_content13(
+                        (@certificate_transcript),
+                        fn_cipher_suite13_aes_128_gcm_sha256,
+                        fn_false
+                    ))
                 ))
             ))
         )
@@ -1468,12 +1484,16 @@ pub fn seed_client_attacker_auth(server: AgentName) -> Trace<TLSProtocolTypes> {
 
     let certificate_verify = term! {
         fn_certificate_verify(
-            fn_rsa_pss_signature_algorithm,
+            fn_sig_scheme_rsa_pss_sha256,
             (fn_payload_u16(
-                (fn_rsa_sign_client(
-                    (fn_claimed_transcript(((server, 0)), fn_transcript_point_certificate)),
+                (fn_sign(
+                    fn_sig_scheme_rsa_pss_sha256,
                     fn_bob_key,
-                    fn_rsa_pss_signature_algorithm
+                    (fn_certificate_verify_content13(
+                        (fn_claimed_transcript(((server, 0)), fn_transcript_point_certificate)),
+                        fn_cipher_suite13_aes_128_gcm_sha256,
+                        fn_true
+                    ))
                 ))
             ))
         )
@@ -1726,7 +1746,7 @@ pub fn _seed_client_attacker12(
     let server_hello_transcript = term! {
         fn_append_transcript(
             (fn_append_transcript(
-                fn_new_transcript12,
+                fn_new_transcript,
                 (@client_hello) // ClientHello
             )),
             ((server, 0)[Some(TlsQueryMatcher::Handshake(Some(HandshakeType::ServerHello)))]) // plaintext ServerHello
@@ -1850,7 +1870,7 @@ pub fn _seed_server_attacker12(
     let server_hello_transcript = term! {
         fn_append_transcript(
             (fn_append_transcript(
-                fn_new_transcript12,
+                fn_new_transcript,
                 ((client, 0)[Some(TlsQueryMatcher::Handshake(Some(HandshakeType::ClientHello)))]) // ClientHello
             )),
             (@server_hello) // plaintext ServerHello
@@ -1873,13 +1893,29 @@ pub fn _seed_server_attacker12(
         )
     };
 
+    let ecdh_params = term! {
+        fn_ecdh_params12(
+            fn_named_group_secp384r1,
+            (fn_new_pubkey12(fn_named_group_secp384r1))
+        )
+    };
+
     let server_key_exchange = term! {
         fn_server_key_exchange(
-            (fn_sign_rsa_ecdhe_server_key_exchange12(
-                fn_named_group_secp384r1,
-                ((client, 0)),
-                fn_new_random,
-                fn_alice_key
+            (fn_server_key_exchange_body12(
+                (@ecdh_params),
+                fn_sig_scheme_rsa_pkcs1_sha256,
+                (fn_payload_u16(
+                    (fn_sign(
+                        fn_sig_scheme_rsa_pkcs1_sha256,
+                        fn_alice_key,
+                        (fn_server_key_exchange_signed_content12(
+                            ((client, 0)),
+                            fn_new_random,
+                            (@ecdh_params)
+                        ))
+                    ))
+                ))
             ))
         )
     };
