@@ -8,6 +8,7 @@ use puffin::algebra::{DYTerm, Term};
 use puffin::trace::{Action, InputAction, OutputAction, Precomputation, Step, Trace};
 use puffin::{input_action, term};
 
+use crate::claims::TranscriptPoint;
 use crate::protocol::{
     AgentType, MessageFlight, TLSDescriptorConfig, TLSProtocolBehavior, TLSProtocolTypes,
     TLSVersion,
@@ -38,6 +39,7 @@ pub fn create_corpus(
         seed_session_resumption_dhe: put.supports("tls13") && put.supports("tls13_session_resumption"),
         seed_session_resumption_ke: put.supports("tls13") && put.supports("tls13_session_resumption") && put.supports("psk_ke_support"),
         // Server Attackers
+        seed_server_attacker: put.supports("tls13"),
         seed_server_attacker_full: put.supports("tls13"),
         seed_server_attacker_full_coalesced: put.supports("tls13"),
         seed_server_attacker_with_hello_retry_request : put.supports("tls13"),
@@ -637,6 +639,17 @@ pub fn seed_successful_with_tickets(
 
 // TODO: `[BAD_DECRYPT] [DECRYPTION_FAILED_OR_BAD_RECORD_MAC]` error with BoringSSL
 pub fn seed_server_attacker_full(client: AgentName) -> Trace<TLSProtocolTypes> {
+    _seed_server_attacker_full_transcripts(client).0
+}
+
+/// [`seed_server_attacker_full`], and the transcript the attacker rebuilds at each point of the
+/// handshake up to its Finished: the transcripts the client should claim.
+pub fn _seed_server_attacker_full_transcripts(
+    client: AgentName,
+) -> (
+    Trace<TLSProtocolTypes>,
+    Vec<(TranscriptPoint, Term<TLSProtocolTypes>)>,
+) {
     let curve = term! {
         fn_get_any_client_curve(
             ((client, 0)[Some(TlsQueryMatcher::Handshake(Some(HandshakeType::ClientHello)))])
@@ -744,7 +757,14 @@ pub fn seed_server_attacker_full(client: AgentName) -> Trace<TLSProtocolTypes> {
         )
     };
 
-    Trace {
+    let server_finished_transcript = term! {
+        fn_append_transcript(
+            (@certificate_verify_transcript),
+            (@server_finished) // plaintext server Finished
+        )
+    };
+
+    let trace = Trace {
         prior_traces: vec![],
         descriptors: vec![AgentDescriptor::from_config(
             client,
@@ -829,6 +849,143 @@ pub fn seed_server_attacker_full(client: AgentName) -> Trace<TLSProtocolTypes> {
                     }
                 }),
             },
+        ],
+        ..Default::default()
+    };
+
+    (
+        trace,
+        vec![
+            (TranscriptPoint::ServerHello, server_hello_transcript),
+            (TranscriptPoint::Certificate, certificate_transcript),
+            (
+                TranscriptPoint::CertificateVerify,
+                certificate_verify_transcript,
+            ),
+            (TranscriptPoint::ServerFinished, server_finished_transcript),
+        ],
+    )
+}
+
+/// [`seed_server_attacker_full`] without rebuilding the transcript: the attacker, a TLS 1.3
+/// server, takes the transcripts the client claims (`fn_claimed_transcript`), the counterpart of
+/// [`seed_client_attacker`]. It sends one message per step, so that the client claims the
+/// transcript up to a message before the attacker needs it: CH..SH for the handshake keys,
+/// CH..Certificate for the CertificateVerify, CH..CertificateVerify for the Finished.
+pub fn seed_server_attacker(client: AgentName) -> Trace<TLSProtocolTypes> {
+    let curve = term! {
+        fn_get_any_client_curve(
+            ((client, 0)[Some(TlsQueryMatcher::Handshake(Some(HandshakeType::ClientHello)))])
+        )
+    };
+
+    let server_hello = term! {
+          fn_server_hello(
+            fn_protocol_version12,
+            fn_new_random,
+            ((client, 0)[Some(TlsQueryMatcher::Handshake(Some(HandshakeType::ClientHello)))]),
+            fn_cipher_suite13_aes_128_gcm_sha256,
+            fn_compression,
+            (fn_server_extensions_make(
+              (fn_server_extensions_append(
+                  (fn_server_extensions_append(
+                      fn_server_extensions_new,
+                      (fn_key_share_server_extension(
+                          (fn_key_share_deterministic((@curve)))
+                      ))
+                  )),
+                  fn_supported_versions13_server_extension
+            ))))
+        )
+    };
+
+    // CH..SH, as the client claims it once it handled the ServerHello
+    let server_hello_transcript = term! {
+        fn_claimed_transcript(((client, 0)), fn_transcript_point_server_hello)
+    };
+
+    let encrypted_extensions = term! {
+        fn_encrypted_extensions(
+            fn_server_extensions_new
+        )
+    };
+
+    let certificate = term! {
+        fn_certificate13(
+            (fn_payload_u8((fn_empty_bytes_vec))),
+            (fn_certificate_entries_make(
+                (fn_chain_append_certificate_entry(
+                  fn_empty_certificate_chain,
+                  (fn_certificate_entry_extensions(
+                    fn_alice_cert,
+                    (fn_cert_extensions_make(
+                        fn_cert_extensions_new
+                    ))
+            ))))
+            ))
+        )
+    };
+
+    let certificate_verify = term! {
+        fn_certificate_verify(
+            fn_rsa_pss_signature_algorithm,
+            (fn_payload_u16(
+                (fn_rsa_sign_server(
+                    (fn_claimed_transcript(((client, 0)), fn_transcript_point_certificate)),
+                    fn_alice_key,
+                    fn_rsa_pss_signature_algorithm
+                ))
+            ))
+        )
+    };
+
+    let server_finished = term! {
+        fn_finished(
+            (fn_verify_data_server(
+                (fn_claimed_transcript(((client, 0)), fn_transcript_point_certificate_verify)),
+                (@server_hello_transcript),
+                (fn_get_client_key_share(((client, 0)), (@curve))),
+                (@curve),
+                fn_no_psk,
+                fn_new_random,
+                fn_cipher_suite13_aes_128_gcm_sha256
+            ))
+        )
+    };
+
+    let encrypt = |message: Term<TLSProtocolTypes>, sequence: Term<TLSProtocolTypes>| {
+        term! {
+            fn_encrypt_handshake(
+                (@message),
+                (@server_hello_transcript),
+                (fn_get_client_key_share(((client, 0)), (@curve))),
+                fn_no_psk,
+                (@curve),
+                fn_false,
+                (@sequence),
+                fn_new_random,
+                fn_cipher_suite13_aes_128_gcm_sha256
+            )
+        }
+    };
+
+    Trace {
+        prior_traces: vec![],
+        descriptors: vec![AgentDescriptor::from_config(
+            client,
+            TLSDescriptorConfig {
+                tls_version: TLSVersion::V1_3,
+                typ: AgentType::Client,
+                ..TLSDescriptorConfig::default()
+            },
+        )],
+        steps: vec![
+            OutputAction::new_step(client),
+            InputAction::new_step(client, server_hello),
+            InputAction::new_step(client, encrypt(encrypted_extensions, term! { fn_seq_0 })),
+            InputAction::new_step(client, encrypt(certificate, term! { fn_seq_1 })),
+            InputAction::new_step(client, encrypt(certificate_verify, term! { fn_seq_2 })),
+            InputAction::new_step(client, encrypt(server_finished, term! { fn_seq_3 })),
         ],
         ..Default::default()
     }
@@ -2172,6 +2329,30 @@ pub fn _seed_client_attacker_full(
     Term<TLSProtocolTypes>,
     Term<TLSProtocolTypes>,
 ) {
+    let (trace, transcripts) = _seed_client_attacker_full_transcripts(server);
+    let at = |point| {
+        transcripts
+            .iter()
+            .find(|(p, _)| *p == point)
+            .map(|(_, transcript)| transcript.clone())
+            .unwrap()
+    };
+    (
+        trace,
+        at(TranscriptPoint::ServerHello),
+        at(TranscriptPoint::ServerFinished),
+        at(TranscriptPoint::ClientFinished),
+    )
+}
+
+/// [`seed_client_attacker_full`], and the transcript the attacker rebuilds at each point of the
+/// handshake: the transcripts the server should claim.
+pub fn _seed_client_attacker_full_transcripts(
+    server: AgentName,
+) -> (
+    Trace<TLSProtocolTypes>,
+    Vec<(TranscriptPoint, Term<TLSProtocolTypes>)>,
+) {
     let client_hello = term! {
           fn_client_hello(
             fn_protocol_version12,
@@ -2363,11 +2544,23 @@ pub fn _seed_client_attacker_full(
         ..Default::default()
     };
 
+    let client_hello_transcript = term! {
+        fn_append_transcript(fn_new_transcript, (@client_hello))
+    };
+
     (
         trace,
-        server_hello_transcript,
-        server_finished_transcript,
-        client_finished_transcript,
+        vec![
+            (TranscriptPoint::ClientHello, client_hello_transcript),
+            (TranscriptPoint::ServerHello, server_hello_transcript),
+            (TranscriptPoint::Certificate, server_certificate_transcript),
+            (
+                TranscriptPoint::CertificateVerify,
+                server_certificate_verify_transcript,
+            ),
+            (TranscriptPoint::ServerFinished, server_finished_transcript),
+            (TranscriptPoint::ClientFinished, client_finished_transcript),
+        ],
     )
 }
 
@@ -2890,6 +3083,16 @@ pub mod tests {
     fn test_seed_server_attacker12(put: &str) {
         let runner = default_runner_for(put);
         let trace = seed_server_attacker12.build_trace();
+
+        let ctx = runner.execute(trace, &mut 0).unwrap();
+
+        assert!(ctx.agents_successful());
+    }
+
+    #[apply(test_puts, filter = all(tls13))]
+    fn test_seed_server_attacker(put: &str) {
+        let runner = default_runner_for(put);
+        let trace = seed_server_attacker.build_trace();
 
         let ctx = runner.execute(trace, &mut 0).unwrap();
 
