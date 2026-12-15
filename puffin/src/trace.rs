@@ -772,12 +772,22 @@ pub struct Trace<PT: ProtocolTypes> {
     pub metadata_trace: MetadataTrace,
 }
 
-/// Identify a step and a (prior) trace
-#[derive(Clone, Debug, Deserialize, Serialize, Hash, PartialEq, Eq, Comparable)]
+/// Identify a step of a trace or of one of its prior traces.
+///
+/// The sub-traces of a trace (the trace and its prior traces, recursively) are numbered in the
+/// order they execute: the prior traces of a trace, in order and each with its own prior traces
+/// first, run before the trace that holds them, so the trace itself has the last number (see
+/// [`Trace::sub_traces`]). The same number dates the knowledge and the claims of an execution and
+/// addresses the steps the mutations change ([`crate::fuzzer::utils::TracePath`]).
+///
+/// The order of the fields makes the derived order the order of execution.
+#[derive(
+    Clone, Copy, Debug, Deserialize, Serialize, Hash, PartialEq, Eq, PartialOrd, Ord, Comparable,
+)]
 pub struct StepNumber {
-    /// identify the trace (allow to differentiate between prior traces)
+    /// The number of the sub-trace, see above
     pub trace: usize,
-    /// The step number in the trace
+    /// The index of the step in the steps of that sub-trace
     pub step: usize,
 }
 
@@ -1153,6 +1163,124 @@ impl<PT: ProtocolTypes> StepExecution<PT> {
 /// server or client role and a specific TLs version. Essentially they are an [`Agent`] without a
 /// stream.
 impl<PT: ProtocolTypes> Trace<PT> {
+    /// The trace and its prior traces, recursively, in the order they execute: the prior traces of
+    /// a trace, each with its own prior traces first, then the trace itself. The index of a
+    /// sub-trace in this list is its number, the `trace` of a [`StepNumber`]; the trace itself is
+    /// the last one.
+    #[must_use]
+    pub fn sub_traces(&self) -> Vec<&Self> {
+        let mut sub_traces = Vec::with_capacity(1 + self.prior_traces.len());
+        self.collect_sub_traces(&mut sub_traces);
+        sub_traces
+    }
+
+    fn collect_sub_traces<'a>(&'a self, sub_traces: &mut Vec<&'a Self>) {
+        for prior in &self.prior_traces {
+            prior.collect_sub_traces(sub_traces);
+        }
+        sub_traces.push(self);
+    }
+
+    /// The number of sub-traces: the trace and its prior traces, recursively.
+    #[must_use]
+    pub fn sub_trace_count(&self) -> usize {
+        1 + self
+            .prior_traces
+            .iter()
+            .map(Self::sub_trace_count)
+            .sum::<usize>()
+    }
+
+    /// The number of the trace itself among its sub-traces (the last one).
+    #[must_use]
+    pub fn main_trace_number(&self) -> usize {
+        self.sub_trace_count() - 1
+    }
+
+    /// The step `step` of the trace itself (not of a prior trace).
+    #[must_use]
+    pub fn main_step_number(&self, step: usize) -> StepNumber {
+        StepNumber::new(self.main_trace_number(), step)
+    }
+
+    /// The sub-trace numbered `number`, see [`Self::sub_traces`].
+    #[must_use]
+    pub fn sub_trace(&self, number: usize) -> Option<&Self> {
+        let mut first = 0;
+        for prior in &self.prior_traces {
+            let count = prior.sub_trace_count();
+            if number < first + count {
+                return prior.sub_trace(number - first);
+            }
+            first += count;
+        }
+        (number == first).then_some(self)
+    }
+
+    /// The sub-trace numbered `number`, see [`Self::sub_traces`].
+    pub fn sub_trace_mut(&mut self, number: usize) -> Option<&mut Self> {
+        let mut first = 0;
+        for index in 0..self.prior_traces.len() {
+            let count = self.prior_traces[index].sub_trace_count();
+            if number < first + count {
+                return self.prior_traces[index].sub_trace_mut(number - first);
+            }
+            first += count;
+        }
+        (number == first).then_some(self)
+    }
+
+    /// The step `number` of a sub-trace, see [`StepNumber`].
+    #[must_use]
+    pub fn step(&self, number: &StepNumber) -> Option<&Step<PT>> {
+        self.sub_trace(number.trace)?.steps.get(number.step)
+    }
+
+    /// The step `number` of a sub-trace, see [`StepNumber`].
+    pub fn step_mut(&mut self, number: &StepNumber) -> Option<&mut Step<PT>> {
+        self.sub_trace_mut(number.trace)?.steps.get_mut(number.step)
+    }
+
+    /// Every step of the trace and of its prior traces, in the order they execute, with its
+    /// number.
+    pub fn numbered_steps(&self) -> impl Iterator<Item = (StepNumber, &Step<PT>)> {
+        self.sub_traces()
+            .into_iter()
+            .enumerate()
+            .flat_map(|(number, sub_trace)| {
+                sub_trace
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .map(move |(step, s)| (StepNumber::new(number, step), s))
+            })
+    }
+
+    /// Every step of the trace and of its prior traces, in the order they execute.
+    pub fn all_steps_mut(&mut self) -> Vec<&mut Step<PT>> {
+        let mut steps = Vec::new();
+        self.collect_steps_mut(&mut steps);
+        steps
+    }
+
+    fn collect_steps_mut<'a>(&'a mut self, steps: &mut Vec<&'a mut Step<PT>>) {
+        let Self {
+            prior_traces,
+            steps: own_steps,
+            ..
+        } = self;
+        for prior in prior_traces {
+            prior.collect_steps_mut(steps);
+        }
+        steps.extend(own_steps.iter_mut());
+    }
+
+    /// The number of steps of the trace and of its prior traces.
+    #[must_use]
+    pub fn total_steps(&self) -> usize {
+        self.sub_traces().iter().map(|t| t.steps.len()).sum()
+    }
+
     /// Recursively collect all agent descriptors from this trace and its prior traces.
     /// This is needed for differential testing: agents in prior traces must also be
     /// mapped to the correct PUT, otherwise they silently fall back to the default.
@@ -1942,6 +2070,108 @@ mod tests {
         assert!(
             !first.same_knowledge(&with(|k| k.data = Box::new(SessionID))),
             "different data"
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod sub_traces {
+    use crate::agent::AgentName;
+    use crate::algebra::test_signature::{fn_seq_0, TestTrace};
+    use crate::term;
+    use crate::trace::{Action, InputAction, Step, StepNumber, Trace};
+
+    /// A trace of `steps` input steps (each `fn_seq_0`) with the given prior traces.
+    pub(crate) fn trace_with(steps: usize, prior_traces: Vec<TestTrace>) -> TestTrace {
+        Trace {
+            descriptors: vec![],
+            steps: (0..steps)
+                .map(|_| Step {
+                    agent: AgentName::first(),
+                    action: Action::Input(InputAction {
+                        precomputations: vec![],
+                        recipe: term! { fn_seq_0 },
+                    }),
+                })
+                .collect(),
+            prior_traces,
+            metadata_trace: Default::default(),
+        }
+    }
+
+    /// `main` (4 steps) has the prior traces `p0` (2 steps, itself with the prior trace `q`, 1
+    /// step) and `p1` (3 steps): they execute as q, p0, p1, main.
+    pub(crate) fn nested_trace() -> TestTrace {
+        trace_with(
+            4,
+            vec![
+                trace_with(2, vec![trace_with(1, vec![])]),
+                trace_with(3, vec![]),
+            ],
+        )
+    }
+
+    #[test]
+    fn sub_traces_are_numbered_in_execution_order() {
+        let main = nested_trace();
+        let q = &main.prior_traces[0].prior_traces[0];
+        let p0 = &main.prior_traces[0];
+        let p1 = &main.prior_traces[1];
+
+        let sub_traces = main.sub_traces();
+        let expected: Vec<&TestTrace> = vec![q, p0, p1, &main];
+        assert_eq!(sub_traces.len(), 4);
+        for (number, (got, want)) in sub_traces.iter().zip(&expected).enumerate() {
+            assert!(std::ptr::eq(*got, *want), "sub-trace {number}");
+            assert!(
+                std::ptr::eq(main.sub_trace(number).unwrap(), *want),
+                "sub_trace({number})"
+            );
+        }
+        assert!(main.sub_trace(4).is_none());
+        assert_eq!(main.sub_trace_count(), 4);
+        assert_eq!(main.main_trace_number(), 3);
+        assert_eq!(main.main_step_number(2), StepNumber::new(3, 2));
+        assert_eq!(main.total_steps(), 1 + 2 + 3 + 4);
+
+        // a trace without prior trace is its only sub-trace, numbered 0
+        let alone = trace_with(2, vec![]);
+        assert_eq!(alone.main_trace_number(), 0);
+        assert!(std::ptr::eq(alone.sub_trace(0).unwrap(), &alone));
+    }
+
+    #[test]
+    fn numbered_steps_follow_the_execution() {
+        let main = nested_trace();
+        let numbers: Vec<StepNumber> = main.numbered_steps().map(|(n, _)| n).collect();
+        let expected: Vec<StepNumber> = [(0, 0), (1, 0), (1, 1), (2, 0), (2, 1), (2, 2)]
+            .into_iter()
+            .chain((0..4).map(|step| (3, step)))
+            .map(|(trace, step)| StepNumber::new(trace, step))
+            .collect();
+        assert_eq!(numbers, expected);
+        assert!(
+            numbers.windows(2).all(|w| w[0] < w[1]),
+            "ordered as executed"
+        );
+
+        for (number, step) in main.numbered_steps() {
+            assert!(std::ptr::eq(main.step(&number).unwrap(), step));
+        }
+        assert!(main.step(&StepNumber::new(0, 1)).is_none());
+        assert!(main.step(&StepNumber::new(4, 0)).is_none());
+
+        let mut main = main;
+        assert_eq!(main.all_steps_mut().len(), 10);
+        // a step reached by number is the one `sub_trace_mut` reaches
+        main.step_mut(&StepNumber::new(2, 1)).unwrap().agent = AgentName::first().next();
+        assert_eq!(
+            main.sub_trace_mut(2).unwrap().steps[1].agent,
+            AgentName::first().next()
+        );
+        assert_eq!(
+            main.prior_traces[1].steps[1].agent,
+            AgentName::first().next()
         );
     }
 }
