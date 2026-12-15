@@ -33,7 +33,7 @@
 //! | FR1 | a PUT going on (any output but DISCONNECT) after an input the tap could not read for what it is: a frame it cannot cut, a sealed packet whose MAC or AEAD tag does not verify, or one that decrypts to a malformed frame. The inputs after it are unknown: the beliefs that depend on them are inconclusive | "Unauthenticated input accepted" / "Malformed input accepted" |
 //! | FR2 | a PUT sends only packets within RFC 4253 §6's bounds, and does not go on (any output but DISCONNECT) after it was delivered one outside them: at least 4 bytes of padding, and a multiple of the cipher's block size or 8 of at least 16 bytes (or the block size); under an AEAD cipher or encrypt-then-MAC, whose length is not encrypted, the packet_length alone is aligned, with no other minimum (RFC 5647 §7.2; OpenSSH). The packet framed, so the oracle goes on judging what follows (`crate::wiretap::Frame`) | "Undersized packet accepted" / "Undersized packet sent" |
 //! | SEC1 | a client sends a credential (O5) only under keys, and only where HA1 held for the key exchange it is sealed under | "Credential leak" |
-//! | SM6 | under strict KEX (both first KEXINITs announce it; OpenSSH `PROTOCOL`), the initial KEX carries only each side's KEXINIT (first), the negotiated method's messages of that side (and the guessed packet a KEXINIT announces, RFC 4253 §7.1), and NEWKEYS. A PUT sending another message (one SM1 allows) breaks it, except an UNIMPLEMENTED answering a breach. After a breach is delivered, the PUT must end the session by the peer's NEWKEYS, and must not go beyond the key exchange before that (libssh ends it at NEWKEYS, which is as safe). (The sequence-number reset is the tap's: a PUT that does not reset fails to decrypt.) | "Out-of-order message sent" / "Out-of-order message accepted" |
+//! | SM6 | under strict KEX (both first KEXINITs announce it; OpenSSH `PROTOCOL`), the initial KEX carries only each side's KEXINIT (first), the negotiated method's messages of that side (and the guessed packet a KEXINIT announces, RFC 4253 §7.1: a method message if the guess is right, anything if it is wrong, since the receiver must then ignore it), and NEWKEYS. A PUT sending another message (one SM1 allows) breaks it, except an UNIMPLEMENTED answering a breach. After a breach is delivered, the PUT must end the session by the peer's NEWKEYS, and must not go beyond the key exchange before that (libssh ends it at NEWKEYS, which is as safe). (The sequence-number reset is the tap's: a PUT that does not reset fails to decrypt.) | "Out-of-order message sent" / "Out-of-order message accepted" |
 //! | SM7 | two-party: for two PUTs of one session (the same session id), the packets each accepted under a key exchange's keys are, in order, a prefix of those its peer sent under them (RFC 4253 §6.4; the Terrapin prefix truncation breaks it) | "Transport integrity violation" |
 //! | HA3, UA3 | two-party: for two PUTs of one session (as SM7 pairs them), every key exchange the client commits under is one the server computed (the same H and K, HA3); every identity the server authenticated is one the client requested there, and the request the client saw answered by USERAUTH_SUCCESS is one the server authenticated (UA3, the rogue-session class). Within one paired session the attacker never knows K, so a disagreement is an integrity failure in either mode | "Authentication disagreement" |
 //! | ORD | the order of a tick is not known and decides: one possible order breaks a rule and another explains the tick, or two that explain it leave different states (see "Order within a tick") | "Ambiguous order" |
@@ -449,6 +449,10 @@ struct StrictKex {
     family: KexFamily,
     own_guess: bool,
     peer_guess: bool,
+    /// The peer's guess is wrong (RFC 4253 §7.1): the two sides prefer different KEX or host-key
+    /// algorithms (OpenSSH's proposals_match). The PUT must then ignore the guessed packet,
+    /// whatever it is.
+    peer_guess_wrong: bool,
 }
 
 impl StrictKex {
@@ -479,11 +483,18 @@ impl StrictKex {
             _ => (None, KexFamily::Unknown),
         };
         let guess = |k: &Option<Kexinit>| k.as_ref().is_some_and(|k| k.first_kex_follows);
+        let guess_wrong = match (&own, &peer) {
+            (Some(o), Some(p)) => {
+                o.kex.first() != p.kex.first() || o.host_key.first() != p.host_key.first()
+            }
+            _ => false,
+        };
         Self {
             method,
             family,
             own_guess: guess(&own),
             peer_guess: guess(&peer),
+            peer_guess_wrong: guess_wrong,
         }
     }
 }
@@ -1051,21 +1062,28 @@ impl State {
         // NEWKEYS after one, the deadline
         if let Some(sk) = &ctx.strict {
             if self.in_window.open && !self.in_window.rekey {
-                let guess = std::mem::take(&mut self.peer_guess_pending) && (30..=49).contains(&t);
-                let expected = match t {
-                    DISCONNECT => true,
-                    KEXINIT => self.inputs_seen == 0 && self.in_window.kexinits == 0,
-                    NEWKEYS => self.in_window.kexinits > 0,
-                    _ => {
-                        self.in_window.kexinits > 0 && (guess || sk.family.sends(peer_of(role), t))
-                    }
-                };
+                // the guessed packet the peer's KEXINIT announced: a method message if the guess
+                // is right; anything if it is wrong, since the PUT must then ignore it (RFC 4253
+                // §7.1; OpenSSH skips it, even under strict KEX)
+                let pending = std::mem::take(&mut self.peer_guess_pending);
+                let ignored = pending && sk.peer_guess_wrong;
+                let guess = pending && (30..=49).contains(&t);
+                let expected = ignored
+                    || match t {
+                        DISCONNECT => true,
+                        KEXINIT => self.inputs_seen == 0 && self.in_window.kexinits == 0,
+                        NEWKEYS => self.in_window.kexinits > 0,
+                        _ => {
+                            self.in_window.kexinits > 0
+                                && (guess || sk.family.sends(peer_of(role), t))
+                        }
+                    };
                 if !expected {
                     self.strict_breach.get_or_insert((m.event, t));
                 } else if t == NEWKEYS && self.strict_breach.is_some() {
                     self.strict_deadline.get_or_insert(m.event);
                 }
-                if t == KEXINIT && sk.peer_guess {
+                if t == KEXINIT && sk.peer_guess && !ignored {
                     self.peer_guess_pending = true;
                 }
             }
@@ -3412,6 +3430,36 @@ mod tests {
         ];
         assert_eq!(sm6(Role::Server, true, true, &guessed), vec![]);
         assert_eq!(sm6(Role::Server, true, false, &guessed), accepted);
+        // a right guess's packet is the method's first message: a second KEXINIT there is a breach
+        let second_kexinit = [
+            (i, strict_kexinit(Role::Client, true)),
+            (i, vec![KEX_INIT]),
+            (o, vec![KEX_REPLY]),
+            (i, vec![NEWKEYS]),
+            (o, vec![NEWKEYS]),
+        ];
+        assert_eq!(sm6(Role::Server, true, true, &second_kexinit), accepted);
+        // a wrong guess's packet is ignored by the PUT, whatever it is (RFC 4253 §7.1): the client
+        // prefers another KEX method than the server, whose second KEXINIT OpenSSH skips
+        let mut wrong = strict_kexinit(Role::Client, true);
+        let mut steps = vec![(o, strict_kexinit(Role::Server, true))];
+        {
+            let kex = b"curve25519-sha256,kex-strict-c-v00@openssh.com";
+            let at = wrong.windows(kex.len()).position(|w| w == kex).unwrap();
+            let other = b"sntrup761x25519-sha512,curve25519-sha256,kex-strict-c-v00@openssh.com";
+            wrong.splice(at - 4..at + kex.len(), string(other));
+            let n = wrong.len();
+            wrong[n - 5] = 1; // first_kex_packet_follows
+        }
+        steps.push((i, wrong));
+        steps.extend(second_kexinit.iter().cloned());
+        let found: Vec<_> = monitor(&log_of(Role::Server, &steps))
+            .findings
+            .iter()
+            .filter(|f| f.rule == "SM6")
+            .map(|f| f.detail.clone())
+            .collect();
+        assert!(found.is_empty(), "{found:?}");
         // the peer's KEXINIT must be the first message: a server delivered an IGNORE before it
         let mut steps = vec![
             (o, strict_kexinit(Role::Server, true)),
