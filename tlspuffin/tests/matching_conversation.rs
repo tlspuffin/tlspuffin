@@ -65,34 +65,35 @@ fn run_checked(put: &str, trace: &T, what: &str) -> Result<Ctx, Error> {
 // -------------------------------------------------------------------------------------------------
 // Negative controls
 
-/// A wolfSSL before 5.9.4: its client checks that it requested `max_fragment_length`, not the
-/// value of the answer (`TLSX_MFL_Parse`); 5.9.4 compares it with the request.
-fn wolfssl_before_594(put: &str) -> bool {
-    put.strip_prefix("wolfssl")
-        .map(|rest| {
-            rest.chars()
-                .take_while(char::is_ascii_digit)
-                .collect::<String>()
-        })
-        .and_then(|digits| digits.parse::<u32>().ok())
-        .is_some_and(|version| version < 594)
+/// A seed of the corpora on which the oracle reports a deviation of a library, on the versions
+/// `from..until` (`until` excluded): its violation.
+struct Finding {
+    seed: &'static str,
+    library: &'static str,
+    from: [u32; 3],
+    until: [u32; 3],
+    violation: &'static str,
 }
 
-/// The seeds of the corpora on which the oracle reports a deviation of a PUT, (seed, PUTs,
-/// violation): RFC 6066 §4 requires a client to abort when the server answers another maximum
-/// fragment length than the one it requested; a wolfSSL client before 5.9.4 negotiates the other
-/// value.
-const ORACLE_FINDINGS: &[(&str, fn(&str) -> bool, &str)] = &[
-    (
-        "seed_server_attacker_mfl_other_value",
-        wolfssl_before_594,
-        "Negotiated max fragment length was not requested by the agent",
-    ),
-    (
-        "seed_server_attacker12_mfl_other_value",
-        wolfssl_before_594,
-        "Negotiated max fragment length was not requested by the agent",
-    ),
+/// The seeds of the corpora on which the oracle reports a deviation: RFC 6066 §4 requires a client
+/// to abort when the server answers another maximum fragment length than the one it requested; a
+/// wolfSSL client before 5.9.4 negotiates the other value (measured on every wolfSSL version of
+/// `presets.toml` that the support matrix tests, as `KNOWN_DEVIATIONS`).
+const ORACLE_FINDINGS: &[Finding] = &[
+    Finding {
+        seed: "seed_server_attacker_mfl_other_value",
+        library: "wolfssl",
+        from: [4, 3, 0],
+        until: [5, 9, 4],
+        violation: "Negotiated max fragment length was not requested by the agent",
+    },
+    Finding {
+        seed: "seed_server_attacker12_mfl_other_value",
+        library: "wolfssl",
+        from: [4, 3, 0],
+        until: [5, 9, 4],
+        violation: "Negotiated max fragment length was not requested by the agent",
+    },
 ];
 
 /// Every seed of the default and extra corpora: no violation, and the same outcome as without the
@@ -104,15 +105,21 @@ fn the_seeds_violate_nothing(put: &str) {
     let factory = runner.registry.default();
     let mut traces = create_corpus(factory);
     traces.extend(create_extra_corpus(factory));
+    let (library_name, version) = library(put);
     for (trace, name) in traces {
         let mut until_off = 0;
         let off = (&runner).execute_config(&trace, without_oracle(), &mut until_off);
         let mut until_on = 0;
         let on = (&runner).execute_config(&trace, ConfigTrace::default(), &mut until_on);
-        if let Some((_, _, expected)) = ORACLE_FINDINGS
-            .iter()
-            .find(|(seed, puts, _)| name.ends_with(seed) && puts(put))
-        {
+        if let Some(Finding {
+            violation: expected,
+            ..
+        }) = ORACLE_FINDINGS.iter().find(|f| {
+            name.ends_with(f.seed)
+                && f.library == library_name
+                && version.as_slice() >= &f.from[..]
+                && version.as_slice() < &f.until[..]
+        }) {
             // a deviation of the PUT the oracle exists to see: it must keep seeing it
             assert!(
                 matches!(&on, Err(Error::SecurityClaim(v)) if v == expected),

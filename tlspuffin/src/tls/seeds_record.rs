@@ -1050,9 +1050,46 @@ mod tests {
         succeeds(put, seed_client_attacker_records.build_trace());
     }
 
+    /// wolfSSL 5.1.0 and 5.2.0 refuse every plaintext alert once the suite is chosen: `DoAlert`
+    /// takes the explicit IV of the AEAD suite off the size of the record before encryption is
+    /// on, and the two bytes of the alert are no longer `ALERT_SIZE` (`BUFFER_E`, "Buffer error");
+    /// 5.3.0 takes it off only once encryption is on. The valid TLS 1.2 seeds put a warning alert
+    /// between two fragments of a message before the ChangeCipherSpec (RFC 5246 §6.2.1 allows it):
+    /// on these versions their handshake fails. Measured on every wolfSSL version of `presets.toml`
+    /// that the support matrix tests: 5.1.0 and 5.2.0 refuse it; 4.3.0, 4.4.0 and 5.3.0 to 5.9.4
+    /// accept it.
+    const PLAINTEXT_ALERT_REFUSED: (&str, [u32; 3], [u32; 3]) = ("wolfssl", [5, 1, 0], [5, 3, 0]);
+
+    /// [`succeeds`], for a valid TLS 1.2 seed with a warning alert before the ChangeCipherSpec;
+    /// on the versions of [`PLAINTEXT_ALERT_REFUSED`], the handshake fails on that alert instead.
+    fn succeeds12_with_alert(put: &str, name: &str, trace: Trace<TLSProtocolTypes>) -> Option<Ctx> {
+        let (library_name, version) = library(put);
+        let (refusing, from, until) = PLAINTEXT_ALERT_REFUSED;
+        if library_name == refusing
+            && version.as_slice() >= &from[..]
+            && version.as_slice() < &until[..]
+        {
+            match run(put, trace) {
+                Err(error) => assert!(
+                    error.to_string().contains("Buffer error"),
+                    "{name} on {put}: {error}"
+                ),
+                Ok(_) => panic!("{name}: {put} no longer refuses a plaintext alert"),
+            }
+            println!("RECORD-LAYER {name} {put}: refused (known deviation, plaintext alert)");
+            None
+        } else {
+            Some(succeeds(put, trace))
+        }
+    }
+
     #[apply(test_puts, filter = tls12)]
     fn client_attacker12_records(put: &str) {
-        succeeds(put, seed_client_attacker12_records.build_trace());
+        succeeds12_with_alert(
+            put,
+            "client_attacker12_records",
+            seed_client_attacker12_records.build_trace(),
+        );
     }
 
     #[apply(test_puts, filter = tls13)]
@@ -1062,7 +1099,11 @@ mod tests {
 
     #[apply(test_puts, filter = tls12)]
     fn server_attacker12_records(put: &str) {
-        succeeds(put, seed_server_attacker12_records.build_trace());
+        succeeds12_with_alert(
+            put,
+            "server_attacker12_records",
+            seed_server_attacker12_records.build_trace(),
+        );
     }
 
     #[apply(test_puts, filter = tls13)]
@@ -1072,7 +1113,11 @@ mod tests {
 
     #[apply(test_puts, filter = tls12)]
     fn successful12_records(put: &str) {
-        succeeds(put, seed_successful12_records.build_trace());
+        succeeds12_with_alert(
+            put,
+            "successful12_records",
+            seed_successful12_records.build_trace(),
+        );
     }
 
     // ---- max_fragment_length
@@ -1093,9 +1138,15 @@ mod tests {
 
     #[apply(test_puts, filter = all(tls12, max_fragment_length))]
     fn client_attacker12_mfl_negotiated(put: &str) {
-        let ctx = succeeds(put, seed_client_attacker12_mfl.build_trace());
-        negotiated_512(&ctx, A, AgentType::Server);
-        records_under_512(&ctx, A);
+        // the seed of `client_attacker12_records`, with its alert
+        if let Some(ctx) = succeeds12_with_alert(
+            put,
+            "client_attacker12_mfl",
+            seed_client_attacker12_mfl.build_trace(),
+        ) {
+            negotiated_512(&ctx, A, AgentType::Server);
+            records_under_512(&ctx, A);
+        }
     }
 
     #[apply(test_puts, filter = all(tls12, not(max_fragment_length)))]
@@ -1186,40 +1237,78 @@ mod tests {
         ("server_attacker12_mfl_unsolicited", "libressl"),
     ];
 
-    /// A wolfSSL before 5.9.4: its client checks that it requested `max_fragment_length`, not the
-    /// value of the answer (`TLSX_MFL_Parse`); 5.9.4 compares it with the request.
-    pub(crate) fn wolfssl_before_594(put: &str) -> bool {
-        put.strip_prefix("wolfssl")
-            .map(|rest| {
-                rest.chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect::<String>()
+    /// The name and version of the library of `put` (`("wolfssl", [5, 4, 0])`).
+    fn library(put: &str) -> (String, Vec<u32>) {
+        let (_, library) = tls_registry()
+            .find_by_id(put)
+            .expect("PUT not found")
+            .versions()
+            .into_iter()
+            .find(|(component, _)| component == "library")
+            .expect("the version of the library");
+        let (name, version) = library.split_once(' ').expect("a name and a version");
+        let version = version
+            .split('.')
+            .map(|n| {
+                n.trim_end_matches(|c: char| !c.is_ascii_digit())
+                    .parse()
+                    .unwrap_or(0)
             })
-            .and_then(|digits| digits.parse::<u32>().ok())
-            .is_some_and(|version| version < 594)
+            .collect();
+        (name.to_lowercase(), version)
     }
 
-    /// The seeds whose handshake a PUT completes although the RFC requires it to abort, and that
-    /// the matching-conversation oracle reports: (seed, PUTs, violation).
-    pub(crate) const ORACLE_FINDINGS: &[(&str, fn(&str) -> bool, &str)] = &[
-        // RFC 6066 §4: a client MUST abort when the answer differs from its request; a wolfSSL
-        // client before 5.9.4 negotiates 2^10 after requesting 2^9
-        (
-            "server_attacker_mfl_other_value",
-            wolfssl_before_594,
-            "Negotiated max fragment length was not requested by the agent",
-        ),
-        (
-            "server_attacker12_mfl_other_value",
-            wolfssl_before_594,
-            "Negotiated max fragment length was not requested by the agent",
-        ),
+    /// A seed whose handshake a library completes, on the versions `from..until` (`until`
+    /// excluded), although the RFC requires it to abort, and that the matching-conversation oracle
+    /// reports: its violation.
+    pub(crate) struct OracleFinding {
+        pub(crate) seed: &'static str,
+        pub(crate) library: &'static str,
+        pub(crate) from: [u32; 3],
+        pub(crate) until: [u32; 3],
+        pub(crate) violation: &'static str,
+    }
+
+    impl OracleFinding {
+        /// The finding of `seed` on `put`, if `put` is a version of its library that has it.
+        pub(crate) fn of(seed: &str, put: &str) -> Option<&'static Self> {
+            let (name, version) = library(put);
+            ORACLE_FINDINGS.iter().find(|finding| {
+                seed.ends_with(finding.seed)
+                    && finding.library == name
+                    && version.as_slice() >= &finding.from[..]
+                    && version.as_slice() < &finding.until[..]
+            })
+        }
+    }
+
+    /// RFC 6066 §4: a client MUST abort when the answer differs from its request. A wolfSSL
+    /// client before 5.9.4 checks that it requested `max_fragment_length`, not the value of the
+    /// answer (`TLSX_MFL_Parse`): it negotiates 2^10 after requesting 2^9; 5.9.4 compares it with
+    /// the request. Measured on every wolfSSL version of `presets.toml` that the support matrix
+    /// tests (4.3.0, 4.4.0, 5.1.0 to 5.5.2, 5.7.2, 5.8.0, 5.8.4, 5.9.4).
+    pub(crate) const ORACLE_FINDINGS: &[OracleFinding] = &[
+        OracleFinding {
+            seed: "server_attacker_mfl_other_value",
+            library: "wolfssl",
+            from: [4, 3, 0],
+            until: [5, 9, 4],
+            violation: "Negotiated max fragment length was not requested by the agent",
+        },
+        OracleFinding {
+            seed: "server_attacker12_mfl_other_value",
+            library: "wolfssl",
+            from: [4, 3, 0],
+            until: [5, 9, 4],
+            violation: "Negotiated max fragment length was not requested by the agent",
+        },
     ];
 
     fn must_fail(put: &str, name: &str, trace: Trace<TLSProtocolTypes>) {
-        if let Some((_, _, expected)) = ORACLE_FINDINGS
-            .iter()
-            .find(|(seed, puts, _)| *seed == name && puts(put))
+        if let Some(OracleFinding {
+            violation: expected,
+            ..
+        }) = OracleFinding::of(name, put)
         {
             match run(put, trace) {
                 Err(puffin::error::Error::SecurityClaim(violation)) => {

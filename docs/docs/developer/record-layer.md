@@ -107,3 +107,22 @@ LibreSSL do not.
 cargo test -p tlspuffin --lib fn_record                                   # the symbols, no PUT
 cargo test -p tlspuffin --features=cputs --lib seeds_record               # the seeds on the PUTs
 ```
+
+## Deviations of the PUTs
+
+`seeds_record` asserts them one by one, by library and version (`versions()`, not the name of a
+build), measured on every wolfSSL version of `presets.toml` the support matrix tests (4.3.0, 4.4.0,
+5.1.0 to 5.5.2, 5.7.2, 5.8.0, 5.8.4, 5.9.4): a new one, or one that disappears, fails it.
+
+- BoringSSL completes a TLS 1.3 handshake with a protected handshake record of no content (RFC 9846
+  §5.4: unexpected_message).
+- LibreSSL clients accept a `max_fragment_length` they did not request (they ignore every extension
+  they do not implement).
+- wolfSSL 4.3.0 to 5.8.4 clients negotiate another maximum fragment length than the one they
+  requested (RFC 6066 §4: illegal_parameter); the matching-conversation oracle reports it. 5.9.4
+  compares the answer with the request.
+- wolfSSL reads the 4-byte header of a handshake message from one record: a header cut between two
+  records ends the handshake, on every version.
+- wolfSSL 5.1.0 and 5.2.0 refuse a plaintext alert once the suite is chosen (they take the explicit IV
+  of the suite off its size before encryption is on: "Buffer error"): the valid TLS 1.2 seeds, which
+  put a warning alert between two fragments before the ChangeCipherSpec, fail there.
