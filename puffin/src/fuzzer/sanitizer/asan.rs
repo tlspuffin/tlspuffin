@@ -21,7 +21,7 @@ unsafe extern "C" fn iter_libs(
 /// error (so the fuzzer records the crash), leaks detected but never at exit (the leak oracle
 /// checks after each trace, [`super::lsan`]; at exit, LeakSanitizer would check the whole process,
 /// the fuzzer's memory and a forked child's parent included), and allocation stacks of the
-/// allocator's caller only ([`LEAK_MALLOC_CONTEXT_SIZE`], the least LeakSanitizer reports a leak
+/// allocator's caller only (`LEAK_MALLOC_CONTEXT_SIZE`, the least LeakSanitizer reports a leak
 /// with: a long campaign spends most of its time storing longer stacks).
 pub const DEFAULT_OPTIONS: &CStr =
     c"abort_on_error=1:detect_leaks=1:leak_check_at_exit=0:malloc_context_size=2";
