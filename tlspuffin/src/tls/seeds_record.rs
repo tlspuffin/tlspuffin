@@ -1186,20 +1186,32 @@ mod tests {
         ("server_attacker12_mfl_unsolicited", "libressl"),
     ];
 
+    /// A wolfSSL before 5.9.4: its client checks that it requested `max_fragment_length`, not the
+    /// value of the answer (`TLSX_MFL_Parse`); 5.9.4 compares it with the request.
+    pub(crate) fn wolfssl_before_594(put: &str) -> bool {
+        put.strip_prefix("wolfssl")
+            .map(|rest| {
+                rest.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+            })
+            .and_then(|digits| digits.parse::<u32>().ok())
+            .is_some_and(|version| version < 594)
+    }
+
     /// The seeds whose handshake a PUT completes although the RFC requires it to abort, and that
-    /// the matching-conversation oracle reports: (seed, vendor, violation).
-    pub(crate) const ORACLE_FINDINGS: &[(&str, &str, &str)] = &[
+    /// the matching-conversation oracle reports: (seed, PUTs, violation).
+    pub(crate) const ORACLE_FINDINGS: &[(&str, fn(&str) -> bool, &str)] = &[
         // RFC 6066 §4: a client MUST abort when the answer differs from its request; a wolfSSL
-        // client checks that it requested the extension, not the value (`TLSX_MFL_Parse`), and
-        // negotiates 2^10 after requesting 2^9
+        // client before 5.9.4 negotiates 2^10 after requesting 2^9
         (
             "server_attacker_mfl_other_value",
-            "wolfssl",
+            wolfssl_before_594,
             "Negotiated max fragment length was not requested by the agent",
         ),
         (
             "server_attacker12_mfl_other_value",
-            "wolfssl",
+            wolfssl_before_594,
             "Negotiated max fragment length was not requested by the agent",
         ),
     ];
@@ -1207,7 +1219,7 @@ mod tests {
     fn must_fail(put: &str, name: &str, trace: Trace<TLSProtocolTypes>) {
         if let Some((_, _, expected)) = ORACLE_FINDINGS
             .iter()
-            .find(|(seed, vendor, _)| *seed == name && put.contains(vendor))
+            .find(|(seed, puts, _)| *seed == name && puts(put))
         {
             match run(put, trace) {
                 Err(puffin::error::Error::SecurityClaim(violation)) => {
