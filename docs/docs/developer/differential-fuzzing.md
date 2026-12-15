@@ -162,6 +162,6 @@ fn differential_fuzzing_terms_to_eval(
 
 If the protocol offer some customization (e.g. cipher selection, extension, ...), you have to make sure that all your PUTs share a common set of parameters. Those parameters should be provided to the PUT using fields in the agent `protocol_config`.
 
-Puffin's differential fuzzing API provide `differential_fuzzing_uniformise_put_config` in `TLSProtocolTypes` to override the default  agents protocol configurations when generating the seeds with `--differential`.
+Puffin's differential fuzzing API provide `differential_fuzzing_uniformise_put_config` in `TLSProtocolTypes` to override the default  agents protocol configurations when generating the seeds with `--differential`. For TLS, it sets the cipher suites, groups and signature schemes that are left at their default: an option a mutation changed is kept, since both PUTs of the differential run the same trace.
 
 Some of those configuration options might come as compilation flags, which can't be set at run time. You may want to create new PUT compilation presets for differential fuzzing to also keep a default configuration for standard DY fuzzing.

@@ -73,6 +73,13 @@ to renumber AES-GCM packet counters: seeds write the `fn_u32_auto` atom as the
 counter, and the pass replaces it by the packet's position since the last NEWKEYS,
 so a mutation that deletes or reorders steps keeps the nonces valid.
 
+The `PUTConfig` implements `ProtocolDescriptorConfig`: `is_reusable_with` (whether an agent of a
+prior trace can serve a descriptor), and, with defaults that leave a protocol as it was,
+`allows_reuse`, `is_peer_of` (a client and a server, for the configuration mutations) and
+`options_mut`, the views of its mutable options (`puffin::options`). A protocol that lists its options
+gets the configuration mutations; tlspuffin declares them with `tls_config!` (see
+[the agent configuration](./agent-configuration)).
+
 ### 2. Messages and the wire codec
 
 Define the protocol's message enum and payload structs (`sshpuffin/src/ssh/message.rs`)
