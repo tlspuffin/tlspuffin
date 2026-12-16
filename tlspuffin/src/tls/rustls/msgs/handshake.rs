@@ -857,6 +857,10 @@ pub enum ServerExtension {
     /// RFC 6066 §4: the maximum fragment length a server accepts (ServerHello in TLS 1.2,
     /// EncryptedExtensions in TLS 1.3).
     MaxFragmentLength(MaxFragmentLength),
+    /// RFC 9846 §4.3.7: the groups a TLS 1.3 server supports, in its EncryptedExtensions, which
+    /// the client must not act upon before the end of the handshake. Its preferences are its
+    /// own: ignored by the comparisons, as the point formats.
+    NamedGroups(#[comparable_ignore] NamedGroups),
 }
 
 impl ServerExtension {
@@ -878,6 +882,7 @@ impl ServerExtension {
             Self::EarlyData => ExtensionType::EarlyData,
             Self::Unknown(ref r) => r.typ,
             Self::MaxFragmentLength(_) => ExtensionType::MaxFragmentLength,
+            Self::NamedGroups(_) => ExtensionType::EllipticCurves,
         }
     }
 }
@@ -905,6 +910,7 @@ impl codec::Codec for ServerExtension {
             }
             Self::Unknown(ref r) => r.encode(&mut sub),
             Self::MaxFragmentLength(ref r) => r.encode(&mut sub),
+            Self::NamedGroups(ref r) => r.encode(&mut sub),
         }
 
         (sub.len() as u16).encode(bytes);
@@ -924,6 +930,7 @@ impl codec::Codec for ServerExtension {
             ExtensionType::MaxFragmentLength if sub.left() == 1 => {
                 Self::MaxFragmentLength(MaxFragmentLength::read(&mut sub)?)
             }
+            ExtensionType::EllipticCurves => Self::NamedGroups(NamedGroups::read(&mut sub)?),
             ExtensionType::ServerName => Self::ServerNameAck,
             ExtensionType::SessionTicket => Self::SessionTicketAck,
             ExtensionType::StatusRequest => Self::CertificateStatusAck,

@@ -23,6 +23,7 @@ use crate::claims::{
 };
 use crate::debug::{debug_message_with_info, debug_opaque_message_with_info};
 use crate::query::TlsQueryMatcher;
+use crate::tls::fn_impl::fn_key_share::KeyShareVariant;
 use crate::tls::fn_impl::fn_record::{
     messages_of_records, FragmentLength, RecordKeys, RecordPadding,
 };
@@ -339,6 +340,7 @@ atom_extract_knowledge!(TLSProtocolTypes, PresharedKeyIdentity);
 atom_extract_knowledge!(TLSProtocolTypes, Random);
 atom_extract_knowledge!(TLSProtocolTypes, FragmentLength);
 atom_extract_knowledge!(TLSProtocolTypes, RecordPadding);
+atom_extract_knowledge!(TLSProtocolTypes, KeyShareVariant);
 atom_extract_knowledge!(TLSProtocolTypes, RecordKeys);
 atom_extract_knowledge!(TLSProtocolTypes, ServerExtension);
 atom_extract_knowledge!(TLSProtocolTypes, SessionID);
@@ -547,9 +549,36 @@ impl ProtocolTypes for TLSProtocolTypes {
             if diff.contains("UnknownExtensionDesc { typ: EllipticCurves }") {
                 return false;
             }
+            // and the supported_groups a TLS 1.3 server MAY send in its EncryptedExtensions (RFC
+            // 9846 §4.3.7), which OpenSSL sends and the others do not (a ServerExtension, its
+            // groups ignored by the comparison)
+            if only_server_groups_differ(diff) {
+                return false;
+            }
         }
         true
     }
+}
+
+/// Whether the one change of the EncryptedExtensions that `diff` describes is a supported_groups
+/// one side has and the other has not (`EncryptedExtensionsChange([Removed(<index>,
+/// NamedGroups)])`, or `Added`).
+fn only_server_groups_differ(diff: &str) -> bool {
+    const START: &str = "EncryptedExtensionsChange([";
+    let Some(start) = diff.find(START) else {
+        return false;
+    };
+    let rest = &diff[start + START.len()..];
+    let Some(end) = rest.find("])") else {
+        return false;
+    };
+    let change = &rest[..end];
+    ["Removed(", "Added("].iter().any(|kind| {
+        change
+            .strip_prefix(kind)
+            .and_then(|c| c.strip_suffix(", NamedGroups)"))
+            .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 impl std::fmt::Display for TLSProtocolTypes {
