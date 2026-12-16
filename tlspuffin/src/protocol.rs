@@ -23,7 +23,7 @@ use crate::claims::{
 };
 use crate::debug::{debug_message_with_info, debug_opaque_message_with_info};
 use crate::query::TlsQueryMatcher;
-use crate::tls::fn_impl::fn_key_share::KeyShareVariant;
+use crate::tls::fn_impl::fn_key_share::{KeyShareIndex, KeyShareVariant};
 use crate::tls::fn_impl::fn_record::{
     messages_of_records, FragmentLength, RecordKeys, RecordPadding,
 };
@@ -341,6 +341,7 @@ atom_extract_knowledge!(TLSProtocolTypes, Random);
 atom_extract_knowledge!(TLSProtocolTypes, FragmentLength);
 atom_extract_knowledge!(TLSProtocolTypes, RecordPadding);
 atom_extract_knowledge!(TLSProtocolTypes, KeyShareVariant);
+atom_extract_knowledge!(TLSProtocolTypes, KeyShareIndex);
 atom_extract_knowledge!(TLSProtocolTypes, RecordKeys);
 atom_extract_knowledge!(TLSProtocolTypes, ServerExtension);
 atom_extract_knowledge!(TLSProtocolTypes, SessionID);

@@ -102,6 +102,37 @@ pub fn fn_share_padded() -> Result<KeyShareVariant, FnError> {
     Ok(KeyShareVariant::Padded)
 }
 
+/// The position of a key share in the client's `key_share` list (RFC 9846 §4.3.8: the server
+/// picks one of the client's shares). A type of its own, so that its three values do not dilute the
+/// integers of the other symbols.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Comparable)]
+pub struct KeyShareIndex(pub u8);
+
+impl Codec for KeyShareIndex {
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        self.0.encode(bytes);
+    }
+
+    fn read(r: &mut Reader) -> Option<Self> {
+        Some(KeyShareIndex(u8::read(r)?))
+    }
+}
+
+/// The first share of the client.
+pub fn fn_key_share_index_0() -> Result<KeyShareIndex, FnError> {
+    Ok(KeyShareIndex(0))
+}
+/// The second share of the client: the classical share of a client that sends a hybrid first
+/// (OpenSSL from 3.5, BoringSSL), or the hybrid of one that lists it second (BoringSSL sends one
+/// share of each family).
+pub fn fn_key_share_index_1() -> Result<KeyShareIndex, FnError> {
+    Ok(KeyShareIndex(1))
+}
+/// The third share of the client.
+pub fn fn_key_share_index_2() -> Result<KeyShareIndex, FnError> {
+    Ok(KeyShareIndex(2))
+}
+
 /// `value` of the length of `p`, big-endian.
 fn big_endian(p: &[u8], value: u8) -> Vec<u8> {
     let mut out = vec![0; p.len()];
@@ -374,6 +405,34 @@ mod tests {
             );
         }
         assert_eq!(KeyShareVariant::read_bytes(&[8]), None);
+    }
+
+    /// The client's shares by position: a hybrid then a classical share, as OpenSSL from 3.5 and
+    /// BoringSSL send them; past the last one, or without a key_share, an error.
+    #[test_log::test]
+    fn client_shares_by_position() {
+        use crate::tls::fn_impl::{fn_get_client_curve_at, fn_key_share_deterministic};
+        use crate::tls::rustls::msgs::handshake::KeyShareEntries;
+        let shares = vec![
+            fn_key_share_deterministic(&NamedGroup::X25519MLKEM768).unwrap(),
+            fn_key_share_deterministic(&NamedGroup::X25519).unwrap(),
+        ];
+        let exts = vec![ClientExtension::KeyShare(KeyShareEntries(shares))];
+        let at = |i| fn_get_client_curve_at(&exts, &i);
+        assert_eq!(
+            at(fn_key_share_index_0().unwrap()),
+            Ok(NamedGroup::X25519MLKEM768)
+        );
+        assert_eq!(at(fn_key_share_index_1().unwrap()), Ok(NamedGroup::X25519));
+        assert!(at(fn_key_share_index_2().unwrap()).is_err());
+        assert!(fn_get_client_curve_at(&vec![], &KeyShareIndex(0)).is_err());
+        for i in 0..=2 {
+            let index = KeyShareIndex(i);
+            assert_eq!(
+                KeyShareIndex::read_bytes(&index.get_encoding()),
+                Some(index)
+            );
+        }
     }
 
     /// The point formats and the server's groups encode as RFC 8422 §5.1.2 and RFC 9846 §4.3.7

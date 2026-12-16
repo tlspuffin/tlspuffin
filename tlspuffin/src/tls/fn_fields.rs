@@ -123,6 +123,35 @@ pub fn fn_get_any_client_curve(
     }
 }
 
+/// The group of the client's key share at `index` in its `key_share` extension (RFC 9846 §4.3.8):
+/// what a server picks when the client sends several, such as a hybrid and a classical share.
+/// [`fn_get_any_client_curve`] is the first. An error if the client has no `key_share` or fewer
+/// shares.
+pub fn fn_get_client_curve_at(
+    client_extensions: &Vec<ClientExtension>,
+    index: &crate::tls::fn_impl::KeyShareIndex,
+) -> Result<NamedGroup, FnError> {
+    let Some(ClientExtension::KeyShare(keyshares)) = client_extensions
+        .iter()
+        .find(|x| x.get_type() == ExtensionType::KeyShare)
+    else {
+        return Err(FnError::Malformed(
+            "KeyShare extension not found".to_string(),
+        ));
+    };
+    keyshares
+        .0
+        .get(usize::from(index.0))
+        .map(|keyshare| keyshare.group)
+        .ok_or_else(|| {
+            FnError::Malformed(format!(
+                "no key share {} among the client's {}",
+                index.0,
+                keyshares.0.len()
+            ))
+        })
+}
+
 pub fn fn_verify_data(
     server_finished: &HandshakeHash,
     server_hello: &HandshakeHash,

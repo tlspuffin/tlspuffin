@@ -290,6 +290,7 @@ define_signature!(
     fn_get_server_key_share [get]
     fn_get_client_key_share [get]
     fn_get_any_client_curve [get]
+    fn_get_client_curve_at [get]
     fn_verify_data [opaque]
     fn_verify_data_server [opaque]
     fn_client_sign_transcript [opaque]
@@ -431,6 +432,9 @@ define_signature!(
     fn_share_compressed
     fn_share_truncated
     fn_share_padded
+    fn_key_share_index_0
+    fn_key_share_index_1
+    fn_key_share_index_2
     fn_u64_to_u32 [get]
     fn_u32_to_u16 [get]
     fn_payload_u8
