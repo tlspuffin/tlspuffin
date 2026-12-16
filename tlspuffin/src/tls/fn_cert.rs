@@ -14,7 +14,7 @@ use crate::tls::rustls::hash_hs::HandshakeHash;
 use crate::tls::rustls::key::Certificate;
 use crate::tls::rustls::msgs::enums::{CipherSuite, Identity, SignatureScheme};
 use crate::tls::rustls::msgs::handshake::{
-    CertificateEntry, CertificateExtensions, HandshakePayload,
+    CertificateEntry, CertificateExtensions, DistinguishedName, HandshakePayload,
 };
 use crate::tls::rustls::msgs::message::{Message, MessagePayload};
 use crate::tls::rustls::verify::{
@@ -113,6 +113,20 @@ fn files_of_identity(identity: &Identity) -> Result<&'static IdentityFiles, FnEr
 /// The certificate of `identity` (DER).
 pub fn fn_cert_of_id(identity: &Identity) -> Result<Vec<u8>, FnError> {
     Ok(files_of_identity(identity)?.certificate.1.to_vec())
+}
+
+/// The subject of the certificate of `identity` (DER Name), the name a `certificate_authorities`
+/// list gives for it: its certificates are self-signed, so it is also their issuer.
+pub fn fn_subject_of_id(identity: &Identity) -> Result<DistinguishedName, FnError> {
+    let certificate = files_of_identity(identity)?.certificate.1;
+    identities::subject_of(certificate)
+        .map(|subject| DistinguishedName::new(subject.to_vec()))
+        .ok_or_else(|| FnError::Malformed(format!("No subject in the certificate of {identity:?}")))
+}
+
+/// The public key of `identity` (SubjectPublicKeyInfo, DER).
+pub fn fn_pk_of_id(identity: &Identity) -> Result<Vec<u8>, FnError> {
+    Ok(files_of_identity(identity)?.public_key.to_vec())
 }
 
 /// The private key of `identity` (DER: PKCS#8, PKCS#1 for Alice, Bob and Eve). Not Eve's: the

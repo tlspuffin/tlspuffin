@@ -272,8 +272,16 @@ define_signature!(
     fn_cookie_hello_retry_extension
     fn_psk_exchange_mode_dhe_ke_extension
     fn_psk_exchange_mode_ke_extension
-    fn_certificate_authorities_extension
-    fn_signature_algorithm_cert_extension
+    // deprecated: fixed values (a name that is not DER); the fuzzer introduces the extensions
+    // below instead (`no_mutate`)
+    fn_certificate_authorities_extension [no_mutate]
+    fn_signature_algorithm_cert_extension [no_mutate]
+    fn_signature_algorithms_cert_extension
+    fn_signature_algorithms_cert_cert_req_extension
+    fn_certificate_authorities_client_extension
+    fn_certificate_authorities_cert_req_extension
+    fn_distinguished_names_new [list]
+    fn_distinguished_names_append [list]
     fn_key_share_deterministic
     fn_key_share_server [get]
     fn_key_share_extension_make
@@ -508,6 +516,8 @@ define_signature!(
     fn_identity_sm2
     fn_cert_of_id [opaque]
     fn_key_of_id [opaque]
+    fn_subject_of_id [opaque]
+    fn_pk_of_id [opaque]
     fn_certificate_from_vec_u8
     fn_certificate_entry_extensions
     fn_empty_certificate_chain

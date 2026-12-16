@@ -268,6 +268,46 @@ fn can_roundtrip_certstatusreq_for_ocsp() {
     assert_eq!(csr.get_encoding(), bytes.to_vec());
 }
 
+/// The `certificate_authorities` of a ClientHello (RFC 9846 §4.3.4) and the
+/// `signature_algorithms_cert` of a CertificateRequest (§4.3.3): read, then written back.
+#[test_log::test]
+fn can_roundtrip_certificate_authorities_and_signature_algorithms_cert() {
+    let bytes = [
+        0, 47, // certificate_authorities
+        0, 9, // extension length
+        0, 7, // names length
+        0, 2, 0x30, 0x00, // an empty Name
+        0, 1, 0xff, // a name that is not DER: the codec does not parse it
+    ];
+    let ext = ClientExtension::read(&mut Reader::init(&bytes)).unwrap();
+    assert_eq!(
+        ext,
+        ClientExtension::CertificateAuthorities(VecU16OfPayloadU16(vec![
+            PayloadU16(vec![0x30, 0x00]),
+            PayloadU16(vec![0xff]),
+        ]))
+    );
+    assert_eq!(ext.get_type(), ExtensionType::CertificateAuthorities);
+    assert_eq!(ext.get_encoding(), bytes.to_vec());
+
+    let bytes = [
+        0, 50, // signature_algorithms_cert
+        0, 6, // extension length
+        0, 4, // schemes length
+        0x08, 0x07, 0x05, 0x03, // ed25519, ecdsa_secp384r1_sha384
+    ];
+    let ext = CertReqExtension::read(&mut Reader::init(&bytes)).unwrap();
+    assert_eq!(
+        ext,
+        CertReqExtension::SignatureAlgorithmsCert(SupportedSignatureSchemes(vec![
+            SignatureScheme::ED25519,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+        ]))
+    );
+    assert_eq!(ext.get_type(), ExtensionType::SignatureAlgorithmsCert);
+    assert_eq!(ext.get_encoding(), bytes.to_vec());
+}
+
 #[test_log::test]
 fn can_roundtrip_certstatusreq_for_other() {
     let bytes = [
@@ -392,6 +432,9 @@ fn get_sample_clienthellopayload() -> ClientHelloPayload {
             ClientExtension::CertificateStatusRequest(CertificateStatusRequest::build_ocsp()),
             ClientExtension::SignedCertificateTimestampRequest,
             ClientExtension::TransportParameters(vec![1, 2, 3]),
+            ClientExtension::CertificateAuthorities(VecU16OfPayloadU16(vec![PayloadU16(vec![
+                0x30, 0x00,
+            ])])),
             ClientExtension::Unknown(UnknownExtension {
                 typ: ExtensionType::Unknown(12345),
                 payload: Payload(vec![1, 2, 3]),
@@ -867,6 +910,9 @@ fn get_sample_certificaterequestpayloadtls13() -> CertificateRequestPayloadTLS13
                 SignatureScheme::ECDSA_NISTP256_SHA256,
             ])),
             CertReqExtension::AuthorityNames(VecU16OfPayloadU16(vec![PayloadU16(vec![1, 2, 3])])),
+            CertReqExtension::SignatureAlgorithmsCert(SupportedSignatureSchemes(vec![
+                SignatureScheme::ED25519,
+            ])),
             CertReqExtension::Unknown(UnknownExtension {
                 typ: ExtensionType::Unknown(12345),
                 payload: Payload(vec![1, 2, 3]),

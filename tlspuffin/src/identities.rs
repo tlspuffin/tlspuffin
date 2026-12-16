@@ -303,6 +303,42 @@ pub fn certificate_of_key_symbol(name: &str) -> Option<&'static PEMDER> {
         .map(|(_, cert)| *cert)
 }
 
+/// The subject of a DER certificate (its Name, DER), from `tbsCertificate` (RFC 5280 §4.1).
+#[must_use]
+pub fn subject_of(certificate: &[u8]) -> Option<&[u8]> {
+    // the header of a DER element at `at`: (start of its content, end of the element)
+    fn element(der: &[u8], at: usize) -> Option<(usize, usize)> {
+        let first = *der.get(at + 1)?;
+        let (length, header) = if first < 0x80 {
+            (usize::from(first), 2)
+        } else {
+            let count = usize::from(first & 0x7f);
+            if count == 0 || count > 4 {
+                return None;
+            }
+            let bytes = der.get(at + 2..at + 2 + count)?;
+            (
+                bytes.iter().fold(0, |n, b| (n << 8) | usize::from(*b)),
+                2 + count,
+            )
+        };
+        let start = at + header;
+        let end = start.checked_add(length)?;
+        (end <= der.len()).then_some((start, end))
+    }
+    let (certificate_content, _) = element(certificate, 0)?;
+    let (mut at, tbs_end) = element(certificate, certificate_content)?;
+    // [0] version (optional), serialNumber, signature, issuer, validity, subject
+    if *certificate.get(at)? == 0xa0 {
+        at = element(certificate, at)?.1;
+    }
+    for _ in 0..4 {
+        at = element(certificate, at)?.1;
+    }
+    let (_, subject_end) = element(certificate, at)?;
+    (subject_end <= tbs_end && *certificate.get(at)? == 0x30).then(|| &certificate[at..subject_end])
+}
+
 #[cfg(test)]
 mod tests {
     use puffin::algebra::signature::Signature;

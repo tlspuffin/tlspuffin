@@ -661,6 +661,8 @@ pub enum ClientExtension {
     Unknown(UnknownExtension),
     /// RFC 6066 §4: the maximum fragment length a client requests.
     MaxFragmentLength(MaxFragmentLength),
+    /// RFC 9846 §4.3.4: the certificate authorities a client accepts.
+    CertificateAuthorities(DistinguishedNames),
 }
 
 impl ClientExtension {
@@ -687,6 +689,7 @@ impl ClientExtension {
             Self::SignatureAlgorithmsCert(_) => ExtensionType::SignatureAlgorithmsCert,
             Self::Unknown(ref r) => r.typ,
             Self::MaxFragmentLength(_) => ExtensionType::MaxFragmentLength,
+            Self::CertificateAuthorities(_) => ExtensionType::CertificateAuthorities,
         }
     }
 }
@@ -720,6 +723,7 @@ impl codec::Codec for ClientExtension {
             Self::SignatureAlgorithmsCert(ref r) => r.encode(&mut sub),
             Self::Unknown(ref r) => r.encode(&mut sub),
             Self::MaxFragmentLength(ref r) => r.encode(&mut sub),
+            Self::CertificateAuthorities(ref r) => r.encode(&mut sub),
         }
 
         (sub.len() as u16).encode(bytes);
@@ -783,6 +787,9 @@ impl codec::Codec for ClientExtension {
             ExtensionType::SignatureAlgorithmsCert => {
                 let schemes = SupportedSignatureSchemes::read(&mut sub)?;
                 ClientExtension::SignatureAlgorithmsCert(schemes)
+            }
+            ExtensionType::CertificateAuthorities => {
+                Self::CertificateAuthorities(DistinguishedNames::read(&mut sub)?)
             }
             ExtensionType::EarlyData if !sub.any_left() => Self::EarlyData,
             // a body of another length than one byte keeps its bytes
@@ -2029,6 +2036,8 @@ impl codec::Codec for CertificateRequestPayload {
 pub enum CertReqExtension {
     SignatureAlgorithms(#[comparable_ignore] SupportedSignatureSchemes),
     AuthorityNames(DistinguishedNames),
+    /// RFC 9846 §4.3.3: the schemes of the signatures of certificates a server accepts.
+    SignatureAlgorithmsCert(SupportedSignatureSchemes),
     Unknown(UnknownExtension),
 }
 
@@ -2037,6 +2046,7 @@ impl CertReqExtension {
         match *self {
             CertReqExtension::SignatureAlgorithms(_) => ExtensionType::SignatureAlgorithms,
             CertReqExtension::AuthorityNames(_) => ExtensionType::CertificateAuthorities,
+            CertReqExtension::SignatureAlgorithmsCert(_) => ExtensionType::SignatureAlgorithmsCert,
             CertReqExtension::Unknown(ref r) => r.typ,
         }
     }
@@ -2050,6 +2060,7 @@ impl codec::Codec for CertReqExtension {
         match *self {
             CertReqExtension::SignatureAlgorithms(ref r) => r.encode(&mut sub),
             CertReqExtension::AuthorityNames(ref r) => r.encode(&mut sub),
+            CertReqExtension::SignatureAlgorithmsCert(ref r) => r.encode(&mut sub),
             CertReqExtension::Unknown(ref r) => r.encode(&mut sub),
         }
 
@@ -2073,6 +2084,9 @@ impl codec::Codec for CertReqExtension {
             ExtensionType::CertificateAuthorities => {
                 let cas = DistinguishedNames::read(&mut sub)?;
                 Self::AuthorityNames(cas)
+            }
+            ExtensionType::SignatureAlgorithmsCert => {
+                Self::SignatureAlgorithmsCert(SupportedSignatureSchemes::read(&mut sub)?)
             }
             _ => Self::Unknown(UnknownExtension::read(typ, &mut sub)),
         };
