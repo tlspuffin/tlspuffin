@@ -357,7 +357,8 @@ pub fn seed_server_attacker_sigalg_client_context(
 
 /// [`_seed_server_attacker12`] whose certificate is `identity`'s, whose suite is `suite` and whose
 /// ServerKeyExchange signs with `scheme` and the key of `identity`, to a client whose list is
-/// `client_schemes`.
+/// `client_schemes` and whose TLS 1.2 suites are `suite` (its default list may lack it: the
+/// differential tests give a client without a list the ECDHE_RSA suites).
 #[must_use]
 pub fn seed_server_attacker12_signing(
     client: AgentName,
@@ -379,6 +380,7 @@ pub fn seed_server_attacker12_signing(
     );
     replace_everywhere(&mut trace, &term! { fn_cipher_suite12 }, &suite_term(suite));
     set_schemes(&mut trace, client, client_schemes);
+    set_suites12(&mut trace, client, &[suite]);
     trace
 }
 
