@@ -930,13 +930,24 @@ mod tests {
         }
     }
 
+    /// Every TLS 1.3 suite of the table: AES-GCM, ChaCha20, AES-CCM and CCM_8 (tags of 16 and 8
+    /// bytes), the integrity-only suites (tags of 32 and 48 bytes, the inner plaintext in the
+    /// clear), SM4-GCM and SM4-CCM.
+    const TLS13_SUITES: [CipherSuite; 9] = [
+        CipherSuite::TLS13_AES_128_GCM_SHA256,
+        CipherSuite::TLS13_AES_256_GCM_SHA384,
+        CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+        CipherSuite::TLS13_AES_128_CCM_SHA256,
+        CipherSuite::TLS13_AES_128_CCM_8_SHA256,
+        CipherSuite::TLS_SHA256_SHA256,
+        CipherSuite::TLS_SHA384_SHA384,
+        CipherSuite::TLS_SM4_GCM_SM3,
+        CipherSuite::TLS_SM4_CCM_SM3,
+    ];
+
     #[test]
     fn tls13_protection_hides_the_inner_type_and_the_padding() {
-        for suite in [
-            CipherSuite::TLS13_AES_128_GCM_SHA256,
-            CipherSuite::TLS13_AES_256_GCM_SHA384,
-            CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
-        ] {
+        for suite in TLS13_SUITES {
             let keys = tls13_keys(suite);
             let RecordKeys::Tls13 { secret, .. } = &keys else {
                 unreachable!()
@@ -992,6 +1003,74 @@ mod tests {
             )
             .unwrap();
             assert!(decrypter.decrypt(protected, 0).is_err());
+            // the largest record: 2^14 bytes of content, its inner type and the tag (RFC 9846
+            // §5.2: at most 2^14 + 256)
+            let full = protect_record(
+                &record(ContentType::ApplicationData, &vec![7; 1 << 14]),
+                ContentType::ApplicationData,
+                0,
+                &keys,
+                1,
+            )
+            .unwrap();
+            assert!(full.payload.0.len() <= (1 << 14) + 256, "{suite:?}");
+            assert_eq!(decrypter.decrypt(full, 1).unwrap().payload.0.len(), 1 << 14);
+        }
+    }
+
+    /// RFC 9150 §5: the record of an integrity-only suite is its inner plaintext followed by the
+    /// HMAC of the nonce, the header and the inner plaintext, with the write key; the nonce has the
+    /// length of the IV, the hash's (§6), and its tag the length of the hash.
+    #[test]
+    fn integrity_only_records_are_the_inner_plaintext_and_an_hmac() {
+        for suite in [
+            CipherSuite::TLS_SHA256_SHA256,
+            CipherSuite::TLS_SHA384_SHA384,
+        ] {
+            let keys = tls13_keys(suite);
+            let params = SuiteParams::tls13(&suite).unwrap();
+            let n = params.hash.output_len();
+            assert_eq!(
+                (
+                    params.aead.key_len(),
+                    params.aead.nonce_len(),
+                    params.aead.tag_len(),
+                    params.fixed_iv_len
+                ),
+                (n, n, n, n),
+                "{suite:?}"
+            );
+            let protected = protect_record(
+                &record(ContentType::Handshake, &[20, 0, 0, 1, 9]),
+                ContentType::ApplicationData,
+                2,
+                &keys,
+                3,
+            )
+            .unwrap();
+            let body = &protected.payload.0;
+            assert_eq!(&body[..8], &[20, 0, 0, 1, 9, 22, 0, 0], "{suite:?}");
+            assert_eq!(body.len(), 8 + n);
+            // the HMAC, recomputed from the traffic key and IV of the secret
+            let RecordKeys::Tls13 { secret, .. } = &keys else {
+                unreachable!()
+            };
+            let key = params
+                .hash
+                .hkdf_expand_label(secret, b"key", &[], params.aead.key_len())
+                .unwrap();
+            let iv = params
+                .hash
+                .hkdf_expand_label(secret, b"iv", &[], params.aead.nonce_len())
+                .unwrap();
+            let mut nonce = iv.clone();
+            nonce[n - 1] ^= 3;
+            let header = [23, 3, 3, 0, (8 + n) as u8];
+            assert_eq!(
+                &body[8..],
+                &params.hash.hmac(&key, &[&nonce, &header, &body[..8]])[..],
+                "{suite:?}"
+            );
         }
     }
 

@@ -289,6 +289,12 @@ define_signature!(
     fn_cipher_suite13_aes_128_gcm_sha256
     fn_cipher_suite13_aes_256_gcm_sha384
     fn_cipher_suite13_aes_128_ccm_sha256
+    fn_cipher_suite13_chacha20_poly1305_sha256
+    fn_cipher_suite13_aes_128_ccm_8_sha256
+    fn_cipher_suite13_sha256_sha256
+    fn_cipher_suite13_sha384_sha384
+    fn_cipher_suite13_sm4_gcm_sm3
+    fn_cipher_suite13_sm4_ccm_sm3
     fn_weak_export_cipher_suite
     fn_excluded_cipher_suite
     fn_secure_rsa_cipher_suite12

@@ -249,7 +249,7 @@ impl MessageDecrypter for Tls12MessageDecrypter {
         }
 
         let nonce = if self.explicit_nonce {
-            let mut nonce = [0u8; NONCE_LEN];
+            let mut nonce = vec![0u8; NONCE_LEN];
             nonce[..4].copy_from_slice(&self.iv.0[..4]);
             nonce[4..].copy_from_slice(&payload[..EXPLICIT_NONCE_LEN]);
             nonce

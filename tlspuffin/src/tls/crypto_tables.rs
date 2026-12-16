@@ -2,9 +2,9 @@
 //! only place where the mapper learns which algorithm a cipher suite, a group or a signature scheme
 //! names.
 //!
-//! They list the algorithms the mapper exposes, those it computed before the provider existed. The
-//! provider computes many more (the lists §1.1 and §1.2 of the series); each TLS feature exposes
-//! its own by adding its rows here, with the code points, constants and seeds that use them.
+//! They list the algorithms the mapper exposes. The provider computes more (the lists §1.1 and §1.2
+//! of the series); each TLS feature exposes its own by adding its rows here, with the code points,
+//! constants and seeds that use them.
 
 use puffin::algebra::error::FnError;
 
@@ -44,7 +44,8 @@ const fn tls13(suite: CipherSuite, hash: HashAlg, aead: AeadAlg) -> SuiteParams 
         version: SuiteVersion::Tls13,
         hash,
         aead,
-        fixed_iv_len: 12,
+        // the iv_length of RFC 9846 §5.3, which the records of TLS 1.3 take from the AEAD
+        fixed_iv_len: aead.nonce_len(),
         explicit_nonce_len: 0,
     }
 }
@@ -89,6 +90,31 @@ pub const SUITES: &[SuiteParams] = &[
         HashAlg::Sha256,
         AeadAlg::ChaCha20Poly1305,
     ),
+    tls13(
+        CipherSuite::TLS13_AES_128_CCM_SHA256,
+        HashAlg::Sha256,
+        AeadAlg::Aes128Ccm,
+    ),
+    tls13(
+        CipherSuite::TLS13_AES_128_CCM_8_SHA256,
+        HashAlg::Sha256,
+        AeadAlg::Aes128Ccm8,
+    ),
+    // RFC 9150: TLS 1.3 suites outside 0x13xx, integrity only (key, IV and tag of the hash's
+    // length, §6)
+    tls13(
+        CipherSuite::TLS_SHA256_SHA256,
+        HashAlg::Sha256,
+        AeadAlg::IntegrityOnly(HashAlg::Sha256),
+    ),
+    tls13(
+        CipherSuite::TLS_SHA384_SHA384,
+        HashAlg::Sha384,
+        AeadAlg::IntegrityOnly(HashAlg::Sha384),
+    ),
+    // RFC 8998 §2, §3.5: TLS 1.3 suites outside 0x13xx, SM3 for the transcript and HKDF
+    tls13(CipherSuite::TLS_SM4_GCM_SM3, HashAlg::Sm3, AeadAlg::Sm4Gcm),
+    tls13(CipherSuite::TLS_SM4_CCM_SM3, HashAlg::Sm3, AeadAlg::Sm4Ccm),
     // RFC 5289, RFC 7905
     tls12_gcm(
         CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
@@ -196,5 +222,58 @@ pub fn attacker_dh_private(alg: KxAlg) -> Result<Vec<u8>, FnError> {
         KxAlg::X25519 | KxAlg::Ecdh(Curve::P256) => Ok(vec![0x2a; 32]),
         KxAlg::Ecdh(Curve::P384) => Ok(vec![0x2a; 48]),
         _ => Ok(alg.dh_private(ATTACKER_KX_SEED)?),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use puffin::codec::{Codec, Reader};
+
+    use super::*;
+
+    /// The TLS 1.3 suites (RFC 9846 §B.4, RFC 9150 §4 and §6, RFC 8998 §2 and §3.1): their code
+    /// point, hash, key, nonce (the IV of §5.3) and tag lengths. None of the four outside 0x13xx is
+    /// a TLS 1.2 suite.
+    #[test]
+    fn tls13_suites_have_the_lengths_of_their_rfc() {
+        use HashAlg::{Sha256, Sha384, Sm3};
+        // suite, code point, hash, key, nonce and tag lengths
+        #[rustfmt::skip]
+        let suites = [
+            (CipherSuite::TLS13_AES_128_GCM_SHA256, 0x1301, Sha256, 16, 12, 16),
+            (CipherSuite::TLS13_AES_256_GCM_SHA384, 0x1302, Sha384, 32, 12, 16),
+            (CipherSuite::TLS13_CHACHA20_POLY1305_SHA256, 0x1303, Sha256, 32, 12, 16),
+            (CipherSuite::TLS13_AES_128_CCM_SHA256, 0x1304, Sha256, 16, 12, 16),
+            (CipherSuite::TLS13_AES_128_CCM_8_SHA256, 0x1305, Sha256, 16, 12, 8),
+            (CipherSuite::TLS_SHA256_SHA256, 0xC0B4, Sha256, 32, 32, 32),
+            (CipherSuite::TLS_SHA384_SHA384, 0xC0B5, Sha384, 48, 48, 48),
+            (CipherSuite::TLS_SM4_GCM_SM3, 0x00C6, Sm3, 16, 12, 16),
+            (CipherSuite::TLS_SM4_CCM_SM3, 0x00C7, Sm3, 16, 12, 16),
+        ];
+        for (suite, code, hash, key, nonce, tag) in suites {
+            assert_eq!(suite.get_u16(), code, "{suite:?}");
+            let bytes = suite.get_encoding();
+            assert_eq!(bytes, u16::to_be_bytes(code).to_vec());
+            assert_eq!(CipherSuite::read(&mut Reader::init(&bytes)), Some(suite));
+            let params = SuiteParams::tls13(&suite).unwrap();
+            assert_eq!(SuiteParams::of(&suite).unwrap(), params);
+            assert_eq!(params.version, SuiteVersion::Tls13, "{suite:?}");
+            assert_eq!(params.hash, hash, "{suite:?}");
+            assert_eq!(
+                (
+                    params.aead.key_len(),
+                    params.aead.nonce_len(),
+                    params.aead.tag_len(),
+                    params.fixed_iv_len
+                ),
+                (key, nonce, tag, nonce),
+                "{suite:?}"
+            );
+            assert!(SuiteParams::tls12(&suite).is_err(), "{suite:?}");
+        }
+        // a code point next to them is unknown, and no suite of the table
+        let unknown = CipherSuite::read(&mut Reader::init(&[0x00, 0xC8])).unwrap();
+        assert_eq!(unknown, CipherSuite::Unknown(0x00C8));
+        assert!(SuiteParams::of(&unknown).is_err());
     }
 }
