@@ -72,8 +72,10 @@ pub fn create_corpus(
         seed_successful_alerts: put.supports("tls13"),
         seed_successful12_alerts: put.supports("tls12"),
         // TLS 1.3 suites besides AES-GCM (seeds_suites.rs): ChaCha20 everywhere, the others where
-        // the PUT has them (the integrity-only ones against an attacker: where the PUT protects
-        // them as RFC 9150 does). A PUT that offers or accepts a list of one suite must be able to
+        // the PUT has them and protects its records as the RFC does (with_the_mapper): the mapper
+        // reads them, against an attacker and between two PUTs alike (the knowledge of a
+        // successful seed holds the messages it decrypts: none of those of wolfSSL < 5.9.0 with
+        // the integrity-only suites). A PUT that offers or accepts a list of one suite must be able to
         // set its list (allow_setting_tls13_ciphers): one that keeps its default runs another seed
         // (and differs from the others in the differential corpus).
         seed_client_attacker_chacha20: put.supports("tls13"),
@@ -83,8 +85,8 @@ pub fn create_corpus(
         seed_server_attacker_ccm: put.supports("tls13") && put.supports("tls13_aes_ccm") && aes_ccm_as_the_rfc(put),
         seed_server_attacker_sha256_sha256: put.supports("tls13") && put.supports("tls13_integrity_only") && integrity_only_as_rfc9150(put),
         seed_successful_chacha20: put.supports("tls13") && put.supports("allow_setting_tls13_ciphers"),
-        seed_successful_ccm8: put.supports("tls13") && put.supports("tls13_aes_ccm"),
-        seed_successful_sha384_sha384: put.supports("tls13") && put.supports("tls13_integrity_only"),
+        seed_successful_ccm8: put.supports("tls13") && put.supports("tls13_aes_ccm") && aes_ccm_as_the_rfc(put),
+        seed_successful_sha384_sha384: put.supports("tls13") && put.supports("tls13_integrity_only") && integrity_only_as_rfc9150(put),
     )
 }
 
