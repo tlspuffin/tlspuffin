@@ -105,6 +105,14 @@ endif()
 if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "4.3.0")
   set(sigalg_rsa_pss_pss yes)
 endif()
+# Several credentials: an RSA slot (RSA and RSASSA-PSS keys) and an EC slot (ssl_cert_type:
+# SSL_PKEY_RSA, SSL_PKEY_ECC), chosen by the library, by a client as well
+# (tls13_client_select_certificate: the EC slot, then the RSA slot, whose key has a scheme of the
+# CertificateRequest); no certificate_authorities extension (the CA list of a TLS 1.2
+# CertificateRequest only)
+set(multiple_credentials yes)
+set(multiple_client_credentials yes)
+set(credentials_rsa_and_ec yes)
 # Key-exchange groups: the curves 1 to 29 of ssl/t1_lib.c, brainpoolP256/384/512r1 (RFC 7027) among
 # them; neither X448 nor an FFDHE group (tlsfuzzer's TLS 1.3 FFDHE and X448 tests are among the
 # "unsupported" ones of regress/lib/libssl/tlsfuzzer, master included), nor curveSM2

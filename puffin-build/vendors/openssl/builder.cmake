@@ -191,6 +191,17 @@ endif()
 if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "4.0.0")
   set(sigalg_sm2 yes)
 endif()
+# Several credentials (one certificate and key per key type: SSL_CTX_use_certificate fills the slot
+# of its key's type, ssl_cert_lookup_by_pkey: RSA, RSASSA-PSS, EC for every curve, Ed25519, Ed448,
+# and in 4.x a slot of the provider for SM2), chosen by the library (a server and a client)
+# from the peer's schemes; the certificate_authorities extension (SSL_CTX_set0_CA_list: the
+# ClientHello in TLS 1.3 and the CertificateRequest) from 1.1.1 on. Before 1.1.1: not enabled.
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "1.1.1")
+  set(multiple_credentials yes)
+  set(multiple_client_credentials yes)
+  set(credentials_by_key_type yes)
+  set(allow_setting_certificate_authorities yes)
+endif()
 # Key-exchange groups besides X25519, P-256, P-384 and P-521 (providers/common/capabilities.c,
 # ssl/t1_lib.c of the tags): brainpoolP256/384/512r1 in TLS 1.2 from 1.0.2 on (RFC 7027; none in
 # the tag 1.0.1f), X448 from 1.1.1 on, the FFDHE groups of RFC 7919 in TLS 1.3 from 3.0.0 on,
