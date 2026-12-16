@@ -143,8 +143,9 @@ Measured with `alert_reactions` on OpenSSL 3.4.0, BoringSSL 20260508, LibreSSL 4
   peer;
 - `user_canceled` at the level fatal ends the connection on BoringSSL and wolfSSL, not on OpenSSL and
   LibreSSL (TLS 1.3 ignores the level);
-- a TLS 1.3 client of OpenSSL 1.1.1 answers a wrong Finished of its server with a plaintext alert,
-  though it has its handshake keys (RFC 9846 §A.1 allows it; 3.1.2 and later protect it);
+- a TLS 1.3 client of OpenSSL before 3.2.0 (1.1.1, 3.1) answers a wrong Finished of its server with
+  a plaintext alert, though it has its handshake keys: it installs its handshake write keys only when
+  it writes its Certificate or its Finished (RFC 9846 §A.1 allows it); 3.2.0 and later protect it;
 - LibreSSL 3.3.3 reports no TLS 1.3 alert to its message callback: its harness claims none (the
   tests compare with the claims from 4.2.1 on);
 - a LibreSSL client (4.2.1, 4.4.1) in TLS 1.2 ignores a fatal `user_canceled` before the ServerHello

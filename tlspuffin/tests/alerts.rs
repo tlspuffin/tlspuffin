@@ -597,13 +597,15 @@ fn decrypted(put: &str, which: PutAlert) {
     let registry = tls_registry();
     let factory = registry.find_by_id(put).unwrap();
     let (library, version) = library_of(factory);
-    // OpenSSL 1.1.1 sends this alert of a client in plaintext, though it has its handshake keys
-    // (RFC 9846 §A.1: a client MAY, SHOULD first use the handshake keys); measured on 1.1.1j,
-    // protected from 3.1.2 on
+    // An OpenSSL client before 3.2.0 sends this alert in plaintext, though it has its handshake
+    // keys (RFC 9846 §A.1: a client MAY, SHOULD first use the handshake keys): it installs its
+    // handshake write keys only when it writes its Certificate or its Finished; 3.2.0 installs
+    // them once it has read the ServerHello. Measured on 1.1.1j, 1.1.1k and 3.1.2 (plaintext),
+    // 3.2.0, 3.4.0, 3.4.1 and 4.1.1 (protected)
     let plaintext = which == PutAlert::BadFinished13Client
         && library == "openssl"
         && version.as_slice() >= &[1, 1, 1][..]
-        && version.as_slice() < &[3, 0, 0][..];
+        && version.as_slice() < &[3, 2, 0][..];
     let read = if plaintext {
         plaintext_alert(&ctx)
     } else {
