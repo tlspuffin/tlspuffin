@@ -14,8 +14,9 @@ use crate::tls::rustls::key;
 use crate::tls::rustls::msgs::base::{Payload, PayloadU16, PayloadU24, PayloadU8};
 use crate::tls::rustls::msgs::enums::{
     CertificateStatusType, CipherSuite, ClientCertificateType, Compression, ECCurveType,
-    ECPointFormat, ExtensionType, HandshakeType, HashAlgorithm, KeyUpdateRequest, NamedGroup,
-    PSKKeyExchangeMode, ProtocolVersion, ServerNameType, SignatureAlgorithm, SignatureScheme,
+    ECPointFormat, ExtensionType, HandshakeType, HashAlgorithm, KeyUpdateRequest,
+    MaxFragmentLength, NamedGroup, PSKKeyExchangeMode, ProtocolVersion, ServerNameType,
+    SignatureAlgorithm, SignatureScheme,
 };
 
 macro_rules! declare_u8_vec (
@@ -658,6 +659,8 @@ pub enum ClientExtension {
     RenegotiationInfo(PayloadU8),
     SignatureAlgorithmsCert(SupportedSignatureSchemes),
     Unknown(UnknownExtension),
+    /// RFC 6066 §4: the maximum fragment length a client requests.
+    MaxFragmentLength(MaxFragmentLength),
 }
 
 impl ClientExtension {
@@ -683,6 +686,7 @@ impl ClientExtension {
             ClientExtension::RenegotiationInfo(_) => ExtensionType::RenegotiationInfo,
             Self::SignatureAlgorithmsCert(_) => ExtensionType::SignatureAlgorithmsCert,
             Self::Unknown(ref r) => r.typ,
+            Self::MaxFragmentLength(_) => ExtensionType::MaxFragmentLength,
         }
     }
 }
@@ -715,6 +719,7 @@ impl codec::Codec for ClientExtension {
             Self::RenegotiationInfo(ref r) => r.encode(&mut sub),
             Self::SignatureAlgorithmsCert(ref r) => r.encode(&mut sub),
             Self::Unknown(ref r) => r.encode(&mut sub),
+            Self::MaxFragmentLength(ref r) => r.encode(&mut sub),
         }
 
         (sub.len() as u16).encode(bytes);
@@ -780,6 +785,10 @@ impl codec::Codec for ClientExtension {
                 ClientExtension::SignatureAlgorithmsCert(schemes)
             }
             ExtensionType::EarlyData if !sub.any_left() => Self::EarlyData,
+            // a body of another length than one byte keeps its bytes
+            ExtensionType::MaxFragmentLength if sub.left() == 1 => {
+                Self::MaxFragmentLength(MaxFragmentLength::read(&mut sub)?)
+            }
             _ => Self::Unknown(UnknownExtension::read(typ, &mut sub)),
         };
 
@@ -845,6 +854,9 @@ pub enum ServerExtension {
     TransportParametersDraft(Vec<u8>),
     EarlyData,
     Unknown(UnknownExtension),
+    /// RFC 6066 §4: the maximum fragment length a server accepts (ServerHello in TLS 1.2,
+    /// EncryptedExtensions in TLS 1.3).
+    MaxFragmentLength(MaxFragmentLength),
 }
 
 impl ServerExtension {
@@ -865,6 +877,7 @@ impl ServerExtension {
             Self::TransportParametersDraft(_) => ExtensionType::TransportParametersDraft,
             Self::EarlyData => ExtensionType::EarlyData,
             Self::Unknown(ref r) => r.typ,
+            Self::MaxFragmentLength(_) => ExtensionType::MaxFragmentLength,
         }
     }
 }
@@ -891,6 +904,7 @@ impl codec::Codec for ServerExtension {
                 sub.extend_from_slice(r)
             }
             Self::Unknown(ref r) => r.encode(&mut sub),
+            Self::MaxFragmentLength(ref r) => r.encode(&mut sub),
         }
 
         (sub.len() as u16).encode(bytes);
@@ -905,6 +919,10 @@ impl codec::Codec for ServerExtension {
         let ext = match typ {
             ExtensionType::ECPointFormats => {
                 Self::ECPointFormats(ECPointFormatList::read(&mut sub)?)
+            }
+            // a body of another length than one byte keeps its bytes
+            ExtensionType::MaxFragmentLength if sub.left() == 1 => {
+                Self::MaxFragmentLength(MaxFragmentLength::read(&mut sub)?)
             }
             ExtensionType::ServerName => Self::ServerNameAck,
             ExtensionType::SessionTicket => Self::SessionTicketAck,

@@ -18,6 +18,7 @@ use crate::tls::fn_impl::*;
 use crate::tls::rustls::msgs::enums::{CipherSuite, Compression, HandshakeType, ProtocolVersion};
 use crate::tls::rustls::msgs::handshake::{Random, ServerExtensions, SessionID};
 use crate::tls::rustls::msgs::message::{Message, OpaqueMessage};
+use crate::tls::seeds_record::*;
 
 pub fn create_corpus(
     put: &dyn puffin::put_registry::Factory<TLSProtocolBehavior>,
@@ -44,6 +45,23 @@ pub fn create_corpus(
         seed_server_attacker_full_coalesced: put.supports("tls13"),
         seed_server_attacker_with_hello_retry_request : put.supports("tls13"),
         seed_server_attacker12: put.supports("tls12"),
+        // The record layer: fragments, coalescing, interleaving, padding, protected raw records
+        // (`kept_off`: not on the ASan builds of a wolfSSL that reads out of bounds when it
+        // reassembles a handshake message)
+        seed_client_attacker_records: put.supports("tls13") && !kept_off(put, "seed_client_attacker_records"),
+        seed_client_attacker12_records: put.supports("tls12") && !kept_off(put, "seed_client_attacker12_records"),
+        seed_server_attacker_records: put.supports("tls13") && !kept_off(put, "seed_server_attacker_records"),
+        seed_server_attacker12_records: put.supports("tls12") && !kept_off(put, "seed_server_attacker12_records"),
+        seed_successful_records: put.supports("tls13") && !kept_off(put, "seed_successful_records"),
+        seed_successful12_records: put.supports("tls12") && !kept_off(put, "seed_successful12_records"),
+        // max_fragment_length (on a server that implements none, the request is ignored: a
+        // behaviour of its own, tested apart, out of the differential corpus)
+        seed_client_attacker_mfl: put.supports("tls13") && put.supports("max_fragment_length") && !kept_off(put, "seed_client_attacker_mfl"),
+        seed_client_attacker12_mfl: put.supports("tls12") && put.supports("max_fragment_length") && !kept_off(put, "seed_client_attacker12_mfl"),
+        seed_server_attacker_mfl: put.supports("tls13") && put.supports("max_fragment_length") && !kept_off(put, "seed_server_attacker_mfl"),
+        seed_server_attacker12_mfl: put.supports("tls12") && put.supports("max_fragment_length") && !kept_off(put, "seed_server_attacker12_mfl"),
+        seed_successful_mfl: put.supports("tls13") && put.supports("max_fragment_length") && !kept_off(put, "seed_successful_mfl"),
+        seed_successful12_mfl: put.supports("tls12") && put.supports("max_fragment_length") && !kept_off(put, "seed_successful12_mfl"),
     )
 }
 
@@ -61,6 +79,30 @@ pub fn create_extra_corpus(
         seed_client_attacker_full_precomputation: put.supports("tls13"),
         // Two handshakes, the second resuming the first (witness of CVE-2022-38152); large.
         seed_session_resumption_dhe_full: put.supports("tls13") && put.supports("tls13_session_resumption"),
+        // The record layer: each breaks one rule of RFC 9846 §5, RFC 5246 §6.2 or RFC 6066 §4,
+        // and the handshake fails.
+        // Valid, a ClientHello cut inside its handshake header: wolfSSL refuses it
+        seed_client_attacker_records_header_split: put.supports("tls13"),
+        seed_client_attacker12_records_header_split: put.supports("tls12"),
+        seed_client_attacker_records_alert_between_fragments: put.supports("tls13") && !kept_off(put, "seed_client_attacker_records_alert_between_fragments"),
+        seed_client_attacker_records_invalid_inner_type: put.supports("tls13") && !kept_off(put, "seed_client_attacker_records_invalid_inner_type"),
+        seed_client_attacker_records_empty_handshake_record: put.supports("tls13") && !kept_off(put, "seed_client_attacker_records_empty_handshake_record"),
+        seed_client_attacker_records_overflow: put.supports("tls13") && !kept_off(put, "seed_client_attacker_records_overflow"),
+        seed_client_attacker12_records_ccs_between_fragments: put.supports("tls12") && !kept_off(put, "seed_client_attacker12_records_ccs_between_fragments"),
+        seed_client_attacker12_records_outer_type_not_authenticated: put.supports("tls12") && !kept_off(put, "seed_client_attacker12_records_outer_type_not_authenticated"),
+        seed_client_attacker12_records_unknown_record_type: put.supports("tls12") && !kept_off(put, "seed_client_attacker12_records_unknown_record_type"),
+        seed_server_attacker_records_server_hello_not_aligned: put.supports("tls13"),
+        seed_server_attacker_records_alert_between_fragments: put.supports("tls13") && !kept_off(put, "seed_server_attacker_records_alert_between_fragments"),
+        seed_server_attacker12_records_unknown_record_type: put.supports("tls12"),
+        seed_successful_records_alert_between_fragments: put.supports("tls13") && !kept_off(put, "seed_successful_records_alert_between_fragments"),
+        seed_successful12_records_ccs_between_fragments: put.supports("tls12"),
+        seed_client_attacker_mfl_over_limit: put.supports("tls13") && put.supports("max_fragment_length") && !kept_off(put, "seed_client_attacker_mfl_over_limit"),
+        seed_client_attacker_mfl_invalid: put.supports("tls13") && put.supports("max_fragment_length") && !kept_off(put, "seed_client_attacker_mfl_invalid"),
+        seed_client_attacker12_mfl_over_limit: put.supports("tls12") && put.supports("max_fragment_length") && !kept_off(put, "seed_client_attacker12_mfl_over_limit"),
+        seed_server_attacker_mfl_other_value: put.supports("tls13") && put.supports("max_fragment_length") && !kept_off(put, "seed_server_attacker_mfl_other_value"),
+        seed_server_attacker_mfl_unsolicited: put.supports("tls13") && !kept_off(put, "seed_server_attacker_mfl_unsolicited"),
+        seed_server_attacker12_mfl_other_value: put.supports("tls12") && put.supports("max_fragment_length") && !kept_off(put, "seed_server_attacker12_mfl_other_value"),
+        seed_server_attacker12_mfl_unsolicited: put.supports("tls12"),
     )
 }
 

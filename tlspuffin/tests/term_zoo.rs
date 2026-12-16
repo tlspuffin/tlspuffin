@@ -1,7 +1,9 @@
-use puffin::algebra::TermType;
+use puffin::algebra::{DYTerm, TermType};
+use puffin::error::Error;
 use puffin::libafl_bolts::rands::StdRand;
 use puffin::test_utils::{term_payloads_eval, term_payloads_mutate_eval, term_read_encode};
 use tlspuffin::test_utils::*;
+use tlspuffin::tls::TLS_SIGNATURE;
 
 #[test_log::test]
 /// Tests whether all function symbols can be used when generating random terms
@@ -161,6 +163,64 @@ fn test_term_payloads_eval() {
            (Global)
     [2024-11-14T15:15:11Z ERROR term_zoo] [test_term_payloads_eval] Stats: success_count: 645, add_payload_fail: 0, eval_payload_fail: 187
          */
+}
+
+#[test_log::test]
+/// `fn_coalesced_flight` is `[opaque]`: a payload in its flight is evaluated, then read back as a
+/// `MessageFlight` before the symbol runs, and the read must encode back to the bytes. Bytes with
+/// a payload in them rarely read as whole messages, so the read keeps those that do not
+/// (`MessageFlight::unread`): whenever its flight evaluates with its payloads, the symbol does,
+/// on every seed of the zoo (each seed gives other terms and other payload positions). A flight
+/// may not evaluate with its payloads (one below a `[get]` symbol): that is not the symbol's.
+fn coalesced_flight_evaluates_with_payloads_in_its_flight() {
+    let coalesced = TLS_SIGNATURE
+        .functions_by_name
+        .iter()
+        .find(|(name, _)| name.ends_with("::fn_coalesced_flight"))
+        .map(|(_, definition)| definition)
+        .expect("fn_coalesced_flight is in the signature");
+    let zoo = ZooTest {
+        how_many: 20,
+        stop_on_success: false,
+        filter: Some(coalesced),
+        ..tls_zoo()
+    };
+    for seed in 0..10 {
+        let (mut placed, mut flight_ok, mut coalesced_ok) = (0, 0, 0);
+        zoo.run(StdRand::with_seed(seed), |term, ctx, rand| {
+            term.evaluate(ctx)?;
+            let mut with_payloads = term.clone();
+            add_payloads_randomly(&mut with_payloads, rand, ctx);
+            test_pay(&with_payloads);
+            // a payload at the root erases those below it: none is then in the flight
+            let flight = match &with_payloads.term {
+                DYTerm::Application(_, args)
+                    if with_payloads.payloads.is_none() && args[0].count_payloads() > 0 =>
+                {
+                    &args[0]
+                }
+                _ => return Err(Error::Term("no payload in the flight".into())),
+            };
+            placed += 1;
+            flight.evaluate(ctx)?;
+            flight_ok += 1;
+            with_payloads.evaluate(ctx).map_err(|e| {
+                log::error!("Eval FAILED with payloads in the flight: {with_payloads}: {e}");
+                e
+            })?;
+            coalesced_ok += 1;
+            Ok(())
+        });
+        log::error!(
+            "[coalesced_flight] seed {seed}: {placed} terms with payloads in the flight, \
+             {flight_ok} whose flight evaluates, {coalesced_ok} that evaluate"
+        );
+        assert!(
+            flight_ok > 0,
+            "seed {seed}: no flight with payloads evaluates"
+        );
+        assert_eq!(coalesced_ok, flight_ok, "seed {seed}");
+    }
 }
 
 #[test_log::test]

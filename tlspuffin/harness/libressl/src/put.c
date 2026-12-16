@@ -132,8 +132,9 @@ static bool libressl_set_groups_list(void *ssl_ctx, const char *names)
 }
 
 // The options of the descriptor this harness handles: role, version, the two authentications, the
-// four lists (the signature schemes: by ignoring them, see below).
-PUFFIN_TLS_OPTIONS_HANDLED(8);
+// four lists (the signature schemes: by ignoring them, see below), the maximum fragment length
+// (logged: LibreSSL implements none), the largest record sent.
+PUFFIN_TLS_OPTIONS_HANDLED(10);
 
 // Applies the version and the lists of <descriptor> to <ssl_ctx> (see TLS_CODEPOINT_LIST). Returns
 // false when a list cannot be applied: the agent would not have its configuration.
@@ -186,6 +187,22 @@ static bool libressl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *
     if (descriptor->signature_schemes.is_set)
     {
         _log(PUFFIN.debug, "LibreSSL cannot set the signature schemes: the list is ignored");
+    }
+
+    if (descriptor->max_fragment_length != 0)
+    {
+        _log(PUFFIN.debug, "LibreSSL has no max_fragment_length: the option is ignored");
+    }
+
+    // The largest record the agent sends: TLS 1.2 only, the TLS 1.3 record layer of LibreSSL has
+    // its own
+    if (descriptor->max_send_fragment != 0 &&
+        SSL_CTX_set_max_send_fragment(ssl_ctx, descriptor->max_send_fragment) != 1)
+    {
+        _log(PUFFIN.error,
+             "LibreSSL does not accept the largest record %u",
+             descriptor->max_send_fragment);
+        return false;
     }
     return true;
 }
@@ -674,6 +691,10 @@ static void fill_done_claim(AGENT agent, struct Claim *claim)
     {
         present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MASTER_SECRET_12);
     }
+
+    // LibreSSL implements no max_fragment_length (RFC 6066 §4): it never negotiates one
+    claim->max_fragment_length = 0;
+    present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MAX_FRAGMENT_LENGTH);
 
     claim->present = present;
 }

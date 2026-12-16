@@ -7,13 +7,20 @@ use puffin::protocol::{OpaqueProtocolMessageFlight, ProtocolMessageFlight};
 
 use crate::protocol::{MessageFlight, OpaqueMessageFlight};
 use crate::tls::crypto_tables::SuiteParams;
+use crate::tls::fn_impl::fn_record::{
+    fn_application_keys13, fn_handshake_keys13, fn_opaque_message, fn_record_head,
+    fn_record_keys12, fn_record_tail, messages_of_records, protect_record, FragmentLength,
+};
 use crate::tls::key_exchange::{tls12_new_secrets, tls12_public_key};
 use crate::tls::key_schedule::*;
+use crate::tls::rustls::cipher::MessageDecrypter;
 use crate::tls::rustls::conn::Side;
 use crate::tls::rustls::hash_hs::HandshakeHash;
 use crate::tls::rustls::key::Certificate;
 use crate::tls::rustls::msgs::base::{Payload, PayloadU16, PayloadU8};
-use crate::tls::rustls::msgs::enums::{CipherSuite, HandshakeType, NamedGroup, SignatureScheme};
+use crate::tls::rustls::msgs::enums::{
+    CipherSuite, ContentType, HandshakeType, NamedGroup, ProtocolVersion, SignatureScheme,
+};
 use crate::tls::rustls::msgs::handshake::{
     CertificateEntries, CertificateEntry, ClientECDHParams, DigitallySignedStruct,
     HandshakeMessagePayload, HandshakePayload, Random, ServerECDHParams,
@@ -54,19 +61,25 @@ pub fn fn_new_hrr_transcript(original_client_hello: &Message) -> Result<Handshak
 /// in the input flight.
 /// The resulting `OpaqueMessage` is not encrypted but is considered opaque as it doesn't contains
 /// only one message but multiple payloads with a common header.
+/// The bytes of the flight that are not messages (its `unread` bytes, see [`MessageFlight`]) end
+/// the fragment, as they are; a flight that has no message but such bytes gives a handshake
+/// record of version TLS 1.2, the record version of all records but the first ClientHello's
+/// (RFC 9846 §5.1).
 pub fn fn_coalesced_flight(flight: &MessageFlight) -> Result<OpaqueMessage, FnError> {
+    let (typ, version) = match flight.messages.first() {
+        Some(first) => (first.payload.content_type(), first.version),
+        None if !flight.unread.is_empty() => (ContentType::Handshake, ProtocolVersion::TLSv1_2),
+        None => {
+            return Err(FnError::Malformed(
+                "Could not coalesce messages from empty flight".into(),
+            ))
+        }
+    };
     let mut payload = Payload::empty();
-
-    if flight.messages.is_empty() {
-        return Err(FnError::Malformed(
-            "Could not coalesce messages from empty flight".into(),
-        ));
-    }
-    let version = flight.messages[0].version;
-    let typ = flight.messages[0].payload.content_type();
     for m in &flight.messages {
         m.payload.encode(&mut payload.0);
     }
+    payload.0.extend_from_slice(&flight.unread);
 
     Ok(OpaqueMessage {
         version,
@@ -75,28 +88,23 @@ pub fn fn_coalesced_flight(flight: &MessageFlight) -> Result<OpaqueMessage, FnEr
     })
 }
 
-/// Fragment a handshake message into two records within an OpaqueMessageFlight.
+/// Fragment a handshake message into two records within an OpaqueMessageFlight: the two halves
+/// of its record ([`fn_record_head`] and [`fn_record_tail`] at the middle).
 pub fn fn_split_handshake_flight(msg: &Message) -> Result<OpaqueMessageFlight, FnError> {
-    let mut bytes = Vec::new();
-    msg.payload.encode(&mut bytes);
-    let split = bytes.len() / 2;
-    if split <= 4 || split >= bytes.len() {
+    let record = fn_opaque_message(msg)?;
+    let len = record.payload.0.len();
+    let split = len / 2;
+    if split <= 4 || split >= len {
         return Err(FnError::Malformed(
             "Cannot split handshake message into fragments".into(),
         ));
     }
-    let frag1 = OpaqueMessage {
-        typ: msg.payload.content_type(),
-        version: msg.version,
-        payload: Payload(bytes[..split].to_vec()),
-    };
-    let frag2 = OpaqueMessage {
-        typ: msg.payload.content_type(),
-        version: msg.version,
-        payload: Payload(bytes[split..].to_vec()),
-    };
+    let split = FragmentLength(split as u16);
     Ok(OpaqueMessageFlight {
-        messages: vec![frag1, frag2],
+        messages: vec![
+            fn_record_head(&record, &split)?,
+            fn_record_tail(&record, &split)?,
+        ],
     })
 }
 
@@ -104,9 +112,11 @@ pub fn fn_new_flight() -> Result<MessageFlight, FnError> {
     Ok(MessageFlight::new())
 }
 
+/// The flight, then the message (after the bytes of the flight that are not messages, if any: see
+/// [`MessageFlight`]).
 pub fn fn_append_flight(flight: &MessageFlight, msg: &Message) -> Result<MessageFlight, FnError> {
     let mut new_flight = flight.clone();
-    new_flight.messages.push(msg.clone());
+    ProtocolMessageFlight::push(&mut new_flight, msg.clone());
     Ok(new_flight)
 }
 
@@ -129,7 +139,8 @@ pub fn fn_append_opaque_flight(
 /// This functions takes a `MessageFlight` and search for `ApplicationData` containing handshake
 /// related messages. The decrypted messages are put in an output `MessageFlight`. If some encrypted
 /// messages are coalesced messages, they will be split in different decrypted messages in the
-/// resulting `MessageFlight`
+/// resulting `MessageFlight`; a handshake message fragmented across several records (a peer that
+/// negotiated `max_fragment_length`, for instance) is reassembled.
 pub fn fn_decrypt_handshake_flight(
     flight: &MessageFlight,
     server_hello_transcript: &HandshakeHash,
@@ -141,30 +152,17 @@ pub fn fn_decrypt_handshake_flight(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<MessageFlight, FnError> {
-    let mut sequence_number = *sequence;
-
-    let mut decrypted_flight = MessageFlight::new();
-
-    for msg in &flight.messages {
-        if let MessagePayload::ApplicationData(_) = &msg.payload {
-            let decrypted_msg = fn_decrypt_multiple_handshake_messages(
-                msg,
-                server_hello_transcript,
-                server_key_share,
-                psk,
-                group,
-                client,
-                &sequence_number,
-                client_random,
-                suite,
-            )?;
-
-            decrypted_flight.messages.extend(decrypted_msg);
-            sequence_number += 1;
-        }
-    }
-
-    Ok(decrypted_flight)
+    let params = SuiteParams::tls13(suite)?;
+    let (key, _) = tls13_handshake_traffic_secret(
+        server_hello_transcript,
+        server_key_share,
+        psk,
+        !*client,
+        group,
+        client_random,
+        &params,
+    )?;
+    decrypt_handshake_records(flight, &params, &key, *sequence)
 }
 
 /// Decrypt handshake messages by directly using the TLS handshake secret
@@ -172,7 +170,8 @@ pub fn fn_decrypt_handshake_flight(
 /// This functions takes a `MessageFlight` and search for `ApplicationData` containing handshake
 /// related messages. The decrypted messages are put in an output `MessageFlight`. If some encrypted
 /// messages are coalesced messages, they will be split in different decrypted messages in the
-/// resulting `MessageFlight`
+/// resulting `MessageFlight`; a handshake message fragmented across several records is
+/// reassembled.
 pub fn fn_decrypt_handshake_flight_with_secret(
     flight: &MessageFlight,
     server_hello_transcript: &HandshakeHash,
@@ -182,28 +181,63 @@ pub fn fn_decrypt_handshake_flight_with_secret(
     suite: &CipherSuite,
     extracted_shared_secret: &Vec<u8>,
 ) -> Result<MessageFlight, FnError> {
-    let mut sequence_number = *sequence;
+    let params = SuiteParams::tls13(suite)?;
+    let (key, _) = tls13_handshake_traffic_secret_from_shared_secret(
+        server_hello_transcript,
+        client_random,
+        !*client,
+        &params,
+        extracted_shared_secret,
+    )?;
+    decrypt_handshake_records(flight, &params, &key, *sequence)
+}
 
-    let mut decrypted_flight = MessageFlight::new();
+/// The messages of the application_data records of `flight`, decrypted with the traffic secret
+/// `key` from the sequence number `sequence` on, the handshake messages reassembled across them.
+fn decrypt_handshake_records(
+    flight: &MessageFlight,
+    params: &SuiteParams,
+    key: &[u8],
+    sequence: u64,
+) -> Result<MessageFlight, FnError> {
+    let decrypter = tls13::derive_decrypter(params, key)?;
+    let records = flight
+        .messages
+        .iter()
+        .filter(|msg| matches!(msg.payload, MessagePayload::ApplicationData(_)))
+        .zip(sequence..)
+        .map(|(msg, seq)| decrypt_record(decrypter.as_ref(), msg, seq))
+        .collect::<Result<Vec<OpaqueMessage>, FnError>>()?;
+    Ok(MessageFlight {
+        messages: messages_of_records(&records, false, decrypted_messages),
+        unread: vec![],
+    })
+}
 
-    for msg in &flight.messages {
-        if let MessagePayload::ApplicationData(_) = &msg.payload {
-            let decrypted_msg = fn_decrypt_multiple_handshake_messages_with_secret(
-                msg,
-                server_hello_transcript,
-                client,
-                &sequence_number,
-                client_random,
-                suite,
-                extracted_shared_secret,
-            )?;
+fn decrypt_record(
+    decrypter: &dyn MessageDecrypter,
+    application_data: &Message,
+    sequence: u64,
+) -> Result<OpaqueMessage, FnError> {
+    decrypter
+        .decrypt(
+            PlainMessage::from(application_data.clone()).into_unencrypted_opaque(),
+            sequence,
+        )
+        .map(PlainMessage::into_unencrypted_opaque)
+        .map_err(|_err| FnError::Crypto("Failed to decrypt it fn_decrypt_handshake".to_string()))
+}
 
-            decrypted_flight.messages.extend(decrypted_msg);
-            sequence_number += 1;
-        }
-    }
-
-    Ok(decrypted_flight)
+/// The messages of one decrypted record, as the former decryption read them.
+fn decrypted_messages(record: &OpaqueMessage) -> Vec<Message> {
+    MessagePayload::multiple_new(record.typ, record.version, record.payload.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|payload| Message {
+            version: record.version,
+            payload,
+        })
+        .collect()
 }
 
 /// Decrypt an Application data message containing multiple handshake messages
@@ -232,25 +266,8 @@ pub fn fn_decrypt_multiple_handshake_messages(
     )?;
 
     let decrypter = tls13::derive_decrypter(&params, &key)?;
-    let message = decrypter
-        .decrypt(
-            PlainMessage::from(application_data.clone()).into_unencrypted_opaque(),
-            *sequence,
-        )
-        .map_err(|_err| FnError::Crypto("Failed to decrypt it fn_decrypt_handshake".to_string()))?;
-
-    let payloads =
-        MessagePayload::multiple_new(message.typ, message.version, message.payload).unwrap();
-
-    let messages = payloads
-        .into_iter()
-        .map(|p| Message {
-            version: message.version,
-            payload: p,
-        })
-        .collect();
-
-    Ok(messages)
+    let record = decrypt_record(decrypter.as_ref(), application_data, *sequence)?;
+    Ok(decrypted_messages(&record))
 }
 
 /// Decrypt an Application data message containing multiple handshake messages
@@ -275,25 +292,8 @@ pub fn fn_decrypt_multiple_handshake_messages_with_secret(
     )?;
 
     let decrypter = tls13::derive_decrypter(&params, &key)?;
-    let message = decrypter
-        .decrypt(
-            PlainMessage::from(application_data.clone()).into_unencrypted_opaque(),
-            *sequence,
-        )
-        .map_err(|_err| FnError::Crypto("Failed to decrypt it fn_decrypt_handshake".to_string()))?;
-
-    let payloads =
-        MessagePayload::multiple_new(message.typ, message.version, message.payload).unwrap();
-
-    let messages = payloads
-        .into_iter()
-        .map(|p| Message {
-            version: message.version,
-            payload: p,
-        })
-        .collect();
-
-    Ok(messages)
+    let record = decrypt_record(decrypter.as_ref(), application_data, *sequence)?;
+    Ok(decrypted_messages(&record))
 }
 
 pub fn fn_find_server_certificate(flight: &MessageFlight) -> Result<Message, FnError> {
@@ -447,7 +447,20 @@ pub fn fn_decrypt_application(
         .map_err(|_err| FnError::Crypto("Failed to create Message from decrypted data".to_string()))
 }
 
-/// Encrypt a single handshake `Message` and return an `OpaqueMessage`
+/// The record a TLS 1.3 encryption of the former symbols protects: the header of its records is
+/// always version 0x0303 (RFC 9846 §5.2), whatever the version of the message.
+fn tls13_inner_record(record: OpaqueMessage) -> OpaqueMessage {
+    OpaqueMessage {
+        version: ProtocolVersion::TLSv1_2,
+        ..record
+    }
+}
+
+/// Encrypt a single handshake `Message` and return an `OpaqueMessage`: the record
+/// [`fn_protect_record`] gives with the handshake keys, outer type application_data and no
+/// padding.
+///
+/// [`fn_protect_record`]: crate::tls::fn_impl::fn_record::fn_protect_record
 pub fn fn_encrypt_handshake(
     some_message: &Message,
     server_hello: &HandshakeHash,
@@ -459,22 +472,22 @@ pub fn fn_encrypt_handshake(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<OpaqueMessage, FnError> {
-    let params = SuiteParams::tls13(suite)?;
-
-    let (key, _) = tls13_handshake_traffic_secret(
+    let keys = fn_handshake_keys13(
         server_hello,
         server_key_share,
         psk,
-        *client,
         group,
+        client,
         client_random,
-        &params,
+        suite,
     )?;
-    let encrypter = tls13::derive_encrypter(&params, &key)?;
-    let application_data = encrypter
-        .encrypt(PlainMessage::from(some_message.clone()).borrow(), *sequence)
-        .map_err(|_err| FnError::Crypto("Failed to encrypt it fn_encrypt_handshake".to_string()))?;
-    Ok(application_data)
+    protect_record(
+        &tls13_inner_record(PlainMessage::from(some_message.clone()).into_unencrypted_opaque()),
+        ContentType::ApplicationData,
+        0,
+        &keys,
+        *sequence,
+    )
 }
 
 /// Encrypt a handshake record that is already represented as an `OpaqueMessage`.
@@ -496,27 +509,22 @@ pub fn fn_encrypt_handshake_opaque(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<OpaqueMessage, FnError> {
-    let params = SuiteParams::tls13(suite)?;
-
-    let (key, _) = tls13_handshake_traffic_secret(
+    let keys = fn_handshake_keys13(
         server_hello,
         server_key_share,
         psk,
-        *client,
         group,
+        client,
         client_random,
-        &params,
+        suite,
     )?;
-    let encrypter = tls13::derive_encrypter(&params, &key)?;
-    let application_data = encrypter
-        .encrypt(
-            some_message.clone().into_plain_message().borrow(),
-            *sequence,
-        )
-        .map_err(|_err| {
-            FnError::Crypto("Failed to encrypt it fn_encrypt_handshake_opaque".to_string())
-        })?;
-    Ok(application_data)
+    protect_record(
+        &tls13_inner_record(some_message.clone()),
+        ContentType::ApplicationData,
+        0,
+        &keys,
+        *sequence,
+    )
 }
 
 pub fn fn_encrypt_application(
@@ -530,25 +538,23 @@ pub fn fn_encrypt_application(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<OpaqueMessage, FnError> {
-    let params = SuiteParams::tls13(suite)?;
-
-    let (key, _) = tls13_application_traffic_secret(
+    let keys = fn_application_keys13(
         server_hello_transcript,
         server_finished_transcript,
         server_key_share,
         psk,
         group,
-        true,
+        &true,
         client_random,
-        &params,
+        suite,
     )?;
-    let encrypter = tls13::derive_encrypter(&params, &key)?;
-    let application_data = encrypter
-        .encrypt(PlainMessage::from(some_message.clone()).borrow(), *sequence)
-        .map_err(|_err| {
-            FnError::Crypto("Failed to encrypt it fn_encrypt_application".to_string())
-        })?;
-    Ok(application_data)
+    protect_record(
+        &tls13_inner_record(PlainMessage::from(some_message.clone()).into_unencrypted_opaque()),
+        ContentType::ApplicationData,
+        0,
+        &keys,
+        *sequence,
+    )
 }
 
 pub fn fn_derive_psk(
@@ -772,24 +778,16 @@ pub fn fn_encrypt12(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<OpaqueMessage, FnError> {
-    let params = SuiteParams::tls12(suite)?;
-
-    let secrets = tls12_new_secrets(
+    let keys = fn_record_keys12(
         server_random,
         peer_ecdh_pubkey,
         group,
+        client,
         client_random,
-        params,
+        suite,
     )?;
-
-    let (_decrypter, encrypter) = secrets.make_cipher_pair(match *client {
-        true => Side::Client,
-        false => Side::Server,
-    });
-    let encrypted = encrypter
-        .encrypt(PlainMessage::from(message.clone()).borrow(), *sequence)
-        .map_err(|_err| FnError::Crypto("Failed to encrypt it fn_encrypt12".to_string()))?;
-    Ok(encrypted)
+    let record = PlainMessage::from(message.clone()).into_unencrypted_opaque();
+    protect_record(&record, record.typ, 0, &keys, *sequence)
 }
 
 pub fn fn_decrypt12(

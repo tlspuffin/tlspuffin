@@ -349,8 +349,9 @@ static void boringssl_msg_callback(int write_p,
 // ---------------------------------------------------------------------------
 
 // The options of the descriptor this harness handles: role, version, the two authentications, the
-// four lists.
-PUFFIN_TLS_OPTIONS_HANDLED(8);
+// four lists, the maximum fragment length (logged: BoringSSL implements none), the largest record
+// sent.
+PUFFIN_TLS_OPTIONS_HANDLED(10);
 
 static bool boringssl_set_cipher_list(void *ssl_ctx, const char *names)
 {
@@ -504,6 +505,20 @@ static bool boringssl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR 
     if (descriptor->signature_schemes.is_set &&
         !boringssl_set_signature_schemes(ssl_ctx, &descriptor->signature_schemes))
     {
+        return false;
+    }
+
+    if (descriptor->max_fragment_length != 0)
+    {
+        _log(PUFFIN.debug, "BoringSSL has no max_fragment_length: the option is ignored");
+    }
+
+    if (descriptor->max_send_fragment != 0 &&
+        !SSL_CTX_set_max_send_fragment(ssl_ctx, descriptor->max_send_fragment))
+    {
+        _log(PUFFIN.error,
+             "BoringSSL does not accept the largest record %u",
+             descriptor->max_send_fragment);
         return false;
     }
     return true;

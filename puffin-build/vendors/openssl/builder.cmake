@@ -146,6 +146,11 @@ endif()
 if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "3.0.0")
   set(allow_setting_tls13_ciphers yes)
 endif()
+# RFC 6066 max_fragment_length: SSL_CTX_set_tlsext_max_fragment_length from 1.1.1 on
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "1.1.1")
+  set(max_fragment_length yes)
+endif()
+set(allow_setting_max_send_fragment yes)
 set(transcript_extraction yes)
 set(client_authentication_transcript_extraction yes)
 # the harness sets an agent's sigalgs with SSL_CTX_set1_sigalgs_list, which 1.0.2 introduced

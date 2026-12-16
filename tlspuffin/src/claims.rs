@@ -480,6 +480,9 @@ pub struct HandshakeDone {
     /// The TLS 1.2 master secret.
     #[comparable_ignore]
     pub master_secret_12: Option<ClaimedSecret>,
+    /// The code of the maximum fragment length of the session (RFC 6066 §4), 0 if none.
+    #[comparable_ignore]
+    pub max_fragment_length: Option<u8>,
 }
 dummy_extract_knowledge_codec!(TLSProtocolTypes, HandshakeDone);
 
@@ -529,6 +532,8 @@ impl HandshakeDone {
                 &claim.resumption_master_secret,
             ),
             master_secret_12: secret(F::CLAIM_FIELD_MASTER_SECRET_12, &claim.master_secret_12),
+            max_fragment_length: has(F::CLAIM_FIELD_MAX_FRAGMENT_LENGTH)
+                .then_some(claim.max_fragment_length),
         }
     }
 }

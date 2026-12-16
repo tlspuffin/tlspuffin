@@ -760,6 +760,36 @@ static void fill_done_claim(AGENT agent, struct Claim *claim)
         present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MASTER_SECRET_12);
     }
 
+    // the maximum fragment length that applies (RFC 6066 §4; wolfSSL also knows 2^8 and 2^13),
+    // none without HAVE_MAX_FRAGMENT
+    claim->max_fragment_length = 0;
+#ifdef HAVE_MAX_FRAGMENT
+    switch (ssl->max_fragment)
+    {
+    case 256:
+        claim->max_fragment_length = 6;
+        break;
+    case 512:
+        claim->max_fragment_length = 1;
+        break;
+    case 1024:
+        claim->max_fragment_length = 2;
+        break;
+    case 2048:
+        claim->max_fragment_length = 3;
+        break;
+    case 4096:
+        claim->max_fragment_length = 4;
+        break;
+    case 8192:
+        claim->max_fragment_length = 5;
+        break;
+    default:
+        break;
+    }
+#endif
+    present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MAX_FRAGMENT_LENGTH);
+
     claim->present = present;
 }
 
@@ -1745,8 +1775,8 @@ static bool wolfssl_set_groups(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *des
 }
 
 // The options of the descriptor this harness handles: role, version, the two authentications, the
-// four lists.
-PUFFIN_TLS_OPTIONS_HANDLED(8);
+// four lists, the maximum fragment length, the largest record sent (logged: wolfSSL has no API).
+PUFFIN_TLS_OPTIONS_HANDLED(10);
 
 // Applies the lists of <descriptor> to <ctx> (see TLS_CODEPOINT_LIST). Returns false when a list
 // cannot be applied: the agent would not have its configuration.
@@ -1803,6 +1833,28 @@ static bool wolfssl_apply_config(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *d
 #else
         _log(PUFFIN.debug, "wolfSSL < 5.1.0 cannot set the signature schemes: the list is ignored");
 #endif
+    }
+
+    // The maximum fragment length a client requests (RFC 6066 §4): with HAVE_MAX_FRAGMENT (the
+    // build option maxfragment); a server accepts what a client requests
+    if (descriptor->role == CLIENT && descriptor->max_fragment_length != 0)
+    {
+#if defined(HAVE_MAX_FRAGMENT) && !defined(NO_WOLFSSL_CLIENT)
+        if (wolfSSL_CTX_UseMaxFragment(ctx, descriptor->max_fragment_length) != WOLFSSL_SUCCESS)
+        {
+            _log(PUFFIN.error,
+                 "wolfSSL does not know the maximum fragment length %u",
+                 descriptor->max_fragment_length);
+            return false;
+        }
+#else
+        _log(PUFFIN.warn, "wolfSSL is built without max_fragment_length: the option is ignored");
+#endif
+    }
+
+    if (descriptor->max_send_fragment != 0)
+    {
+        _log(PUFFIN.debug, "wolfSSL cannot set the largest record it sends: the option is ignored");
     }
     return true;
 }

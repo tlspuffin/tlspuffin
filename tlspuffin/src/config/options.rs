@@ -13,9 +13,11 @@ use serde::Serialize;
 
 use super::tables::{
     NameRow, CIPHER_SUITES_TLS12, CIPHER_SUITES_TLS13, DEFAULT_CIPHER_SUITES_TLS12,
-    DEFAULT_CIPHER_SUITES_TLS13, GROUPS, SIGNATURE_SCHEMES,
+    DEFAULT_CIPHER_SUITES_TLS13, GROUPS, MAX_FRAGMENT_LENGTHS, SIGNATURE_SCHEMES,
 };
-use crate::tls::rustls::msgs::enums::{CipherSuite, NamedGroup, SignatureScheme};
+use crate::tls::rustls::msgs::enums::{
+    CipherSuite, MaxFragmentLength, NamedGroup, SignatureScheme,
+};
 
 /// The roles an option applies to. For the other role, the configuration mutators never change
 /// it and the reuse of agents ignores it; it is still serialized.
@@ -204,6 +206,24 @@ impl CodePoint for SignatureScheme {
     }
 }
 
+impl CodePoint for MaxFragmentLength {
+    fn code(&self) -> u16 {
+        u16::from(self.get_u8())
+    }
+
+    fn from_code(code: u16) -> Self {
+        Self::from(code as u8)
+    }
+
+    fn row(&self) -> Option<&'static NameRow<Self>> {
+        find_row(&[MAX_FRAGMENT_LENGTHS], self)
+    }
+
+    fn rows() -> Vec<&'static NameRow<Self>> {
+        MAX_FRAGMENT_LENGTHS.iter().collect()
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Lists
 
@@ -293,6 +313,19 @@ impl ListSpec for SignatureSchemes {
 
     fn default_values() -> Option<&'static [SignatureScheme]> {
         None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Single values
+
+/// The maximum fragment lengths a client may request (RFC 6066 §4).
+pub struct MaxFragmentLengths;
+impl ValueSpec for MaxFragmentLengths {
+    type Value = MaxFragmentLength;
+
+    fn domain() -> Vec<MaxFragmentLength> {
+        MAX_FRAGMENT_LENGTHS.iter().map(|r| r.value).collect()
     }
 }
 

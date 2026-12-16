@@ -287,6 +287,7 @@ fn legacy_strings_become_code_points() {
                 SignatureScheme::RSA_PKCS1_SHA384,
                 SignatureScheme::RSA_PKCS1_SHA512,
             ]),
+            ..TLSDescriptorConfig::default()
         }
     );
     let none = LegacyConfig {

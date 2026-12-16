@@ -65,19 +65,68 @@ fn run_checked(put: &str, trace: &T, what: &str) -> Result<Ctx, Error> {
 // -------------------------------------------------------------------------------------------------
 // Negative controls
 
+/// A seed of the corpora on which the oracle reports a deviation of a library, on the versions
+/// `from..until` (`until` excluded): its violation.
+struct Finding {
+    seed: &'static str,
+    library: &'static str,
+    from: [u32; 3],
+    until: [u32; 3],
+    violation: &'static str,
+}
+
+/// The seeds of the corpora on which the oracle reports a deviation: RFC 6066 §4 requires a client
+/// to abort when the server answers another maximum fragment length than the one it requested; a
+/// wolfSSL client before 5.9.4 negotiates the other value (measured on every wolfSSL version of
+/// `presets.toml` that the support matrix tests, as `KNOWN_DEVIATIONS`).
+const ORACLE_FINDINGS: &[Finding] = &[
+    Finding {
+        seed: "seed_server_attacker_mfl_other_value",
+        library: "wolfssl",
+        from: [4, 3, 0],
+        until: [5, 9, 4],
+        violation: "Negotiated max fragment length was not requested by the agent",
+    },
+    Finding {
+        seed: "seed_server_attacker12_mfl_other_value",
+        library: "wolfssl",
+        from: [4, 3, 0],
+        until: [5, 9, 4],
+        violation: "Negotiated max fragment length was not requested by the agent",
+    },
+];
+
 /// Every seed of the default and extra corpora: no violation, and the same outcome as without the
-/// oracle (how far the trace runs, whether its agents succeed).
+/// oracle (how far the trace runs, whether its agents succeed); on the seeds of
+/// `ORACLE_FINDINGS`, the violation of the deviation.
 #[apply(test_puts)]
 fn the_seeds_violate_nothing(put: &str) {
     let runner = default_runner_for(put);
     let factory = runner.registry.default();
     let mut traces = create_corpus(factory);
     traces.extend(create_extra_corpus(factory));
+    let (library_name, version) = library(put);
     for (trace, name) in traces {
         let mut until_off = 0;
         let off = (&runner).execute_config(&trace, without_oracle(), &mut until_off);
         let mut until_on = 0;
         let on = (&runner).execute_config(&trace, ConfigTrace::default(), &mut until_on);
+        if let Some(Finding {
+            violation: expected,
+            ..
+        }) = ORACLE_FINDINGS.iter().find(|f| {
+            name.ends_with(f.seed)
+                && f.library == library_name
+                && version.as_slice() >= &f.from[..]
+                && version.as_slice() < &f.until[..]
+        }) {
+            // a deviation of the PUT the oracle exists to see: it must keep seeing it
+            assert!(
+                matches!(&on, Err(Error::SecurityClaim(v)) if v == expected),
+                "{put} {name}: the oracle no longer reports '{expected}'"
+            );
+            continue;
+        }
         if let Err(Error::SecurityClaim(violation)) = &on {
             panic!("{put} {name}: the oracle reports '{violation}'");
         }
@@ -406,6 +455,7 @@ fn fields(done: &HandshakeDone) -> BTreeSet<&'static str> {
     add(done.exporter_secret.is_some(), "exporter");
     add(done.resumption_secret.is_some(), "resumption");
     add(done.master_secret_12.is_some(), "master_12");
+    add(done.max_fragment_length.is_some(), "max_fragment_length");
     fields
 }
 
@@ -435,6 +485,8 @@ fn expected_fields(put: &str, tls13: bool, role: AgentType) -> BTreeSet<&'static
         "peer_sigalg",
         "peer_cert",
         "resumed",
+        // every harness tells it: BoringSSL and LibreSSL 0, they implement none
+        "max_fragment_length",
     ]
     .into();
     if tls13 {
@@ -609,7 +661,48 @@ const ALL: &[&str] = &[
 
 const BOTH: &[&str] = &["seed_successful_both_versions"];
 
+/// Another maximum fragment length than the one told: none for one, 2^9 for none.
+fn other_max_fragment_length(d: &mut HandshakeDone) -> bool {
+    match &mut d.max_fragment_length {
+        Some(m) => {
+            *m = if *m == 0 { 1 } else { 0 };
+            true
+        }
+        None => false,
+    }
+}
+
 const CHANGES: &[Change] = &[
+    Change {
+        name: "max fragment length of the server",
+        agent: 1,
+        seeds: ALL,
+        change: other_max_fragment_length,
+        violation: "Mismatching max fragment lengths",
+        unless: None,
+        other_tells: None,
+    },
+    Change {
+        name: "max fragment length of the client, not requested",
+        agent: 0,
+        seeds: ALL,
+        change: |d| match d.max_fragment_length {
+            Some(0) => {
+                d.max_fragment_length = Some(1);
+                true
+            }
+            _ => false,
+        },
+        violation: "Negotiated max fragment length was not requested by the agent",
+        // a PUT that cannot request one: nothing expected of its configuration, then the server
+        // disagrees
+        unless: Some((
+            "max_fragment_length",
+            "max_fragment_length",
+            "Mismatching max fragment lengths",
+        )),
+        other_tells: None,
+    },
     Change {
         name: "version, both allowed",
         agent: 1,

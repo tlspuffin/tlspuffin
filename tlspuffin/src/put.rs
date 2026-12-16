@@ -459,6 +459,12 @@ fn make_descriptor(
         cipher_suites_tls12: lists.cipher_suites_tls12.c(),
         groups: lists.groups.c(),
         signature_schemes: lists.signature_schemes.c(),
+        max_fragment_length: config
+            .descriptor
+            .protocol_config
+            .max_fragment_length
+            .map_or(0, |mfl| mfl.get_u8()),
+        max_send_fragment: config.descriptor.protocol_config.max_send_fragment.bytes(),
 
         cert,
         pkey,

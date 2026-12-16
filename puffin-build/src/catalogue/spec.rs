@@ -1157,7 +1157,8 @@ mod tests {
         let error = |name: &str| resolve(&catalogue, &context, name).unwrap_err();
         assert!(error("5.4.0,postauth,only-SDOS2").contains("needs no-postauth"));
         assert!(error("5.4.0,tls13").contains(
-            "not a modifier of wolfssl (its modifiers: asan, sancov, gcov, llvm_cov, postauth"
+            "not a modifier of wolfssl (its modifiers: asan, sancov, gcov, llvm_cov, maxfragment, \
+             postauth"
         ));
         assert!(error("5.4.0,only-NOSUCHBUG").contains("no bug of the wolfssl catalogue"));
         assert!(error("9.9.9").contains("neither a version nor a preset of wolfssl"));

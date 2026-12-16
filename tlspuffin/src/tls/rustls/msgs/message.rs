@@ -9,6 +9,7 @@ use puffin::protocol::{EvaluatedTerm, ProtocolMessage};
 
 use crate::claims::*;
 use crate::protocol::{MessageFlight, OpaqueMessageFlight, TLSProtocolTypes};
+use crate::tls::fn_impl::fn_record::{FragmentLength, RecordKeys, RecordPadding};
 use crate::tls::rustls::error::Error;
 use crate::tls::rustls::hash_hs::HandshakeHash;
 use crate::tls::rustls::key::Certificate;
@@ -18,8 +19,8 @@ use crate::tls::rustls::msgs::ccs::ChangeCipherSpecPayload;
 use crate::tls::rustls::msgs::enums::ContentType::ApplicationData;
 use crate::tls::rustls::msgs::enums::ProtocolVersion::TLSv1_3;
 use crate::tls::rustls::msgs::enums::{
-    AlertDescription, AlertLevel, CipherSuite, Compression, ContentType, HandshakeType, NamedGroup,
-    ProtocolVersion, SignatureScheme,
+    AlertDescription, AlertLevel, CipherSuite, Compression, ContentType, HandshakeType,
+    MaxFragmentLength, NamedGroup, ProtocolVersion, SignatureScheme,
 };
 use crate::tls::rustls::msgs::handshake::{
     CertReqExtension, CertificateEntries, CertificateEntry, CertificateExtension,
@@ -113,6 +114,9 @@ impl MessagePayload {
     }
 
     /// Extract multiple messages payloads from one ApplicationData message
+    ///
+    /// The payload of an application_data record is one message; a record of an unknown type
+    /// gives none (its reader would never move: the former loop did not end).
     pub fn multiple_new(
         typ: ContentType,
         vers: ProtocolVersion,
@@ -121,9 +125,12 @@ impl MessagePayload {
         let fallback_payload = &payload;
         let mut r = Reader::init(&payload.0);
         let mut parsed: Vec<Self> = vec![];
+        if typ == ContentType::ApplicationData {
+            return Ok(vec![Self::ApplicationData(payload.clone())]);
+        }
         while r.any_left() {
+            let before = r.left();
             let parsed_msg = match typ {
-                ContentType::ApplicationData => Some(Self::ApplicationData(payload.clone())),
                 ContentType::Alert => AlertMessagePayload::read(&mut r).map(MessagePayload::Alert),
                 ContentType::Handshake => {
                     HandshakeMessagePayload::read_version(&mut r, vers)
@@ -143,6 +150,9 @@ impl MessagePayload {
             };
             if let Some(msg) = parsed_msg {
                 parsed.push(msg);
+            }
+            if r.left() == before {
+                break;
             }
         }
 
@@ -506,6 +516,13 @@ pub fn try_read_bytes(
         Message,
         OpaqueMessage,
         MessageFlight,
+        ContentType,
+        FragmentLength,
+        RecordPadding,
+        RecordKeys,
+        MaxFragmentLength,
+        AlertLevel,
+        AlertDescription,
         OpaqueMessageFlight,
         Vec<Certificate>,
         Certificate,

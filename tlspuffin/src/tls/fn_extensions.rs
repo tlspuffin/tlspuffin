@@ -162,8 +162,18 @@ pub fn fn_server_name_extension() -> Result<ClientExtension, FnError> {
 pub fn fn_server_name_server_extension() -> Result<ServerExtension, FnError> {
     Ok(ServerExtension::ServerNameAck)
 }
-nyi_fn! {
-    /// MaxFragmentLength => 0x0001,
+/// MaxFragmentLength => 0x0001 (RFC 6066 §4): the maximum fragment length a client requests.
+pub fn fn_max_fragment_length_extension(
+    mfl: &MaxFragmentLength,
+) -> Result<ClientExtension, FnError> {
+    Ok(ClientExtension::MaxFragmentLength(*mfl))
+}
+/// The maximum fragment length a server accepts: in its ServerHello (TLS 1.2) or its
+/// EncryptedExtensions (TLS 1.3); RFC 6066 §4 requires the value the client requested.
+pub fn fn_max_fragment_length_server_extension(
+    mfl: &MaxFragmentLength,
+) -> Result<ServerExtension, FnError> {
+    Ok(ServerExtension::MaxFragmentLength(*mfl))
 }
 nyi_fn! {
     /// ClientCertificateUrl => 0x0002,

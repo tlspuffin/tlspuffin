@@ -1,6 +1,7 @@
 use_languages(C)
 
 option(postauth "Build with post-auth" ON)
+option(maxfragment "Build with the max_fragment_length extension (RFC 6066 §4)" ON)
 
 # Patches of every build of a version (the claims instrumentation, AllowClaim): presets.toml's [[patches]]. Known
 # vulnerabilities and their fix patches: vulnerabilities.toml. puffin-build applies both after the patches below.
@@ -16,8 +17,16 @@ set(require_user_ticks "${CPUT}")
 # built with ASAN. The constraint is fixed in every version that has it (present in 4.3.0 and 5.x).
 patch(PATTERN [===[s/"=r"\\((\\*\\w+)\\), "=qm"\\(ok\\)/"=&r"($1), "=qm"(ok)/]===] <SOURCE_DIR>/wolfcrypt/src/random.c)
 
+# The jobs of make: wolfSSL's configure gives its sub-makes `-j<CPUs + 1>` (AX_AM_JOBSERVER), a -j13
+# that `cmake --build`'s limit does not reach (make warns "-j13 forced in submake"). With
+# CMAKE_BUILD_PARALLEL_LEVEL set at configure time, its sub-makes get that number instead.
+if(NOT "$ENV{CMAKE_BUILD_PARALLEL_LEVEL}" STREQUAL "")
+  set(WOLFSSL_JOBSERVER "--enable-jobserver=$ENV{CMAKE_BUILD_PARALLEL_LEVEL}")
+endif()
+
 autotools_builder(
   FEATURES
+    ${WOLFSSL_JOBSERVER}
     --enable-static
     --disable-shared
     --enable-debug
@@ -45,6 +54,7 @@ autotools_builder(
     $<$<STREQUAL:${CMAKE_SYSTEM_PROCESSOR},x86_64>:--enable-aesni>
 
     $<IF:$<BOOL:${postauth}>,--enable-postauth,--disable-postauth>
+    $<IF:$<BOOL:${maxfragment}>,--enable-maxfragment,--disable-maxfragment>
 
   CFLAGS
     -g
@@ -99,6 +109,10 @@ set(allow_setting_tls13_ciphers yes)
 # the harness sets an agent's sigalgs (wolfSSL_CTX_set1_sigalgs_list) from 5.1.0 on only
 if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "5.1.0")
   set(allow_setting_sigalgs yes)
+endif()
+
+if(maxfragment)
+  set(max_fragment_length yes)
 endif()
 
 if(NOT postauth)

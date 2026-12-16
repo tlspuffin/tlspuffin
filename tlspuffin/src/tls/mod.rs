@@ -24,6 +24,7 @@ pub mod conversation;
 pub mod differential_rfc_violations;
 pub mod rustls;
 pub mod seeds;
+pub mod seeds_record;
 pub mod violation;
 pub mod vulnerabilities;
 
@@ -35,6 +36,7 @@ pub mod fn_impl {
     pub mod fn_extensions;
     pub mod fn_fields;
     pub mod fn_messages;
+    pub mod fn_record;
     pub mod fn_transcript;
     pub mod fn_utils;
 
@@ -43,6 +45,7 @@ pub mod fn_impl {
     pub use fn_extensions::*;
     pub use fn_fields::*;
     pub use fn_messages::*;
+    pub use fn_record::*;
     pub use fn_transcript::*;
     pub use fn_utils::*;
 }
@@ -94,6 +97,10 @@ define_signature!(
     fn_large_bytes_vec [no_bit] // exclude MakeMessage and thus bit-level mutations
     // messages
     fn_alert_close_notify
+    fn_alert
+    fn_alert_level_warning
+    fn_alert_level_fatal
+    fn_alert_description_user_canceled
     fn_application_data
     fn_certificate
     fn_certificate13
@@ -139,6 +146,14 @@ define_signature!(
     fn_new_session_ticket_extensions_append
     fn_server_name_extension
     fn_server_name_server_extension
+    fn_max_fragment_length_extension
+    fn_max_fragment_length_server_extension
+    fn_max_fragment_length_512
+    fn_max_fragment_length_1024
+    fn_max_fragment_length_2048
+    fn_max_fragment_length_4096
+    fn_max_fragment_length_0
+    fn_max_fragment_length_255
     fn_status_request_extension
     fn_status_request_server_extension
     fn_status_request_certificate_extension
@@ -243,9 +258,48 @@ define_signature!(
     fn_new_flight
     fn_append_flight [list]
     fn_new_opaque_flight [list]
-    fn_coalesced_flight
+    fn_coalesced_flight [opaque] // one header for all the messages: no argument encoding in it
     fn_split_handshake_flight [opaque]
     fn_append_opaque_flight [list]
+    // record layer
+    fn_opaque_message
+    fn_opaque_flight
+    fn_record_head [opaque]
+    fn_record_tail [opaque]
+    fn_record_with_type [opaque]
+    fn_record_with_version [opaque]
+    fn_reframe_handshake_records [opaque]
+    fn_handshake_keys13 [opaque]
+    fn_application_keys13 [opaque]
+    fn_record_keys12 [opaque]
+    fn_protect_record [opaque]
+    fn_max_fragment_length_bytes [opaque]
+    fn_content_type_invalid
+    fn_content_type_change_cipher_spec
+    fn_content_type_alert
+    fn_content_type_handshake
+    fn_content_type_application_data
+    fn_content_type_heartbeat
+    fn_content_type_unassigned
+    fn_fragment_length_0
+    fn_fragment_length_1
+    fn_fragment_length_3
+    fn_fragment_length_4
+    fn_fragment_length_16
+    fn_fragment_length_256
+    fn_fragment_length_512
+    fn_fragment_length_1024
+    fn_fragment_length_2048
+    fn_fragment_length_4096
+    fn_fragment_length_16384
+    fn_fragment_length_16385
+    fn_record_padding_0
+    fn_record_padding_1
+    fn_record_padding_16
+    fn_record_padding_255
+    fn_record_padding_256
+    fn_record_padding_16384
+    fn_record_padding_16640
     fn_new_transcript
     fn_new_hrr_transcript [opaque]
     fn_append_transcript [opaque] // this one is opaque and not list since it returns the hash of all elements added to the list so far

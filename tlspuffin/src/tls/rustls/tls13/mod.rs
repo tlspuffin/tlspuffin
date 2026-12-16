@@ -63,13 +63,49 @@ fn unpad_tls13(v: &mut Vec<u8>) -> ContentType {
 
 /// The additional data of a TLS 1.3 record: its header (RFC 9846 §5.2).
 fn make_tls13_aad(len: usize) -> [u8; 5] {
+    record_header(ContentType::ApplicationData, ProtocolVersion::TLSv1_2, len)
+}
+
+fn record_header(typ: ContentType, version: ProtocolVersion, len: usize) -> [u8; 5] {
+    let version = version.get_u16();
     [
-        0x17, // ContentType::ApplicationData
-        0x3,  // ProtocolVersion (major)
-        0x3,  // ProtocolVersion (minor)
+        typ.get_u8(),
+        (version >> 8) as u8,
+        version as u8,
         (len >> 8) as u8,
         len as u8,
     ]
+}
+
+/// The record of `inner` protected by the traffic secret `secret` with the sequence number `seq`
+/// (RFC 9846 §5.2, §5.4): its `TLSInnerPlaintext` is the fragment of `inner`, the type of `inner`
+/// and `padding` zeros; its header, which is also the additional data, is `outer` and the version
+/// of `inner`. Neither type nor length is checked: the record may break every rule of §5.
+pub fn seal_record(
+    params: &SuiteParams,
+    secret: &[u8],
+    seq: u64,
+    inner: &OpaqueMessage,
+    padding: usize,
+    outer: ContentType,
+) -> CryptoResult<OpaqueMessage> {
+    let aead = params.aead;
+    let key = derive_traffic_key(params.hash, secret, aead)?;
+    let iv = derive_traffic_iv(params.hash, secret, aead)?;
+
+    let mut plain = Vec::with_capacity(inner.payload.0.len() + 1 + padding);
+    plain.extend_from_slice(&inner.payload.0);
+    inner.typ.encode(&mut plain);
+    plain.resize(plain.len() + padding, 0);
+
+    let total_len = plain.len() + aead.tag_len();
+    let aad = record_header(outer, inner.version, total_len);
+    let payload = aead.seal(&key, &make_nonce(&iv, seq), &aad, &plain)?;
+    Ok(OpaqueMessage {
+        typ: outer,
+        version: inner.version,
+        payload: Payload::new(payload),
+    })
 }
 
 impl MessageEncrypter for Tls13MessageEncrypter {

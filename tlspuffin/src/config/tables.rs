@@ -8,7 +8,9 @@
 
 use std::ffi::CStr;
 
-use crate::tls::rustls::msgs::enums::{CipherSuite, NamedGroup, SignatureScheme};
+use crate::tls::rustls::msgs::enums::{
+    CipherSuite, MaxFragmentLength, NamedGroup, SignatureScheme,
+};
 
 /// One value a configuration can name.
 #[derive(Debug)]
@@ -244,4 +246,12 @@ pub static SIGNATURE_SCHEMES: &[NameRow<SignatureScheme>] = rows! { SignatureSch
     RSA_PSS_SHA512, c"rsa_pss_rsae_sha512", Some(c"RSA-PSS+SHA512");
     ED25519, c"ed25519", Some(c"ED25519");
     ED448, c"ed448", Some(c"ED448");
+};
+
+/// The maximum fragment lengths of RFC 6066 §4 (its names; alias: the number of bytes).
+pub static MAX_FRAGMENT_LENGTHS: &[NameRow<MaxFragmentLength>] = rows! { MaxFragmentLength:
+    Size512, c"2^9", Some(c"512");
+    Size1024, c"2^10", Some(c"1024");
+    Size2048, c"2^11", Some(c"2048");
+    Size4096, c"2^12", Some(c"4096");
 };
