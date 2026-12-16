@@ -424,6 +424,7 @@ define_signature!(
     fn_named_group_secp384r1mlkem1024
     fn_named_group_curvesm2mlkem768
     fn_key_share_variant [opaque]
+    fn_key_share_server_variant [opaque]
     fn_share_zero
     fn_share_one
     fn_share_p_minus_one
@@ -432,6 +433,8 @@ define_signature!(
     fn_share_compressed
     fn_share_truncated
     fn_share_padded
+    fn_share_kem_modulus
+    fn_share_kem_altered
     fn_key_share_index_0
     fn_key_share_index_1
     fn_key_share_index_2

@@ -83,6 +83,8 @@ pub fn variant_term(variant: KeyShareVariant) -> T {
         KeyShareVariant::Compressed => term! { fn_share_compressed },
         KeyShareVariant::Truncated => term! { fn_share_truncated },
         KeyShareVariant::Padded => term! { fn_share_padded },
+        KeyShareVariant::KemModulus => term! { fn_share_kem_modulus },
+        KeyShareVariant::KemAltered => term! { fn_share_kem_altered },
     }
 }
 
