@@ -109,7 +109,9 @@ fn test_named_groups_have_their_code_points() {
         (brainpoolP384r1, 27), (brainpoolP512r1, 28), (X25519, 29), (X448, 30),
         (brainpoolP256r1tls13, 31), (brainpoolP384r1tls13, 32), (brainpoolP512r1tls13, 33),
         (curveSM2, 41), (FFDHE2048, 256), (FFDHE3072, 257), (FFDHE4096, 258), (FFDHE6144, 259),
-        (FFDHE8192, 260),
+        (FFDHE8192, 260), (MLKEM512, 512), (MLKEM768, 513), (MLKEM1024, 514),
+        (SecP256r1MLKEM768, 4587), (X25519MLKEM768, 4588), (SecP384r1MLKEM1024, 4589),
+        (curveSM2MLKEM768, 4590),
     ];
     for (group, code_point) in groups {
         assert_eq!(group.get_u16(), code_point);
