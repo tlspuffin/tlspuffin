@@ -13,10 +13,10 @@ use serde::Serialize;
 
 use super::tables::{
     NameRow, CIPHER_SUITES_TLS12, CIPHER_SUITES_TLS13, DEFAULT_CIPHER_SUITES_TLS12,
-    DEFAULT_CIPHER_SUITES_TLS13, GROUPS, MAX_FRAGMENT_LENGTHS, SIGNATURE_SCHEMES,
+    DEFAULT_CIPHER_SUITES_TLS13, GROUPS, IDENTITY_NAMES, MAX_FRAGMENT_LENGTHS, SIGNATURE_SCHEMES,
 };
 use crate::tls::rustls::msgs::enums::{
-    CipherSuite, MaxFragmentLength, NamedGroup, SignatureScheme,
+    CipherSuite, Identity, MaxFragmentLength, NamedGroup, SignatureScheme,
 };
 
 /// The roles an option applies to. For the other role, the configuration mutators never change
@@ -206,6 +206,24 @@ impl CodePoint for SignatureScheme {
     }
 }
 
+impl CodePoint for Identity {
+    fn code(&self) -> u16 {
+        self.get_u16()
+    }
+
+    fn from_code(code: u16) -> Self {
+        Self::from(code)
+    }
+
+    fn row(&self) -> Option<&'static NameRow<Self>> {
+        find_row(&[IDENTITY_NAMES], self)
+    }
+
+    fn rows() -> Vec<&'static NameRow<Self>> {
+        IDENTITY_NAMES.iter().collect()
+    }
+}
+
 impl CodePoint for MaxFragmentLength {
     fn code(&self) -> u16 {
         u16::from(self.get_u8())
@@ -312,6 +330,23 @@ impl ListSpec for SignatureSchemes {
     }
 
     fn default_values() -> Option<&'static [SignatureScheme]> {
+        None
+    }
+}
+
+/// The identities of an agent, a certificate and its key each ([`crate::identities`]); default:
+/// the identity of its role (Alice for a server, Bob for a client). The agent presents the first
+/// one.
+pub struct Identities;
+impl ListSpec for Identities {
+    type Value = Identity;
+
+    fn domain() -> Vec<Identity> {
+        IDENTITY_NAMES.iter().map(|r| r.value).collect()
+    }
+
+    /// The identity of the role: not one list for both roles.
+    fn default_values() -> Option<&'static [Identity]> {
         None
     }
 }

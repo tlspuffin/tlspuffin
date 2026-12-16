@@ -3,11 +3,12 @@
 //! use.
 //!
 //! The harness receives what these functions give ([`crate::put`]) and the security policy expects
-//! what they give ([`crate::tls::violation`]): the two cannot disagree. Today the identity follows
-//! the role (Alice for a server, Bob for a client) and an agent trusts the identity of the other
-//! role, Eve's, and the identities of the signature schemes ([`SCHEME_IDENTITIES`]). A later
-//! configuration option (`identities`) chooses the identity.
+//! what they give ([`crate::tls::violation`]): the two cannot disagree. By default the identity
+//! follows the role (Alice for a server, Bob for a client) and an agent trusts the identity of the
+//! other role, Eve's, and the identities of the signature schemes ([`SCHEME_IDENTITIES`]). The
+//! configuration option `identities` chooses the identity the agent presents.
 
+use crate::config::ListSetting;
 use crate::protocol::{AgentType, TLSDescriptorConfig};
 use crate::static_certs::*;
 use crate::tls::rustls::msgs::enums::Identity;
@@ -162,10 +163,18 @@ pub fn role_identity(config: &TLSDescriptorConfig) -> Identity {
     }
 }
 
-/// The identity the agent presents.
+/// The identity the agent presents: the first identity of its configuration (`identities`) that
+/// the table knows, the identity of its role if there is none.
 #[must_use]
 pub fn own_identity(config: &TLSDescriptorConfig) -> Identity {
-    role_identity(config)
+    match &config.identities {
+        ListSetting::Explicit(identities) => identities
+            .iter()
+            .copied()
+            .find(|id| files_of(*id).is_some())
+            .unwrap_or_else(|| role_identity(config)),
+        ListSetting::Default => role_identity(config),
+    }
 }
 
 fn own_files(config: &TLSDescriptorConfig) -> &'static IdentityFiles {
@@ -399,5 +408,34 @@ mod tests {
         }
         assert!(fn_key_of_id(&Identity::Unknown(0x7777)).is_err());
         assert!(fn_cert_of_id(&Identity::Unknown(0x7777)).is_err());
+    }
+
+    /// The agent presents the first known identity of its configuration, the identity of its role
+    /// without one; it trusts the identities of the schemes whatever its own.
+    #[test]
+    fn the_configuration_chooses_the_identity() {
+        let server = TLSDescriptorConfig::default();
+        assert_eq!(own_identity(&server), Identity::Alice);
+        let mut client = TLSDescriptorConfig {
+            typ: AgentType::Client,
+            ..TLSDescriptorConfig::default()
+        };
+        assert_eq!(own_identity(&client), Identity::Bob);
+        client.identities =
+            ListSetting::of(&[Identity::Unknown(0x7777), Identity::Sm2, Identity::Alice]);
+        assert_eq!(own_identity(&client), Identity::Sm2);
+        assert_eq!(own_certificate(&client).1, SM2_CERT.1);
+        assert_eq!(own_private_key(&client).1, SM2_PRIVATE_KEY.1);
+        client.identities = ListSetting::of(&[]);
+        assert_eq!(own_identity(&client), Identity::Bob);
+        for config in [&server, &client] {
+            let trusted = trusted_certificates(config);
+            for id in SCHEME_IDENTITIES {
+                let cert = files_of(*id).unwrap().certificate;
+                assert!(trusted.iter().any(|c| c.1 == cert.1), "{id:?}");
+            }
+            assert!(trusted.iter().any(|c| c.1 == EVE_CERT.1));
+            assert!(!trusted.iter().any(|c| c.1 == RANDOM_EC_CERT.1));
+        }
     }
 }

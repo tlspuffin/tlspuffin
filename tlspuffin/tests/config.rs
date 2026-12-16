@@ -86,7 +86,8 @@ fn list_options() -> Vec<(&'static str, Vec<Encoded>)> {
 #[test_log::test]
 fn pair_patterns() {
     let options = list_options();
-    assert_eq!(options.len(), 4);
+    // cipher suites (1.3 and 1.2), groups, signature schemes, identities
+    assert_eq!(options.len(), 5);
     let signature = TLSProtocolTypes::signature();
     let mut constants = ConstantTable::new(signature);
 
