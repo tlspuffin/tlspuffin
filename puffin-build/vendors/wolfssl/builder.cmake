@@ -191,6 +191,26 @@ endif()
 if(sm)
   set(tls13_sm4 yes)
 endif()
+# Signature schemes besides RSA and ECDSA (src/internal.c, DecodeSigAlg and MatchSigAlgo of the
+# tags): ed25519 and ed448 with their options; the RSASSA-PSS keys and rsa_pss_pss_* from 5.8.0 on
+# (5.5.0 to 5.7.x load such a key and sign with it, but refuse a peer's certificate of one, measured
+# on 5.5.2 and 5.7.2; 5.8.0 "handles RSA-PSSk" in ProcessBufferTryDecode, ChangeLog); the brainpool
+# schemes of TLS 1.3 (RFC 8734) from 5.9.0 on, with brainpool; sm2sig_sm3 (RFC 8998) with sm
+if(ed25519)
+  set(sigalg_ed25519 yes)
+endif()
+if(ed448 AND VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "4.5.0")
+  set(sigalg_ed448 yes)
+endif()
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "5.8.0")
+  set(sigalg_rsa_pss_pss yes)
+endif()
+if(brainpool AND VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "5.9.0")
+  set(sigalg_brainpool_tls13 yes)
+endif()
+if(sm)
+  set(sigalg_sm2 yes)
+endif()
 # Key-exchange groups (wolfssl/ssl.h, src/tls.c): ffdhe2048 in every build (HAVE_FFDHE_2048), the
 # others with the options above; curveSM2 with sm (WOLFSSL_SM2)
 set(group_ffdhe2048 yes)

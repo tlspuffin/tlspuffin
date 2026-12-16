@@ -177,6 +177,20 @@ endif()
 if(VENDOR_VERSION_ORDER VERSION_LESS "4.1.0")
   set(clear_reuse_other_version yes)
 endif()
+# Signature schemes besides RSA and ECDSA over P-256, P-384 and P-521 (ssl/t1_lib.c of the tags,
+# sigalg_lookup_tbl; CHANGES.md): ed25519, ed448 and the RSASSA-PSS keys (rsa_pss_pss_*) from 1.1.1
+# on, the brainpool schemes of TLS 1.3 (RFC 8734) from 3.2.0 on, sm2sig_sm3 (RFC 8998) from 4.0.0 on
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "1.1.1")
+  set(sigalg_ed25519 yes)
+  set(sigalg_ed448 yes)
+  set(sigalg_rsa_pss_pss yes)
+endif()
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "3.2.0")
+  set(sigalg_brainpool_tls13 yes)
+endif()
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "4.0.0")
+  set(sigalg_sm2 yes)
+endif()
 # Key-exchange groups besides X25519, P-256, P-384 and P-521 (providers/common/capabilities.c,
 # ssl/t1_lib.c of the tags): brainpoolP256/384/512r1 in TLS 1.2 from 1.0.2 on (RFC 7027; none in
 # the tag 1.0.1f), X448 from 1.1.1 on, the FFDHE groups of RFC 7919 in TLS 1.3 from 3.0.0 on,
