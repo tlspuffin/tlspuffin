@@ -508,7 +508,34 @@ static bool openssl_set_groups_list(void *ssl_ctx, const char *names)
 static bool openssl_set_sigalgs_list(void *ssl_ctx, const char *names)
 {
 #if OPENSSL_VERSION_NUMBER >= 0x10002000L
-    return SSL_CTX_set1_sigalgs_list(ssl_ctx, names) == 1;
+    if (SSL_CTX_set1_sigalgs_list(ssl_ctx, names) == 1)
+    {
+        return true;
+    }
+    // OpenSSL < 4 names ecdsa_brainpoolP256r1tls13_sha256 (RFC 8734, IANA) as
+    // ecdsa_brainpoolP256r1_sha256 (OpenSSL 4 knows both): the list again with those names
+    static const char tls13[] = "r1tls13_";
+    if (strstr(names, tls13) == NULL)
+    {
+        return false;
+    }
+    char renamed[PUFFIN_NAMES_MAX];
+    size_t out = 0;
+    for (const char *p = names; *p != '\0' && out + 1 < sizeof(renamed);)
+    {
+        if (strncmp(p, tls13, sizeof(tls13) - 1) == 0)
+        {
+            renamed[out++] = 'r';
+            renamed[out++] = '1';
+            renamed[out++] = '_';
+            p += sizeof(tls13) - 1;
+            continue;
+        }
+        renamed[out++] = *p++;
+    }
+    renamed[out] = '\0';
+    ERR_clear_error();
+    return SSL_CTX_set1_sigalgs_list(ssl_ctx, renamed) == 1;
 #else
     (void)ssl_ctx;
     (void)names;
