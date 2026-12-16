@@ -80,6 +80,15 @@ A build is named `<vendor>:<version>[,<modifier>…]` (`mk_vendor modifiers <ven
 `gcov`, the builder's options, and the known bugs to patch or keep, e.g. `wolfssl:5.4.0,only-BUF`); `mk_vendor resolve
 <vendor>:<build>` shows what a name builds (see `puffin-build/README.md`).
 
+The options of wolfSSL's builder that change its TLS 1.3 suites: `aesccm` (AES-128-CCM and CCM_8)
+and `nullcipher` (the integrity-only suites of RFC 9150), both on by default, and `sm` (SM4-GCM and
+SM4-CCM with SM3, RFC 8998, from 5.6.4 on), off by default: `wolfssl:5.8.4,sm` (slug
+`wolfssl584-sm`). wolfSSL ships the configuration of SM2/SM3/SM4 but not their code, which is in
+[wolfsm](https://github.com/wolfSSL/wolfsm) (GPL-2.0-or-later, no releases): the builder clones
+wolfsm at the commit pinned for the version (`install_wolfsm.cmake`) and copies its sources into
+the tree, as wolfsm's `install.sh` does. The build therefore needs the network, like the download of
+the sources.
+
 :::tip[wrapper script]
 
 To avoid complex calls to `cargo` and for historical reasons, we provide a wrapper script to run `mk_vendor` directly from the puffin repository toplevel:

@@ -73,6 +73,11 @@ The kinds:
 An option of behaviour rather than of negotiation is declared the same way: `close_notify`
 (a choice: `never`, `reply`, `after_handshake`) says when the harness shuts the agent's side down,
 which makes its library send `close_notify` (see [the alerts](./alerts)); it has no probe.
+`security_level` (a choice: `Default`, `Level0` … `Level5`, capability
+`allow_setting_security_level`: OpenSSL ≥ 1.1.0, LibreSSL ≥ 3.6.0) sets
+`SSL_CTX_set_security_level`; BoringSSL has none and wolfSSL sets it only from a system crypto
+policy, so both log and ignore it. OpenSSL refuses the suites of fewer than 80 bits from level 1 on
+(`TLS_AES_128_CCM_8_SHA256`, the integrity-only suites): the seeds of these suites set level 0.
 
 ## The harness
 

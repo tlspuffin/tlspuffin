@@ -68,8 +68,10 @@ names:
 - `kx_alg(group)`: the key exchange of a `NamedGroup`;
 - `sig_alg(scheme)`: the signature of a `SignatureScheme`.
 
-They list the algorithms the mapper exposes: the TLS 1.3 suites AES-128-GCM, AES-256-GCM and
-ChaCha20-Poly1305, the TLS 1.2 ECDHE_RSA suites with the same three; X25519, secp256r1,
+They list the algorithms the mapper exposes: the TLS 1.3 suites AES-128-GCM, AES-256-GCM,
+ChaCha20-Poly1305, AES-128-CCM and AES-128-CCM_8 (RFC 9846 §B.4), the integrity-only
+`TLS_SHA256_SHA256` and `TLS_SHA384_SHA384` (RFC 9150) and SM4-GCM and SM4-CCM with SM3 (RFC 8998),
+the TLS 1.2 ECDHE_RSA suites with AES-GCM and ChaCha20; X25519, secp256r1,
 secp384r1; RSA PKCS#1 and PSS with SHA-256/384/512, ecdsa_secp256r1_sha256. A term that names
 anything else fails with an `FnError`. The provider computes more than the tables expose.
 
@@ -84,6 +86,14 @@ A TLS feature that brings a suite, a group or a scheme:
 3. adds the constant symbol (`fn_cipher_suite*`, `fn_named_group_*`, `fn_sig_scheme_*`) to
    `define_signature!`;
 4. adds seeds that use it, and runs them on the PUTs that support it.
+
+The integrity-only suites of RFC 9150 are the provider's `AeadAlg::IntegrityOnly(hash)`: the
+record is `TLSInnerPlaintext ‖ HMAC(write_key, nonce ‖ additional_data ‖ TLSInnerPlaintext)`, the
+plaintext in the clear, and key, IV and tag have the length of the hash (32 or 48 bytes). Their
+nonce is the IV XOR the sequence number padded on the left to the IV's length (RFC 9846 §5.3), so
+the record layer takes an IV of the length the suite gives (`Iv`, `make_nonce`). A TLS 1.3 suite is
+never recognised by its first byte: 0x00C6, 0x00C7, 0xC0B4 and 0xC0B5 are TLS 1.3 suites. The seeds
+of these suites are in `tls/seeds_suites.rs`.
 
 ## Agility
 
