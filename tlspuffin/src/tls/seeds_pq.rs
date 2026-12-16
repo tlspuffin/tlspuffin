@@ -368,3 +368,540 @@ pq_seeds! {
     /// (RFC 9846 §4.2.8), is in records of 4096 bytes.
     seed_client_attacker_oversized_client_hello_records(server) => seed_client_attacker_oversized_client_hello_in(server, true);
 }
+
+#[cfg(test)]
+mod tests {
+    use puffin::agent::AgentName;
+    use puffin::algebra::dynamic_function::TypeShape;
+    use puffin::algebra::{DYTerm, TermType};
+    use puffin::codec::Codec;
+    use puffin::trace::{Action, TraceContext};
+
+    use super::*;
+    use crate::claims::HandshakeDone;
+    use crate::protocol::TLSProtocolBehavior;
+    use crate::test_utils::prelude::*;
+    use crate::tls::seeds::{
+        seed_server_attacker_full, seed_server_attacker_full_coalesced,
+        seed_server_attacker_with_hello_retry_request,
+    };
+
+    type Ctx = TraceContext<TLSProtocolBehavior>;
+    type Seed = fn(AgentName) -> Trace<TLSProtocolTypes>;
+
+    const A: AgentName = AgentName::first();
+
+    fn factory_holds<R>(
+        put: &str,
+        f: impl FnOnce(&dyn puffin::put_registry::Factory<TLSProtocolBehavior>) -> R,
+    ) -> R {
+        let registry = crate::put_registry::tls_registry();
+        f(registry.find_by_id(put).expect("PUT not found"))
+    }
+
+    fn run(put: &str, trace: Trace<TLSProtocolTypes>) -> Result<Ctx, puffin::error::Error> {
+        default_runner_for(put).execute(trace, &mut 0)
+    }
+
+    fn claimed_group(ctx: &Ctx, agent: AgentName) -> Option<u16> {
+        ctx.find_claim(agent, TypeShape::of::<HandshakeDone>())
+            .and_then(|c| c.as_any().downcast_ref::<HandshakeDone>().unwrap().group)
+    }
+
+    /// The handshake completes, and the PUTs `agents` that claim a group claim `group`.
+    fn negotiates(
+        put: &str,
+        name: &str,
+        trace: Trace<TLSProtocolTypes>,
+        agents: &[AgentName],
+        group: NamedGroup,
+    ) {
+        let start = std::time::Instant::now();
+        let ctx = run(put, trace).unwrap_or_else(|e| panic!("{name} on {put}: {e}"));
+        let states: Vec<String> = agents
+            .iter()
+            .filter_map(|a| ctx.find_agent(*a).ok())
+            .map(|a| format!("{}: {}", a.name(), a.describe_state()))
+            .collect();
+        assert!(
+            ctx.agents_successful(),
+            "{name}: the handshake did not complete on {put}: {states:?}"
+        );
+        for agent in agents {
+            if let Some(claimed) = claimed_group(&ctx, *agent) {
+                assert_eq!(
+                    claimed,
+                    group.get_u16(),
+                    "{name} on {put}: {agent} claims {claimed:04x}"
+                );
+            }
+        }
+        println!(
+            "PQ {name} {put}: {group:?} ({} ms)",
+            start.elapsed().as_millis()
+        );
+    }
+
+    /// The handshake does not complete, no oracle reports, nothing crashed; the outcome is
+    /// printed for the report (`--nocapture`).
+    fn fails_cleanly(put: &str, name: &str, trace: Trace<TLSProtocolTypes>) {
+        match run(put, trace) {
+            Ok(ctx) => {
+                assert!(
+                    !ctx.agents_successful(),
+                    "{name}: the handshake completed on {put}"
+                );
+                println!("PQ {name} {put}: not completed");
+            }
+            Err(puffin::error::Error::SecurityClaim(violation)) => {
+                panic!("{name} on {put}: the oracle reports '{violation}'")
+            }
+            Err(error) => println!("PQ {name} {put}: error {error}"),
+        }
+    }
+
+    // ---- the seeds of the default corpus
+
+    #[apply(test_puts, filter = all(tls13, transcript_extraction))]
+    fn corpus_client_attacker_seeds(put: &str) {
+        let has = |capability: &str| supports!(put, capability);
+        let seeds: [(&str, Seed, NamedGroup, bool); 6] = [
+            (
+                "client_attacker_mlkem768",
+                seed_client_attacker_mlkem768,
+                G::MLKEM768,
+                has("group_mlkem768"),
+            ),
+            (
+                "client_attacker_mlkem1024",
+                seed_client_attacker_mlkem1024,
+                G::MLKEM1024,
+                has("group_mlkem1024"),
+            ),
+            (
+                "client_attacker_x25519mlkem768",
+                seed_client_attacker_x25519mlkem768,
+                G::X25519MLKEM768,
+                has("group_x25519mlkem768"),
+            ),
+            (
+                "client_attacker_hrr_x25519mlkem768",
+                seed_client_attacker_hrr_x25519mlkem768,
+                G::X25519MLKEM768,
+                has("group_x25519mlkem768"),
+            ),
+            (
+                "client_attacker_large_client_hello",
+                seed_client_attacker_large_client_hello,
+                G::X25519MLKEM768,
+                has("group_x25519mlkem768") && !factory_holds(put, mixes_up_ml_kem_shares),
+            ),
+            (
+                "client_attacker_large_client_hello_records",
+                seed_client_attacker_large_client_hello_records,
+                G::X25519MLKEM768,
+                has("group_x25519mlkem768") && !factory_holds(put, mixes_up_ml_kem_shares),
+            ),
+        ];
+        for (name, seed, group, has) in seeds {
+            if has {
+                negotiates(put, name, seed(A), &[A], group);
+            }
+        }
+    }
+
+    #[apply(test_puts, filter = tls13)]
+    fn corpus_server_attacker_seeds(put: &str) {
+        let has = |capability: &str| supports!(put, capability);
+        let seeds: [(&str, Seed, NamedGroup, bool); 4] = [
+            (
+                "server_attacker_mlkem1024",
+                seed_server_attacker_mlkem1024,
+                G::MLKEM1024,
+                has("group_mlkem1024"),
+            ),
+            (
+                "server_attacker_x25519mlkem768",
+                seed_server_attacker_x25519mlkem768,
+                G::X25519MLKEM768,
+                has("group_x25519mlkem768"),
+            ),
+            (
+                "server_attacker_hrr_x25519mlkem768",
+                seed_server_attacker_hrr_x25519mlkem768,
+                G::X25519MLKEM768,
+                has("group_x25519mlkem768") && !factory_holds(put, shares_its_first_pq_group),
+            ),
+            (
+                "server_attacker_second_share",
+                seed_server_attacker_second_share,
+                G::X25519,
+                factory_holds(put, shares_two_listed_groups),
+            ),
+        ];
+        for (name, seed, group, has) in seeds {
+            if has {
+                negotiates(put, name, seed(A), &[A], group);
+            }
+        }
+        let successful: [(
+            &str,
+            fn(AgentName, AgentName) -> Trace<TLSProtocolTypes>,
+            NamedGroup,
+            bool,
+        ); 2] = [
+            (
+                "successful_x25519mlkem768",
+                seed_successful_x25519mlkem768,
+                G::X25519MLKEM768,
+                has("group_x25519mlkem768"),
+            ),
+            (
+                "successful_mlkem1024",
+                seed_successful_mlkem1024,
+                G::MLKEM1024,
+                has("group_mlkem1024"),
+            ),
+        ];
+        for (name, seed, group, has) in successful {
+            if has {
+                negotiates(put, name, seed(A, A.next()), &[A, A.next()], group);
+            }
+        }
+    }
+
+    /// A client with its library's default groups sends a second key share, X25519's, exactly
+    /// where [`sends_two_default_key_shares`] says; with X25519MLKEM768 then X25519, exactly where
+    /// [`shares_two_listed_groups`] says. The attacker that answers a second share fails
+    /// elsewhere.
+    #[apply(test_puts, filter = tls13)]
+    fn second_key_shares(put: &str) {
+        let default = seed_server_attacker_share_at(A, None, 1);
+        if factory_holds(put, sends_two_default_key_shares) {
+            negotiates(
+                put,
+                "server_attacker_default_second_share",
+                default,
+                &[A],
+                G::X25519,
+            );
+        } else {
+            fails_cleanly(put, "server_attacker_default_second_share", default);
+        }
+        if supports!(put, "group_x25519mlkem768") && !factory_holds(put, shares_two_listed_groups) {
+            fails_cleanly(
+                put,
+                "server_attacker_second_share",
+                seed_server_attacker_second_share(A),
+            );
+        }
+    }
+
+    /// A BoringSSL client key-shares the first post-quantum group of its list
+    /// ([`shares_its_first_pq_group`]): it refuses a HelloRetryRequest for it.
+    #[apply(test_puts, filter = all(tls13, group_x25519mlkem768))]
+    fn hrr_for_a_pq_group_already_shared(put: &str) {
+        if factory_holds(put, shares_its_first_pq_group) {
+            fails_cleanly(
+                put,
+                "server_attacker_hrr_x25519mlkem768",
+                seed_server_attacker_hrr_x25519mlkem768(A),
+            );
+        }
+    }
+
+    #[apply(test_puts, filter = all(tls12, group_x25519mlkem768))]
+    fn corpus_seeds12(put: &str) {
+        if factory_holds(put, crate::tls::seeds_groups::sets_its_groups) {
+            negotiates(
+                put,
+                "client_attacker12_pq_then_p256",
+                seed_client_attacker12_pq_then_p256(A),
+                &[A],
+                G::secp256r1,
+            );
+            fails_cleanly(
+                put,
+                "client_attacker12_pq_only",
+                seed_client_attacker12_pq_only(A),
+            );
+        }
+    }
+
+    // ---- each breaks one rule: the handshake fails
+
+    #[apply(test_puts, filter = all(tls13, group_x25519mlkem768))]
+    fn breaking_a_rule(put: &str) {
+        let client: [(&str, Seed, bool); 5] = [
+            (
+                "client_attacker_x25519mlkem768_kem_modulus",
+                seed_client_attacker_x25519mlkem768_kem_modulus,
+                true,
+            ),
+            (
+                "client_attacker_mlkem768_kem_modulus",
+                seed_client_attacker_mlkem768_kem_modulus,
+                supports!(put, "group_mlkem768"),
+            ),
+            (
+                "client_attacker_x25519mlkem768_truncated",
+                seed_client_attacker_x25519mlkem768_truncated,
+                true,
+            ),
+            (
+                "client_attacker_x25519mlkem768_x25519_zero",
+                seed_client_attacker_x25519mlkem768_x25519_zero,
+                true,
+            ),
+            (
+                "client_attacker_oversized_client_hello",
+                seed_client_attacker_oversized_client_hello,
+                true,
+            ),
+        ];
+        let server: [(&str, Seed); 1] = [(
+            "server_attacker_x25519mlkem768_kem_altered",
+            seed_server_attacker_x25519mlkem768_kem_altered,
+        )];
+        for (name, seed, has) in client {
+            if has {
+                fails_cleanly(put, name, seed(A));
+            }
+        }
+        // the server's share one byte short or of an X25519 part of zero: not on a client that
+        // frees it twice ([`frees_a_hybrid_share_twice`])
+        let frees_twice = factory_holds(put, frees_a_hybrid_share_twice);
+        for (name, seed) in server {
+            fails_cleanly(put, name, seed(A));
+        }
+        if !frees_twice {
+            fails_cleanly(
+                put,
+                "server_attacker_x25519mlkem768_truncated",
+                seed_server_attacker_x25519mlkem768_truncated(A),
+            );
+            fails_cleanly(
+                put,
+                "server_attacker_x25519mlkem768_x25519_zero",
+                seed_server_attacker_x25519mlkem768_x25519_zero(A),
+            );
+        }
+        fails_cleanly(
+            put,
+            "successful_pq_no_common_group",
+            seed_successful_pq_no_common_group(A, A.next()),
+        );
+    }
+
+    /// A wolfSSL client that does not free a hybrid share twice ([`frees_a_hybrid_share_twice`])
+    /// refuses the server's X25519MLKEM768 share one byte short and the one of an X25519 part of
+    /// zero, with the error measured on 5.9.4.
+    #[apply(test_puts, filter = all(tls13, wolfssl, group_x25519mlkem768))]
+    fn wolfssl_refuses_a_bad_hybrid_server_share(put: &str) {
+        if factory_holds(put, frees_a_hybrid_share_twice) {
+            return;
+        }
+        let seeds: [(&str, Seed); 2] = [
+            ("truncated", seed_server_attacker_x25519mlkem768_truncated),
+            (
+                "x25519_zero",
+                seed_server_attacker_x25519mlkem768_x25519_zero,
+            ),
+        ];
+        for (name, seed) in seeds {
+            match run(put, seed(A)) {
+                Err(puffin::error::Error::Put(error)) => {
+                    assert!(
+                        error.contains("Bad ECC Peer Key"),
+                        "{name} on {put}: {error}"
+                    )
+                }
+                Err(other) => panic!("{name} on {put}: {other}"),
+                Ok(ctx) => panic!(
+                    "{name} on {put}: no error, completed {}",
+                    ctx.agents_successful()
+                ),
+            }
+        }
+    }
+
+    /// A ClientHello with the share of X25519MLKEM768 the server lists and a second share of an
+    /// ML-KEM group: the handshake completes, but on a server that mixes up the ML-KEM shares
+    /// ([`mixes_up_ml_kem_shares`]), where it fails and so does the large ClientHello.
+    #[apply(test_puts, filter = all(tls13, transcript_extraction, group_x25519mlkem768))]
+    fn a_second_ml_kem_share(put: &str) {
+        let second = seed_client_attacker_with_shares(A, &[G::X25519MLKEM768, G::MLKEM768]);
+        if factory_holds(put, mixes_up_ml_kem_shares) {
+            fails_cleanly(put, "client_attacker_second_ml_kem_share", second);
+            fails_cleanly(
+                put,
+                "client_attacker_large_client_hello",
+                seed_client_attacker_large_client_hello(A),
+            );
+        } else {
+            negotiates(
+                put,
+                "client_attacker_second_ml_kem_share",
+                second,
+                &[A],
+                G::X25519MLKEM768,
+            );
+        }
+    }
+
+    /// A ClientHello past 2^14 bytes, with duplicate ML-KEM-1024 shares, in records of 4096 bytes:
+    /// the duplicates break a rule a server MAY enforce (RFC 9846 §4.2.8). The outcome is printed.
+    #[apply(test_puts, filter = all(tls13, group_x25519mlkem768))]
+    fn oversized_client_hello_in_records(put: &str) {
+        match run(put, seed_client_attacker_oversized_client_hello_records(A)) {
+            Ok(ctx) => println!(
+                "PQ client_attacker_oversized_client_hello_records {put}: completed {}",
+                ctx.agents_successful()
+            ),
+            Err(puffin::error::Error::SecurityClaim(violation)) => {
+                panic!("on {put}: the oracle reports '{violation}'")
+            }
+            Err(error) => {
+                println!("PQ client_attacker_oversized_client_hello_records {put}: error {error}")
+            }
+        }
+    }
+
+    /// The sizes of the large ClientHellos: between 2^13 and 2^14 bytes, and past 2^14 with the
+    /// duplicate shares (the handshake message, in the context of no execution: their terms take
+    /// no knowledge). The sizes are printed (`--nocapture`).
+    #[test_log::test]
+    fn sizes_of_the_large_client_hellos() {
+        let ctx: Ctx = TraceContext::new(puffin::trace::Spawner::new(
+            crate::put_registry::tls_registry(),
+        ));
+        let size = |trace: Trace<TLSProtocolTypes>| recipe(&trace, 0).evaluate(&ctx).unwrap().len();
+        let large = size(seed_client_attacker_large_client_hello(A));
+        let oversized = size(client_hello_with_shares_of_all(A, OVERSIZING_SHARES));
+        println!("PQ sizes: large ClientHello {large} bytes, oversized {oversized} bytes");
+        assert!((1 << 13..1 << 14).contains(&large), "{large}");
+        assert!(oversized > 1 << 14, "{oversized}");
+    }
+
+    /// The recipes of the seeds of this file stay within the rule of the mutations' caps
+    /// (`puffin::fuzzer::utils`: `max_term_size` at least twice the largest recipe of a seed): 400
+    /// nodes. The sizes are printed (`--nocapture`).
+    #[test_log::test]
+    fn recipes_within_the_term_size_rule() {
+        let max_term_size = puffin::fuzzer::utils::TermConstraints::default().max_term_size;
+        let one: [(&str, Seed); 8] = [
+            (
+                "client_attacker_x25519mlkem768",
+                seed_client_attacker_x25519mlkem768,
+            ),
+            (
+                "client_attacker_hrr_x25519mlkem768",
+                seed_client_attacker_hrr_x25519mlkem768,
+            ),
+            (
+                "client_attacker_large_client_hello",
+                seed_client_attacker_large_client_hello,
+            ),
+            (
+                "client_attacker_large_client_hello_records",
+                seed_client_attacker_large_client_hello_records,
+            ),
+            (
+                "client_attacker_oversized_client_hello",
+                seed_client_attacker_oversized_client_hello,
+            ),
+            (
+                "server_attacker_x25519mlkem768",
+                seed_server_attacker_x25519mlkem768,
+            ),
+            (
+                "server_attacker_second_share",
+                seed_server_attacker_second_share,
+            ),
+            (
+                "server_attacker_x25519mlkem768_kem_altered",
+                seed_server_attacker_x25519mlkem768_kem_altered,
+            ),
+        ];
+        for (name, seed) in one {
+            let trace = seed(A);
+            let largest = trace
+                .steps
+                .iter()
+                .filter_map(|step| match &step.action {
+                    Action::Input(input) => Some(input.recipe.size()),
+                    Action::Output(_) => None,
+                })
+                .max()
+                .unwrap();
+            println!("PQ recipe {name}: {largest} nodes at most");
+            assert!(2 * largest <= max_term_size, "{name}: {largest} nodes");
+        }
+    }
+
+    // ---- the server-attacker seeds that answer with fn_key_share_server
+
+    /// Each application of `name` in the recipes of `trace`.
+    fn applications(trace: &Trace<TLSProtocolTypes>, name: &str) -> Vec<T> {
+        fn walk(term: &T, name: &str, out: &mut Vec<T>) {
+            if let DYTerm::Application(function, args) = &term.term {
+                if function.name().rsplit("::").next() == Some(name) {
+                    out.push(term.clone());
+                }
+                args.iter().for_each(|a| walk(a, name, out));
+            }
+        }
+        let mut out = vec![];
+        for step in &trace.steps {
+            if let Action::Input(input) = &step.action {
+                walk(&input.recipe, name, &mut out);
+            }
+        }
+        out
+    }
+
+    /// The server-attacker seeds of `seeds.rs` that answer the client's share with
+    /// `fn_key_share_server` send the bytes they sent with `fn_key_share_deterministic` when the
+    /// client's group is a Diffie-Hellman one (the PUTs whose default starts with a classical
+    /// share): their KeyShareEntry is the same, in the context of the run.
+    #[apply(test_puts, filter = tls13)]
+    fn server_attacker_seeds_keep_their_bytes(put: &str) {
+        let seeds: [(&str, Seed); 4] = [
+            ("seed_server_attacker", seed_server_attacker),
+            ("seed_server_attacker_full", seed_server_attacker_full),
+            (
+                "seed_server_attacker_full_coalesced",
+                seed_server_attacker_full_coalesced,
+            ),
+            (
+                "seed_server_attacker_with_hello_retry_request",
+                seed_server_attacker_with_hello_retry_request,
+            ),
+        ];
+        for (name, seed) in seeds {
+            let trace = seed(A);
+            let answers = applications(&trace, "fn_key_share_server");
+            assert!(!answers.is_empty(), "{name}: no fn_key_share_server");
+            let ctx = match run(put, trace) {
+                Ok(ctx) => ctx,
+                Err(e) => panic!("{name} on {put}: {e}"),
+            };
+            for answer in answers {
+                let a = args(&answer, "fn_key_share_server");
+                let curve = &a[0];
+                let group = curve.evaluate(&ctx).unwrap();
+                let group = NamedGroup::read_bytes(&group).unwrap();
+                let new = answer.evaluate(&ctx).unwrap();
+                let old = term! { fn_key_share_deterministic((@curve)) }
+                    .evaluate(&ctx)
+                    .unwrap();
+                if crate::tls::crypto_tables::kx_alg(&group).unwrap().is_kem() {
+                    assert_ne!(new, old, "{name} on {put}: {group:?}");
+                } else {
+                    assert_eq!(new, old, "{name} on {put}: {group:?}");
+                }
+                println!("PQ bytes {name} {put}: {group:?} ({} bytes)", new.len());
+            }
+        }
+    }
+}

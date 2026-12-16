@@ -116,3 +116,55 @@ fn runner_supports(put: &str, capability: &str) -> bool {
         .unwrap()
         .supports(capability)
 }
+
+/// The ML-KEM shares of the PUTs are the same from one execution to the next: the ciphertext a
+/// server encapsulates to the attacker's key (its ServerHello), and the encapsulation key of a
+/// client (its ClientHello), each in X25519MLKEM768, so that the attacker's secrets and the
+/// traces are reproducible. OpenSSL included: from 3.5 on its ML-KEM draws from the provider's
+/// DRBG, which the harness seeds as the others.
+#[apply(test_puts, filter = all(tls13, group_x25519mlkem768))]
+fn ml_kem_shares_are_deterministic(put: &str) {
+    use tlspuffin::tls::seeds_pq::{
+        seed_client_attacker_x25519mlkem768, seed_server_attacker_x25519mlkem768,
+    };
+
+    let runner = default_runner_for(put);
+    for (name, trace) in [
+        (
+            "server's ciphertext",
+            seed_client_attacker_x25519mlkem768.build_trace(),
+        ),
+        (
+            "client's encapsulation key",
+            seed_server_attacker_x25519mlkem768.build_trace(),
+        ),
+    ] {
+        let first_flight = |ctx: &puffin::trace::TraceContext<_>| {
+            ctx.find_variable(
+                puffin::algebra::dynamic_function::TypeShape::of::<MessageFlight>(),
+                &puffin::trace::Query {
+                    source: None,
+                    matcher: None,
+                    counter: 0,
+                    concatenate_all: false,
+                },
+            )
+            .expect("no flight")
+            .as_any()
+            .downcast_ref::<MessageFlight>()
+            .unwrap()
+            .get_encoding()
+        };
+        let ctx = runner
+            .execute(&trace, &mut 0)
+            .expect("failed executing trace");
+        assert!(ctx.agents_successful(), "{name} on {put}");
+        let first = first_flight(&ctx);
+        for i in 0..20 {
+            let ctx = runner
+                .execute(&trace, &mut 0)
+                .expect("failed executing trace");
+            assert_eq!(first, first_flight(&ctx), "{name} on {put}, execution {i}");
+        }
+    }
+}

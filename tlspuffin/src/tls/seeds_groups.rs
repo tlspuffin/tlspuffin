@@ -709,6 +709,20 @@ mod tests {
         if supports!(put, "group_curvesm2") {
             groups.push(G::curveSM2);
         }
+        // ML-KEM and its hybrids: each role for each (the attacker as a KEM client and server)
+        for (capability, group) in [
+            ("group_mlkem512", G::MLKEM512),
+            ("group_mlkem768", G::MLKEM768),
+            ("group_mlkem1024", G::MLKEM1024),
+            ("group_x25519mlkem768", G::X25519MLKEM768),
+            ("group_secp256r1mlkem768", G::SecP256r1MLKEM768),
+            ("group_secp384r1mlkem1024", G::SecP384r1MLKEM1024),
+            ("group_curvesm2mlkem768", G::curveSM2MLKEM768),
+        ] {
+            if supports!(put, capability) {
+                groups.push(group);
+            }
+        }
         groups
     }
 
@@ -879,9 +893,17 @@ mod tests {
         });
     }
 
+    /// A client that key-shares the first post-quantum group it lists
+    /// ([`crate::tls::seeds_pq::shares_its_first_pq_group`]) refuses a HelloRetryRequest for it:
+    /// [`crate::tls::seeds_pq`] tests that refusal.
     #[apply(test_puts, filter = tls13)]
     fn server_attacker_hrr_groups(put: &str) {
-        each_negotiates(put, "server_attacker_hrr", &[A], groups13_of(put), |g| {
+        let shares_pq = factory_holds(put, crate::tls::seeds_pq::shares_its_first_pq_group);
+        let groups = groups13_of(put)
+            .into_iter()
+            .filter(|g| !(shares_pq && crate::tls::crypto_tables::kx_alg(g).unwrap().is_kem()))
+            .collect();
+        each_negotiates(put, "server_attacker_hrr", &[A], groups, |g| {
             seed_server_attacker_hrr_group(A, g)
         });
     }
