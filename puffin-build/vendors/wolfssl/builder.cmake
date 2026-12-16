@@ -5,6 +5,9 @@ option(maxfragment "Build with the max_fragment_length extension (RFC 6066 §4)"
 option(aesccm "Build with AES-CCM: the TLS 1.3 suites AES-128-CCM and AES-128-CCM_8, the CCM suites of TLS 1.2" ON)
 option(nullcipher "Build with the NULL ciphers: the TLS 1.3 integrity-only suites (RFC 9150)" ON)
 option(sm "Build with SM2, SM3 and SM4 from wolfsm: the TLS 1.3 suites SM4-GCM and SM4-CCM (RFC 8998), from 5.6.4 on" OFF)
+option(curve448 "Build with X448 (RFC 7748): the group x448 in TLS 1.2 and 1.3, from 4.4.0 on" ON)
+option(ffdhe "Build with the FFDHE groups ffdhe3072 to ffdhe8192 (RFC 7919) and integers of 8192 bits" ON)
+option(brainpool "Build with the curves brainpoolP256/384/512r1 (RFC 7027; RFC 8734 in TLS 1.3 from 5.9.0 on)" ON)
 
 # The commit of wolfsm (the code of SM2, SM3 and SM4, without releases) for each version that takes the
 # option sm: the last one before the release of that version. A development branch is newer than every
@@ -30,6 +33,7 @@ endif()
 # vulnerabilities and their fix patches: vulnerabilities.toml. puffin-build applies both after the patches below.
 
 set(v440_or_later "$<VERSION_GREATER_EQUAL:${VENDOR_VERSION_ORDER},4.4.0>")
+set(v500_or_later "$<VERSION_GREATER_EQUAL:${VENDOR_VERSION_ORDER},5.0.0>")
 set(before_v520 "$<VERSION_LESS:${VENDOR_VERSION_ORDER},5.2.0>")
 set(require_define_xtime "$<AND:$<AND:${CPUT},${v440_or_later}>,${before_v520}>")
 
@@ -84,6 +88,13 @@ autotools_builder(
     $<$<BOOL:${sm}>:--enable-sm4-gcm>
     $<$<BOOL:${sm}>:--enable-sm4-ccm>
     $<$<BOOL:${sm}>:--enable-sm2>
+    # --enable-curve448 appeared in 4.4.0: no X448 in 4.3.0
+    $<$<AND:$<BOOL:${curve448}>,${v440_or_later}>:--enable-curve448>
+    # 8192 bits for RSA, DH and DSA: without it, wolfSSL refuses a DH prime of more than
+    # WOLFSSL_MAX_DHKEY_BITS (4096 from SP_INT_BITS, 2048 from FP_MAX_BITS before 5.0.0), ffdhe6144
+    # and ffdhe8192 even when they are compiled. Before 5.0.0 (no option): FP_MAX_BITS below.
+    $<$<AND:$<BOOL:${ffdhe}>,${v500_or_later}>:--with-max-rsa-bits=8192>
+    $<$<BOOL:${brainpool}>:--enable-ecccustcurves>
 
   CFLAGS
     -g
@@ -94,6 +105,14 @@ autotools_builder(
     -DHAVE_EX_DATA                # FIXME only 4.3.0
     -DWOLFSSL_CALLBACKS           # FIXME else some msg callbacks are not called
     -DHAVE_CURVE25519
+    # ffdhe2048 is in every build that has TLS 1.3 (configure.ac); the others are not
+    $<$<BOOL:${ffdhe}>:-DHAVE_FFDHE_3072>
+    $<$<BOOL:${ffdhe}>:-DHAVE_FFDHE_4096>
+    $<$<BOOL:${ffdhe}>:-DHAVE_FFDHE_6144>
+    $<$<BOOL:${ffdhe}>:-DHAVE_FFDHE_8192>
+    $<$<AND:$<BOOL:${ffdhe}>,$<NOT:${v500_or_later}>>:-DFP_MAX_BITS=16384>
+    # --enable-ecccustcurves enables the brainpool curves by default from 5.7.2 on only
+    $<$<BOOL:${brainpool}>:-DHAVE_ECC_BRAINPOOL>
     $<${require_user_ticks}:-DUSER_TICKS>         # to ensure deterministic behaviour
     $<${require_define_xtime}:-DXTIME=time_cb>    # to ensure deterministic behaviour with version >= 4.4.0 and < 5.2.0
     $<$<VERSION_GREATER_EQUAL:${VENDOR_VERSION_ORDER},4.4.0>:-DHAVE_SECRET_CALLBACK>
@@ -153,6 +172,27 @@ if(nullcipher)
 endif()
 if(sm)
   set(tls13_sm4 yes)
+endif()
+# Key-exchange groups (wolfssl/ssl.h, src/tls.c): ffdhe2048 in every build (HAVE_FFDHE_2048), the
+# others with the options above; curveSM2 with sm (WOLFSSL_SM2)
+set(group_ffdhe2048 yes)
+if(curve448 AND VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "4.4.0")
+  set(group_x448 yes)
+endif()
+if(ffdhe)
+  set(group_ffdhe3072 yes)
+  set(group_ffdhe4096 yes)
+  set(group_ffdhe6144 yes)
+  set(group_ffdhe8192 yes)
+endif()
+if(brainpool)
+  set(group_brainpool yes)
+  if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "5.9.0")
+    set(group_brainpool_tls13 yes)
+  endif()
+endif()
+if(sm)
+  set(group_curvesm2 yes)
 endif()
 
 if(NOT postauth)

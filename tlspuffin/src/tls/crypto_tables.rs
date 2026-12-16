@@ -10,7 +10,7 @@ use puffin::algebra::error::FnError;
 
 use crate::tls::crypto::aead::AeadAlg;
 use crate::tls::crypto::hash::HashAlg;
-use crate::tls::crypto::kx::{Curve, KxAlg};
+use crate::tls::crypto::kx::{Curve, FfdheGroup, KxAlg};
 use crate::tls::crypto::sign::SigAlg;
 use crate::tls::rustls::msgs::enums::{CipherSuite, NamedGroup, SignatureScheme};
 
@@ -156,10 +156,46 @@ impl SuiteParams {
 }
 
 /// The key exchanges the mapper computes, by group.
+///
+/// RFC 9846 §4.3.7-4.3.8 (TLS 1.3), RFC 8422 §5.1.1 (TLS 1.2 curves), RFC 7919 (FFDHE), RFC 7027
+/// and RFC 8734 (brainpool in TLS 1.2 and in TLS 1.3: the same curves under two code points), RFC
+/// 8998 (curveSM2, TLS 1.3).
 pub const GROUPS: &[(NamedGroup, KxAlg)] = &[
     (NamedGroup::X25519, KxAlg::X25519),
     (NamedGroup::secp256r1, KxAlg::Ecdh(Curve::P256)),
     (NamedGroup::secp384r1, KxAlg::Ecdh(Curve::P384)),
+    (NamedGroup::secp521r1, KxAlg::Ecdh(Curve::P521)),
+    (NamedGroup::X448, KxAlg::X448),
+    (NamedGroup::FFDHE2048, KxAlg::Ffdhe(FfdheGroup::Ffdhe2048)),
+    (NamedGroup::FFDHE3072, KxAlg::Ffdhe(FfdheGroup::Ffdhe3072)),
+    (NamedGroup::FFDHE4096, KxAlg::Ffdhe(FfdheGroup::Ffdhe4096)),
+    (NamedGroup::FFDHE6144, KxAlg::Ffdhe(FfdheGroup::Ffdhe6144)),
+    (NamedGroup::FFDHE8192, KxAlg::Ffdhe(FfdheGroup::Ffdhe8192)),
+    (
+        NamedGroup::brainpoolP256r1,
+        KxAlg::Ecdh(Curve::BrainpoolP256r1),
+    ),
+    (
+        NamedGroup::brainpoolP384r1,
+        KxAlg::Ecdh(Curve::BrainpoolP384r1),
+    ),
+    (
+        NamedGroup::brainpoolP512r1,
+        KxAlg::Ecdh(Curve::BrainpoolP512r1),
+    ),
+    (
+        NamedGroup::brainpoolP256r1tls13,
+        KxAlg::Ecdh(Curve::BrainpoolP256r1),
+    ),
+    (
+        NamedGroup::brainpoolP384r1tls13,
+        KxAlg::Ecdh(Curve::BrainpoolP384r1),
+    ),
+    (
+        NamedGroup::brainpoolP512r1tls13,
+        KxAlg::Ecdh(Curve::BrainpoolP512r1),
+    ),
+    (NamedGroup::curveSM2, KxAlg::Ecdh(Curve::Sm2)),
 ];
 
 pub fn kx_alg(group: &NamedGroup) -> Result<KxAlg, FnError> {

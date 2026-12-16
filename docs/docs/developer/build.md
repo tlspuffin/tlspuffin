@@ -89,6 +89,13 @@ wolfsm at the commit pinned for the version (`install_wolfsm.cmake`) and copies 
 the tree, as wolfsm's `install.sh` does. The build therefore needs the network, like the download of
 the sources.
 
+The options of wolfSSL's builder that change its key-exchange groups, all on by default:
+`curve448` (`--enable-curve448`: x448, from 4.4.0 on), `ffdhe` (ffdhe3072 to ffdhe8192, and
+integers of 8192 bits, without which wolfSSL refuses ffdhe6144 and ffdhe8192; ffdhe2048 is in
+every build) and `brainpool` (`--enable-ecccustcurves` and `HAVE_ECC_BRAINPOOL`: the brainpool
+curves in TLS 1.2, and in TLS 1.3 from 5.9.0 on). curveSM2 comes with `sm`. `no-curve448`,
+`no-ffdhe` or `no-brainpool` builds without them.
+
 :::tip[wrapper script]
 
 To avoid complex calls to `cargo` and for historical reasons, we provide a wrapper script to run `mk_vendor` directly from the puffin repository toplevel:

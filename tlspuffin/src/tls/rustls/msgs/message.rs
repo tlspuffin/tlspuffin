@@ -9,6 +9,7 @@ use puffin::protocol::{EvaluatedTerm, ProtocolMessage};
 
 use crate::claims::*;
 use crate::protocol::{MessageFlight, OpaqueMessageFlight, TLSProtocolTypes};
+use crate::tls::fn_impl::fn_key_share::KeyShareVariant;
 use crate::tls::fn_impl::fn_record::{FragmentLength, RecordKeys, RecordPadding};
 use crate::tls::rustls::error::Error;
 use crate::tls::rustls::hash_hs::HandshakeHash;
@@ -19,8 +20,8 @@ use crate::tls::rustls::msgs::ccs::ChangeCipherSpecPayload;
 use crate::tls::rustls::msgs::enums::ContentType::ApplicationData;
 use crate::tls::rustls::msgs::enums::ProtocolVersion::TLSv1_3;
 use crate::tls::rustls::msgs::enums::{
-    AlertDescription, AlertLevel, CipherSuite, Compression, ContentType, HandshakeType,
-    MaxFragmentLength, NamedGroup, ProtocolVersion, SignatureScheme,
+    AlertDescription, AlertLevel, CipherSuite, Compression, ContentType, ECPointFormat,
+    HandshakeType, MaxFragmentLength, NamedGroup, ProtocolVersion, SignatureScheme,
 };
 use crate::tls::rustls::msgs::handshake::{
     CertReqExtension, CertificateEntries, CertificateEntry, CertificateExtension,
@@ -465,7 +466,7 @@ impl VecCodecWoSize for CipherSuite {} // u16
 impl VecCodecWoSize for PresharedKeyIdentity {} //u16
 impl VecCodecWoSize for NamedGroup {} //u16
 impl VecCodecWoSize for KeyShareEntry {} //u16
-                                         // impl VecCodecWoSize for ECPointFormat {} //u8
+impl VecCodecWoSize for ECPointFormat {} //u8
                                          // impl VecCodecWoSize for PSKKeyExchangeMode {} //u8
 impl VecCodecWoSize for SignatureScheme {} //u16
 impl VecCodecWoSize for ServerName {} //u16
@@ -601,8 +602,9 @@ pub fn try_read_bytes(
         Option<Vec<u8>>,
         Vec<NamedGroup>,
         // ECPointFormatList,
-        // Vec<ECPointFormat>,
-        // ECPointFormat,
+        Vec<ECPointFormat>,
+        ECPointFormat,
+        KeyShareVariant,
         // PSKKeyExchangeModes,
         // Vec<PSKKeyExchangeMode>,
         // PSKKeyExchangeMode,

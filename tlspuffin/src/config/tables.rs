@@ -234,6 +234,13 @@ pub static GROUPS: &[NameRow<NamedGroup>] = rows! { NamedGroup:
     FFDHE4096, c"ffdhe4096", None;
     FFDHE6144, c"ffdhe6144", None;
     FFDHE8192, c"ffdhe8192", None;
+    brainpoolP256r1, c"brainpoolP256r1", None;
+    brainpoolP384r1, c"brainpoolP384r1", None;
+    brainpoolP512r1, c"brainpoolP512r1", None;
+    brainpoolP256r1tls13, c"brainpoolP256r1tls13", None;
+    brainpoolP384r1tls13, c"brainpoolP384r1tls13", None;
+    brainpoolP512r1tls13, c"brainpoolP512r1tls13", None;
+    curveSM2, c"curveSM2", None;
 };
 
 /// The signature schemes (alias: OpenSSL's "ALGORITHM+HASH" form, also wolfSSL's).

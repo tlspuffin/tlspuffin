@@ -3,8 +3,9 @@
 //! `TLS_SHA384_SHA384` (RFC 9150).
 //!
 //! The SM4 suites (RFC 8998) have builders but no seed: the one PUT that has them, wolfSSL (option
-//! `sm`), negotiates them with a key share of curveSM2 only (`TLSX_KeyShare_Choose`), a group the
-//! mapper's table does not have yet (the SM profile). Their seeds come with that profile.
+//! `sm`), negotiates them with a key share of curveSM2 only (`TLSX_KeyShare_Choose`), which the
+//! mapper computes (`seeds_groups.rs`), and signs with SM2 only (`SetCipherList`), which the
+//! certificates of the seeds (RSA) cannot: their seeds come with the SM profile.
 //!
 //! Three builders make them from the seeds of `seeds.rs`, whose suite is AES-128-GCM: the suite
 //! of every term (the list of the ClientHello, the suite of the ServerHello, the keys, the
@@ -823,8 +824,8 @@ mod tests {
 
     /// wolfSSL negotiates its TLS 1.3 SM4 suites with a key share of curveSM2 only, as a server
     /// (`TLSX_KeyShare_Choose`: a HelloRetryRequest, then `INVALID_PARAMETER`) and as a client:
-    /// with the groups of the mapper and of the configurations (no curveSM2), the handshake
-    /// fails. Measured on wolfSSL 5.8.4 (`wolfssl:5.8.4,sm`).
+    /// with the groups of these seeds and of the default configurations (no curveSM2), the
+    /// handshake fails. Measured on wolfSSL 5.8.4 (`wolfssl:5.8.4,sm`).
     #[apply(test_puts, filter = all(tls13, tls13_sm4))]
     fn sm4_needs_curve_sm2(put: &str) {
         for suite in [CipherSuite::TLS_SM4_GCM_SM3, CipherSuite::TLS_SM4_CCM_SM3] {

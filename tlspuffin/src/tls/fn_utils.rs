@@ -898,6 +898,76 @@ pub fn fn_named_group_x25519() -> Result<NamedGroup, FnError> {
     Ok(NamedGroup::X25519)
 }
 
+/// `secp521r1` (RFC 8422 §5.1.1, RFC 9846 §4.3.7)
+pub fn fn_named_group_secp521r1() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::secp521r1)
+}
+
+/// `X448` (RFC 7748, RFC 9846 §4.3.7)
+pub fn fn_named_group_x448() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::X448)
+}
+
+/// `FFDHE2048` (RFC 7919)
+pub fn fn_named_group_ffdhe2048() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::FFDHE2048)
+}
+
+/// `FFDHE3072` (RFC 7919)
+pub fn fn_named_group_ffdhe3072() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::FFDHE3072)
+}
+
+/// `FFDHE4096` (RFC 7919)
+pub fn fn_named_group_ffdhe4096() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::FFDHE4096)
+}
+
+/// `FFDHE6144` (RFC 7919)
+pub fn fn_named_group_ffdhe6144() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::FFDHE6144)
+}
+
+/// `FFDHE8192` (RFC 7919)
+pub fn fn_named_group_ffdhe8192() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::FFDHE8192)
+}
+
+/// `brainpoolP256r1` (RFC 7027, TLS 1.2)
+pub fn fn_named_group_brainpoolp256r1() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::brainpoolP256r1)
+}
+
+/// `brainpoolP384r1` (RFC 7027, TLS 1.2)
+pub fn fn_named_group_brainpoolp384r1() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::brainpoolP384r1)
+}
+
+/// `brainpoolP512r1` (RFC 7027, TLS 1.2)
+pub fn fn_named_group_brainpoolp512r1() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::brainpoolP512r1)
+}
+
+/// `brainpoolP256r1tls13` (RFC 8734, TLS 1.3)
+pub fn fn_named_group_brainpoolp256r1tls13() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::brainpoolP256r1tls13)
+}
+
+/// `brainpoolP384r1tls13` (RFC 8734, TLS 1.3)
+pub fn fn_named_group_brainpoolp384r1tls13() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::brainpoolP384r1tls13)
+}
+
+/// `brainpoolP512r1tls13` (RFC 8734, TLS 1.3)
+pub fn fn_named_group_brainpoolp512r1tls13() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::brainpoolP512r1tls13)
+}
+
+/// `curveSM2` (RFC 8998, TLS 1.3)
+pub fn fn_named_group_curve_sm2() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::curveSM2)
+}
+
 pub fn fn_u64_to_u32(input: &u64) -> Result<u32, FnError> {
     Ok(*input as u32)
 }

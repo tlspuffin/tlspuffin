@@ -26,6 +26,7 @@ pub mod differential_rfc_violations;
 pub mod rustls;
 pub mod seeds;
 pub mod seeds_alert;
+pub mod seeds_groups;
 pub mod seeds_record;
 pub mod seeds_suites;
 pub mod violation;
@@ -38,6 +39,7 @@ pub mod fn_impl {
     pub mod fn_constants;
     pub mod fn_extensions;
     pub mod fn_fields;
+    pub mod fn_key_share;
     pub mod fn_messages;
     pub mod fn_record;
     pub mod fn_transcript;
@@ -47,6 +49,7 @@ pub mod fn_impl {
     pub use fn_constants::*;
     pub use fn_extensions::*;
     pub use fn_fields::*;
+    pub use fn_key_share::*;
     pub use fn_messages::*;
     pub use fn_record::*;
     pub use fn_transcript::*;
@@ -201,6 +204,14 @@ define_signature!(
     fn_status_request_certificate_extension
     fn_ec_point_formats_extension
     fn_ec_point_formats_server_extension
+    fn_ec_point_format_uncompressed
+    fn_ec_point_format_compressed_prime
+    fn_ec_point_format_compressed_char2
+    fn_ec_point_formats_new [list]
+    fn_ec_point_formats_append [list]
+    fn_ec_point_formats_extension_make
+    fn_ec_point_formats_server_extension_make
+    fn_support_group_server_extension
     fn_supported_signature_schemes_extension_new
     fn_supported_signature_schemes_extension_append [list]
     fn_sig_scheme_rsa_pkcs1_sha256
@@ -389,6 +400,29 @@ define_signature!(
     fn_named_group_secp256r1
     fn_named_group_secp384r1
     fn_named_group_x25519
+    fn_named_group_secp521r1
+    fn_named_group_x448
+    fn_named_group_ffdhe2048
+    fn_named_group_ffdhe3072
+    fn_named_group_ffdhe4096
+    fn_named_group_ffdhe6144
+    fn_named_group_ffdhe8192
+    fn_named_group_brainpoolp256r1
+    fn_named_group_brainpoolp384r1
+    fn_named_group_brainpoolp512r1
+    fn_named_group_brainpoolp256r1tls13
+    fn_named_group_brainpoolp384r1tls13
+    fn_named_group_brainpoolp512r1tls13
+    fn_named_group_curve_sm2
+    fn_key_share_variant [opaque]
+    fn_share_zero
+    fn_share_one
+    fn_share_p_minus_one
+    fn_share_modulus
+    fn_share_off_curve
+    fn_share_compressed
+    fn_share_truncated
+    fn_share_padded
     fn_u64_to_u32 [get]
     fn_u32_to_u16 [get]
     fn_payload_u8

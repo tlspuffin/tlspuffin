@@ -97,3 +97,26 @@ fn test_string_macro() {
     let s = suite.as_str().unwrap();
     assert_eq!(s, "TLS13_AES_256_GCM_SHA384")
 }
+
+/// The groups of the IANA "TLS Supported Groups" registry the mapper computes: each decodes to its
+/// name (not `Unknown`) and encodes back to its code point.
+#[test]
+fn test_named_groups_have_their_code_points() {
+    use crate::tls::rustls::msgs::enums::NamedGroup::*;
+    #[rustfmt::skip]
+    let groups = [
+        (secp256r1, 23), (secp384r1, 24), (secp521r1, 25), (brainpoolP256r1, 26),
+        (brainpoolP384r1, 27), (brainpoolP512r1, 28), (X25519, 29), (X448, 30),
+        (brainpoolP256r1tls13, 31), (brainpoolP384r1tls13, 32), (brainpoolP512r1tls13, 33),
+        (curveSM2, 41), (FFDHE2048, 256), (FFDHE3072, 257), (FFDHE4096, 258), (FFDHE6144, 259),
+        (FFDHE8192, 260),
+    ];
+    for (group, code_point) in groups {
+        assert_eq!(group.get_u16(), code_point);
+        assert_eq!(
+            NamedGroup::read_bytes(&u16::to_be_bytes(code_point)),
+            Some(group)
+        );
+        assert_eq!(group.get_encoding(), u16::to_be_bytes(code_point));
+    }
+}

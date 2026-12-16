@@ -202,8 +202,11 @@ static bool libressl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *
     else
     {
         // LibreSSL 4.x may offer post-quantum or non-standard groups by default.
-        // Constrain to groups the fuzzer's Rust code supports.
-        SSL_CTX_set1_groups_list(ssl_ctx, "X25519:P-256:P-384");
+        // Constrain to groups the fuzzer's Rust code supports: LibreSSL's own defaults otherwise
+        // (ecgroups_client_default and ecgroups_server_default of ssl/t1_lib.c), P-521 for a client
+        SSL_CTX_set1_groups_list(ssl_ctx,
+                                 descriptor->role == CLIENT ? "X25519:P-256:P-384:P-521"
+                                                            : "X25519:P-256:P-384");
     }
 
     // LibreSSL does not provide SSL_CTX_set1_sigalgs_list (or SSL_CTX_set1_sigalgs), in no

@@ -71,8 +71,10 @@ names:
 They list the algorithms the mapper exposes: the TLS 1.3 suites AES-128-GCM, AES-256-GCM,
 ChaCha20-Poly1305, AES-128-CCM and AES-128-CCM_8 (RFC 9846 §B.4), the integrity-only
 `TLS_SHA256_SHA256` and `TLS_SHA384_SHA384` (RFC 9150) and SM4-GCM and SM4-CCM with SM3 (RFC 8998),
-the TLS 1.2 ECDHE_RSA suites with AES-GCM and ChaCha20; X25519, secp256r1,
-secp384r1; RSA PKCS#1 and PSS with SHA-256/384/512, ecdsa_secp256r1_sha256. A term that names
+the TLS 1.2 ECDHE_RSA suites with AES-GCM and ChaCha20; the groups X25519, X448, secp256r1,
+secp384r1, secp521r1, ffdhe2048 to ffdhe8192 (RFC 7919), brainpoolP256/384/512r1 (TLS 1.2, RFC
+7027) and their TLS 1.3 code points brainpoolP256/384/512r1tls13 (RFC 8734), and curveSM2 (RFC
+8998); RSA PKCS#1 and PSS with SHA-256/384/512, ecdsa_secp256r1_sha256. A term that names
 anything else fails with an `FnError`. The provider computes more than the tables expose.
 
 ### Adding an algorithm
@@ -94,6 +96,47 @@ nonce is the IV XOR the sequence number padded on the left to the IV's length (R
 the record layer takes an IV of the length the suite gives (`Iv`, `make_nonce`). A TLS 1.3 suite is
 never recognised by its first byte: 0x00C6, 0x00C7, 0xC0B4 and 0xC0B5 are TLS 1.3 suites. The seeds
 of these suites are in `tls/seeds_suites.rs`.
+
+## Key exchanges
+
+The attacker has one key pair per group (`attacker_dh_private`): its key share
+(`fn_key_share_deterministic(group)`, `fn_new_pubkey12(group)`) and the secret it computes with
+the peer's agree in every term. A peer's share is validated as a conforming peer does: on the
+curve, `1 < y < p-1` for FFDHE (RFC 9846 §4.3.8.1), a non-zero X25519/X448 secret (RFC 7748
+§6.2). The attacker is lenient on encoding only: a compressed point (`from_sec1_bytes`) and an
+FFDHE value of another length than `p`.
+
+The secret of TLS 1.3 is the Diffie-Hellman value of the length of `p` (RFC 9846 §7.4.1); the TLS
+1.2 premaster secret of an FFDHE group drops its leading zero bytes (RFC 5246 §8.1.2, kept by RFC
+7919), and that of a curve is the x-coordinate (RFC 8422 §5.10) or the X25519/X448 output
+(`tls12_premaster`).
+
+`fn_key_share_variant(group, variant)` (`[opaque]`, `fn_key_share.rs`) gives the public values a
+conforming peer must refuse, from the attacker's own share, so that a variant breaks one rule
+only:
+
+| Variant | FFDHE | NIST, brainpool, curveSM2 | X25519, X448 |
+|---|---|---|---|
+| `fn_share_zero` | y = 0 | the point at infinity (`00`) | u = 0 |
+| `fn_share_one` | y = 1 | — | u = 1 |
+| `fn_share_p_minus_one` | y = p - 1 | — | u = p - 1 |
+| `fn_share_modulus` | y = p | x = p, the attacker's y | u = p (reduced to 0) |
+| `fn_share_off_curve` | — | the attacker's point, y's last bit flipped | — |
+| `fn_share_compressed` | — | the attacker's point, compressed (`02`/`03`, x) | — |
+| `fn_share_truncated` | the share without its last byte | idem | idem |
+| `fn_share_padded` | `00` then the share | idem | idem |
+
+A variant marked — is an `FnError`. A key share entry with a variant is
+`fn_key_share_extension(group, fn_payload_u16(fn_key_share_variant(group, variant)))`; in TLS 1.2,
+the variant replaces `fn_new_pubkey12(group)`.
+
+The TLS 1.2 point formats are a list (`fn_ec_point_formats_new`, `fn_ec_point_formats_append`,
+the constants `fn_ec_point_format_uncompressed`, `_compressed_prime`, `_compressed_char2`) that
+`fn_ec_point_formats_extension_make` (ClientHello) and `fn_ec_point_formats_server_extension_make`
+(ServerHello) send. A TLS 1.3 server may send its `supported_groups` in its EncryptedExtensions
+(RFC 9846 §4.3.7): `fn_support_group_server_extension(groups)`.
+
+The seeds of the groups are in `tls/seeds_groups.rs`.
 
 ## Agility
 

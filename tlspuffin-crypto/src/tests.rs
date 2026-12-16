@@ -808,3 +808,76 @@ fn det_rng_streams() {
     assert_ne!(a, DetRng::new(b"label", &[b"xy"]).bytes(100));
     assert_ne!(a, DetRng::new(b"other", &[b"x", b"y"]).bytes(100));
 }
+
+/// The modulus of each curve is its field's: `p - 1` is a field element, `p` is not (the
+/// arithmetic of the RustCrypto crates and of bp512 checks the constants); X25519 and X448 are
+/// those of RFC 7748 §4.1-4.2.
+#[test]
+fn moduli_of_the_fields() {
+    use elliptic_curve::ff::PrimeField;
+
+    fn check<C>(curve: Curve)
+    where
+        C: primeorder::PrimeCurveParams,
+    {
+        let p = curve.modulus();
+        assert_eq!(p.len(), curve.field_len(), "{curve:?}");
+        let mut p_minus_one = p.clone();
+        *p_minus_one.last_mut().unwrap() -= 1; // p is odd
+        let repr = |bytes: &[u8]| {
+            let mut repr = <C::FieldElement as PrimeField>::Repr::default();
+            AsMut::<[u8]>::as_mut(&mut repr).copy_from_slice(bytes);
+            repr
+        };
+        assert!(
+            bool::from(C::FieldElement::from_repr(repr(&p_minus_one)).is_some()),
+            "{curve:?}: p - 1"
+        );
+        assert!(
+            bool::from(C::FieldElement::from_repr(repr(&p)).is_none()),
+            "{curve:?}: p"
+        );
+    }
+    check::<p256::NistP256>(Curve::P256);
+    check::<p384::NistP384>(Curve::P384);
+    check::<p521::NistP521>(Curve::P521);
+    check::<bp256::BrainpoolP256r1>(Curve::BrainpoolP256r1);
+    check::<bp384::BrainpoolP384r1>(Curve::BrainpoolP384r1);
+    check::<super::bp512::BrainpoolP512r1>(Curve::BrainpoolP512r1);
+    check::<sm2::Sm2>(Curve::Sm2);
+
+    assert_eq!(
+        KxAlg::X25519.modulus().unwrap(),
+        h("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed")
+    );
+    assert_eq!(
+        KxAlg::X448.modulus().unwrap(),
+        h(concat!(
+            "fffffffffffffffffffffffffffffffffffffffffffffffffffffffe",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        ))
+    );
+    assert_eq!(
+        KxAlg::Ffdhe(FfdheGroup::Ffdhe2048).modulus().unwrap(),
+        FfdheGroup::Ffdhe2048.prime()
+    );
+}
+
+/// RFC 7748 §5-6: a peer key of X25519 or X448 whose u is p (not canonical, reduced to 0), 0 or 1
+/// gives an all-zero secret, which both refuse.
+#[test]
+fn x25519_x448_refuse_non_canonical_low_order_keys() {
+    for alg in [KxAlg::X25519, KxAlg::X448] {
+        let mut p = alg.modulus().unwrap();
+        p.reverse(); // little-endian
+        let private = alg.dh_private(b"a key").unwrap();
+        let mut one = vec![0; p.len()];
+        one[0] = 1;
+        for peer in [p, vec![0; one.len()], one] {
+            assert!(
+                alg.dh_agree_of(&private, &peer).is_err(),
+                "{alg:?} {peer:02x?}"
+            );
+        }
+    }
+}

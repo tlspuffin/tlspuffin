@@ -631,6 +631,19 @@ static uint16_t ecdhe_group(WOLFSSL *ssl)
     case ECC_X448_OID:
         return 30;
 #endif
+#ifdef HAVE_ECC_BRAINPOOL
+    // the TLS 1.2 code points (RFC 7027): this is a TLS 1.2 key exchange
+    case ECC_BRAINPOOLP256R1_OID:
+        return 26;
+    case ECC_BRAINPOOLP384R1_OID:
+        return 27;
+    case ECC_BRAINPOOLP512R1_OID:
+        return 28;
+#endif
+#ifdef WOLFSSL_SM2
+    case ECC_SM2P256V1_OID:
+        return 41;
+#endif
     default:
         return 0;
     }
