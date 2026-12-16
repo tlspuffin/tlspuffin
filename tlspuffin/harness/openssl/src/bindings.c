@@ -1,5 +1,7 @@
 #include "bindings.h"
 #include "rng.h"
+#include <openssl/err.h>
+#include <puffin/puffin.h>
 
 #include <string.h>
 
@@ -209,6 +211,7 @@ X509_STORE *make_store(const PEM *const *pems, size_t store_length)
         return NULL;
     }
 
+    size_t trusted = 0;
     for (size_t i = 0; i < store_length; ++i)
     {
         const PEM *const pem = pems[i];
@@ -216,11 +219,21 @@ X509_STORE *make_store(const PEM *const *pems, size_t store_length)
         X509 *cert = load_inmem_cert(pem);
         if (cert == NULL)
         {
-            X509_STORE_free(store);
-            return NULL;
+            // a certificate the library cannot read (a key or signature algorithm it does not
+            // have): it cannot trust it, the others stay
+            _log(PUFFIN.warn, "trust store: the library cannot read certificate %zu, left out", i);
+            ERR_clear_error();
+            continue;
         }
         X509_STORE_add_cert(store, cert);
         X509_free(cert);
+        ++trusted;
+    }
+    if (store_length > 0 && trusted == 0)
+    {
+        // the library can read none: the agent would trust nothing of its configuration
+        X509_STORE_free(store);
+        return NULL;
     }
 
     return store;

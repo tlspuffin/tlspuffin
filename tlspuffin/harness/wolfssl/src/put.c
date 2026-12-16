@@ -2109,6 +2109,7 @@ static AGENT wolfssl_create_agent(TLS_AGENT_DESCRIPTOR const *descriptor,
     {
         wolfSSL_CTX_set_verify(agent->ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
 
+        size_t trusted = 0;
         for (size_t i = 0; i < descriptor->store_length; ++i)
         {
             int_retval = wolfSSL_CTX_load_verify_buffer(agent->ctx,
@@ -2117,10 +2118,17 @@ static AGENT wolfssl_create_agent(TLS_AGENT_DESCRIPTOR const *descriptor,
                                                         SSL_FILETYPE_PEM);
             if (int_retval != WOLFSSL_SUCCESS)
             {
-                break;
+                // a certificate the library cannot read (a key or signature algorithm it was
+                // built without): it cannot trust it, the others stay
+                _log(PUFFIN.warn,
+                     "trust store: the library cannot read certificate %zu (%d), left out",
+                     i,
+                     int_retval);
+                continue;
             }
+            ++trusted;
         }
-        if (int_retval != WOLFSSL_SUCCESS)
+        if (descriptor->store_length > 0 && trusted == 0)
         {
             snprintf(error_msg, 128, "wolfssl setting store failed: %d", int_retval);
             goto ERROR__wolfssl_create_agent;
