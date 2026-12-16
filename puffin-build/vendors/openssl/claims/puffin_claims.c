@@ -318,11 +318,16 @@ void puffin_fill_done_claim(SSL *s, Claim *claim)
 
     claim->resumed = resumed ? 1 : 0;
 
-    // the maximum fragment length of the session (RFC 6066 §4), from 1.1.1 on; none before
+    // the maximum fragment length of the session (RFC 6066 §4), from 1.1.1 on; none before. A
+    // session that negotiated none holds TLSEXT_max_fragment_length_UNSPECIFIED (255) where it
+    // exists (3.x), TLSEXT_max_fragment_length_DISABLED (0) before: both tell 0.
     claim->max_fragment_length = 0;
 #if OPENSSL_VERSION_NUMBER >= 0x10101000L
-    if (sc->session != NULL &&
-        sc->session->ext.max_fragment_len_mode != TLSEXT_max_fragment_length_UNSPECIFIED)
+    if (sc->session != NULL
+#ifdef TLSEXT_max_fragment_length_UNSPECIFIED
+        && sc->session->ext.max_fragment_len_mode != TLSEXT_max_fragment_length_UNSPECIFIED
+#endif
+    )
         claim->max_fragment_length = sc->session->ext.max_fragment_len_mode;
 #endif
     present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MAX_FRAGMENT_LENGTH);
