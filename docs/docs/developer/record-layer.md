@@ -130,3 +130,12 @@ disappears, fails it.
 - wolfSSL 5.1.0 and 5.2.0 refuse a plaintext alert once the suite is chosen (they take the explicit IV
   of the suite off its size before encryption is on: "Buffer error"): the valid TLS 1.2 seeds, which
   put a warning alert between two fragments before the ChangeCipherSpec, fail there.
+
+**Seeds kept off the ASan builds of wolfSSL before 5.7.2** (`kept_off` in `seeds_record.rs`). With
+a message callback (the harness sets one for the claims), wolfSSL reports each handshake message
+with its record header (`AddPacketInfo`, from 9 bytes before the message body); a message
+reassembled from several records is in its own buffer, with no record header before it, and
+wolfSSL reads 5 bytes before that buffer. Under ASan the read ends the process, so the seeds that
+make a PUT reassemble a message are left out of the corpora and of the tests on those builds:
+27 seeds on 4.3.0 to 5.4.0, the 5 TLS 1.2 ones still affected on 5.5.2; none from 5.7.2 on.
+Without ASan the read goes unnoticed and the seeds run.

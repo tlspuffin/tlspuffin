@@ -8,10 +8,11 @@
 
 use puffin::agent::AgentName;
 use puffin::algebra::{DYTerm, Term};
+use puffin::put_registry::Factory;
 use puffin::term;
 use puffin::trace::{Action, InputAction, Step, Trace};
 
-use crate::protocol::{OpaqueMessageFlight, TLSProtocolTypes};
+use crate::protocol::{OpaqueMessageFlight, TLSProtocolBehavior, TLSProtocolTypes};
 use crate::query::TlsQueryMatcher;
 use crate::tls::fn_impl::*;
 use crate::tls::rustls::msgs::enums::{HandshakeType, MaxFragmentLength};
@@ -938,6 +939,99 @@ pub fn seed_successful12_mfl(client: AgentName, server: AgentName) -> Trace<TLSP
     trace
 }
 
+// ----
+// Seeds kept off the ASan builds of wolfSSL before 5.7.2
+// ----
+
+/// The seeds that, on a wolfSSL 4.3.0 to 5.4.0, make a peer reassemble a handshake message from
+/// several records (see [`kept_off`]).
+const REASSEMBLED_BEFORE_5_5_2: &[&str] = &[
+    "client_attacker12_mfl",
+    "client_attacker12_mfl_over_limit",
+    "client_attacker12_records",
+    "client_attacker12_records_ccs_between_fragments",
+    "client_attacker12_records_outer_type_not_authenticated",
+    "client_attacker12_records_unknown_record_type",
+    "client_attacker_mfl",
+    "client_attacker_mfl_invalid",
+    "client_attacker_mfl_over_limit",
+    "client_attacker_records",
+    "client_attacker_records_alert_between_fragments",
+    "client_attacker_records_empty_handshake_record",
+    "client_attacker_records_invalid_inner_type",
+    "client_attacker_records_overflow",
+    "server_attacker12_mfl",
+    "server_attacker12_mfl_other_value",
+    "server_attacker12_records",
+    "server_attacker_mfl",
+    "server_attacker_mfl_other_value",
+    "server_attacker_mfl_unsolicited",
+    "server_attacker_records",
+    "server_attacker_records_alert_between_fragments",
+    "successful12_mfl",
+    "successful12_records",
+    "successful_mfl",
+    "successful_records",
+    "successful_records_alert_between_fragments",
+];
+
+/// The seeds of [`REASSEMBLED_BEFORE_5_5_2`] that still read out of bounds on wolfSSL 5.5.2 (TLS
+/// 1.2 only).
+const REASSEMBLED_BEFORE_5_7_2: &[&str] = &[
+    "client_attacker12_mfl",
+    "client_attacker12_records",
+    "client_attacker12_records_outer_type_not_authenticated",
+    "server_attacker12_records",
+    "successful12_records",
+];
+
+/// The name and version of the library of a PUT, from `versions()` (`("wolfssl", [5, 4, 0])`).
+pub fn library_of(put: &dyn Factory<TLSProtocolBehavior>) -> (String, Vec<u32>) {
+    let library = put
+        .versions()
+        .into_iter()
+        .find(|(component, _)| component == "library")
+        .map(|(_, library)| library)
+        .unwrap_or_default();
+    let (name, version) = library.split_once(' ').unwrap_or((&library, ""));
+    let version = version
+        .split('.')
+        .map(|n| {
+            n.trim_end_matches(|c: char| !c.is_ascii_digit())
+                .parse()
+                .unwrap_or(0)
+        })
+        .collect();
+    (name.to_lowercase(), version)
+}
+
+/// Whether `seed` stays off `put`, in the corpora and in the tests: an ASan build of a wolfSSL
+/// that reads out of bounds when it reassembles a handshake message.
+///
+/// With a message callback (the harness sets one, `wolfSSL_set_msg_callback`, for the claims),
+/// wolfSSL reports each handshake message with its record header (`AddPacketInfo` in
+/// `DoHandShakeMsgType`, from `input + idx - RECORD_HEADER_SZ - HANDSHAKE_HEADER_SZ`). A message
+/// reassembled from several records is in its own buffer (`pendingMsg`, allocated by
+/// `DoHandShakeMsg`) with no record header before it: wolfSSL reads 5 bytes before that buffer.
+/// The fault is in wolfSSL, not in the harness, which only sets the callback. Under ASan the read
+/// ends the process; without ASan it goes unnoticed, and the seeds run.
+///
+/// Measured with each seed of the `default` and `extra` corpora on the ASan builds of the wolfSSL
+/// versions of `presets.toml` (4.3.0, 4.4.0, 5.1.0, 5.2.0, 5.3.0, 5.4.0, 5.5.2, 5.7.2, 5.8.0,
+/// 5.8.4, 5.9.4): 4.3.0 to 5.4.0 read out of bounds on the 27 seeds of
+/// [`REASSEMBLED_BEFORE_5_5_2`], 5.5.2 on the 5 TLS 1.2 seeds of [`REASSEMBLED_BEFORE_5_7_2`],
+/// 5.7.2 and later on none; no other seed reads out of bounds.
+pub fn kept_off(put: &dyn Factory<TLSProtocolBehavior>, seed: &str) -> bool {
+    let seed = seed.trim_start_matches("seed_");
+    if !put.catalogue().is_some_and(|c| c.has_asan()) {
+        return false;
+    }
+    let (name, version) = library_of(put);
+    name == "wolfssl"
+        && ((version.as_slice() < &[5, 5, 2][..] && REASSEMBLED_BEFORE_5_5_2.contains(&seed))
+            || (version.as_slice() < &[5, 7, 2][..] && REASSEMBLED_BEFORE_5_7_2.contains(&seed)))
+}
+
 #[cfg(test)]
 mod tests {
     use puffin::agent::AgentName;
@@ -1047,6 +1141,9 @@ mod tests {
 
     #[apply(test_puts, filter = all(tls13, transcript_extraction))]
     fn client_attacker_records(put: &str) {
+        if !runs_on(put, "client_attacker_records") {
+            return;
+        }
         succeeds(put, seed_client_attacker_records.build_trace());
     }
 
@@ -1128,6 +1225,9 @@ mod tests {
         name: &str,
         trace: Trace<TLSProtocolTypes>,
     ) -> Option<Ctx> {
+        if !runs_on(put, name) {
+            return None;
+        }
         match REFUSALS
             .iter()
             .find(|(seeds, versions, _)| seeds.contains(&name) && versions.hold(put))
@@ -1155,6 +1255,9 @@ mod tests {
 
     #[apply(test_puts, filter = tls13)]
     fn server_attacker_records(put: &str) {
+        if !runs_on(put, "server_attacker_records") {
+            return;
+        }
         succeeds(put, seed_server_attacker_records.build_trace());
     }
 
@@ -1169,6 +1272,9 @@ mod tests {
 
     #[apply(test_puts, filter = tls13)]
     fn successful_records(put: &str) {
+        if !runs_on(put, "successful_records") {
+            return;
+        }
         succeeds(put, seed_successful_records.build_trace());
     }
 
@@ -1185,6 +1291,9 @@ mod tests {
 
     #[apply(test_puts, filter = all(tls13, transcript_extraction, max_fragment_length))]
     fn client_attacker_mfl_negotiated(put: &str) {
+        if !runs_on(put, "client_attacker_mfl") {
+            return;
+        }
         let ctx = succeeds(put, seed_client_attacker_mfl.build_trace());
         negotiated_512(&ctx, A, AgentType::Server);
         records_under_512(&ctx, A);
@@ -1193,6 +1302,9 @@ mod tests {
     /// A server without max_fragment_length ignores the request: no limit ("refused").
     #[apply(test_puts, filter = all(tls13, transcript_extraction, not(max_fragment_length)))]
     fn client_attacker_mfl_refused(put: &str) {
+        if !runs_on(put, "client_attacker_mfl") {
+            return;
+        }
         let ctx = succeeds(put, seed_client_attacker_mfl.build_trace());
         negotiated_none(&ctx, A, AgentType::Server);
     }
@@ -1223,12 +1335,18 @@ mod tests {
 
     #[apply(test_puts, filter = all(tls13, max_fragment_length))]
     fn server_attacker_mfl(put: &str) {
+        if !runs_on(put, "server_attacker_mfl") {
+            return;
+        }
         let ctx = succeeds(put, seed_server_attacker_mfl.build_trace());
         negotiated_512(&ctx, A, AgentType::Client);
     }
 
     #[apply(test_puts, filter = all(tls12, max_fragment_length))]
     fn server_attacker12_mfl(put: &str) {
+        if !runs_on(put, "server_attacker12_mfl") {
+            return;
+        }
         let ctx = succeeds(put, seed_server_attacker12_mfl.build_trace());
         negotiated_512(&ctx, A, AgentType::Client);
         records_under_512(&ctx, A);
@@ -1236,6 +1354,9 @@ mod tests {
 
     #[apply(test_puts, filter = all(tls13, max_fragment_length))]
     fn successful_mfl(put: &str) {
+        if !runs_on(put, "successful_mfl") {
+            return;
+        }
         let ctx = succeeds(put, seed_successful_mfl.build_trace());
         let (client, server) = (A, A.next());
         negotiated_512(&ctx, client, AgentType::Client);
@@ -1246,6 +1367,9 @@ mod tests {
 
     #[apply(test_puts, filter = all(tls12, max_fragment_length))]
     fn successful12_mfl(put: &str) {
+        if !runs_on(put, "successful12_mfl") {
+            return;
+        }
         let ctx = succeeds(put, seed_successful12_mfl.build_trace());
         let (client, server) = (A, A.next());
         negotiated_512(&ctx, client, AgentType::Client);
@@ -1322,23 +1446,17 @@ mod tests {
 
     /// The name and version of the library of `put` (`("wolfssl", [5, 4, 0])`).
     fn library(put: &str) -> (String, Vec<u32>) {
-        let (_, library) = tls_registry()
-            .find_by_id(put)
-            .expect("PUT not found")
-            .versions()
-            .into_iter()
-            .find(|(component, _)| component == "library")
-            .expect("the version of the library");
-        let (name, version) = library.split_once(' ').expect("a name and a version");
-        let version = version
-            .split('.')
-            .map(|n| {
-                n.trim_end_matches(|c: char| !c.is_ascii_digit())
-                    .parse()
-                    .unwrap_or(0)
-            })
-            .collect();
-        (name.to_lowercase(), version)
+        library_of(tls_registry().find_by_id(put).expect("PUT not found"))
+    }
+
+    /// Whether `seed` runs on `put`: not on the ASan builds of the wolfSSL versions of
+    /// [`kept_off`], said on the output.
+    fn runs_on(put: &str, seed: &str) -> bool {
+        let kept = kept_off(tls_registry().find_by_id(put).expect("PUT not found"), seed);
+        if kept {
+            println!("RECORD-LAYER {seed} {put}: not run (wolfSSL reads out of bounds under ASan)");
+        }
+        !kept
     }
 
     /// A seed whose handshake a library completes, on the versions `from..until` (`until`
@@ -1388,6 +1506,9 @@ mod tests {
     ];
 
     fn must_fail(put: &str, name: &str, trace: Trace<TLSProtocolTypes>) {
+        if !runs_on(put, name) {
+            return;
+        }
         if let Some(OracleFinding {
             violation: expected,
             ..
@@ -1621,6 +1742,9 @@ mod tests {
                 seed_successful_records_alert_between_fragments.build_trace(),
             ),
         ] {
+            if !runs_on(put, name) {
+                continue;
+            }
             let completed = run(put, trace).is_ok_and(|ctx| ctx.agents_successful());
             println!("RECORD-LAYER-OUTCOME {name} {put}: completed {completed}");
             if let Some((_, _, expected)) = INTERLEAVING_13
