@@ -84,7 +84,7 @@ pub(crate) fn replace_everywhere(trace: &mut Trace<TLSProtocolTypes>, from: &T, 
 }
 
 /// The client hello `client_hello` with one more extension, at the end.
-fn with_client_extension(client_hello: &T, extension: &T) -> T {
+pub(crate) fn with_client_extension(client_hello: &T, extension: &T) -> T {
     let mut a = args(client_hello, "fn_client_hello");
     let extensions = args(&a[5], "fn_client_extensions_make").remove(0);
     a[5] = term! { fn_client_extensions_make((fn_client_extensions_append((@extensions), (@extension)))) };

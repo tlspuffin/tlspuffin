@@ -26,6 +26,7 @@ pub mod differential_rfc_violations;
 pub mod rustls;
 pub mod seeds;
 pub mod seeds_alert;
+pub mod seeds_credentials;
 pub mod seeds_groups;
 pub mod seeds_pq;
 pub mod seeds_record;
