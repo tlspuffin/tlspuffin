@@ -2,6 +2,29 @@ use_languages(C)
 
 option(postauth "Build with post-auth" ON)
 option(maxfragment "Build with the max_fragment_length extension (RFC 6066 §4)" ON)
+option(aesccm "Build with AES-CCM: the TLS 1.3 suites AES-128-CCM and AES-128-CCM_8, the CCM suites of TLS 1.2" ON)
+option(nullcipher "Build with the NULL ciphers: the TLS 1.3 integrity-only suites (RFC 9150)" ON)
+option(sm "Build with SM2, SM3 and SM4 from wolfsm: the TLS 1.3 suites SM4-GCM and SM4-CCM (RFC 8998), from 5.6.4 on" OFF)
+
+# The commit of wolfsm (the code of SM2, SM3 and SM4, without releases) for each version that takes the
+# option sm: the last one before the release of that version. A development branch is newer than every
+# release: it takes the newest.
+if(sm)
+  if(VENDOR_VERSION_ORDER VERSION_LESS "5.6.4")
+    message(FATAL_ERROR "the option sm needs wolfSSL 5.6.4 or later (its TLS 1.3 SM suites)")
+  elseif(VENDOR_VERSION_ORDER VERSION_LESS "5.8.0")
+    set(WOLFSM_COMMIT 223a5fa0aad7958eb4b60961b8508bf8ac85e6c1) # 2024-06-18, before 5.7.2
+  elseif(VENDOR_VERSION_ORDER VERSION_LESS "5.8.4")
+    set(WOLFSM_COMMIT 24eeb720ec8591316e93d913146b8f10ba89007e) # 2025-04-11, before 5.8.0
+  elseif(VENDOR_VERSION_ORDER VERSION_LESS "5.9.4")
+    set(WOLFSM_COMMIT 50e88d83b35b639235b6f37c8f10858d4a402fb9) # 2025-09-22, before 5.8.4
+  else()
+    set(WOLFSM_COMMIT a7650b11d30eb0e69e218ffc6fc8767cee3e6d1b) # 2026-09-24, before 5.9.4
+  endif()
+  list(APPEND PATCH_COMMANDS
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=<SOURCE_DIR> -DCOMMIT=${WOLFSM_COMMIT}
+      -P "${CMAKE_CURRENT_LIST_DIR}/install_wolfsm.cmake")
+endif()
 
 # Patches of every build of a version (the claims instrumentation, AllowClaim): presets.toml's [[patches]]. Known
 # vulnerabilities and their fix patches: vulnerabilities.toml. puffin-build applies both after the patches below.
@@ -55,6 +78,12 @@ autotools_builder(
 
     $<IF:$<BOOL:${postauth}>,--enable-postauth,--disable-postauth>
     $<IF:$<BOOL:${maxfragment}>,--enable-maxfragment,--disable-maxfragment>
+    $<IF:$<BOOL:${aesccm}>,--enable-aesccm,--disable-aesccm>
+    $<IF:$<BOOL:${nullcipher}>,--enable-nullcipher,--disable-nullcipher>
+    $<$<BOOL:${sm}>:--enable-sm3>
+    $<$<BOOL:${sm}>:--enable-sm4-gcm>
+    $<$<BOOL:${sm}>:--enable-sm4-ccm>
+    $<$<BOOL:${sm}>:--enable-sm2>
 
   CFLAGS
     -g
@@ -113,6 +142,17 @@ endif()
 
 if(maxfragment)
   set(max_fragment_length yes)
+endif()
+# TLS 1.3 suites (wolfssl/internal.h: BUILD_TLS_AES_128_CCM*_SHA256 with HAVE_AESCCM,
+# BUILD_TLS_SHA*_SHA* with HAVE_NULL_CIPHER, BUILD_TLS_SM4_*_SM3 with WOLFSSL_SM3 and WOLFSSL_SM4_*)
+if(aesccm)
+  set(tls13_aes_ccm yes)
+endif()
+if(nullcipher)
+  set(tls13_integrity_only yes)
+endif()
+if(sm)
+  set(tls13_sm4 yes)
 endif()
 
 if(NOT postauth)

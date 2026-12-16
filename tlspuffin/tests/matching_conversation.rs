@@ -82,6 +82,33 @@ struct Finding {
 /// alert is an error whatever its level; wolfSSL before 5.9.4 has no rule of TLS 1.3 for the alerts
 /// it receives and completes the handshake after a warning one (the alert oracle).
 const ORACLE_FINDINGS: &[Finding] = &[
+    // RFC 9846 §4.1.3: a client of wolfSSL before 5.1.0 accepts a ServerHello whose suite it did
+    // not offer (seeds_suites::refuses_an_unoffered_suite; measured on 4.3.0, 4.4.0 and 5.1.0)
+    Finding {
+        seed: "seed_server_attacker_chacha20_unoffered",
+        library: "wolfssl",
+        from: [4, 3, 0],
+        until: [5, 1, 0],
+        violation: "Negotiated cipher is not in agent's configured ciphers list",
+    },
+    // RFC 9846 §4.1.3: a client of wolfSSL before 5.1.0 accepts a ServerHello whose suite it did
+    // not offer (seeds_suites::refuses_an_unoffered_suite; measured on 4.3.0, 4.4.0 and 5.1.0)
+    Finding {
+        seed: "seed_server_attacker_ccm_unoffered",
+        library: "wolfssl",
+        from: [4, 3, 0],
+        until: [5, 1, 0],
+        violation: "Negotiated cipher is not in agent's configured ciphers list",
+    },
+    // RFC 9846 §4.1.3: a client of wolfSSL before 5.1.0 accepts a ServerHello whose suite it did
+    // not offer (seeds_suites::refuses_an_unoffered_suite; measured on 4.3.0, 4.4.0 and 5.1.0)
+    Finding {
+        seed: "seed_server_attacker_sha256_sha256_unoffered",
+        library: "wolfssl",
+        from: [4, 3, 0],
+        until: [5, 1, 0],
+        violation: "Negotiated cipher is not in agent's configured ciphers list",
+    },
     Finding {
         seed: "seed_server_attacker_mfl_other_value",
         library: "wolfssl",

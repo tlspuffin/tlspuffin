@@ -517,14 +517,34 @@ static bool openssl_set_sigalgs_list(void *ssl_ctx, const char *names)
 }
 
 // The options of the descriptor this harness handles (tls.h): role, version, the two
-// authentications, the four lists, the maximum fragment length, the largest record sent.
-PUFFIN_TLS_OPTIONS_HANDLED(11);
+// authentications, the four lists, the maximum fragment length, the largest record sent, the
+// security level.
+PUFFIN_TLS_OPTIONS_HANDLED(12);
 
 // Applies the version and the lists of <descriptor> to <ssl_ctx> (see TLS_CODEPOINT_LIST). Returns
 // false when a list cannot be applied: the agent would not have its configuration.
 static bool openssl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     openssl_set_protocol_version(ssl_ctx, descriptor->tls_version);
+
+    // The security level (OpenSSL >= 1.1.0): at level 1 and above, the suites of fewer than 80
+    // bits (TLS_AES_128_CCM_8_SHA256, the integrity-only suites) are refused
+    if (descriptor->security_level >= 0)
+    {
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L
+        SSL_CTX_set_security_level(ssl_ctx, descriptor->security_level);
+        if (SSL_CTX_get_security_level(ssl_ctx) != descriptor->security_level)
+        {
+            _log(PUFFIN.error,
+                 "OpenSSL kept the security level %d, not %d",
+                 SSL_CTX_get_security_level(ssl_ctx),
+                 descriptor->security_level);
+            return false;
+        }
+#else
+        _log(PUFFIN.warn, "OpenSSL < 1.1.0 has no security level: the option is ignored");
+#endif
+    }
 
     // TLS 1.3 suites by their IANA names (OpenSSL >= 1.1.1 has TLS 1.3)
 #if OPENSSL_VERSION_NUMBER >= 0x10101000L

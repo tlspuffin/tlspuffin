@@ -427,9 +427,10 @@ pub fn derive_traffic_key(hash: HashAlg, secret: &[u8], aead: AeadAlg) -> Crypto
     hash.hkdf_expand_label(secret, b"key", &[], aead.key_len())
 }
 
-/// The traffic IV of `secret` for `aead` (RFC 9846 §7.3)
+/// The traffic IV of `secret` for `aead` (RFC 9846 §7.3): `iv_length` bytes, the nonce length of
+/// the AEAD (12, or 32 and 48 for the integrity-only suites, RFC 9150 §6)
 pub fn derive_traffic_iv(hash: HashAlg, secret: &[u8], aead: AeadAlg) -> CryptoResult<Iv> {
-    Ok(Iv::copy(&hash.hkdf_expand_label(
+    Ok(Iv(hash.hkdf_expand_label(
         secret,
         b"iv",
         &[],

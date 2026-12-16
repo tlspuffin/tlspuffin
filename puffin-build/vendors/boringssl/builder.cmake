@@ -85,6 +85,7 @@ cmake_builder(
 
 set(tls12 yes)
 set(tls13 yes)
+# TLS 1.3 suites: AES-128-GCM, AES-256-GCM, ChaCha20 only (ssl/ssl_cipher.cc, main included)
 set(tls12_session_resumption yes)
 set(tls13_session_resumption yes)
 # max_fragment_length (RFC 6066): no implementation, up to the development branch

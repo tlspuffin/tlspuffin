@@ -739,6 +739,42 @@ mod tests {
         );
     }
 
+    /// RFC 9846 §B.4, RFC 9150 §4, RFC 8998 §3.1: the TLS 1.3 suites are not for TLS 1.2. An
+    /// agent that allows both versions and claims a TLS 1.2 handshake with a TLS 1.3 suite outside
+    /// 0x13xx (SM4, integrity-only) negotiated a suite outside its TLS 1.2 list: the oracle reports
+    /// it; the same suite in a TLS 1.3 handshake, from its TLS 1.3 list, is not reported.
+    #[test]
+    fn a_tls13_suite_in_a_tls12_handshake_is_outside_the_lists() {
+        use crate::tls::rustls::msgs::enums::CipherSuite;
+
+        let mut config = config(AgentType::Client);
+        config.tls_version = TLSVersion::Both;
+        config.cipher_suites_tls13 =
+            ListSetting::of(&[CipherSuite::TLS_SM4_GCM_SM3, CipherSuite::TLS_SHA256_SHA256]);
+        let client = Agent::with(AgentName::first(), config);
+        let facts = TlsFacts {
+            corrupted: vec![ALICE_CERT.1],
+        };
+        for suite in [CipherSuite::TLS_SM4_GCM_SM3, CipherSuite::TLS_SHA256_SHA256] {
+            let mut tls13 = done(AgentType::Client, 10);
+            tls13.cipher = Some(suite.get_u16());
+            assert_eq!(
+                check(&[client.done(tls13.clone())], &facts),
+                None,
+                "{suite:?}"
+            );
+
+            let mut tls12 = tls13;
+            tls12.version = Some(ClaimTLSVersion::CLAIM_TLS_VERSION_V1_2);
+            tls12.master_secret_12 = Some(vec![8; 48]);
+            assert_eq!(
+                check(&[client.done(tls12)], &facts),
+                Some("Negotiated cipher is not in agent's configured ciphers list"),
+                "{suite:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_client_needs_a_partner_unless_the_attacker_can_be_its_peer() {
         let (client, server) = agents();

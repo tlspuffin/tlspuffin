@@ -113,6 +113,20 @@ impl HashAlg {
         })
     }
 
+    /// Whether `tag` is the HMAC of `parts` under `key`, compared in constant time.
+    pub fn hmac_verify(self, key: &[u8], parts: &[&[u8]], tag: &[u8]) -> bool {
+        with_digest!(self, D => {
+            let mut mac = match <SimpleHmac<D> as KeyInit>::new_from_slice(key) {
+                Ok(mac) => mac,
+                Err(_) => unreachable!("HMAC takes keys of any length"),
+            };
+            for part in parts {
+                mac.update(part);
+            }
+            mac.verify_slice(tag).is_ok()
+        })
+    }
+
     /// HKDF-Extract (RFC 5869 §2.2). An empty salt stands for `HashLen` zeros.
     pub fn hkdf_extract(self, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
         if salt.is_empty() {

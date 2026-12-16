@@ -1935,8 +1935,9 @@ static bool wolfssl_set_groups(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *des
 }
 
 // The options of the descriptor this harness handles: role, version, the two authentications, the
-// four lists, the maximum fragment length, the largest record sent (logged: wolfSSL has no API).
-PUFFIN_TLS_OPTIONS_HANDLED(11);
+// four lists, the maximum fragment length, the largest record sent (logged: wolfSSL has no API),
+// the security level (logged: wolfSSL refuses no suite by its strength).
+PUFFIN_TLS_OPTIONS_HANDLED(12);
 
 // Applies the lists of <descriptor> to <ctx> (see TLS_CODEPOINT_LIST). Returns false when a list
 // cannot be applied: the agent would not have its configuration.
@@ -2015,6 +2016,10 @@ static bool wolfssl_apply_config(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *d
     if (descriptor->max_send_fragment != 0)
     {
         _log(PUFFIN.debug, "wolfSSL cannot set the largest record it sends: the option is ignored");
+    }
+    if (descriptor->security_level >= 0)
+    {
+        _log(PUFFIN.debug, "wolfSSL has no security level: the option is ignored");
     }
     return true;
 }

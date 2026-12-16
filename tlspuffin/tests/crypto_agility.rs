@@ -21,10 +21,13 @@ use puffin::fuzzer::utils::{find_all_term_filtered, TermConstraints, TracePath};
 use puffin::libafl::mutators::MutationResult;
 use puffin::term;
 use puffin::trace::{Spawner, Trace, TraceContext};
+use tlspuffin::config::{ListSetting, SecurityLevel};
 use tlspuffin::protocol::{TLSProtocolBehavior, TLSProtocolTypes};
 use tlspuffin::test_utils::prelude::*;
 use tlspuffin::tls::fn_impl::*;
+use tlspuffin::tls::rustls::msgs::enums::CipherSuite;
 use tlspuffin::tls::seeds::*;
+use tlspuffin::tls::seeds_suites::{below_80_bits, suite_term, with_the_mapper};
 
 type T = Term<TLSProtocolTypes>;
 
@@ -430,4 +433,139 @@ fn signatures_are_deterministic_in_a_trace(put: &str) {
         assert!(!first.is_empty());
         assert_eq!(first, signature.evaluate(&ctx).unwrap(), "{signature}");
     }
+}
+
+// ---- the TLS 1.3 suites besides AES-GCM (ChaCha20, AES-CCM and CCM_8, integrity-only)
+
+fn runner_supports(put: &str, capability: &str) -> bool {
+    tlspuffin::put_registry::tls_registry()
+        .find_by_id(put)
+        .expect("PUT not found")
+        .supports(capability)
+}
+
+/// The TLS 1.3 suites besides AES-GCM that `put` has and exchanges with the mapper
+/// (`seeds_suites::with_the_mapper`: not the integrity-only suites of wolfSSL < 5.9.0, nor AES-CCM
+/// of wolfSSL 4.4.0). SM4: see `seeds_suites::tests::sm4_needs_curve_sm2`.
+fn other_suites13(put: &str) -> Vec<CipherSuite> {
+    let mut suites = vec![CipherSuite::TLS13_CHACHA20_POLY1305_SHA256];
+    if runner_supports(put, "tls13_aes_ccm") {
+        suites.extend([
+            CipherSuite::TLS13_AES_128_CCM_SHA256,
+            CipherSuite::TLS13_AES_128_CCM_8_SHA256,
+        ]);
+    }
+    if runner_supports(put, "tls13_integrity_only") {
+        suites.extend([
+            CipherSuite::TLS_SHA256_SHA256,
+            CipherSuite::TLS_SHA384_SHA384,
+        ]);
+    }
+    let registry = tlspuffin::put_registry::tls_registry();
+    let factory = registry.find_by_id(put).expect("PUT not found");
+    suites.retain(|suite| with_the_mapper(factory, *suite));
+    suites
+}
+
+/// `seed` whose agents (prior traces included) list AES-128-GCM and `suite` for TLS 1.3, at the
+/// security level 0 for a suite OpenSSL keeps there: the seed itself negotiates AES-128-GCM, its
+/// replacement `suite`.
+fn listing(seed: &Trace<TLSProtocolTypes>, suite: CipherSuite) -> Trace<TLSProtocolTypes> {
+    let mut trace = seed.clone();
+    for descriptor in &mut trace.descriptors {
+        let config = &mut descriptor.protocol_config;
+        config.cipher_suites_tls13 =
+            ListSetting::of(&[CipherSuite::TLS13_AES_128_GCM_SHA256, suite]);
+        if below_80_bits(suite) {
+            config.security_level = SecurityLevel::Level0;
+        }
+    }
+    trace.prior_traces = trace
+        .prior_traces
+        .iter()
+        .map(|prior| listing(prior, suite))
+        .collect();
+    trace
+}
+
+/// For each suite of [`other_suites13`], [`check`] of AES-128-GCM to that suite on `seeds`.
+fn check_other_suites(put: &str, seeds: &[(&str, Trace<TLSProtocolTypes>)]) {
+    for suite in other_suites13(put) {
+        let listed: Vec<(&str, Trace<TLSProtocolTypes>)> = seeds
+            .iter()
+            .map(|(name, seed)| (*name, listing(seed, suite)))
+            .collect();
+        check_all(
+            put,
+            &listed,
+            &[(
+                term! { fn_cipher_suite13_aes_128_gcm_sha256 },
+                suite_term(suite),
+            )],
+        );
+    }
+}
+
+/// TLS 1.3, attacker client: transcripts, key schedule and records of each suite (tags of 8 to 48
+/// bytes).
+#[apply(test_puts, filter = all(tls13, transcript_extraction))]
+fn client_attacker13_other_suites(put: &str) {
+    check_other_suites(
+        put,
+        &[
+            ("seed_client_attacker", seed_client_attacker.build_trace()),
+            (
+                "seed_client_attacker_full",
+                seed_client_attacker_full.build_trace(),
+            ),
+        ],
+    );
+}
+
+/// TLS 1.3, attacker server: the CertificateVerify content and, after a HelloRetryRequest, the
+/// message_hash of RFC 9846 §4.4.1 with the hash of each suite.
+#[apply(test_puts, filter = all(tls13))]
+fn server_attacker13_other_suites(put: &str) {
+    check_other_suites(
+        put,
+        &[
+            ("seed_server_attacker", seed_server_attacker.build_trace()),
+            (
+                "seed_server_attacker_full",
+                seed_server_attacker_full.build_trace(),
+            ),
+            (
+                "seed_server_attacker_with_hello_retry_request",
+                seed_server_attacker_with_hello_retry_request.build_trace(),
+            ),
+        ],
+    );
+}
+
+/// TLS 1.3, attacker client authenticated by a certificate: its CertificateVerify and Finished.
+#[apply(test_puts, filter = all(tls13, client_authentication_transcript_extraction))]
+fn client_attacker_auth13_other_suites(put: &str) {
+    check_other_suites(
+        put,
+        &[(
+            "seed_client_attacker_auth",
+            seed_client_attacker_auth.build_trace(),
+        )],
+    );
+}
+
+/// TLS 1.3 resumption: the PSK and the binder of both sessions with the hash of each suite.
+#[apply(test_puts, filter = all(tls13, tls13_session_resumption, not(disable_postauth)))]
+fn resumption13_other_suites(put: &str) {
+    let mut seeds = vec![(
+        "seed_session_resumption_dhe",
+        seed_session_resumption_dhe.build_trace(),
+    )];
+    if runner_supports(put, "psk_ke_support") {
+        seeds.push((
+            "seed_session_resumption_ke",
+            seed_session_resumption_ke.build_trace(),
+        ));
+    }
+    check_other_suites(put, &seeds);
 }

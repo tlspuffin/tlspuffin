@@ -273,6 +273,34 @@ pub fn fn_cipher_suite13_aes_128_ccm_sha256() -> Result<CipherSuite, FnError> {
     Ok(CipherSuite::TLS13_AES_128_CCM_SHA256)
 }
 
+pub fn fn_cipher_suite13_chacha20_poly1305_sha256() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS13_CHACHA20_POLY1305_SHA256)
+}
+
+pub fn fn_cipher_suite13_aes_128_ccm_8_sha256() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS13_AES_128_CCM_8_SHA256)
+}
+
+/// `TLS_SHA256_SHA256`, a TLS 1.3 suite without confidentiality (RFC 9150)
+pub fn fn_cipher_suite13_sha256_sha256() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_SHA256_SHA256)
+}
+
+/// `TLS_SHA384_SHA384`, a TLS 1.3 suite without confidentiality (RFC 9150)
+pub fn fn_cipher_suite13_sha384_sha384() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_SHA384_SHA384)
+}
+
+/// `TLS_SM4_GCM_SM3` (RFC 8998)
+pub fn fn_cipher_suite13_sm4_gcm_sm3() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_SM4_GCM_SM3)
+}
+
+/// `TLS_SM4_CCM_SM3` (RFC 8998)
+pub fn fn_cipher_suite13_sm4_ccm_sm3() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_SM4_CCM_SM3)
+}
+
 pub fn fn_weak_export_cipher_suite() -> Result<CipherSuite, FnError> {
     Ok(CipherSuite::TLS_RSA_EXPORT_WITH_DES40_CBC_SHA)
 }

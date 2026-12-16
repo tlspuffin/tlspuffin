@@ -382,8 +382,8 @@ static void boringssl_msg_callback(int write_p,
 
 // The options of the descriptor this harness handles: role, version, the two authentications, the
 // four lists, the maximum fragment length (logged: BoringSSL implements none), the largest record
-// sent.
-PUFFIN_TLS_OPTIONS_HANDLED(11);
+// sent, the security level (logged: BoringSSL has none).
+PUFFIN_TLS_OPTIONS_HANDLED(12);
 
 static bool boringssl_set_cipher_list(void *ssl_ctx, const char *names)
 {
@@ -552,6 +552,11 @@ static bool boringssl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR 
              "BoringSSL does not accept the largest record %u",
              descriptor->max_send_fragment);
         return false;
+    }
+
+    if (descriptor->security_level >= 0)
+    {
+        _log(PUFFIN.debug, "BoringSSL has no security level: the option is ignored");
     }
     return true;
 }

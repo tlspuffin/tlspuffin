@@ -3,9 +3,11 @@
 use aead::{Aead, KeyInit, Payload};
 use ccm::consts::{U12, U16, U8};
 
+use super::hash::HashAlg;
 use super::{CryptoError, CryptoResult};
 
-/// An AEAD. All take a 12-byte nonce.
+/// An AEAD. All take a 12-byte nonce, except the integrity-only protection, whose nonce has the
+/// length of its hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AeadAlg {
     Aes128Gcm,
@@ -21,6 +23,11 @@ pub enum AeadAlg {
     Sm4Gcm,
     /// SM4 in CCM mode, 16-byte tag (RFC 8998)
     Sm4Ccm,
+    /// The integrity-only record protection of RFC 9150 §5, an HMAC that "models the AEAD
+    /// interface" (§4): the plaintext is not encrypted, and the tag is
+    /// `HMAC(key, nonce ‖ additional_data ‖ plaintext)`. Its key, nonce and tag have the length of
+    /// the hash (§6: 32 bytes for SHA-256, 48 for SHA-384).
+    IntegrityOnly(HashAlg),
 }
 
 type Aes128Ccm = ccm::Ccm<aes::Aes128, U16, U12>;
@@ -69,12 +76,13 @@ macro_rules! with_aead {
                 type $a = Sm4Ccm;
                 $body
             }
+            AeadAlg::IntegrityOnly(_) => unreachable!("an HMAC, sealed and opened apart"),
         }
     };
 }
 
 impl AeadAlg {
-    pub const ALL: [AeadAlg; 9] = [
+    pub const ALL: [AeadAlg; 11] = [
         AeadAlg::Aes128Gcm,
         AeadAlg::Aes256Gcm,
         AeadAlg::ChaCha20Poly1305,
@@ -84,6 +92,8 @@ impl AeadAlg {
         AeadAlg::Aes256Ccm8,
         AeadAlg::Sm4Gcm,
         AeadAlg::Sm4Ccm,
+        AeadAlg::IntegrityOnly(HashAlg::Sha256),
+        AeadAlg::IntegrityOnly(HashAlg::Sha384),
     ];
 
     pub const fn key_len(self) -> usize {
@@ -97,16 +107,21 @@ impl AeadAlg {
             | AeadAlg::ChaCha20Poly1305
             | AeadAlg::Aes256Ccm
             | AeadAlg::Aes256Ccm8 => 32,
+            AeadAlg::IntegrityOnly(hash) => hash.output_len(),
         }
     }
 
     pub const fn nonce_len(self) -> usize {
-        12
+        match self {
+            AeadAlg::IntegrityOnly(hash) => hash.output_len(),
+            _ => 12,
+        }
     }
 
     pub const fn tag_len(self) -> usize {
         match self {
             AeadAlg::Aes128Ccm8 | AeadAlg::Aes256Ccm8 => 8,
+            AeadAlg::IntegrityOnly(hash) => hash.output_len(),
             _ => 16,
         }
     }
@@ -119,6 +134,12 @@ impl AeadAlg {
         aad: &[u8],
         plaintext: &[u8],
     ) -> CryptoResult<Vec<u8>> {
+        if let AeadAlg::IntegrityOnly(hash) = self {
+            self.check_lengths(key, nonce)?;
+            let mut sealed = plaintext.to_vec();
+            sealed.extend_from_slice(&hash.hmac(key, &[nonce, aad, plaintext]));
+            return Ok(sealed);
+        }
         with_aead!(self, A => {
             let (cipher, nonce) = init::<A>(self, key, nonce)?;
             cipher
@@ -141,12 +162,40 @@ impl AeadAlg {
                 ciphertext.len()
             )));
         }
+        if let AeadAlg::IntegrityOnly(hash) = self {
+            self.check_lengths(key, nonce)?;
+            let (plaintext, tag) = ciphertext.split_at(ciphertext.len() - self.tag_len());
+            return if hash.hmac_verify(key, &[nonce, aad, plaintext], tag) {
+                Ok(plaintext.to_vec())
+            } else {
+                Err(CryptoError::new(format!(
+                    "{self:?}: the HMAC does not verify"
+                )))
+            };
+        }
         with_aead!(self, A => {
             let (cipher, nonce) = init::<A>(self, key, nonce)?;
             cipher
                 .decrypt(&nonce, Payload { msg: ciphertext, aad })
                 .map_err(|_| CryptoError::new(format!("{self:?}: decryption failed")))
         })
+    }
+}
+
+impl AeadAlg {
+    /// The integrity-only protection takes a key and a nonce of the length of its hash (RFC 9150
+    /// §6), as an AEAD takes those of its own lengths.
+    fn check_lengths(self, key: &[u8], nonce: &[u8]) -> CryptoResult<()> {
+        if key.len() != self.key_len() || nonce.len() != self.nonce_len() {
+            return Err(CryptoError::new(format!(
+                "{self:?}: a key of {} bytes and a nonce of {} (expected {} and {})",
+                key.len(),
+                nonce.len(),
+                self.key_len(),
+                self.nonce_len()
+            )));
+        }
+        Ok(())
     }
 }
 

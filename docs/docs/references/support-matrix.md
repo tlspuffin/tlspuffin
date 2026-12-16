@@ -114,10 +114,18 @@ in the seed corpora). A builder sets them (`set(<capability> yes)` in
 | `disable_postauth` | was built without post-handshake authentication (option `postauth` off) | no | no | no | `no-postauth` builds |
 | `max_fragment_length` | negotiates `max_fragment_length` (RFC 6066 §4): accepts a client's request, requests the value of its descriptor | ≥ 1.1.1 | no (no implementation, `main` included) | no (no implementation, `openbsd/src` included) | with the option `maxfragment` (on by default) |
 | `allow_setting_max_send_fragment` | sends records of at most the size of its descriptor | all | all | TLS 1.2 only | no (no API) |
+| `allow_setting_security_level` | applies the security level of its descriptor | ≥ 1.1.0 | no (none) | ≥ 3.6.0 | no (crypto policy only) |
+| `tls13_aes_ccm` | negotiates `TLS_AES_128_CCM_SHA256` and `TLS_AES_128_CCM_8_SHA256` (CCM_8: at security level 0 on OpenSSL) | ≥ 1.1.1 | no (none, `main` included) | no (none, `openbsd/src` included) | with the option `aesccm` (on by default); 4.4.0: records of 64 bytes or more only with itself (AES-NI) |
+| `tls13_integrity_only` | negotiates `TLS_SHA256_SHA256` and `TLS_SHA384_SHA384` (RFC 9150; at security level 0 on OpenSSL) | ≥ 3.4.0 | no | no | with the option `nullcipher` (on by default); before 5.9.0 with an IV of 12 bytes, not the RFC's: only with itself |
+| `tls13_sm4` | negotiates `TLS_SM4_GCM_SM3` and `TLS_SM4_CCM_SM3` (RFC 8998), with a key share of curveSM2 only (the profile of RFC 8998 §3.3.1) | no (none, `master` included) | no | no | ≥ 5.6.4 with the option `sm` (off by default: wolfsm, GPL-2.0-or-later, at a pinned commit) |
 
 Measured on the builds `openssl340`, `openssl411`, `boringssl20260508`, `boringssl20261208`,
 `libressl333`, `libressl421`, `libressl441`, `wolfssl580`, `wolfssl584` and `wolfssl594` (their
-`.metadata`); the other versions follow their builder's conditions.
+`.metadata`); the other versions follow their builder's conditions. The TLS 1.3 suites
+(`tls13_aes_ccm`, `tls13_integrity_only`, `tls13_sm4`) and `allow_setting_security_level` were
+measured on the PUTs with the seeds of `tls/seeds_suites.rs`: `openssl340`, `openssl411`, the two
+BoringSSL and the two LibreSSL builds, `wolfssl430` to `wolfssl594` and `wolfssl584-sm`, and the ASan
+builds of the CI matrix.
 
 ## SSH (*sshpuffin*)
 
