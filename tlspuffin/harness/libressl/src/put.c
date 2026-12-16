@@ -140,14 +140,32 @@ static bool libressl_set_groups_list(void *ssl_ctx, const char *names)
 
 // The options of the descriptor this harness handles: role, version, the two authentications, the
 // four lists (the signature schemes: by ignoring them, see below), the maximum fragment length
-// (logged: LibreSSL implements none), the largest record sent.
-PUFFIN_TLS_OPTIONS_HANDLED(11);
+// (logged: LibreSSL implements none), the largest record sent, the security level (from 3.6.0 on).
+PUFFIN_TLS_OPTIONS_HANDLED(12);
 
 // Applies the version and the lists of <descriptor> to <ssl_ctx> (see TLS_CODEPOINT_LIST). Returns
 // false when a list cannot be applied: the agent would not have its configuration.
 static bool libressl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     openssl_set_protocol_version(ssl_ctx, descriptor->tls_version);
+
+    // The security level, which LibreSSL has from 3.6.0 on
+    if (descriptor->security_level >= 0)
+    {
+#if LIBRESSL_VERSION_NUMBER >= 0x3060000fL
+        SSL_CTX_set_security_level(ssl_ctx, descriptor->security_level);
+        if (SSL_CTX_get_security_level(ssl_ctx) != descriptor->security_level)
+        {
+            _log(PUFFIN.error,
+                 "LibreSSL kept the security level %d, not %d",
+                 SSL_CTX_get_security_level(ssl_ctx),
+                 descriptor->security_level);
+            return false;
+        }
+#else
+        _log(PUFFIN.warn, "LibreSSL < 3.6.0 has no security level: the option is ignored");
+#endif
+    }
 
     // TLS 1.3 suites by their IANA names, TLS 1.2 suites by OpenSSL's names
     if (descriptor->tls_version != V1_2 && !puffin_apply_names(ssl_ctx,

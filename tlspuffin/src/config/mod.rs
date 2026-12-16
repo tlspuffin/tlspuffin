@@ -120,6 +120,50 @@ impl Choice for CloseNotify {
     const ALL: &'static [Self] = &[Self::Never, Self::Reply, Self::AfterHandshake];
 }
 
+/// The security level of OpenSSL-style libraries (`SSL_CTX_set_security_level`, OpenSSL >= 1.1.0,
+/// LibreSSL >= 3.6.0): the suites, groups, keys, signatures and versions below a level are refused.
+/// At level 1 and above OpenSSL refuses every suite of fewer than 80 bits, among them
+/// `TLS_AES_128_CCM_8_SHA256` (64) and the integrity-only suites of RFC 9150 (0): they are
+/// negotiable at level 0 only. `Default`: the library's (2 for OpenSSL 3.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SecurityLevel {
+    Default,
+    Level0,
+    Level1,
+    Level2,
+    Level3,
+    Level4,
+    Level5,
+}
+
+impl SecurityLevel {
+    /// The value of the harness: the level, or -1 for the library's default.
+    #[must_use]
+    pub fn code(self) -> i8 {
+        match self {
+            Self::Default => -1,
+            Self::Level0 => 0,
+            Self::Level1 => 1,
+            Self::Level2 => 2,
+            Self::Level3 => 3,
+            Self::Level4 => 4,
+            Self::Level5 => 5,
+        }
+    }
+}
+
+impl Choice for SecurityLevel {
+    const ALL: &'static [Self] = &[
+        Self::Default,
+        Self::Level0,
+        Self::Level1,
+        Self::Level2,
+        Self::Level3,
+        Self::Level4,
+        Self::Level5,
+    ];
+}
+
 impl Choice for TLSVersion {
     const ALL: &'static [Self] = &[Self::V1_3, Self::V1_2, Self::Both];
 }
@@ -427,6 +471,10 @@ tls_config! {
         /// When the agent closes its side of the connection (sends close_notify).
         12 => close_notify: CloseNotify = CloseNotify::Never,
             kind = choice, roles = Both, reuse = true, c = true, capability = None;
+        /// The security level of the agent's library.
+        13 => security_level: SecurityLevel = SecurityLevel::Default,
+            kind = choice, roles = Both, reuse = true, c = true,
+            capability = Some("allow_setting_security_level");
     }
 }
 

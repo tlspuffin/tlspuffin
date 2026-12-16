@@ -60,7 +60,7 @@ extern "C"
  * certificates). Adding an option adds one: every harness declares the number it handles with
  * PUFFIN_TLS_OPTIONS_HANDLED, so that a harness that was not revisited does not compile.
  */
-#define PUFFIN_TLS_DESCRIPTOR_OPTIONS 11
+#define PUFFIN_TLS_DESCRIPTOR_OPTIONS 12
 
 #ifdef __cplusplus
 #define PUFFIN_TLS_OPTIONS_HANDLED(n)                                                              \
@@ -103,6 +103,12 @@ extern "C"
          * CLOSE_NOTIFY_AFTER_HANDSHAKE (as soon as the handshake is done).
          */
         uint8_t close_notify;
+        /*
+         * The security level of OpenSSL-style libraries (SSL_CTX_set_security_level), 0 to 5;
+         * -1: the library's default. At level 1 and above OpenSSL refuses the suites of fewer
+         * than 80 bits (TLS_AES_128_CCM_8_SHA256, the integrity-only suites of RFC 9150).
+         */
+        int8_t security_level;
 
         const PEM *cert;
         const PEM *pkey;

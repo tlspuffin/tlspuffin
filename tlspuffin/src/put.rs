@@ -470,6 +470,7 @@ fn make_descriptor(
             .map_or(0, |mfl| mfl.get_u8()),
         max_send_fragment: config.descriptor.protocol_config.max_send_fragment.bytes(),
         close_notify: config.descriptor.protocol_config.close_notify.code(),
+        security_level: config.descriptor.protocol_config.security_level.code(),
 
         cert,
         pkey,
