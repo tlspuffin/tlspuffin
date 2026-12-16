@@ -156,6 +156,59 @@ fn sm4_gcm_ccm_rfc8998() {
 }
 
 #[test]
+fn integrity_only_rfc9150() {
+    // RFC 9150 §5: encrypted_record = TLSInnerPlaintext || HMAC(write_key, nonce ||
+    // additional_data || TLSInnerPlaintext); §6: key and IV of the hash's length
+    for (hash, len) in [(HashAlg::Sha256, 32), (HashAlg::Sha384, 48)] {
+        let alg = AeadAlg::IntegrityOnly(hash);
+        assert_eq!(
+            (alg.key_len(), alg.nonce_len(), alg.tag_len()),
+            (len, len, len)
+        );
+        let key = vec![0x0b; len];
+        let nonce = vec![0x0c; len];
+        let aad = h("1703030015");
+        let inner = b"\x14\x00\x00\x00\x16";
+        let sealed = alg.seal(&key, &nonce, &aad, inner).unwrap();
+        // the plaintext is not encrypted: the record carries it, then the tag
+        assert_eq!(&sealed[..inner.len()], inner);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&nonce);
+        expected.extend_from_slice(&aad);
+        expected.extend_from_slice(inner);
+        let tag = match hash {
+            HashAlg::Sha256 => {
+                use hmac::{KeyInit, Mac};
+                let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&key).unwrap();
+                mac.update(&expected);
+                mac.finalize().into_bytes().to_vec()
+            }
+            _ => {
+                use hmac::{KeyInit, Mac};
+                let mut mac = hmac::Hmac::<sha2::Sha384>::new_from_slice(&key).unwrap();
+                mac.update(&expected);
+                mac.finalize().into_bytes().to_vec()
+            }
+        };
+        assert_eq!(&sealed[inner.len()..], &tag[..]);
+        assert_eq!(alg.open(&key, &nonce, &aad, &sealed).unwrap(), inner);
+        // the nonce, the additional data, the plaintext and the tag are all authenticated
+        let mut other_nonce = nonce.clone();
+        other_nonce[len - 1] ^= 1;
+        assert!(alg.open(&key, &other_nonce, &aad, &sealed).is_err());
+        assert!(alg.open(&key, &nonce, &h("1703030016"), &sealed).is_err());
+        for i in [0, inner.len(), sealed.len() - 1] {
+            let mut flipped = sealed.clone();
+            flipped[i] ^= 0x80;
+            assert!(alg.open(&key, &nonce, &aad, &flipped).is_err(), "byte {i}");
+        }
+        // a 12-byte nonce, the nonce of the AEADs, is refused
+        assert!(alg.seal(&key, &nonce[..12], &aad, inner).is_err());
+        assert!(alg.open(&key, &nonce[..12], &aad, &sealed).is_err());
+    }
+}
+
+#[test]
 fn aead_round_trips_and_failures() {
     for alg in AeadAlg::ALL {
         let key = vec![7; alg.key_len()];
@@ -691,8 +744,15 @@ fn no_panic_on_adversarial_input() {
     for input in adversarial_inputs(&[1, 8, 12, 15, 16, 17, 32, 33]) {
         for alg in AeadAlg::ALL {
             let _ = alg.open(&input, &input, &input, &input);
-            let _ = alg.open(&[1; 32][..alg.key_len()], &[1; 12], b"", &input);
+            let _ = alg.open(&[1; 48][..alg.key_len()], &[1; 12], b"", &input);
+            let _ = alg.open(
+                &[1; 48][..alg.key_len()],
+                &[1; 48][..alg.nonce_len()],
+                b"",
+                &input,
+            );
             let _ = alg.seal(&input, &[1; 12], b"", b"x");
+            let _ = alg.seal(&input, &input, &input, &input);
         }
         for alg in BlockCipherAlg::ALL {
             let _ = alg.cbc_decrypt(&input, &input, &input);
