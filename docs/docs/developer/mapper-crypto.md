@@ -253,13 +253,25 @@ fn_server_key_exchange_signed_content12(client_random, server_random, params)   
 and a TLS 1.2 ServerKeyExchange is assembled from its parts: `fn_ecdh_params12(group, public)`
 and `fn_server_key_exchange_body12(params, scheme, signature)`.
 
+`SCHEMES` (`crypto_tables.rs`) has a row for every code point of `SignatureScheme` (which leaves
+out the reserved SHA-224 and DSA ones): RSASSA-PKCS1-v1_5 (SHA-1 to SHA-512, and the `_legacy` schemes of
+RFC 9963), RSASSA-PSS (`rsae` and `pss`: the provider signs with an rsaEncryption or an RSASSA-PSS
+key alike), ECDSA (SHA-1, P-256, P-384, P-521, the brainpool curves of RFC 8734), Ed25519, Ed448
+and SM2 with SM3. An ECDSA signature is computed over the curve of its key (`ec_curve_of_key`, from
+the OID of a PKCS#8 or SEC1 key) with the hash of its scheme: a term can sign over P-384 under
+`ecdsa_secp256r1_sha256`, legal in TLS 1.2 and not in TLS 1.3. SM2 signs a CertificateVerify with
+the identifier of RFC 8998 §3.2.1 (`TLSv1.3+GM+Cipher+Suite`). The keys and certificates of every
+algorithm are [identities](./identities).
+
 ### Deprecated symbols
 
 `fn_rsa_sign_client`, `fn_rsa_sign_server`, `fn_ecdsa_sign_client`, `fn_ecdsa_sign_server`,
 `fn_sign_rsa_ecdhe_server_key_exchange12`, the scheme constants `fn_rsa_pss_signature_algorithm`,
 `fn_rsa_pkcs1_signature_algorithm`, `fn_ecdsa_signature_algorithm` (same values as
-`fn_sig_scheme_*`) and `fn_new_transcript12` (the same empty transcript as `fn_new_transcript`)
-are **deprecated**. They are marked `[no_mutate]`, which here means deprecation: they stay in the
+`fn_sig_scheme_*`), `fn_new_transcript12` (the same empty transcript as `fn_new_transcript`) and
+the certificates and keys of the first identities, `fn_alice_cert`, `fn_bob_cert`, `fn_eve_cert`,
+`fn_random_ec_cert`, `fn_alice_key`, `fn_bob_key`, `fn_random_ec_key` (the same values as
+`fn_cert_of_id` and `fn_key_of_id` of their identity) are **deprecated**. They are marked `[no_mutate]`, which here means deprecation: they stay in the
 signature so that the traces and the witnesses that use them still deserialize and execute,
 rewritten on `fn_sign`, but the fuzzer never introduces them. A trace stores each symbol with its
 argument and return types, and deserialization checks both: removing or retyping a symbol would

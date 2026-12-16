@@ -44,6 +44,7 @@ const sidebars: SidebarsConfig = {
                 'developer/differential-fuzzing',
                 'developer/mutations',
                 'developer/mapper-crypto',
+                'developer/identities',
             ],
         }
     ],
