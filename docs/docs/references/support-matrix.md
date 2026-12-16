@@ -124,6 +124,13 @@ in the seed corpora). A builder sets them (`set(<capability> yes)` in
 | `sigalg_brainpool_tls13` | signs and verifies with `ecdsa_brainpoolP*r1tls13_*` in TLS 1.3 (RFC 8734), with a brainpool identity | ≥ 3.2.0 | no | no | ≥ 5.9.0 with the option `brainpool` |
 | `sigalg_sm2` | signs and verifies with `sm2sig_sm3` in TLS 1.3 (RFC 8998), with an SM2 identity | ≥ 4.0.0 | no | no | with the option `sm` (≥ 5.6.4) |
 | `sigalg_rsa_legacy13` | signs a client's TLS 1.3 CertificateVerify with `rsa_pkcs1_sha256_legacy` when the server offers it, and accepts it as a server that offers it (RFC 9963) | no | ≥ 0.20240913.0 (not the 1.1.1g+git commits) | no | no |
+| `multiple_credentials` | holds several identities (the option `identities`) and, as a server, presents the one whose key suits the client's schemes (RFC 9846 §4.5.1.2) | ≥ 1.1.1 (not enabled before) | ≥ 0.20240913.0 (not the 1.1.1g+git commits) | all | ≥ 5.7.2 (`wolfSSL_get_client_suites_sigalgs`: absent in 5.5.2, no preset between them) |
+| `multiple_client_credentials` | … as a client, the one whose key suits the CertificateRequest | ≥ 1.1.1 | ≥ 0.20240913.0 | all | no (the certificate callback of a client runs before the CertificateRequest is read) |
+| `credentials_by_key_type` | holds one identity per type of key (RSA, RSASSA-PSS, EC, Ed25519, Ed448, SM2): a second EC identity is left out | ≥ 1.1.1 | no | no | no |
+| `credentials_rsa_and_ec` | holds one RSA identity (RSASSA-PSS included) and one EC identity | no | no | all | no |
+| `allow_setting_sigalgs_cert` | sends the `signature_algorithms_cert` of its descriptor (RFC 9846 §4.3.3) | no (no API) | no (no API) | no | no (no API in the presets) |
+| `allow_setting_certificate_authorities` | sends the `certificate_authorities` of its descriptor (RFC 9846 §4.3.4) in its ClientHello and its CertificateRequest | ≥ 1.1.1 | ≥ 0.20240913.0 | no (a TLS 1.2 CertificateRequest only) | ≥ 5.8.4 (`wolfSSL_CTX_set0_CA_list`: absent in 5.8.0) |
+| `credential_issuer_matching` | presents a credential that must match only to a peer that names its issuer (the option `issuer_matching`, `SSL_CREDENTIAL_set_must_match_issuer`) | no | ≥ 0.20240913.0 | no | no |
 | `group_x448` | negotiates the group x448 (RFC 7748), TLS 1.2 and 1.3 | ≥ 1.1.1 | no (none, `main` included) | no (none) | ≥ 4.4.0 with the option `curve448` (on by default) |
 | `group_ffdhe2048` … `group_ffdhe8192` | negotiates that FFDHE group of RFC 7919 in TLS 1.3 (one capability per group) | ≥ 3.0.0 | no (none) | no (none) | ffdhe2048: all; the others with the option `ffdhe` (on by default) |
 | `group_brainpool` | negotiates brainpoolP256r1, brainpoolP384r1, brainpoolP512r1 in TLS 1.2 (RFC 7027) | ≥ 1.0.2 | no (none) | all | with the option `brainpool` (on by default) |
@@ -162,6 +169,19 @@ of `tls/seeds_sigalgs.rs` (`serves_rsa_pss_pss_alone`, `signs_rsa_pss_pss`,
 `binds_the_curve_to_the_scheme`, `refuses_the_legacy_scheme13`, …): a wolfSSL agent with an
 RSASSA-PSS key signs with `rsa_pss_rsae_*` (TLS 1.2, and TLS 1.3 before 5.9.0) and its server
 refuses an offer of `rsa_pss_pss_*` alone.
+
+The credentials (`multiple_credentials`, `multiple_client_credentials`, `credentials_by_key_type`,
+`credentials_rsa_and_ec`, `allow_setting_certificate_authorities`, `credential_issuer_matching`)
+were measured with the seeds of `tls/seeds_credentials.rs` (a server, then a client, that holds two
+identities presents the one whose key suits its peer; a second EC identity left out; BoringSSL's
+issuer matching; the `certificate_authorities` a client sends) on `openssl102u`, `openssl111k`,
+`openssl312`, `openssl340`, `openssl341`, `openssl411`, the two BoringSSL builds, the three
+LibreSSL builds and `wolfssl430` to `wolfssl594` with `wolfssl584-sm`; the LibreSSL client's choice
+was read in its sources (`tls13_client_select_certificate`), no seed of two LibreSSL agents sets
+the schemes a server accepts. What a PUT does with `signature_algorithms_cert` and with empty
+extensions is in the predicates of `tls/seeds_credentials.rs`
+(`scheme_under_signature_algorithms_cert`, `refuses_an_empty_signature_algorithms_cert`,
+`refuses_empty_certificate_authorities`, `completes_with_an_unoffered_client_scheme`).
 
 ## SSH (*sshpuffin*)
 

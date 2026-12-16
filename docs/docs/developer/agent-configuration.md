@@ -79,12 +79,37 @@ which makes its library send `close_notify` (see [the alerts](./alerts)); it has
 policy, so both log and ignore it. OpenSSL refuses the suites of fewer than 80 bits from level 1 on
 (`TLS_AES_128_CCM_8_SHA256`, the integrity-only suites): the seeds of these suites set level 0.
 
-An option need not reach the harness: `identities` (a list of `Identity`, `c = false`) names the
-identities of an agent, of which it presents the first one the table knows; the harness receives
-the certificate and the key of that identity, as it always did, and the matching-conversation oracle
-expects that certificate (see [the identities](./identities)). Its domain is the table
-`IDENTITY_NAMES`; its values are the constants `fn_identity_*` of the terms, so a coherent
-replacement moves an identity in the terms and the configurations at once.
+`identities` (a list of `Identity`) names the credentials of an agent, in order of preference: a
+certificate and its private key each. The harness receives those the PUT can hold
+(`identities::effective_identities`), as `TLS_CREDENTIAL_LIST credentials`, and the library chooses
+the one it presents from what its peer accepts (RFC 9846 §4.5.1.2); the matching-conversation oracle
+expects the certificate the peer claims to be one of them (see [the identities](./identities)). How
+many a PUT holds is a rule of its capabilities: one without `multiple_credentials`, one for a client
+without `multiple_client_credentials`, one per type of key with `credentials_by_key_type`
+(OpenSSL), one RSA and one EC with `credentials_rsa_and_ec` (LibreSSL). The others are logged and
+left out. Its domain is the table `IDENTITY_NAMES`; its values are the constants `fn_identity_*` of
+the terms, so a coherent replacement moves an identity in the terms and the configurations at once.
+
+Three options steer the choice of the peer's credential:
+
+- `signature_schemes_cert` (a list of `SignatureScheme`, capability
+  `allow_setting_sigalgs_cert`): the `signature_algorithms_cert` extension of a ClientHello or a
+  CertificateRequest (RFC 9846 §4.3.3). No library of the presets sends it with an API: the
+  harnesses log and ignore it, and no PUT declares the capability. The mapper builds the extension
+  (`fn_signature_algorithms_cert_extension`, `fn_signature_algorithms_cert_cert_req_extension`).
+- `certificate_authorities` (a list of `Identity`, capability
+  `allow_setting_certificate_authorities`): the `certificate_authorities` extension (RFC 9846
+  §4.3.4) of a client's ClientHello and of a server's CertificateRequest, the subjects of the
+  identities (their issuers: the certificates are self-signed). OpenSSL ≥ 1.1.1
+  (`SSL_CTX_set0_CA_list`), BoringSSL (`SSL_set0_CA_names`, `SSL_CTX_set0_client_CAs`), wolfSSL ≥
+  5.8.4 (`wolfSSL_CTX_set0_CA_list`).
+- `issuer_matching` (a choice: `Off`, `AllButLast`, `All`, capability
+  `credential_issuer_matching`: BoringSSL): the credentials that BoringSSL presents only to a peer
+  that names their issuer in `certificate_authorities` (`SSL_CREDENTIAL_set_must_match_issuer`):
+  none (the default, the library's behaviour), all but the last (specific credentials first, a
+  general one last), or all. With `All` and a peer that names no authority (or none of theirs),
+  the agent has no credential to present and the handshake fails: that failure is expected, not a
+  deviation of the library.
 
 ## The harness
 
@@ -93,6 +118,10 @@ authentications and the lists as `TLS_CODEPOINT_LIST`: `is_set` (false: the libr
 items `{id, name, alias}`. Every harness applies them in one function for both roles
 (`<lib>_apply_config`), with the API of its library: by code point when it has one, else by name
 (`puffin_apply_names` in `puffin/tls_config.h`).
+The credentials come as `TLS_CREDENTIAL_LIST` (each a certificate, its key, the type of the key
+`TLS_KEY_TYPE_*` and the code of its identity), the certificate authorities as `TLS_DN_LIST` (DER
+names), the issuer matching as `TLS_ISSUER_MATCHING_*`. A credential the library cannot load is
+logged and left out; an agent with none is not created.
 
 The rule every harness follows: **the values the library knows are applied, the others are logged; a
 list of which the library knows no value makes the creation of the agent fail** (the agent would not
