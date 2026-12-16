@@ -25,8 +25,9 @@ use tlspuffin::config::{ListSetting, SecurityLevel};
 use tlspuffin::protocol::{TLSProtocolBehavior, TLSProtocolTypes};
 use tlspuffin::test_utils::prelude::*;
 use tlspuffin::tls::fn_impl::*;
-use tlspuffin::tls::rustls::msgs::enums::CipherSuite;
+use tlspuffin::tls::rustls::msgs::enums::{CipherSuite, NamedGroup};
 use tlspuffin::tls::seeds::*;
+use tlspuffin::tls::seeds_groups::{group_term, serves_curve_sm2};
 use tlspuffin::tls::seeds_suites::{below_80_bits, suite_term, with_the_mapper};
 
 type T = Term<TLSProtocolTypes>;
@@ -568,4 +569,117 @@ fn resumption13_other_suites(put: &str) {
         ));
     }
     check_other_suites(put, &seeds);
+}
+
+// ---- the groups besides P-256, P-384 and X25519 (P-521, X448, FFDHE, brainpool, curveSM2)
+
+/// The TLS 1.3 groups besides P-384 that `put` has (P-521 everywhere), one or two per family: the
+/// smallest and the largest FFDHE group.
+fn other_groups13(put: &str) -> Vec<NamedGroup> {
+    let mut groups = vec![NamedGroup::secp521r1];
+    for (capability, group) in [
+        ("group_x448", NamedGroup::X448),
+        ("group_ffdhe2048", NamedGroup::FFDHE2048),
+        ("group_ffdhe8192", NamedGroup::FFDHE8192),
+        ("group_brainpool_tls13", NamedGroup::brainpoolP256r1tls13),
+        ("group_curvesm2", NamedGroup::curveSM2),
+    ] {
+        let registry = tlspuffin::put_registry::tls_registry();
+        let factory = registry.find_by_id(put).expect("PUT not found");
+        if runner_supports(put, capability)
+            && (group != NamedGroup::curveSM2 || serves_curve_sm2(factory))
+        {
+            groups.push(group);
+        }
+    }
+    groups
+}
+
+/// The TLS 1.2 curves besides P-384 that `put` has (P-521 everywhere).
+fn other_groups12(put: &str) -> Vec<NamedGroup> {
+    let mut groups = vec![NamedGroup::secp521r1];
+    for (capability, group) in [
+        ("group_x448", NamedGroup::X448),
+        ("group_brainpool", NamedGroup::brainpoolP256r1),
+    ] {
+        if runner_supports(put, capability) {
+            groups.push(group);
+        }
+    }
+    groups
+}
+
+/// `seed` whose agents list P-256, P-384 and `group`: the seed itself negotiates P-384, its
+/// replacement `group` (which replaces P-384 in the lists too). P-256 first keeps a group of TLS
+/// 1.3 at the head of the list of a client of TLS 1.2 and 1.3 after a group of TLS 1.2 only (see
+/// `seeds_groups::tls12_client_groups`).
+fn listing_group(seed: &Trace<TLSProtocolTypes>, group: NamedGroup) -> Trace<TLSProtocolTypes> {
+    let mut trace = seed.clone();
+    for descriptor in &mut trace.descriptors {
+        descriptor.protocol_config.groups =
+            ListSetting::of(&[NamedGroup::secp256r1, NamedGroup::secp384r1, group]);
+    }
+    trace
+}
+
+/// For each group of `groups`, [`check`] of P-384 to that group on `seeds`.
+fn check_other_groups(
+    put: &str,
+    seeds: &[(&str, Trace<TLSProtocolTypes>)],
+    groups: Vec<NamedGroup>,
+) {
+    for group in groups {
+        let listed: Vec<(&str, Trace<TLSProtocolTypes>)> = seeds
+            .iter()
+            .map(|(name, seed)| (*name, listing_group(seed, group)))
+            .collect();
+        check_all(
+            put,
+            &listed,
+            &[(term! { fn_named_group_secp384r1 }, group_term(group))],
+        );
+    }
+}
+
+/// TLS 1.3, attacker client: its key share, the shared secret and the key schedule in each group.
+#[apply(test_puts, filter = all(tls13, transcript_extraction))]
+fn client_attacker13_other_groups(put: &str) {
+    check_other_groups(
+        put,
+        &[
+            ("seed_client_attacker", seed_client_attacker.build_trace()),
+            (
+                "seed_client_attacker_full",
+                seed_client_attacker_full.build_trace(),
+            ),
+        ],
+        other_groups13(put),
+    );
+}
+
+/// TLS 1.2, attacker client: its ClientKeyExchange and the premaster secret over each curve. Not
+/// on OpenSSL 1.0.1f (see [`client_attacker12_group`]).
+#[apply(test_puts, filter = all(tls12, not(openssl101f)))]
+fn client_attacker12_other_groups(put: &str) {
+    check_other_groups(
+        put,
+        &[(
+            "seed_client_attacker12",
+            seed_client_attacker12.build_trace(),
+        )],
+        other_groups12(put),
+    );
+}
+
+/// TLS 1.2, attacker server: its ServerKeyExchange over each curve the client offers.
+#[apply(test_puts, filter = all(tls12))]
+fn server_attacker12_other_groups(put: &str) {
+    check_other_groups(
+        put,
+        &[(
+            "seed_server_attacker12",
+            seed_server_attacker12.build_trace(),
+        )],
+        other_groups12(put),
+    );
 }
