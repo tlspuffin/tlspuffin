@@ -139,6 +139,19 @@ if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "1.1.1")
   set(tls13 yes)
   set(tls13_session_resumption yes)
   set(psk_ke_support yes)
+  # TLS_AES_128_CCM_SHA256 and TLS_AES_128_CCM_8_SHA256 (ssl/s3_lib.c), out of the default list;
+  # CCM_8 (64 bits) at security level 0 only
+  set(tls13_aes_ccm yes)
+endif()
+# the security level (SSL_CTX_set_security_level), which keeps the suites of fewer than 80 bits
+# from level 1 on
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "1.1.0")
+  set(allow_setting_security_level yes)
+endif()
+# TLS_SHA256_SHA256 and TLS_SHA384_SHA384 (RFC 9150), from 3.4.0 on, at security level 0 only (no
+# SM4 suite in any version, master included)
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "3.4.0")
+  set(tls13_integrity_only yes)
 endif()
 if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "3.4.0")
   set(allow_setting_tls12_ciphers yes)

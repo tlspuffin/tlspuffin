@@ -93,3 +93,9 @@ set(transcript_extraction yes)
 set(client_authentication_transcript_extraction yes)
 set(allow_setting_tls12_ciphers yes)
 set(allow_setting_tls13_ciphers yes)
+# the security level (SSL_CTX_set_security_level), from 3.6.0 on (ssl_seclevel.c). TLS 1.3 suites:
+# AES-128-GCM, AES-256-GCM, ChaCha20 only (ssl/s3_lib.c, openbsd/src included): no CCM,
+# integrity-only nor SM4 suite
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "3.6.0")
+  set(allow_setting_security_level yes)
+endif()

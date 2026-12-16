@@ -43,6 +43,10 @@ declare -a CAPABILITIES=(
     $<$<BOOL:@allow_setting_sigalgs@>:allow_setting_sigalgs>
     $<$<BOOL:@max_fragment_length@>:max_fragment_length>
     $<$<BOOL:@allow_setting_max_send_fragment@>:allow_setting_max_send_fragment>
+    $<$<BOOL:@allow_setting_security_level@>:allow_setting_security_level>
+    $<$<BOOL:@tls13_aes_ccm@>:tls13_aes_ccm>
+    $<$<BOOL:@tls13_integrity_only@>:tls13_integrity_only>
+    $<$<BOOL:@tls13_sm4@>:tls13_sm4>
 )
 
 declare -a INSTRUMENTATION=(

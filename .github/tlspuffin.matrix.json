@@ -348,6 +348,14 @@
     }
   },
   {
+    "labels": [],
+    "name": "wolfssl584-sm",
+    "mk_vendor": {
+      "vendor": "wolfssl",
+      "preset": "wolfssl584-sm"
+    }
+  },
+  {
     "labels": [
       "fast"
     ],

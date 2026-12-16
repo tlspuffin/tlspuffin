@@ -31,6 +31,9 @@ gcov = { default = false, doc = "gcov counters, to measure coverage (a build tha
 llvm_cov = { default = false, doc = "LLVM source-based coverage counters, to measure coverage" }
 postauth = { default = true, doc = "--enable-postauth (off: the build of CVE-2022-38152, SDOS2)" }
 maxfragment = { default = true, doc = "--enable-maxfragment: the max_fragment_length extension (RFC 6066 §4)" }
+aesccm = { default = true, doc = "--enable-aesccm: AES-CCM, the TLS 1.3 suites AES-128-CCM and AES-128-CCM_8" }
+nullcipher = { default = true, doc = "--enable-nullcipher: the TLS 1.3 integrity-only suites (RFC 9150)" }
+sm = { default = false, doc = "SM2, SM3, SM4 from wolfsm (pinned commit, GPL-2.0-or-later): the TLS 1.3 SM4 suites (RFC 8998), >= 5.6.4" }
 
 # The builds of the Vuln benchmarks (group A and B) and of Perf, by the names their history has.
 [aliases]
