@@ -459,6 +459,8 @@ fn tls13_inner_record(record: OpaqueMessage) -> OpaqueMessage {
 /// Encrypt a single handshake `Message` and return an `OpaqueMessage`: the record
 /// [`fn_protect_record`] gives with the handshake keys, outer type application_data and no
 /// padding.
+///
+/// [`fn_protect_record`]: crate::tls::fn_impl::fn_record::fn_protect_record
 pub fn fn_encrypt_handshake(
     some_message: &Message,
     server_hello: &HandshakeHash,
