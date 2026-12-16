@@ -200,5 +200,18 @@ endif()
 if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "4.0.0")
   set(group_curvesm2 yes)
 endif()
+# ML-KEM (FIPS 203) and its hybrids of RFC 10024 from 3.5.0 on (providers/common/capabilities.c),
+# curveSM2MLKEM768 (draft-yang-tls-hybrid-sm2-mlkem) from 4.0.0 on
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "3.5.0")
+  set(group_mlkem512 yes)
+  set(group_mlkem768 yes)
+  set(group_mlkem1024 yes)
+  set(group_x25519mlkem768 yes)
+  set(group_secp256r1mlkem768 yes)
+  set(group_secp384r1mlkem1024 yes)
+endif()
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "4.0.0")
+  set(group_curvesm2mlkem768 yes)
+endif()
 
 list(APPEND INSTALL_COMMANDS COMMAND make -C "<SOURCE_DIR>" install_sw "prefix=${CMAKE_INSTALL_PREFIX}")
