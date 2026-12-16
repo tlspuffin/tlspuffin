@@ -103,3 +103,7 @@ endif()
 # them; neither X448 nor an FFDHE group (tlsfuzzer's TLS 1.3 FFDHE and X448 tests are among the
 # "unsupported" ones of regress/lib/libssl/tlsfuzzer, master included), nor curveSM2
 set(group_brainpool yes)
+# X25519MLKEM768 (TLS 1.3 only) from 4.3.0 on (ssl/t1_lib.c, ssl/ssl_kex.c), its only ML-KEM group
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "4.3.0")
+  set(group_x25519mlkem768 yes)
+endif()

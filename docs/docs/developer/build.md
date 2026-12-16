@@ -93,8 +93,11 @@ The options of wolfSSL's builder that change its key-exchange groups, all on by 
 `curve448` (`--enable-curve448`: x448, from 4.4.0 on), `ffdhe` (ffdhe3072 to ffdhe8192, and
 integers of 8192 bits, without which wolfSSL refuses ffdhe6144 and ffdhe8192; ffdhe2048 is in
 every build) and `brainpool` (`--enable-ecccustcurves` and `HAVE_ECC_BRAINPOOL`: the brainpool
-curves in TLS 1.2, and in TLS 1.3 from 5.9.0 on). curveSM2 comes with `sm`. `no-curve448`,
-`no-ffdhe` or `no-brainpool` builds without them.
+curves in TLS 1.2, and in TLS 1.3 from 5.9.0 on), and `mlkem` (`--enable-mlkem` with SHA-3, which
+the builder disables otherwise: ML-KEM and its hybrids of RFC 10024 under their IANA code points,
+from 5.8.0 on; from 5.9.0 on also `--enable-tls-mlkem-standalone`, without which ML-KEM alone is no
+TLS group). curveSM2 comes with `sm`. `no-curve448`, `no-ffdhe`, `no-brainpool` or `no-mlkem`
+builds without them.
 
 :::tip[wrapper script]
 

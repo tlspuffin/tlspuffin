@@ -8,7 +8,9 @@ use signature::{Keypair, Verifier};
 use super::aead::AeadAlg;
 use super::block::BlockCipherAlg;
 use super::hash::HashAlg;
-use super::kx::{self, dh_custom, dh_custom_public, Curve, FfdheGroup, KxAlg, MlKemLevel};
+use super::kx::{
+    self, dh_custom, dh_custom_public, Classical, Curve, FfdheGroup, Hybrid, KxAlg, MlKemLevel,
+};
 use super::sign::{self, rsa_pkcs1_encrypt, sign, MlDsaLevel, SigAlg, SlhDsaParam};
 use super::DetRng;
 
@@ -394,6 +396,98 @@ fn key_exchange_shares_have_the_tls_lengths() {
     assert_eq!(ct.len(), 1088);
 }
 
+/// The hybrids of RFC 10024 §4.1-4.3 and draft-yang-tls-hybrid-sm2-mlkem-03 §2.3: the lengths of
+/// the shares and the secret, and the order of the parts: each part equals the share or the secret
+/// of its algorithm alone, with the same seed.
+#[test]
+fn hybrids_have_the_rfc_layout() {
+    // hybrid, client share, server share, secret (bytes)
+    let expected = [
+        (Hybrid::X25519_MLKEM768, 1216, 1120, 64),
+        (Hybrid::SECP256R1_MLKEM768, 1249, 1153, 64),
+        (Hybrid::SECP384R1_MLKEM1024, 1665, 1665, 80),
+        (Hybrid::CURVESM2_MLKEM768, 1249, 1153, 64),
+    ];
+    for (h, client_len, server_len, secret_len) in expected {
+        let alg = KxAlg::Hybrid(h);
+        let kem = KxAlg::MlKem(h.kem);
+        let classical = h.classical.alg();
+        assert_eq!(
+            alg.kem_share_lens(),
+            Some((client_len, server_len)),
+            "{h:?}"
+        );
+        let client = alg.client_share(b"c").unwrap();
+        assert_eq!(client.len(), client_len, "{h:?}");
+        let ek = kem.client_share(b"c").unwrap();
+        let public = classical.dh_public(b"c").unwrap();
+        let ordered = |a: &[u8], b: &[u8]| -> Vec<u8> {
+            if h.kem_first {
+                [a, b].concat()
+            } else {
+                [b, a].concat()
+            }
+        };
+        assert_eq!(client, ordered(&ek, &public), "{h:?}");
+        let (server, secret) = alg.server_share(b"s", &client).unwrap();
+        assert_eq!(server.len(), server_len, "{h:?}");
+        assert_eq!(secret.len(), secret_len, "{h:?}");
+        let (ct, kem_secret) = kem.server_share(b"s", &ek).unwrap();
+        let (server_public, classical_secret) = classical.server_share(b"s", &public).unwrap();
+        assert_eq!(server, ordered(&ct, &server_public), "{h:?}");
+        assert_eq!(secret, ordered(&kem_secret, &classical_secret), "{h:?}");
+        assert_eq!(alg.client_secret(b"c", &server).unwrap(), secret, "{h:?}");
+    }
+    // X25519MLKEM768 begins with the encapsulation key, the others with a point (0x04)
+    let x = KxAlg::Hybrid(Hybrid::X25519_MLKEM768)
+        .client_share(b"c")
+        .unwrap();
+    assert_eq!(
+        x[..1184],
+        KxAlg::MlKem(MlKemLevel::MlKem768)
+            .client_share(b"c")
+            .unwrap()[..]
+    );
+    for h in [
+        Hybrid::SECP256R1_MLKEM768,
+        Hybrid::SECP384R1_MLKEM1024,
+        Hybrid::CURVESM2_MLKEM768,
+    ] {
+        assert_eq!(KxAlg::Hybrid(h).client_share(b"c").unwrap()[0], 4, "{h:?}");
+    }
+    assert_eq!(Classical::X25519.public_len(), 32);
+}
+
+/// The encapsulation key check (FIPS 203 §7.2) tells a client's share from a server's: true for
+/// an encapsulation key, false for a ciphertext (of the same length for ML-KEM-1024), for a key
+/// one of whose coefficients is q = 3329, for another length, and for Diffie-Hellman.
+#[test]
+fn encapsulation_keys_are_told_from_ciphertexts() {
+    for alg in KxAlg::all().into_iter().filter(|a| a.is_kem()) {
+        let client = alg.client_share(b"c").unwrap();
+        let (server, _) = alg.server_share(b"s", &client).unwrap();
+        assert!(alg.is_encapsulation_key(&client), "{alg:?}");
+        assert!(!alg.is_encapsulation_key(&server), "{alg:?}");
+        assert!(!alg.is_encapsulation_key(&client[1..]), "{alg:?}");
+        // the first coefficient of the ML-KEM part set to q (12 bits, little-endian)
+        let offset = match alg {
+            KxAlg::Hybrid(h) => h.ranges(h.kem.encapsulation_key_len()).0.start,
+            _ => 0,
+        };
+        let mut bad = client.clone();
+        bad[offset] = 0x01;
+        bad[offset + 1] = (bad[offset + 1] & 0xf0) | 0x0d;
+        assert!(!alg.is_encapsulation_key(&bad), "{alg:?}");
+        assert!(alg.server_share(b"s", &bad).is_err(), "{alg:?}");
+    }
+    assert_eq!(
+        KxAlg::MlKem(MlKemLevel::MlKem1024).kem_share_lens(),
+        Some((1568, 1568))
+    );
+    let x25519 = KxAlg::X25519.client_share(b"c").unwrap();
+    assert!(!KxAlg::X25519.is_encapsulation_key(&x25519));
+}
+
 #[test]
 fn dh_custom_parameters() {
     let p = FfdheGroup::Ffdhe2048.prime();
@@ -719,7 +813,8 @@ fn adversarial_inputs(lengths: &[usize]) -> Vec<Vec<u8>> {
 fn no_panic_on_adversarial_input() {
     // key exchanges: peer shares of every interesting length
     let share_lengths = [
-        32, 56, 65, 97, 133, 129, 256, 384, 512, 768, 1024, 800, 1088, 1184, 1568,
+        32, 56, 65, 97, 133, 129, 256, 384, 512, 768, 1024, 800, 1088, 1184, 1568, 1120, 1153,
+        1216, 1249, 1665,
     ];
     for alg in KxAlg::all() {
         let alg_cheap = !matches!(alg, KxAlg::Ffdhe(g) if g.bits() > 3072);
@@ -734,6 +829,7 @@ fn no_panic_on_adversarial_input() {
             let _ = alg.server_share(b"seed", &input);
             let _ = alg.client_secret(b"seed", &input);
             let _ = alg.dh_agree(b"seed", &input);
+            let _ = alg.is_encapsulation_key(&input);
         }
     }
     for p in adversarial_inputs(&[1, 2, 8, 255, 256]) {

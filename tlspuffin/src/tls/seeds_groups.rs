@@ -67,6 +67,13 @@ pub fn group_term(group: NamedGroup) -> T {
         NamedGroup::brainpoolP384r1tls13 => term! { fn_named_group_brainpoolp384r1tls13 },
         NamedGroup::brainpoolP512r1tls13 => term! { fn_named_group_brainpoolp512r1tls13 },
         NamedGroup::curveSM2 => term! { fn_named_group_curve_sm2 },
+        NamedGroup::MLKEM512 => term! { fn_named_group_mlkem512 },
+        NamedGroup::MLKEM768 => term! { fn_named_group_mlkem768 },
+        NamedGroup::MLKEM1024 => term! { fn_named_group_mlkem1024 },
+        NamedGroup::X25519MLKEM768 => term! { fn_named_group_x25519mlkem768 },
+        NamedGroup::SecP256r1MLKEM768 => term! { fn_named_group_secp256r1mlkem768 },
+        NamedGroup::SecP384r1MLKEM1024 => term! { fn_named_group_secp384r1mlkem1024 },
+        NamedGroup::curveSM2MLKEM768 => term! { fn_named_group_curvesm2mlkem768 },
         other => panic!("{other:?}: no constant"),
     }
 }
@@ -83,6 +90,8 @@ pub fn variant_term(variant: KeyShareVariant) -> T {
         KeyShareVariant::Compressed => term! { fn_share_compressed },
         KeyShareVariant::Truncated => term! { fn_share_truncated },
         KeyShareVariant::Padded => term! { fn_share_padded },
+        KeyShareVariant::KemModulus => term! { fn_share_kem_modulus },
+        KeyShareVariant::KemAltered => term! { fn_share_kem_altered },
     }
 }
 
@@ -105,7 +114,7 @@ fn set_config_groups(config: &mut TLSDescriptorConfig, groups: &[NamedGroup]) {
 }
 
 /// The first sub-term of the recipes of `trace` that applies the symbol `name`.
-fn find(trace: &Trace<TLSProtocolTypes>, name: &str) -> T {
+pub(crate) fn find(trace: &Trace<TLSProtocolTypes>, name: &str) -> T {
     fn find_in(term: &T, name: &str) -> Option<T> {
         match &term.term {
             DYTerm::Application(function, args) => {
@@ -128,7 +137,7 @@ fn find(trace: &Trace<TLSProtocolTypes>, name: &str) -> T {
 }
 
 /// The `supported_groups` of a ClientHello: `groups`, in order.
-fn supported_groups(groups: &[T]) -> T {
+pub(crate) fn supported_groups(groups: &[T]) -> T {
     let list = groups
         .iter()
         .fold(term! { fn_support_group_extension_new }, |list, g| {
@@ -138,7 +147,7 @@ fn supported_groups(groups: &[T]) -> T {
 }
 
 /// The `key_share` of a ClientHello: the entries `entries`, in order.
-fn key_shares(entries: &[T]) -> T {
+pub(crate) fn key_shares(entries: &[T]) -> T {
     let list = entries
         .iter()
         .fold(term! { fn_key_share_extension_new }, |list, e| {
@@ -148,19 +157,23 @@ fn key_shares(entries: &[T]) -> T {
 }
 
 /// The attacker's key share of `group`.
-fn share(group: &T) -> T {
+pub(crate) fn share(group: &T) -> T {
     term! { fn_key_share_deterministic((@group)) }
 }
 
 /// The key share entry of `group` whose value is `variant` of the attacker's.
-fn share_variant(group: &T, variant: KeyShareVariant) -> T {
+pub(crate) fn share_variant(group: &T, variant: KeyShareVariant) -> T {
     let v = variant_term(variant);
     term! { fn_key_share_extension((@group), (fn_payload_u16((fn_key_share_variant((@group), (@v)))))) }
 }
 
 /// In the ClientHello of `trace` (each copy of it), its `supported_groups` and its `key_share`
 /// become `groups` and `shares`.
-fn set_client_hello_groups(trace: &mut Trace<TLSProtocolTypes>, groups: &[T], shares: &[T]) {
+pub(crate) fn set_client_hello_groups(
+    trace: &mut Trace<TLSProtocolTypes>,
+    groups: &[T],
+    shares: &[T],
+) {
     let old_groups = find(trace, "fn_support_group_extension_make");
     replace_everywhere(trace, &old_groups, &supported_groups(groups));
     let old_shares = find(trace, "fn_key_share_extension_make");
@@ -261,8 +274,19 @@ pub fn seed_server_attacker_group_variant(
         "fn_key_share_server_extension",
     )[0]
     .clone();
-    let curve = args(&entry, "fn_key_share_deterministic")[0].clone();
-    replace_everywhere(&mut trace, &entry, &share_variant(&curve, variant));
+    let answer = args(&entry, "fn_key_share_server");
+    let (curve, client_share) = (&answer[0], &answer[1]);
+    let v = variant_term(variant);
+    replace_everywhere(
+        &mut trace,
+        &entry,
+        &term! {
+            fn_key_share_extension(
+                (@curve),
+                (fn_payload_u16((fn_key_share_server_variant((@curve), (@client_share), (@v)))))
+            )
+        },
+    );
     trace
 }
 
@@ -685,6 +709,20 @@ mod tests {
         if supports!(put, "group_curvesm2") {
             groups.push(G::curveSM2);
         }
+        // ML-KEM and its hybrids: each role for each (the attacker as a KEM client and server)
+        for (capability, group) in [
+            ("group_mlkem512", G::MLKEM512),
+            ("group_mlkem768", G::MLKEM768),
+            ("group_mlkem1024", G::MLKEM1024),
+            ("group_x25519mlkem768", G::X25519MLKEM768),
+            ("group_secp256r1mlkem768", G::SecP256r1MLKEM768),
+            ("group_secp384r1mlkem1024", G::SecP384r1MLKEM1024),
+            ("group_curvesm2mlkem768", G::curveSM2MLKEM768),
+        ] {
+            if supports!(put, capability) {
+                groups.push(group);
+            }
+        }
         groups
     }
 
@@ -855,9 +893,17 @@ mod tests {
         });
     }
 
+    /// A client that key-shares the first post-quantum group it lists
+    /// ([`crate::tls::seeds_pq::shares_its_first_pq_group`]) refuses a HelloRetryRequest for it:
+    /// [`crate::tls::seeds_pq`] tests that refusal.
     #[apply(test_puts, filter = tls13)]
     fn server_attacker_hrr_groups(put: &str) {
-        each_negotiates(put, "server_attacker_hrr", &[A], groups13_of(put), |g| {
+        let shares_pq = factory_holds(put, crate::tls::seeds_pq::shares_its_first_pq_group);
+        let groups = groups13_of(put)
+            .into_iter()
+            .filter(|g| !(shares_pq && crate::tls::crypto_tables::kx_alg(g).unwrap().is_kem()))
+            .collect();
+        each_negotiates(put, "server_attacker_hrr", &[A], groups, |g| {
             seed_server_attacker_hrr_group(A, g)
         });
     }

@@ -1079,17 +1079,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The records the agents sent (the knowledge of their output).
-    fn records_of(ctx: &Ctx, agent: AgentName) -> Vec<OpaqueMessage> {
-        ctx.knowledge_store
-            .knowledges()
-            .iter()
-            .filter(|k| k.source == Source::Agent(agent))
-            .filter_map(|k| k.data.as_any().downcast_ref::<OpaqueMessageFlight>())
-            .flat_map(|f| f.messages.clone())
-            .collect()
-    }
-
     /// The last plaintext alert a PUT sent.
     fn alert_sent(ctx: &Ctx) -> Option<AlertDescription> {
         ctx.knowledge_store
@@ -1103,10 +1092,29 @@ pub(crate) mod tests {
             .last()
     }
 
-    /// Every record `agent` sent stays under the maximum fragment length 2^9: its plaintext, or its
-    /// protected records with the expansion of an AEAD (RFC 6066 §4).
+    /// Every record `agent` sent once the maximum fragment length 2^9 is negotiated stays under
+    /// it: its plaintext, or its protected records with the expansion of an AEAD (RFC 6066 §4:
+    /// "Once a maximum fragment length other than 2^14 has been successfully negotiated"). The
+    /// record of the agent's hello, which negotiates the limit, is not bound: the ClientHello
+    /// requests it, and a TLS 1.3 server accepts it in its EncryptedExtensions, after its
+    /// ServerHello. With the libraries' default groups a hello holds an ML-KEM share and passes
+    /// 512 bytes (measured: the ClientHello of OpenSSL 4.1.1 and wolfSSL 5.9.4, the ServerHello of
+    /// wolfSSL 5.9.4, 1178 bytes in one record; OpenSSL 4.1.1 cuts its ServerHello to 512).
     fn records_under_512(ctx: &Ctx, agent: AgentName) {
-        let records = records_of(ctx, agent);
+        let mut records: Vec<OpaqueMessage> = ctx
+            .knowledge_store
+            .knowledges()
+            .iter()
+            .filter(|k| k.source == Source::Agent(agent))
+            .filter_map(|k| k.data.as_any().downcast_ref::<OpaqueMessageFlight>())
+            .flat_map(|f| f.messages.clone())
+            .collect();
+        // a ClientHello (1) or a ServerHello (2) at the head of the agent's first record
+        if records.first().is_some_and(|r| {
+            r.typ == ContentType::Handshake && matches!(r.payload.0.first(), Some(1 | 2))
+        }) {
+            records.remove(0);
+        }
         assert!(!records.is_empty());
         for record in records {
             let limit = match record.typ {

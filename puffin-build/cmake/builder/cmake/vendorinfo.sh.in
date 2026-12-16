@@ -56,6 +56,13 @@ declare -a CAPABILITIES=(
     $<$<BOOL:@group_curvesm2@>:group_curvesm2>
     $<$<BOOL:@group_brainpool@>:group_brainpool>
     $<$<BOOL:@group_brainpool_tls13@>:group_brainpool_tls13>
+    $<$<BOOL:@group_mlkem512@>:group_mlkem512>
+    $<$<BOOL:@group_mlkem768@>:group_mlkem768>
+    $<$<BOOL:@group_mlkem1024@>:group_mlkem1024>
+    $<$<BOOL:@group_x25519mlkem768@>:group_x25519mlkem768>
+    $<$<BOOL:@group_secp256r1mlkem768@>:group_secp256r1mlkem768>
+    $<$<BOOL:@group_secp384r1mlkem1024@>:group_secp384r1mlkem1024>
+    $<$<BOOL:@group_curvesm2mlkem768@>:group_curvesm2mlkem768>
 )
 
 declare -a INSTRUMENTATION=(

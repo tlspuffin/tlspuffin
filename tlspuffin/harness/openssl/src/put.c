@@ -574,12 +574,10 @@ static bool openssl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *d
         return false;
     }
 
-    // The groups of an agent: those of its descriptor, else, from OpenSSL 3.5 on, OpenSSL's
-    // default before 3.5. OpenSSL 3.5 put the hybrid X25519MLKEM768 first, with a key share: the
-    // agents of a trace would agree on a group tlspuffin's model does not compute. So a trace
-    // reaches OpenSSL's hybrid key-share code only with groups of its own that name it: the
-    // default traces, and the campaigns from them, leave it unexercised. OpenSSL 1.0.1 has no API
-    // for the groups: a list is ignored there.
+    // The groups of an agent: those of its descriptor, else OpenSSL's default, whose groups the
+    // model computes all (from 3.5 on X25519MLKEM768 first with a key share of its own and one of
+    // X25519, then SecP256r1MLKEM768, curveSM2MLKEM768 from 4.0 on, ssl/t1_lib.c). OpenSSL 1.0.1
+    // has no API for the groups: a list is ignored there.
     if (descriptor->groups.is_set)
     {
 #if OPENSSL_VERSION_NUMBER >= 0x10002000L
@@ -594,14 +592,6 @@ static bool openssl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *d
         }
 #else
         _log(PUFFIN.warn, "OpenSSL < 1.0.2 cannot set the groups: the list is ignored");
-#endif
-    }
-    else
-    {
-#if OPENSSL_VERSION_NUMBER >= 0x30500000L
-        openssl_set_groups_list(ssl_ctx,
-                                "x25519:secp256r1:x448:secp521r1:secp384r1:ffdhe2048:ffdhe3072:"
-                                "ffdhe4096:ffdhe6144:ffdhe8192");
 #endif
     }
 

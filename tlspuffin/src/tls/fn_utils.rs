@@ -968,6 +968,41 @@ pub fn fn_named_group_curve_sm2() -> Result<NamedGroup, FnError> {
     Ok(NamedGroup::curveSM2)
 }
 
+/// `MLKEM512` (draft-ietf-tls-mlkem, TLS 1.3)
+pub fn fn_named_group_mlkem512() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::MLKEM512)
+}
+
+/// `MLKEM768` (draft-ietf-tls-mlkem, TLS 1.3)
+pub fn fn_named_group_mlkem768() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::MLKEM768)
+}
+
+/// `MLKEM1024` (draft-ietf-tls-mlkem, TLS 1.3)
+pub fn fn_named_group_mlkem1024() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::MLKEM1024)
+}
+
+/// `X25519MLKEM768` (RFC 10024, TLS 1.3)
+pub fn fn_named_group_x25519mlkem768() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::X25519MLKEM768)
+}
+
+/// `SecP256r1MLKEM768` (RFC 10024, TLS 1.3)
+pub fn fn_named_group_secp256r1mlkem768() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::SecP256r1MLKEM768)
+}
+
+/// `SecP384r1MLKEM1024` (RFC 10024, TLS 1.3)
+pub fn fn_named_group_secp384r1mlkem1024() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::SecP384r1MLKEM1024)
+}
+
+/// `curveSM2MLKEM768` (draft-yang-tls-hybrid-sm2-mlkem, TLS 1.3)
+pub fn fn_named_group_curvesm2mlkem768() -> Result<NamedGroup, FnError> {
+    Ok(NamedGroup::curveSM2MLKEM768)
+}
+
 pub fn fn_u64_to_u32(input: &u64) -> Result<u32, FnError> {
     Ok(*input as u32)
 }

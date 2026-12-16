@@ -187,26 +187,17 @@ static bool libressl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *
         return false;
     }
 
-    if (descriptor->groups.is_set)
+    // The groups: those of the descriptor, else LibreSSL's default (ecgroups_*_default of
+    // ssl/t1_lib.c), whose groups the model computes all: X25519, P-256, P-384, and P-521 for a
+    // client; from 4.3.0 on X25519MLKEM768 first in TLS 1.3
+    if (descriptor->groups.is_set && !puffin_apply_names(ssl_ctx,
+                                                         &descriptor->groups,
+                                                         true,
+                                                         ':',
+                                                         libressl_set_groups_list,
+                                                         "groups"))
     {
-        if (!puffin_apply_names(ssl_ctx,
-                                &descriptor->groups,
-                                true,
-                                ':',
-                                libressl_set_groups_list,
-                                "groups"))
-        {
-            return false;
-        }
-    }
-    else
-    {
-        // LibreSSL 4.x may offer post-quantum or non-standard groups by default.
-        // Constrain to groups the fuzzer's Rust code supports: LibreSSL's own defaults otherwise
-        // (ecgroups_client_default and ecgroups_server_default of ssl/t1_lib.c), P-521 for a client
-        SSL_CTX_set1_groups_list(ssl_ctx,
-                                 descriptor->role == CLIENT ? "X25519:P-256:P-384:P-521"
-                                                            : "X25519:P-256:P-384");
+        return false;
     }
 
     // LibreSSL does not provide SSL_CTX_set1_sigalgs_list (or SSL_CTX_set1_sigalgs), in no

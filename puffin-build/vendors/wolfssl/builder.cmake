@@ -8,6 +8,7 @@ option(sm "Build with SM2, SM3 and SM4 from wolfsm: the TLS 1.3 suites SM4-GCM a
 option(curve448 "Build with X448 (RFC 7748): the group x448 in TLS 1.2 and 1.3, from 4.4.0 on" ON)
 option(ffdhe "Build with the FFDHE groups ffdhe3072 to ffdhe8192 (RFC 7919) and integers of 8192 bits" ON)
 option(brainpool "Build with the curves brainpoolP256/384/512r1 (RFC 7027; RFC 8734 in TLS 1.3 from 5.9.0 on)" ON)
+option(mlkem "Build with ML-KEM and its hybrids with ECDHE (FIPS 203, draft-ietf-tls-mlkem, RFC 10024), under their IANA code points from 5.8.0 on" ON)
 
 # The commit of wolfsm (the code of SM2, SM3 and SM4, without releases) for each version that takes the
 # option sm: the last one before the release of that version. A development branch is newer than every
@@ -34,6 +35,11 @@ endif()
 
 set(v440_or_later "$<VERSION_GREATER_EQUAL:${VENDOR_VERSION_ORDER},4.4.0>")
 set(v500_or_later "$<VERSION_GREATER_EQUAL:${VENDOR_VERSION_ORDER},5.0.0>")
+# ML-KEM in TLS under the IANA code points (512-514, 4587-4589) from 5.8.0 on (5.7.x had those of
+# the drafts and of OQS); SHA-3 and SHAKE, which ML-KEM needs, are off otherwise. From 5.9.0 on,
+# ML-KEM alone (not in a hybrid) is a TLS group only with --enable-tls-mlkem-standalone.
+set(mlkem_on "$<AND:$<BOOL:${mlkem}>,$<VERSION_GREATER_EQUAL:${VENDOR_VERSION_ORDER},5.8.0>>")
+set(mlkem_standalone "$<AND:${mlkem_on},$<VERSION_GREATER_EQUAL:${VENDOR_VERSION_ORDER},5.9.0>>")
 set(before_v520 "$<VERSION_LESS:${VENDOR_VERSION_ORDER},5.2.0>")
 set(require_define_xtime "$<AND:$<AND:${CPUT},${v440_or_later}>,${before_v520}>")
 
@@ -64,7 +70,9 @@ autotools_builder(
     --enable-tls13
     --enable-dtls
     --enable-sp
-    --disable-sha3
+    $<IF:${mlkem_on},--enable-sha3,--disable-sha3>
+    $<${mlkem_on}:--enable-mlkem>
+    $<${mlkem_standalone}:--enable-tls-mlkem-standalone>
     --enable-curve25519
     --enable-renegotiation-indication # Adds a security layer above secure-renegotiation
     # --enable-secure-renegotiation   => cannot be used in conjunction of enable-renegotiation-indication
@@ -193,6 +201,15 @@ if(brainpool)
 endif()
 if(sm)
   set(group_curvesm2 yes)
+endif()
+# ML-KEM and the hybrids of RFC 10024 (wolfssl/ssl.h, src/tls.c); no curveSM2MLKEM768
+if(mlkem AND VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "5.8.0")
+  set(group_mlkem512 yes)
+  set(group_mlkem768 yes)
+  set(group_mlkem1024 yes)
+  set(group_x25519mlkem768 yes)
+  set(group_secp256r1mlkem768 yes)
+  set(group_secp384r1mlkem1024 yes)
 endif()
 
 if(NOT postauth)

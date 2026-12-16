@@ -27,6 +27,7 @@ pub mod rustls;
 pub mod seeds;
 pub mod seeds_alert;
 pub mod seeds_groups;
+pub mod seeds_pq;
 pub mod seeds_record;
 pub mod seeds_suites;
 pub mod violation;
@@ -257,6 +258,7 @@ define_signature!(
     fn_certificate_authorities_extension
     fn_signature_algorithm_cert_extension
     fn_key_share_deterministic
+    fn_key_share_server [get]
     fn_key_share_extension_make
     fn_key_share_extension_new [list]
     fn_key_share_extension_append [list]
@@ -289,6 +291,7 @@ define_signature!(
     fn_get_server_key_share [get]
     fn_get_client_key_share [get]
     fn_get_any_client_curve [get]
+    fn_get_client_curve_at [get]
     fn_verify_data [opaque]
     fn_verify_data_server [opaque]
     fn_client_sign_transcript [opaque]
@@ -414,7 +417,15 @@ define_signature!(
     fn_named_group_brainpoolp384r1tls13
     fn_named_group_brainpoolp512r1tls13
     fn_named_group_curve_sm2
+    fn_named_group_mlkem512
+    fn_named_group_mlkem768
+    fn_named_group_mlkem1024
+    fn_named_group_x25519mlkem768
+    fn_named_group_secp256r1mlkem768
+    fn_named_group_secp384r1mlkem1024
+    fn_named_group_curvesm2mlkem768
     fn_key_share_variant [opaque]
+    fn_key_share_server_variant [opaque]
     fn_share_zero
     fn_share_one
     fn_share_p_minus_one
@@ -423,6 +434,11 @@ define_signature!(
     fn_share_compressed
     fn_share_truncated
     fn_share_padded
+    fn_share_kem_modulus
+    fn_share_kem_altered
+    fn_key_share_index_0
+    fn_key_share_index_1
+    fn_key_share_index_2
     fn_u64_to_u32 [get]
     fn_u32_to_u16 [get]
     fn_payload_u8

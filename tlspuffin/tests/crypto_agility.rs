@@ -571,7 +571,8 @@ fn resumption13_other_suites(put: &str) {
     check_other_suites(put, &seeds);
 }
 
-// ---- the groups besides P-256, P-384 and X25519 (P-521, X448, FFDHE, brainpool, curveSM2)
+// ---- the groups besides P-256, P-384 and X25519 (P-521, X448, FFDHE, brainpool, curveSM2,
+// ML-KEM and its hybrids)
 
 /// The TLS 1.3 groups besides P-384 that `put` has (P-521 everywhere), one or two per family: the
 /// smallest and the largest FFDHE group.
@@ -583,6 +584,11 @@ fn other_groups13(put: &str) -> Vec<NamedGroup> {
         ("group_ffdhe8192", NamedGroup::FFDHE8192),
         ("group_brainpool_tls13", NamedGroup::brainpoolP256r1tls13),
         ("group_curvesm2", NamedGroup::curveSM2),
+        // ML-KEM: a hybrid, ML-KEM alone, and the two whose encapsulation key and ciphertext have
+        // the same length
+        ("group_x25519mlkem768", NamedGroup::X25519MLKEM768),
+        ("group_mlkem1024", NamedGroup::MLKEM1024),
+        ("group_secp384r1mlkem1024", NamedGroup::SecP384r1MLKEM1024),
     ] {
         let registry = tlspuffin::put_registry::tls_registry();
         let factory = registry.find_by_id(put).expect("PUT not found");

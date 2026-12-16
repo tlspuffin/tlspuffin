@@ -342,7 +342,16 @@ enum_builder! {
         brainpoolP256r1tls13 => 0x001f,
         brainpoolP384r1tls13 => 0x0020,
         brainpoolP512r1tls13 => 0x0021,
-        curveSM2 => 0x0029
+        curveSM2 => 0x0029,
+        // ML-KEM (draft-ietf-tls-mlkem) and the hybrids of RFC 10024 and
+        // draft-yang-tls-hybrid-sm2-mlkem, after the others as well
+        MLKEM512 => 0x0200,
+        MLKEM768 => 0x0201,
+        MLKEM1024 => 0x0202,
+        SecP256r1MLKEM768 => 0x11eb,
+        X25519MLKEM768 => 0x11ec,
+        SecP384r1MLKEM1024 => 0x11ed,
+        curveSM2MLKEM768 => 0x11ee
     }
 }
 

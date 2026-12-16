@@ -10,7 +10,7 @@ use puffin::algebra::error::FnError;
 
 use crate::tls::crypto::aead::AeadAlg;
 use crate::tls::crypto::hash::HashAlg;
-use crate::tls::crypto::kx::{Curve, FfdheGroup, KxAlg};
+use crate::tls::crypto::kx::{Curve, FfdheGroup, Hybrid, KxAlg, MlKemLevel};
 use crate::tls::crypto::sign::SigAlg;
 use crate::tls::rustls::msgs::enums::{CipherSuite, NamedGroup, SignatureScheme};
 
@@ -159,7 +159,8 @@ impl SuiteParams {
 ///
 /// RFC 9846 §4.3.7-4.3.8 (TLS 1.3), RFC 8422 §5.1.1 (TLS 1.2 curves), RFC 7919 (FFDHE), RFC 7027
 /// and RFC 8734 (brainpool in TLS 1.2 and in TLS 1.3: the same curves under two code points), RFC
-/// 8998 (curveSM2, TLS 1.3).
+/// 8998 (curveSM2, TLS 1.3); draft-ietf-tls-mlkem (ML-KEM), RFC 10024 and
+/// draft-yang-tls-hybrid-sm2-mlkem (the hybrids of an ECDHE and ML-KEM, TLS 1.3 only).
 pub const GROUPS: &[(NamedGroup, KxAlg)] = &[
     (NamedGroup::X25519, KxAlg::X25519),
     (NamedGroup::secp256r1, KxAlg::Ecdh(Curve::P256)),
@@ -196,6 +197,25 @@ pub const GROUPS: &[(NamedGroup, KxAlg)] = &[
         KxAlg::Ecdh(Curve::BrainpoolP512r1),
     ),
     (NamedGroup::curveSM2, KxAlg::Ecdh(Curve::Sm2)),
+    (NamedGroup::MLKEM512, KxAlg::MlKem(MlKemLevel::MlKem512)),
+    (NamedGroup::MLKEM768, KxAlg::MlKem(MlKemLevel::MlKem768)),
+    (NamedGroup::MLKEM1024, KxAlg::MlKem(MlKemLevel::MlKem1024)),
+    (
+        NamedGroup::X25519MLKEM768,
+        KxAlg::Hybrid(Hybrid::X25519_MLKEM768),
+    ),
+    (
+        NamedGroup::SecP256r1MLKEM768,
+        KxAlg::Hybrid(Hybrid::SECP256R1_MLKEM768),
+    ),
+    (
+        NamedGroup::SecP384r1MLKEM1024,
+        KxAlg::Hybrid(Hybrid::SECP384R1_MLKEM1024),
+    ),
+    (
+        NamedGroup::curveSM2MLKEM768,
+        KxAlg::Hybrid(Hybrid::CURVESM2_MLKEM768),
+    ),
 ];
 
 pub fn kx_alg(group: &NamedGroup) -> Result<KxAlg, FnError> {
@@ -252,7 +272,8 @@ pub const ATTACKER_KX_SEED: &[u8] = b"tlspuffin attacker ephemeral key";
 /// The attacker's Diffie-Hellman private key for `alg`. For X25519, secp256r1 and secp384r1, the
 /// bytes 0x2a..2a, the key the fixed RNG of the former `ring`-based mapper drew (a valid scalar of
 /// both curves): the seeds, traces and tests keep their exact bytes. For any other algorithm, the
-/// key of [`ATTACKER_KX_SEED`].
+/// key of [`ATTACKER_KX_SEED`]. A KEM or a hybrid has no such key: the attacker's shares of those
+/// come from [`ATTACKER_KX_SEED`] whole (classical part included, `key_exchange`).
 pub fn attacker_dh_private(alg: KxAlg) -> Result<Vec<u8>, FnError> {
     match alg {
         KxAlg::X25519 | KxAlg::Ecdh(Curve::P256) => Ok(vec![0x2a; 32]),

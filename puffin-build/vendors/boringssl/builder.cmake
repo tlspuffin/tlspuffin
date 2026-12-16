@@ -102,6 +102,17 @@ else()
   set(allow_setting_tls13_ciphers no)
 endif()
 set(allow_setting_sigalgs yes)
+# ML-KEM groups (include/openssl/ssl.h of the tags): X25519MLKEM768 in every dated release from
+# 0.20240913.0 on (the first one checked), MLKEM1024 from 0.20250818.0 on (not in 0.20250807.0);
+# the 1.1.1g+git.… commits have the draft Kyber only, which the model does not compute
+if((VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "0.20240913.0" AND VENDOR_VERSION_ORDER VERSION_LESS "1")
+   OR VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "999999")
+  set(group_x25519mlkem768 yes)
+endif()
+if((VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "0.20250818.0" AND VENDOR_VERSION_ORDER VERSION_LESS "1")
+   OR VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "999999")
+  set(group_mlkem1024 yes)
+endif()
 
 list(APPEND INSTALL_COMMANDS COMMAND ${CMAKE_COMMAND} -E make_directory "<INSTALL_DIR>/${CMAKE_INSTALL_LIBDIR}/")
 list(APPEND INSTALL_COMMANDS COMMAND ${CMAKE_COMMAND} -E make_directory "<INSTALL_DIR>/${CMAKE_INSTALL_INCLUDEDIR}/")

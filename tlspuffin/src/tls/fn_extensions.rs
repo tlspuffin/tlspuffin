@@ -12,7 +12,7 @@ use webpki::DnsNameRef;
 use crate::nyi_fn;
 use crate::tls::fn_impl::fn_get_ticket_age_add;
 use crate::tls::fn_utils::fn_get_ticket;
-use crate::tls::key_exchange::deterministic_key_share;
+use crate::tls::key_exchange::{deterministic_key_share, deterministic_server_key_share};
 use crate::tls::rustls::msgs::base::{Payload, PayloadU16, PayloadU24, PayloadU8};
 use crate::tls::rustls::msgs::enums::*;
 use crate::tls::rustls::msgs::handshake::*;
@@ -607,6 +607,30 @@ pub fn fn_key_share_deterministic(group: &NamedGroup) -> Result<KeyShareEntry, F
     Ok(KeyShareEntry {
         group: *group,
         payload: PayloadU16::new(deterministic_key_share(group)?),
+    })
+}
+
+/// The key share an attacker server answers to the client's share `client_share` of `group`
+/// (RFC 9846 §4.3.8: one entry, of the group the server chose among the client's shares).
+/// Diffie-Hellman: the attacker's public key, the bytes of [`fn_key_share_deterministic`]. A KEM
+/// (draft-ietf-tls-mlkem §4.2): the ciphertext encapsulated to the client's encapsulation key,
+/// deterministic in it. A hybrid (RFC 10024 §4.2, draft-yang-tls-hybrid-sm2-mlkem §2.3.1.2): the
+/// ciphertext and the attacker's ECDHE public key, in the order of the group.
+///
+/// The key schedule computes the matching secret from the client's share alone: for a KEM it
+/// takes the attacker for the server when the share passes the encapsulation key check of FIPS 203
+/// §7.2 (the rule and its odds in `key_exchange::tls13_key_exchange`). `None` (no share of the
+/// group in the ClientHello) and a client's share that is no encapsulation key are errors.
+pub fn fn_key_share_server(
+    group: &NamedGroup,
+    client_share: &Option<Vec<u8>>,
+) -> Result<KeyShareEntry, FnError> {
+    let client_share = client_share
+        .as_ref()
+        .ok_or_else(|| FnError::Malformed(format!("no key share of {group:?} from the client")))?;
+    Ok(KeyShareEntry {
+        group: *group,
+        payload: PayloadU16::new(deterministic_server_key_share(group, client_share)?),
     })
 }
 

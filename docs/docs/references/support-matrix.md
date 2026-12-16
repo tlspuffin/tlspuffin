@@ -123,6 +123,11 @@ in the seed corpora). A builder sets them (`set(<capability> yes)` in
 | `group_brainpool` | negotiates brainpoolP256r1, brainpoolP384r1, brainpoolP512r1 in TLS 1.2 (RFC 7027) | ≥ 1.0.2 | no (none) | all | with the option `brainpool` (on by default) |
 | `group_brainpool_tls13` | negotiates brainpoolP256r1tls13, brainpoolP384r1tls13, brainpoolP512r1tls13 in TLS 1.3 (RFC 8734) | ≥ 3.2.0 | no | no | ≥ 5.9.0 with the option `brainpool` |
 | `group_curvesm2` | negotiates curveSM2 in TLS 1.3 (RFC 8998) | ≥ 4.0.0 | no | no | with the option `sm` (≥ 5.6.4) |
+| `group_mlkem512`, `group_mlkem768` | negotiates MLKEM512, MLKEM768 in TLS 1.3 (draft-ietf-tls-mlkem) | ≥ 3.5.0 | no | no | ≥ 5.8.0 with the option `mlkem` (on by default) |
+| `group_mlkem1024` | negotiates MLKEM1024 in TLS 1.3 (draft-ietf-tls-mlkem) | ≥ 3.5.0 | ≥ 0.20250818.0 | no | ≥ 5.8.0 with the option `mlkem` |
+| `group_x25519mlkem768` | negotiates X25519MLKEM768 in TLS 1.3 (RFC 10024) | ≥ 3.5.0 | ≥ 0.20240913.0, the earliest release checked (not the 1.1.1g+git commits, which have the draft Kyber only) | ≥ 4.3.0 | ≥ 5.8.0 with the option `mlkem` |
+| `group_secp256r1mlkem768`, `group_secp384r1mlkem1024` | negotiates SecP256r1MLKEM768, SecP384r1MLKEM1024 in TLS 1.3 (RFC 10024) | ≥ 3.5.0 | no | no | ≥ 5.8.0 with the option `mlkem` |
+| `group_curvesm2mlkem768` | negotiates curveSM2MLKEM768 in TLS 1.3 (draft-yang-tls-hybrid-sm2-mlkem) | ≥ 4.0.0 | no | no | no |
 
 Measured on the builds `openssl340`, `openssl411`, `boringssl20260508`, `boringssl20261208`,
 `libressl333`, `libressl421`, `libressl441`, `wolfssl580`, `wolfssl584` and `wolfssl594` (their
@@ -134,7 +139,11 @@ builds of the CI matrix. The groups (`group_*`) were measured on the PUTs with t
 `tls/seeds_groups.rs` (every group in every role, the claimed group checked): `openssl101f` (ASan),
 `openssl102u`, `openssl111k`, `openssl312`, `openssl340`, `openssl341`, `openssl411`, the two
 BoringSSL and the three LibreSSL builds, `wolfssl430` to `wolfssl594`, `wolfssl584-sm`, and the ASan
-builds of the CI matrix.
+builds of the CI matrix. The ML-KEM groups were measured with the seeds of `tls/seeds_groups.rs` and
+`tls/seeds_pq.rs` on `openssl340`, `openssl411`, the two BoringSSL builds, `libressl421`,
+`libressl441`, `wolfssl584` and `wolfssl594` (with `mlkem`), and `openssl411-asan`,
+`boringssl20261208-asan`, `libressl441-asan`, `wolfssl584-asan`, `wolfssl594-asan`; the bounds by
+version below these builds were read in the libraries' sources.
 
 ## SSH (*sshpuffin*)
 
