@@ -241,6 +241,14 @@ pub static GROUPS: &[NameRow<NamedGroup>] = rows! { NamedGroup:
     brainpoolP384r1tls13, c"brainpoolP384r1tls13", None;
     brainpoolP512r1tls13, c"brainpoolP512r1tls13", None;
     curveSM2, c"curveSM2", None;
+    // ML-KEM and the hybrids (TLS 1.3): the IANA names are those of OpenSSL and LibreSSL
+    MLKEM512, c"MLKEM512", None;
+    MLKEM768, c"MLKEM768", None;
+    MLKEM1024, c"MLKEM1024", None;
+    X25519MLKEM768, c"X25519MLKEM768", None;
+    SecP256r1MLKEM768, c"SecP256r1MLKEM768", None;
+    SecP384r1MLKEM1024, c"SecP384r1MLKEM1024", None;
+    curveSM2MLKEM768, c"curveSM2MLKEM768", None;
 };
 
 /// The signature schemes (alias: OpenSSL's "ALGORITHM+HASH" form, also wolfSSL's).
