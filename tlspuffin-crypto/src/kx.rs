@@ -1,4 +1,5 @@
-//! Key exchanges: elliptic-curve and finite-field Diffie-Hellman, X25519, X448 and ML-KEM.
+//! Key exchanges: elliptic-curve and finite-field Diffie-Hellman, X25519, X448, ML-KEM and the
+//! hybrids of an ECDHE and ML-KEM.
 //!
 //! One API for Diffie-Hellman and KEMs, with the party that speaks first called the client:
 //! - [`KxAlg::client_share`]: what the client sends (a DH public key, an ML-KEM encapsulation key);
@@ -171,6 +172,137 @@ pub enum MlKemLevel {
     MlKem1024,
 }
 
+impl MlKemLevel {
+    pub const ALL: [MlKemLevel; 3] = [
+        MlKemLevel::MlKem512,
+        MlKemLevel::MlKem768,
+        MlKemLevel::MlKem1024,
+    ];
+
+    /// Length of an encapsulation key, 384k + 32 bytes (FIPS 203 §8, Table 3).
+    pub const fn encapsulation_key_len(self) -> usize {
+        match self {
+            MlKemLevel::MlKem512 => 800,
+            MlKemLevel::MlKem768 => 1184,
+            MlKemLevel::MlKem1024 => 1568,
+        }
+    }
+
+    /// Length of a ciphertext, 32(d_u k + d_v) bytes (FIPS 203 §8, Table 3).
+    pub const fn ciphertext_len(self) -> usize {
+        match self {
+            MlKemLevel::MlKem512 => 768,
+            MlKemLevel::MlKem768 => 1088,
+            MlKemLevel::MlKem1024 => 1568,
+        }
+    }
+}
+
+/// The classical half of a [`Hybrid`] key exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Classical {
+    X25519,
+    Ecdh(Curve),
+}
+
+impl Classical {
+    /// The Diffie-Hellman algorithm of this half.
+    pub const fn alg(self) -> KxAlg {
+        match self {
+            Classical::X25519 => KxAlg::X25519,
+            Classical::Ecdh(curve) => KxAlg::Ecdh(curve),
+        }
+    }
+
+    /// Length of its public value: 32 bytes for X25519, an uncompressed point (0x04, x, y)
+    /// otherwise (RFC 9846 §4.3.8.2).
+    pub const fn public_len(self) -> usize {
+        match self {
+            Classical::X25519 => 32,
+            Classical::Ecdh(curve) => 1 + 2 * curve.field_len(),
+        }
+    }
+}
+
+/// A hybrid key exchange: an ECDHE and an ML-KEM side by side, their shares and their secrets
+/// concatenated (the combiner of RFC 9954), the ML-KEM part first or second. The client's share is
+/// its ECDHE public value and its encapsulation key, the server's its ECDHE public value and the
+/// ciphertext, the secret the ECDHE secret and the ML-KEM key; each part keeps its own validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Hybrid {
+    pub classical: Classical,
+    pub kem: MlKemLevel,
+    /// whether the ML-KEM part comes first, in the shares and in the secret
+    pub kem_first: bool,
+}
+
+impl Hybrid {
+    pub const ALL: [Hybrid; 4] = [
+        Hybrid::X25519_MLKEM768,
+        Hybrid::SECP256R1_MLKEM768,
+        Hybrid::SECP384R1_MLKEM1024,
+        Hybrid::CURVESM2_MLKEM768,
+    ];
+    /// curveSM2MLKEM768 (draft-yang-tls-hybrid-sm2-mlkem-03 §2.3): the curveSM2 point first.
+    pub const CURVESM2_MLKEM768: Hybrid = Hybrid {
+        classical: Classical::Ecdh(Curve::Sm2),
+        kem: MlKemLevel::MlKem768,
+        kem_first: false,
+    };
+    /// SecP256r1MLKEM768 (RFC 10024 §4.1-4.3): the P-256 point first.
+    pub const SECP256R1_MLKEM768: Hybrid = Hybrid {
+        classical: Classical::Ecdh(Curve::P256),
+        kem: MlKemLevel::MlKem768,
+        kem_first: false,
+    };
+    /// SecP384r1MLKEM1024 (RFC 10024 §4.1-4.3): the P-384 point first.
+    pub const SECP384R1_MLKEM1024: Hybrid = Hybrid {
+        classical: Classical::Ecdh(Curve::P384),
+        kem: MlKemLevel::MlKem1024,
+        kem_first: false,
+    };
+    /// X25519MLKEM768 (RFC 10024 §4.1-4.3): ML-KEM-768 first, "for historical reasons".
+    pub const X25519_MLKEM768: Hybrid = Hybrid {
+        classical: Classical::X25519,
+        kem: MlKemLevel::MlKem768,
+        kem_first: true,
+    };
+
+    /// The two parts in their order.
+    pub fn join(self, kem: &[u8], classical: &[u8]) -> Vec<u8> {
+        if self.kem_first {
+            [kem, classical].concat()
+        } else {
+            [classical, kem].concat()
+        }
+    }
+
+    /// Where the ML-KEM part and the classical part are in a share whose ML-KEM part has `kem_len`
+    /// bytes: `(kem, classical)` ranges.
+    pub const fn ranges(self, kem_len: usize) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+        let classical_len = self.classical.public_len();
+        if self.kem_first {
+            (0..kem_len, kem_len..kem_len + classical_len)
+        } else {
+            (classical_len..classical_len + kem_len, 0..classical_len)
+        }
+    }
+
+    /// The `(kem, classical)` parts of `share`, whose ML-KEM part has `kem_len` bytes; an error
+    /// for a share of another length.
+    pub fn split(self, share: &[u8], kem_len: usize) -> CryptoResult<(&[u8], &[u8])> {
+        let (kem, classical) = self.ranges(kem_len);
+        if share.len() != kem_len + self.classical.public_len() {
+            return Err(CryptoError::new(format!(
+                "{self:?}: a share of {} bytes (expected {})",
+                share.len(),
+                kem_len + self.classical.public_len()
+            )));
+        }
+        Ok((&share[kem], &share[classical]))
+    }
+}
+
 /// A key-exchange algorithm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum KxAlg {
@@ -179,6 +311,7 @@ pub enum KxAlg {
     Ecdh(Curve),
     Ffdhe(FfdheGroup),
     MlKem(MlKemLevel),
+    Hybrid(Hybrid),
 }
 
 impl KxAlg {
@@ -200,7 +333,7 @@ impl KxAlg {
             }
             KxAlg::Ecdh(curve) => Some(curve.modulus()),
             KxAlg::Ffdhe(group) => Some(group.prime()),
-            KxAlg::MlKem(_) => None,
+            KxAlg::MlKem(_) | KxAlg::Hybrid(_) => None,
         }
     }
 
@@ -209,27 +342,52 @@ impl KxAlg {
         let mut all = vec![KxAlg::X25519, KxAlg::X448];
         all.extend(Curve::ALL.into_iter().map(KxAlg::Ecdh));
         all.extend(FfdheGroup::ALL.into_iter().map(KxAlg::Ffdhe));
-        all.extend(
-            [
-                MlKemLevel::MlKem512,
-                MlKemLevel::MlKem768,
-                MlKemLevel::MlKem1024,
-            ]
-            .into_iter()
-            .map(KxAlg::MlKem),
-        );
+        all.extend(MlKemLevel::ALL.into_iter().map(KxAlg::MlKem));
+        all.extend(Hybrid::ALL.into_iter().map(KxAlg::Hybrid));
         all
     }
 
-    /// Whether the server's share depends on the client's (a KEM) or not (Diffie-Hellman).
+    /// Whether the server's share depends on the client's (a KEM, a hybrid) or not
+    /// (Diffie-Hellman).
     pub const fn is_kem(self) -> bool {
-        matches!(self, KxAlg::MlKem(_))
+        matches!(self, KxAlg::MlKem(_) | KxAlg::Hybrid(_))
+    }
+
+    /// A KEM or a hybrid: the lengths of the client's share and of the server's share; `None` for
+    /// Diffie-Hellman.
+    pub const fn kem_share_lens(self) -> Option<(usize, usize)> {
+        match self {
+            KxAlg::MlKem(level) => Some((level.encapsulation_key_len(), level.ciphertext_len())),
+            KxAlg::Hybrid(h) => Some((
+                h.kem.encapsulation_key_len() + h.classical.public_len(),
+                h.kem.ciphertext_len() + h.classical.public_len(),
+            )),
+            _ => None,
+        }
+    }
+
+    /// A KEM or a hybrid: whether `share` is a client's share, that is, whether its ML-KEM part
+    /// passes the encapsulation key check of FIPS 203 §7.2: its type check (a length of 384k + 32
+    /// bytes, and the share the length of a client's) and its modulus check (each 12-bit
+    /// coefficient below q = 3329). False for Diffie-Hellman.
+    pub fn is_encapsulation_key(self, share: &[u8]) -> bool {
+        match self {
+            KxAlg::MlKem(level) => mlkem_check_encapsulation_key(level, share),
+            KxAlg::Hybrid(h) => h
+                .split(share, h.kem.encapsulation_key_len())
+                .is_ok_and(|(kem, _)| mlkem_check_encapsulation_key(h.kem, kem)),
+            _ => false,
+        }
     }
 
     /// The share the client sends: its public key, or its ML-KEM encapsulation key.
     pub fn client_share(self, seed: &[u8]) -> CryptoResult<Vec<u8>> {
         match self {
             KxAlg::MlKem(level) => mlkem_encapsulation_key(level, seed),
+            KxAlg::Hybrid(h) => Ok(h.join(
+                &mlkem_encapsulation_key(h.kem, seed)?,
+                &h.classical.alg().dh_public(seed)?,
+            )),
             _ => self.dh_public(seed),
         }
     }
@@ -237,7 +395,7 @@ impl KxAlg {
     /// The server's share given the client's, and the shared secret. Diffie-Hellman: the server's
     /// public key (independent of the client's share) and DH(server key, client share). ML-KEM:
     /// the ciphertext encapsulated to the client's key and the shared key, deterministic in `seed`
-    /// and in the client's share.
+    /// and in the client's share. A hybrid: both, each part in the order of the hybrid.
     pub fn server_share(
         self,
         seed: &[u8],
@@ -245,6 +403,17 @@ impl KxAlg {
     ) -> CryptoResult<(Vec<u8>, Vec<u8>)> {
         match self {
             KxAlg::MlKem(level) => mlkem_encapsulate(level, seed, client_share),
+            KxAlg::Hybrid(h) => {
+                let (kem, classical) = h.split(client_share, h.kem.encapsulation_key_len())?;
+                let (ciphertext, kem_secret) = mlkem_encapsulate(h.kem, seed, kem)?;
+                let alg = h.classical.alg();
+                let public = alg.dh_public(seed)?;
+                let classical_secret = alg.dh_agree(seed, classical)?;
+                Ok((
+                    h.join(&ciphertext, &public),
+                    h.join(&kem_secret, &classical_secret),
+                ))
+            }
             _ => Ok((self.dh_public(seed)?, self.dh_agree(seed, client_share)?)),
         }
     }
@@ -253,6 +422,12 @@ impl KxAlg {
     pub fn client_secret(self, seed: &[u8], server_share: &[u8]) -> CryptoResult<Vec<u8>> {
         match self {
             KxAlg::MlKem(level) => mlkem_decapsulate(level, seed, server_share),
+            KxAlg::Hybrid(h) => {
+                let (kem, classical) = h.split(server_share, h.kem.ciphertext_len())?;
+                let kem_secret = mlkem_decapsulate(h.kem, seed, kem)?;
+                let classical_secret = h.classical.alg().dh_agree(seed, classical)?;
+                Ok(h.join(&kem_secret, &classical_secret))
+            }
             _ => self.dh_agree(seed, server_share),
         }
     }
@@ -280,7 +455,9 @@ impl KxAlg {
                 with_curve!(curve, C => Ok(ec_secret::<C>(self, seed).to_bytes().to_vec()))
             }
             KxAlg::Ffdhe(_) => Ok(seed_bytes::<64>(self, seed).to_vec()),
-            KxAlg::MlKem(_) => Err(CryptoError::new(format!("{self:?} is a KEM"))),
+            KxAlg::MlKem(_) | KxAlg::Hybrid(_) => {
+                Err(CryptoError::new(format!("{self:?} is a KEM")))
+            }
         }
     }
 
@@ -302,7 +479,9 @@ impl KxAlg {
                     .to_vec())
             }),
             KxAlg::Ffdhe(group) => ff_public(&group.prime(), &[2], private),
-            KxAlg::MlKem(_) => Err(CryptoError::new(format!("{self:?} is a KEM"))),
+            KxAlg::MlKem(_) | KxAlg::Hybrid(_) => {
+                Err(CryptoError::new(format!("{self:?} is a KEM")))
+            }
         }
     }
 
@@ -331,7 +510,9 @@ impl KxAlg {
                 ecdh::<C>(curve, &ec_secret_of::<C>(curve, private)?, peer)
             }),
             KxAlg::Ffdhe(group) => ff_agree(&group.prime(), private, peer),
-            KxAlg::MlKem(_) => Err(CryptoError::new(format!("{self:?} is a KEM"))),
+            KxAlg::MlKem(_) | KxAlg::Hybrid(_) => {
+                Err(CryptoError::new(format!("{self:?} is a KEM")))
+            }
         }
     }
 }
@@ -548,6 +729,17 @@ fn mlkem_encapsulate(
         DetRng::new(b"tlspuffin ml-kem encapsulation", &[seed, client_share]).fill(&mut m);
         let (ct, shared) = ek.encapsulate_deterministic(&m.into());
         Ok((ct.to_vec(), shared.to_vec()))
+    })
+}
+
+/// The encapsulation key check of FIPS 203 §7.2 (type and modulus), which
+/// `EncapsulationKey::new` performs.
+fn mlkem_check_encapsulation_key(level: MlKemLevel, share: &[u8]) -> bool {
+    with_mlkem!(level, P => {
+        let Ok(key) = share.try_into() else {
+            return false;
+        };
+        ml_kem::EncapsulationKey::<P>::new(&key).is_ok()
     })
 }
 

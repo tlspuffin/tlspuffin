@@ -276,7 +276,7 @@ mod tests {
                     KxAlg::Ecdh(_) => {
                         !matches!(variant, KeyShareVariant::One | KeyShareVariant::PMinusOne)
                     }
-                    KxAlg::MlKem(_) => unreachable!(),
+                    KxAlg::MlKem(_) | KxAlg::Hybrid(_) => unreachable!(),
                 };
                 assert_eq!(value.is_ok(), fits, "{group:?} {variant:?}");
                 let Ok(value) = value else { continue };
