@@ -720,7 +720,13 @@ enum_builder! {
         TLS_DHE_PSK_WITH_CHACHA20_POLY1305_SHA256 => 0xccad,
         TLS_RSA_PSK_WITH_CHACHA20_POLY1305_SHA256 => 0xccae,
         SSL_RSA_FIPS_WITH_DES_CBC_SHA => 0xfefe,
-        SSL_RSA_FIPS_WITH_3DES_EDE_CBC_SHA => 0xfeff
+        SSL_RSA_FIPS_WITH_3DES_EDE_CBC_SHA => 0xfeff,
+        // TLS 1.3 suites outside 0x13xx, at the end: the serde indices of the variants above stay
+        // (RFC 8998 §2: SM4 with SM3; RFC 9150 §4: integrity only)
+        TLS_SM4_GCM_SM3 => 0x00c6,
+        TLS_SM4_CCM_SM3 => 0x00c7,
+        TLS_SHA256_SHA256 => 0xc0b4,
+        TLS_SHA384_SHA384 => 0xc0b5
     }
 }
 
