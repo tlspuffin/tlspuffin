@@ -89,6 +89,59 @@ fn certificate_verify_content_follows_the_suite() {
     .is_err());
 }
 
+/// A private key of the algorithm of `scheme` (of its curve for ECDSA).
+fn key_of_scheme(scheme: SignatureScheme) -> Vec<u8> {
+    use crate::static_certs::*;
+    use SignatureScheme as S;
+    match scheme {
+        S::ECDSA_NISTP256_SHA256 | S::ECDSA_SHA1_Legacy => RANDOM_EC_PRIVATE_KEY_PKCS8.1,
+        S::ECDSA_NISTP384_SHA384 => ECDSA_P384_PRIVATE_KEY.1,
+        S::ECDSA_NISTP521_SHA512 => ECDSA_P521_PRIVATE_KEY.1,
+        S::ED25519 => ED25519_PRIVATE_KEY.1,
+        S::ED448 => ED448_PRIVATE_KEY.1,
+        S::RSA_PSS_PSS_SHA256 | S::RSA_PSS_PSS_SHA384 | S::RSA_PSS_PSS_SHA512 => {
+            RSA_PSS_PRIVATE_KEY.1
+        }
+        S::ECDSA_BRAINPOOLP256R1TLS13_SHA256 => BRAINPOOL_P256_PRIVATE_KEY.1,
+        S::ECDSA_BRAINPOOLP384R1TLS13_SHA384 => BRAINPOOL_P384_PRIVATE_KEY.1,
+        S::ECDSA_BRAINPOOLP512R1TLS13_SHA512 => BRAINPOOL_P512_PRIVATE_KEY.1,
+        S::SM2SIG_SM3 => SM2_PRIVATE_KEY.1,
+        _ => ALICE_PRIVATE_KEY.1,
+    }
+    .to_vec()
+}
+
+/// An ECDSA scheme signs over the curve of its key with its hash: ecdsa_secp256r1_sha256 with a
+/// P-384 key is ECDSA over P-384 with SHA-256 (in TLS 1.3, a signature a peer must refuse; in
+/// TLS 1.2, a valid one), a brainpool scheme with a P-256 key ECDSA over P-256.
+#[test_log::test]
+fn ecdsa_signs_over_the_curve_of_its_key() {
+    use crate::tls::crypto::kx::Curve;
+    use crate::tls::crypto::sign::{sign, SigAlg};
+    let data = b"signed content".to_vec();
+    let p384 = key_of_scheme(SignatureScheme::ECDSA_NISTP384_SHA384);
+    assert_eq!(
+        fn_sign(&SignatureScheme::ECDSA_NISTP256_SHA256, &p384, &data).unwrap(),
+        sign(SigAlg::Ecdsa(Curve::P384, HashAlg::Sha256), &p384, &data).unwrap()
+    );
+    let p256 = key_of_scheme(SignatureScheme::ECDSA_NISTP256_SHA256);
+    assert_eq!(
+        fn_sign(
+            &SignatureScheme::ECDSA_BRAINPOOLP512R1TLS13_SHA512,
+            &p256,
+            &data
+        )
+        .unwrap(),
+        sign(SigAlg::Ecdsa(Curve::P256, HashAlg::Sha512), &p256, &data).unwrap()
+    );
+    // a raw scalar names no curve: the scheme's
+    let scalar = vec![0x2a; 48];
+    assert_eq!(
+        fn_sign(&SignatureScheme::ECDSA_NISTP384_SHA384, &scalar, &data).unwrap(),
+        sign(SigAlg::Ecdsa(Curve::P384, HashAlg::Sha384), &scalar, &data).unwrap()
+    );
+}
+
 /// fn_sign computes every scheme of the table, the same signature each time; the deprecated
 /// symbols are fn_sign over the content of the hash the transcript names.
 #[test_log::test]
@@ -97,15 +150,17 @@ fn sign_every_scheme_deterministically() {
     let ec = fn_random_ec_key().unwrap();
     let data = b"signed content".to_vec();
     for (scheme, _) in SCHEMES {
-        let key = if *scheme == SignatureScheme::ECDSA_NISTP256_SHA256 {
+        let key = key_of_scheme(*scheme);
+        let sig = fn_sign(scheme, &key, &data)
+            .unwrap_or_else(|e| panic!("{scheme:?}: {e}"));
+        assert_eq!(sig, fn_sign(scheme, &key, &data).unwrap(), "{scheme:?}");
+        // a key of another algorithm is an error, not a panic (not of the length of a raw
+        // scalar: a 48-byte Ed25519 PKCS#8 key is one of P-384)
+        let other = if key == rsa || key == key_of_scheme(SignatureScheme::RSA_PSS_PSS_SHA256) {
             &ec
         } else {
             &rsa
         };
-        let sig = fn_sign(scheme, key, &data).unwrap();
-        assert_eq!(sig, fn_sign(scheme, key, &data).unwrap(), "{scheme:?}");
-        // a key of another algorithm is an error, not a panic
-        let other = if key == &ec { &rsa } else { &ec };
         assert!(fn_sign(scheme, other, &data).is_err(), "{scheme:?}");
     }
     assert!(fn_sign(&SignatureScheme::Unknown(0x0100), &rsa, &data).is_err());

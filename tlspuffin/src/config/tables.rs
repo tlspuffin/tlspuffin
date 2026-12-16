@@ -266,6 +266,19 @@ pub static SIGNATURE_SCHEMES: &[NameRow<SignatureScheme>] = rows! { SignatureSch
     RSA_PSS_SHA512, c"rsa_pss_rsae_sha512", Some(c"RSA-PSS+SHA512");
     ED25519, c"ed25519", Some(c"ED25519");
     ED448, c"ed448", Some(c"ED448");
+    // wolfSSL's "PSS+SHA256", like its "RSA-PSS+SHA256", sets rsa_pss_rsae_sha256 and
+    // rsa_pss_pss_sha256 at once (SetSuitesHashSigAlgo): it cannot set one without the other
+    RSA_PSS_PSS_SHA256, c"rsa_pss_pss_sha256", Some(c"PSS+SHA256");
+    RSA_PSS_PSS_SHA384, c"rsa_pss_pss_sha384", Some(c"PSS+SHA384");
+    RSA_PSS_PSS_SHA512, c"rsa_pss_pss_sha512", Some(c"PSS+SHA512");
+    // OpenSSL < 4 names them ecdsa_brainpoolP256r1_sha256 (its harness renames them)
+    ECDSA_BRAINPOOLP256R1TLS13_SHA256, c"ecdsa_brainpoolP256r1tls13_sha256", Some(c"ECDSA-BRAINPOOL+SHA256");
+    ECDSA_BRAINPOOLP384R1TLS13_SHA384, c"ecdsa_brainpoolP384r1tls13_sha384", Some(c"ECDSA-BRAINPOOL+SHA384");
+    ECDSA_BRAINPOOLP512R1TLS13_SHA512, c"ecdsa_brainpoolP512r1tls13_sha512", Some(c"ECDSA-BRAINPOOL+SHA512");
+    SM2SIG_SM3, c"sm2sig_sm3", Some(c"SM2+SM3");
+    RSA_PKCS1_SHA256_LEGACY, c"rsa_pkcs1_sha256_legacy", None;
+    RSA_PKCS1_SHA384_LEGACY, c"rsa_pkcs1_sha384_legacy", None;
+    RSA_PKCS1_SHA512_LEGACY, c"rsa_pkcs1_sha512_legacy", None;
 };
 
 /// The maximum fragment lengths of RFC 6066 §4 (its names; alias: the number of bytes).

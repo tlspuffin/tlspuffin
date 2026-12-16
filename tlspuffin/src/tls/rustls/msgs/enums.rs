@@ -789,6 +789,9 @@ enum_builder! {
     /// The `SignatureScheme` TLS protocol enum.
     ///
     /// Values in this enum are taken from the various RFCs covering TLS, and are listed by IANA. The `Unknown` item is used when processing unrecognised ordinals.
+    /// RFC 9846 §4.3.3; RSASSA-PSS of an RSASSA-PSS key (`rsa_pss_pss_*`); ECDSA over the
+    /// brainpool curves in TLS 1.3 (RFC 8734); SM2 with SM3 (RFC 8998); RSASSA-PKCS1-v1_5 in the
+    /// CertificateVerify of a TLS 1.3 client (`rsa_pkcs1_*_legacy`, RFC 9963).
     @U16
     EnumName: SignatureScheme;
     EnumVal{
@@ -804,7 +807,18 @@ enum_builder! {
         RSA_PSS_SHA384 => 0x0805,
         RSA_PSS_SHA512 => 0x0806,
         ED25519 => 0x0807,
-        ED448 => 0x0808
+        ED448 => 0x0808,
+        // after the values above, so that they keep their index (serde)
+        RSA_PSS_PSS_SHA256 => 0x0809,
+        RSA_PSS_PSS_SHA384 => 0x080a,
+        RSA_PSS_PSS_SHA512 => 0x080b,
+        ECDSA_BRAINPOOLP256R1TLS13_SHA256 => 0x081a,
+        ECDSA_BRAINPOOLP384R1TLS13_SHA384 => 0x081b,
+        ECDSA_BRAINPOOLP512R1TLS13_SHA512 => 0x081c,
+        SM2SIG_SM3 => 0x0708,
+        RSA_PKCS1_SHA256_LEGACY => 0x0420,
+        RSA_PKCS1_SHA384_LEGACY => 0x0520,
+        RSA_PKCS1_SHA512_LEGACY => 0x0620
     }
 }
 

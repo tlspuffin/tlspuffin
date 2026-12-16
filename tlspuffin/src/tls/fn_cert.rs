@@ -7,6 +7,7 @@ use crate::static_certs::{
     RANDOM_EC_PRIVATE_KEY_PKCS8,
 };
 use crate::tls::crypto;
+use crate::tls::crypto::sign::SigAlg;
 use crate::tls::crypto_tables::{sig_alg, SuiteParams};
 use crate::tls::rustls::hash_hs::HandshakeHash;
 use crate::tls::rustls::key::Certificate;
@@ -95,8 +96,9 @@ pub fn fn_eve_pkcs1_signature() -> Result<Vec<u8>, FnError> {
 
 /// `sign(scheme, key, data)`: the signature of `data` with the private key `key` (DER: PKCS#8,
 /// PKCS#1 for RSA, SEC1 for EC) in the scheme `scheme`, for every scheme the mapper computes
-/// ([`crate::tls::crypto_tables::SCHEMES`]). Deterministic: the same signature wherever a trace
-/// refers to it. What is signed depends on the message ([`fn_certificate_verify_content13`],
+/// ([`crate::tls::crypto_tables::SCHEMES`]). An ECDSA scheme signs over the curve of `key` (the
+/// scheme's for a raw scalar) with the hash of the scheme. Deterministic: the same signature
+/// wherever a trace refers to it. What is signed depends on the message ([`fn_certificate_verify_content13`],
 /// [`fn_server_key_exchange_signed_content12`](super::fn_server_key_exchange_signed_content12)),
 /// not on this function.
 pub fn fn_sign(
@@ -104,7 +106,13 @@ pub fn fn_sign(
     key: &Vec<u8>,
     data: &Vec<u8>,
 ) -> Result<Vec<u8>, FnError> {
-    Ok(crypto::sign::sign(sig_alg(scheme)?, key, data)?)
+    let alg = match sig_alg(scheme)? {
+        SigAlg::Ecdsa(curve, hash) => {
+            SigAlg::Ecdsa(crypto::sign::ec_curve_of_key(key).unwrap_or(curve), hash)
+        }
+        alg => alg,
+    };
+    Ok(crypto::sign::sign(alg, key, data)?)
 }
 
 /// What a TLS 1.3 CertificateVerify signs (RFC 9846 §4.5.2): 64 spaces, the context string of the
