@@ -99,6 +99,12 @@ from 5.8.0 on; from 5.9.0 on also `--enable-tls-mlkem-standalone`, without which
 TLS group). curveSM2 comes with `sm`. `no-curve448`, `no-ffdhe`, `no-brainpool` or `no-mlkem`
 builds without them.
 
+Its options of the signature schemes, on by default: `ed25519` (`--enable-ed25519`) and `ed448`
+(`--enable-ed448`, from 4.5.0 on: 4.4.0 has the option, but its compatibility layer does not
+compile with it). Ed448 needs SHAKE256: the builder enables SHA-3 with `ed448` or `mlkem`, and
+disables it otherwise. `sm2sig_sm3` comes with `sm`, the brainpool schemes of TLS 1.3 with
+`brainpool` (from 5.9.0 on).
+
 :::tip[wrapper script]
 
 To avoid complex calls to `cargo` and for historical reasons, we provide a wrapper script to run `mk_vendor` directly from the puffin repository toplevel:

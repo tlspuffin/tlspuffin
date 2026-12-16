@@ -279,8 +279,10 @@ static int extract_current_transcript(AGENT agent, unsigned char *buffer, int bu
 // wolfSSL stores sigAlgo and hashAlgo separately; the wire encoding mirrors
 // wolfSSL's EncodeSigAlg() in tls13.c:
 //   rsa_pss_sa_algo (8) : wire = (8 << 8) | hashAlgo  → 0x0804/05/06
+//   rsa_pss_pss_algo (10): wire = (8 << 8) | (hashAlgo + 5) → 0x0809/0a/0b
 //   ed25519_sa_algo (9) : wire = 0x0807
 //   ed448_sa_algo  (11) : wire = 0x0808
+//   sm2_sa_algo    (17) : wire = 0x0708
 //   default (ECDSA=3, RSA-PKCS1=1): wire = (hashAlgo << 8) | sigAlgo
 // Field location changed between versions: Suites (< 5.6) → Options (>= 5.6).
 // The SignatureScheme of a signature algorithm and hash algorithm of wolfSSL, 0 if none.
@@ -293,11 +295,17 @@ static int wire_value(byte sigAlgo, byte hashAlgo)
     {
     case rsa_pss_sa_algo: /* 8 → 0x0804 / 0x0805 / 0x0806 */
         return (sigAlgo << 8) | hashAlgo;
+    case rsa_pss_pss_algo: /* 10 (a peer's TLS 1.2 signature) → 0x0809 / 0x080a / 0x080b */
+        return (rsa_pss_sa_algo << 8) | (hashAlgo + (pss_sha256 - sha256_mac));
     case ed25519_sa_algo: /* 9 → 0x0807 */
         return 0x0807;
 #if LIBWOLFSSL_VERSION_HEX >= 0x04004000
     case ed448_sa_algo: /* 11 → 0x0808 */
         return 0x0808;
+#endif
+#if defined(WOLFSSL_SM2) && defined(WOLFSSL_SM3)
+    case sm2_sa_algo: /* 17 → 0x0708 (RFC 8998) */
+        return 0x0708;
 #endif
     default: /* ecc_dsa_sa_algo=3, rsa_sa_algo=1 → (hashAlgo<<8)|sigAlgo */
         return (hashAlgo << 8) | sigAlgo;
@@ -318,7 +326,64 @@ static int wolfssl_get_sig_wire_value(WOLFSSL *ssl)
     hashAlgo = ssl->suites->hashAlgo;
 #endif
 
-    return wire_value(sigAlgo, hashAlgo);
+    int wire = wire_value(sigAlgo, hashAlgo);
+#if LIBWOLFSSL_VERSION_HEX >= 0x05009000
+    // TLS 1.3 from 5.9.0 on (tls13.c, EncodeSigAlg): ECDSA over a brainpool key under the
+    // scheme of its curve (RFC 8734), RSASSA-PSS of an RSASSA-PSS key under rsa_pss_pss_* when the
+    // peer offered it; TLS 1.2 (internal.c) keeps the codes above
+    if (ssl->version.minor == TLSv1_3_MINOR)
+    {
+#if defined(HAVE_ECC) && defined(HAVE_ECC_BRAINPOOL)
+        if (sigAlgo == ecc_dsa_sa_algo)
+        {
+            switch (ssl->pkCurveOID)
+            {
+            case ECC_BRAINPOOLP256R1_OID:
+                wire = 0x081a;
+                break;
+            case ECC_BRAINPOOLP384R1_OID:
+                wire = 0x081b;
+                break;
+            case ECC_BRAINPOOLP512R1_OID:
+                wire = 0x081c;
+                break;
+            default:
+                break;
+            }
+        }
+#endif
+#if !defined(NO_RSA) && defined(WC_RSA_PSS)
+        if (sigAlgo == rsa_pss_sa_algo && ssl->useRsaPss &&
+            (ssl->pssAlgo & (1U << hashAlgo)) != 0U && sha256_mac <= hashAlgo &&
+            hashAlgo <= sha512_mac)
+        {
+            wire = (rsa_pss_sa_algo << 8) | PSS_RSAE_TO_PSS_PSS(hashAlgo);
+        }
+#endif
+    }
+#endif
+    return wire;
+}
+
+// The DER of the certificate of its peer that `ssl` holds, when wolfSSL_get_peer_certificate gives
+// none: it decodes the certificate again (wolfSSL_X509_dup), which fails for some it accepted
+// (measured: an Ed25519 or Ed448 certificate on 5.8.4). False if `ssl` holds none.
+static bool peer_cert_der(WOLFSSL *ssl, const unsigned char **der, int *length)
+{
+#ifdef KEEP_PEER_CERT
+    const DerBuffer *held = ssl->peerCert.derCert;
+    if (held != NULL && held->buffer != NULL && held->length > 0)
+    {
+        *der = held->buffer;
+        *length = (int)held->length;
+        return true;
+    }
+#else
+    (void)ssl;
+#endif
+    *der = NULL;
+    *length = 0;
+    return false;
 }
 
 // Populate a pre-allocated Claim structure from the current wolfSSL state
@@ -479,6 +544,8 @@ static void fill_claim(AGENT agent, struct Claim *claim)
     // peer cert
     claim->peer_cert.key_length = 0;
     claim->peer_cert.data_length = 0;
+    const unsigned char *peer_der = NULL;
+    int peer_der_length = 0;
     WOLFSSL_X509 *peer_cert = wolfSSL_get_peer_certificate(agent->ssl);
     if (peer_cert != NULL)
     {
@@ -515,9 +582,11 @@ static void fill_claim(AGENT agent, struct Claim *claim)
         }
         wolfSSL_X509_free(peer_cert);
     }
-    else
+    else if (peer_cert_der(agent->ssl, &peer_der, &peer_der_length))
     {
-        //_log(PUFFIN.warn, "wolfSSL_get_peer_certificate return NULL");
+        // wolfSSL holds the certificate but cannot decode it again (see peer_cert_der)
+        claim->peer_cert.data_length = MIN(peer_der_length, CLAIM_MAX_CERTIFICATE_LENGTH);
+        memcpy(claim->peer_cert.data, peer_der, claim->peer_cert.data_length);
     }
 
     // the secrets of wolfSSL are SECRET_LEN (48) bytes long, those of the claims
@@ -747,11 +816,17 @@ static void fill_done_claim(AGENT agent, struct Claim *claim)
     {
         WOLFSSL_X509 *peer_cert = wolfSSL_get_peer_certificate(ssl);
         int length = 0;
+        const unsigned char *der = NULL;
         if (peer_cert != NULL)
         {
             wolfSSL_X509_get_der(peer_cert, &length);
         }
-        if (peer_cert == NULL || (length > 0 && length <= CLAIM_MAX_CERTIFICATE_LENGTH))
+        else if (peer_cert_der(ssl, &der, &length))
+        {
+            peer_cert = NULL;
+        }
+        if ((peer_cert == NULL && length == 0) ||
+            (length > 0 && length <= CLAIM_MAX_CERTIFICATE_LENGTH))
         {
             present |= CLAIM_FIELD_BIT(CLAIM_FIELD_PEER_CERT);
         }
@@ -2109,6 +2184,7 @@ static AGENT wolfssl_create_agent(TLS_AGENT_DESCRIPTOR const *descriptor,
     {
         wolfSSL_CTX_set_verify(agent->ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
 
+        size_t trusted = 0;
         for (size_t i = 0; i < descriptor->store_length; ++i)
         {
             int_retval = wolfSSL_CTX_load_verify_buffer(agent->ctx,
@@ -2117,10 +2193,17 @@ static AGENT wolfssl_create_agent(TLS_AGENT_DESCRIPTOR const *descriptor,
                                                         SSL_FILETYPE_PEM);
             if (int_retval != WOLFSSL_SUCCESS)
             {
-                break;
+                // a certificate the library cannot read (a key or signature algorithm it was
+                // built without): it cannot trust it, the others stay
+                _log(PUFFIN.warn,
+                     "trust store: the library cannot read certificate %zu (%d), left out",
+                     i,
+                     int_retval);
+                continue;
             }
+            ++trusted;
         }
-        if (int_retval != WOLFSSL_SUCCESS)
+        if (descriptor->store_length > 0 && trusted == 0)
         {
             snprintf(error_msg, 128, "wolfssl setting store failed: %d", int_retval);
             goto ERROR__wolfssl_create_agent;
@@ -2133,43 +2216,15 @@ static AGENT wolfssl_create_agent(TLS_AGENT_DESCRIPTOR const *descriptor,
 
     if (is_server || descriptor->client_authentication)
     {
-        // wolfSSL < 5.0 stores the X509 given to wolfSSL_CTX_use_certificate in ctx->ourCert
-        // without taking a reference: freeing it leaves a dangling pointer that
-        // wolfSSL_get_certificate returns in fill_claim (use-after-free). The certificate is
-        // therefore loaded from its buffer, so wolfSSL builds and owns its own copy.
-#if LIBWOLFSSL_VERSION_HEX >= 0x05000000
-        WOLFSSL_X509 *x509 = NULL;
-        WOLFSSL_BIO *bio = wolfSSL_BIO_new(wolfSSL_BIO_s_mem());
-        if (bio == NULL)
-        {
-            snprintf(error_msg, 128, "wolfssl use certificat failed: %d", int_retval);
-            goto ERROR__wolfssl_create_agent;
-        }
-        int_retval = wolfSSL_BIO_write(bio, descriptor->cert->bytes, descriptor->cert->length);
-        if (int_retval != descriptor->cert->length)
-        {
-            snprintf(error_msg,
-                     128,
-                     "wolfSSL_BIO_write failed to write descriptor->cert: %d",
-                     int_retval);
-            wolfSSL_BIO_free(bio);
-            goto ERROR__wolfssl_create_agent;
-        }
-        x509 = wolfSSL_PEM_read_bio_X509(bio, NULL, NULL, NULL);
-        wolfSSL_BIO_free(bio);
-        if (x509 == NULL)
-        {
-            snprintf(error_msg, 128, "wolfSSL_PEM_read_bio_X509 failed to create certificat");
-            goto ERROR__wolfssl_create_agent;
-        }
-        int_retval = wolfSSL_CTX_use_certificate(agent->ctx, x509);
-        wolfSSL_X509_free(x509);
-#else
+        // From its buffer, as an application loads it: wolfSSL_CTX_use_certificate (an X509) sets
+        // neither the curve of the key (ctx->pkCurveOID, which chooses the scheme of a brainpool,
+        // Ed25519 or Ed448 key: MatchSigAlgo) on 5.9.4, nor, before 5.0, a reference to the X509
+        // it keeps (a use-after-free in fill_claim). wolfSSL_get_certificate makes the X509 of the
+        // claims from the buffer.
         int_retval = wolfSSL_CTX_use_certificate_buffer(agent->ctx,
                                                         descriptor->cert->bytes,
                                                         descriptor->cert->length,
                                                         SSL_FILETYPE_PEM);
-#endif
         if (int_retval != WOLFSSL_SUCCESS)
         {
             snprintf(error_msg, 128, "wolfssl use certificat failed: %d", int_retval);

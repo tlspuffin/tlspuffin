@@ -99,6 +99,12 @@ set(allow_setting_tls13_ciphers yes)
 if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "3.6.0")
   set(allow_setting_security_level yes)
 endif()
+# Signature schemes besides RSA and ECDSA (ssl/ssl_sigalgs.c, ChangeLog): the RSASSA-PSS keys
+# (rsa_pss_pss_*) from 4.3.0 on; neither ed25519 nor ed448 (libcrypto has them, libssl does not:
+# openbsd/src included), nor a brainpool scheme of TLS 1.3, nor SM2
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "4.3.0")
+  set(sigalg_rsa_pss_pss yes)
+endif()
 # Key-exchange groups: the curves 1 to 29 of ssl/t1_lib.c, brainpoolP256/384/512r1 (RFC 7027) among
 # them; neither X448 nor an FFDHE group (tlsfuzzer's TLS 1.3 FFDHE and X448 tests are among the
 # "unsupported" ones of regress/lib/libssl/tlsfuzzer, master included), nor curveSM2

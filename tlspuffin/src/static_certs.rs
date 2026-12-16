@@ -62,3 +62,64 @@ pub const RANDOM_EC_CERT: PEMDER = (
     include_str!("../assets/random-ec.pem"),
     include_bytes!("../assets/random-ec.der"),
 );
+
+/// The identity `$name` of `assets/generate-identities.sh`: its certificate, its private key
+/// (PKCS#8) and its public key (SubjectPublicKeyInfo, DER).
+macro_rules! identity_files {
+    ($cert:ident, $key:ident, $spki:ident, $name:literal) => {
+        #[doc = concat!("Certificate of the identity ", $name, " (self-signed)")]
+        pub const $cert: PEMDER = (
+            include_str!(concat!("../assets/", $name, ".pem")),
+            include_bytes!(concat!("../assets/", $name, ".der")),
+        );
+        #[doc = concat!("Private key of the identity ", $name, " (PKCS#8)")]
+        pub const $key: PEMDER = (
+            include_str!(concat!("../assets/", $name, "-key.pem")),
+            include_bytes!(concat!("../assets/", $name, "-key.der")),
+        );
+        #[doc = concat!("Public key of the identity ", $name, " (SubjectPublicKeyInfo)")]
+        pub const $spki: &[u8] = include_bytes!(concat!("../assets/", $name, "-spki.der"));
+    };
+}
+
+identity_files!(RSA_PSS_CERT, RSA_PSS_PRIVATE_KEY, RSA_PSS_SPKI, "rsa-pss");
+identity_files!(
+    ECDSA_P384_CERT,
+    ECDSA_P384_PRIVATE_KEY,
+    ECDSA_P384_SPKI,
+    "ecdsa-p384"
+);
+identity_files!(
+    ECDSA_P521_CERT,
+    ECDSA_P521_PRIVATE_KEY,
+    ECDSA_P521_SPKI,
+    "ecdsa-p521"
+);
+identity_files!(ED25519_CERT, ED25519_PRIVATE_KEY, ED25519_SPKI, "ed25519");
+identity_files!(ED448_CERT, ED448_PRIVATE_KEY, ED448_SPKI, "ed448");
+identity_files!(
+    BRAINPOOL_P256_CERT,
+    BRAINPOOL_P256_PRIVATE_KEY,
+    BRAINPOOL_P256_SPKI,
+    "brainpool-p256"
+);
+identity_files!(
+    BRAINPOOL_P384_CERT,
+    BRAINPOOL_P384_PRIVATE_KEY,
+    BRAINPOOL_P384_SPKI,
+    "brainpool-p384"
+);
+identity_files!(
+    BRAINPOOL_P512_CERT,
+    BRAINPOOL_P512_PRIVATE_KEY,
+    BRAINPOOL_P512_SPKI,
+    "brainpool-p512"
+);
+identity_files!(SM2_CERT, SM2_PRIVATE_KEY, SM2_SPKI, "sm2");
+
+/// Public keys of the identities of `assets/generate.sh` (SubjectPublicKeyInfo, DER), read from
+/// their certificates.
+pub const ALICE_SPKI: &[u8] = include_bytes!("../assets/alice-spki.der");
+pub const BOB_SPKI: &[u8] = include_bytes!("../assets/bob-spki.der");
+pub const EVE_SPKI: &[u8] = include_bytes!("../assets/eve-spki.der");
+pub const RANDOM_EC_SPKI: &[u8] = include_bytes!("../assets/random-ec-spki.der");

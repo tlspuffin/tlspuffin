@@ -102,6 +102,15 @@ else()
   set(allow_setting_tls13_ciphers no)
 endif()
 set(allow_setting_sigalgs yes)
+# Signature schemes (include/openssl/ssl.h, ssl/ssl_privkey.cc): ed25519 in every commit; neither
+# ed448, nor an RSASSA-PSS key, nor a brainpool scheme, nor SM2 (main included);
+# rsa_pkcs1_sha256_legacy (RFC 9963, a client's CertificateVerify in TLS 1.3) in every dated
+# release from 0.20240913.0 on (the first one), not in the 1.1.1g+git.… commits
+set(sigalg_ed25519 yes)
+if((VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "0.20240913.0" AND VENDOR_VERSION_ORDER VERSION_LESS "1")
+   OR VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "999999")
+  set(sigalg_rsa_legacy13 yes)
+endif()
 # ML-KEM groups (include/openssl/ssl.h of the tags): X25519MLKEM768 in every dated release from
 # 0.20240913.0 on (the first one checked), MLKEM1024 from 0.20250818.0 on (not in 0.20250807.0);
 # the 1.1.1g+git.… commits have the draft Kyber only, which the model does not compute

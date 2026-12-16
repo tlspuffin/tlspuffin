@@ -31,12 +31,12 @@ use serde::ser::SerializeTuple;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub use self::options::{
-    Choice, CipherSuites12, CipherSuites13, CodePoint, Groups, ListSetting, ListSpec,
+    Choice, CipherSuites12, CipherSuites13, CodePoint, Groups, Identities, ListSetting, ListSpec,
     MaxFragmentLengths, OptionInfo, Roles, SignatureSchemes, ValueSpec,
 };
 use crate::protocol::{AgentType, TLSVersion};
 use crate::tls::rustls::msgs::enums::{
-    CipherSuite, MaxFragmentLength, NamedGroup, SignatureScheme,
+    CipherSuite, Identity, MaxFragmentLength, NamedGroup, SignatureScheme,
 };
 
 /// The first element of a serialized configuration: the format. The configurations serialized
@@ -475,6 +475,12 @@ tls_config! {
         13 => security_level: SecurityLevel = SecurityLevel::Default,
             kind = choice, roles = Both, reuse = true, c = true,
             capability = Some("allow_setting_security_level");
+        /// The identities of the agent, a certificate and its private key each
+        /// ([`crate::identities`]); default: the identity of its role (Alice for a server, Bob for
+        /// a client). The agent presents the first of the list (13b: chooses among them). Not
+        /// passed as a list: the harness receives the certificate and the key of that identity.
+        14 => identities: ListSetting<Identity> = ListSetting::Default,
+            kind = list(Identities), roles = Both, reuse = true, c = false, capability = None;
     }
 }
 

@@ -127,6 +127,18 @@ pub const SUITES: &[SuiteParams] = &[
         AeadAlg::Aes256Gcm,
     ),
     tls12_chacha(CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256),
+    // the same with an ECDSA or EdDSA certificate (RFC 8422 §6, RFC 8422 §5.1.3)
+    tls12_gcm(
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        HashAlg::Sha256,
+        AeadAlg::Aes128Gcm,
+    ),
+    tls12_gcm(
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        HashAlg::Sha384,
+        AeadAlg::Aes256Gcm,
+    ),
+    tls12_chacha(CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256),
 ];
 
 impl SuiteParams {
@@ -226,7 +238,10 @@ pub fn kx_alg(group: &NamedGroup) -> Result<KxAlg, FnError> {
         .ok_or_else(|| FnError::Crypto(format!("Unable to find named group {group:?}")))
 }
 
-/// The signatures the mapper computes, by scheme (RFC 9846 §4.3.3).
+/// The signatures the mapper computes, by scheme (RFC 9846 §4.3.3). The curve of an ECDSA row is
+/// the scheme's in TLS 1.3; [`fn_sign`](super::fn_sign) signs with the curve of the key it is
+/// given (TLS 1.2 binds no curve to the scheme, and a signature of another curve than its TLS 1.3
+/// scheme's is a case of its own).
 pub const SCHEMES: &[(SignatureScheme, SigAlg)] = &[
     (
         SignatureScheme::RSA_PKCS1_SHA256,
@@ -255,6 +270,67 @@ pub const SCHEMES: &[(SignatureScheme, SigAlg)] = &[
     (
         SignatureScheme::ECDSA_NISTP256_SHA256,
         SigAlg::Ecdsa(Curve::P256, HashAlg::Sha256),
+    ),
+    (
+        SignatureScheme::ECDSA_NISTP384_SHA384,
+        SigAlg::Ecdsa(Curve::P384, HashAlg::Sha384),
+    ),
+    (
+        SignatureScheme::ECDSA_NISTP521_SHA512,
+        SigAlg::Ecdsa(Curve::P521, HashAlg::Sha512),
+    ),
+    (SignatureScheme::ED25519, SigAlg::Ed25519),
+    (SignatureScheme::ED448, SigAlg::Ed448),
+    // RSASSA-PSS of an RSASSA-PSS key: the same signature as rsa_pss_rsae_*, the key differs
+    (
+        SignatureScheme::RSA_PSS_PSS_SHA256,
+        SigAlg::RsaPss(HashAlg::Sha256),
+    ),
+    (
+        SignatureScheme::RSA_PSS_PSS_SHA384,
+        SigAlg::RsaPss(HashAlg::Sha384),
+    ),
+    (
+        SignatureScheme::RSA_PSS_PSS_SHA512,
+        SigAlg::RsaPss(HashAlg::Sha512),
+    ),
+    // RFC 8734
+    (
+        SignatureScheme::ECDSA_BRAINPOOLP256R1TLS13_SHA256,
+        SigAlg::Ecdsa(Curve::BrainpoolP256r1, HashAlg::Sha256),
+    ),
+    (
+        SignatureScheme::ECDSA_BRAINPOOLP384R1TLS13_SHA384,
+        SigAlg::Ecdsa(Curve::BrainpoolP384r1, HashAlg::Sha384),
+    ),
+    (
+        SignatureScheme::ECDSA_BRAINPOOLP512R1TLS13_SHA512,
+        SigAlg::Ecdsa(Curve::BrainpoolP512r1, HashAlg::Sha512),
+    ),
+    // RFC 8998: the identifier of the CertificateVerify (crypto::sign::SM2_TLS13_DISTID)
+    (SignatureScheme::SM2SIG_SM3, SigAlg::Sm2Sm3),
+    // RFC 9963: RSASSA-PKCS1-v1_5 in the CertificateVerify of a TLS 1.3 client
+    (
+        SignatureScheme::RSA_PKCS1_SHA256_LEGACY,
+        SigAlg::RsaPkcs1(HashAlg::Sha256),
+    ),
+    (
+        SignatureScheme::RSA_PKCS1_SHA384_LEGACY,
+        SigAlg::RsaPkcs1(HashAlg::Sha384),
+    ),
+    (
+        SignatureScheme::RSA_PKCS1_SHA512_LEGACY,
+        SigAlg::RsaPkcs1(HashAlg::Sha512),
+    ),
+    // SHA-1, of TLS 1.2 only (RFC 9155 forbids it in the ServerKeyExchange and the
+    // CertificateVerify; the mapper signs with it all the same)
+    (
+        SignatureScheme::RSA_PKCS1_SHA1,
+        SigAlg::RsaPkcs1(HashAlg::Sha1),
+    ),
+    (
+        SignatureScheme::ECDSA_SHA1_Legacy,
+        SigAlg::Ecdsa(Curve::P256, HashAlg::Sha1),
     ),
 ];
 

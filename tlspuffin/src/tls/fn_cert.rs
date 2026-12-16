@@ -2,15 +2,17 @@
 
 use puffin::algebra::error::FnError;
 
+use crate::identities::{self, IdentityFiles};
 use crate::static_certs::{
     ALICE_CERT, ALICE_PRIVATE_KEY, BOB_CERT, BOB_PRIVATE_KEY, EVE_CERT, RANDOM_EC_CERT,
     RANDOM_EC_PRIVATE_KEY_PKCS8,
 };
 use crate::tls::crypto;
+use crate::tls::crypto::sign::SigAlg;
 use crate::tls::crypto_tables::{sig_alg, SuiteParams};
 use crate::tls::rustls::hash_hs::HandshakeHash;
 use crate::tls::rustls::key::Certificate;
-use crate::tls::rustls::msgs::enums::{CipherSuite, SignatureScheme};
+use crate::tls::rustls::msgs::enums::{CipherSuite, Identity, SignatureScheme};
 use crate::tls::rustls::msgs::handshake::{
     CertificateEntry, CertificateExtensions, HandshakePayload,
 };
@@ -45,6 +47,84 @@ pub fn fn_random_ec_cert() -> Result<Vec<u8>, FnError> {
 
 pub fn fn_random_ec_key() -> Result<Vec<u8>, FnError> {
     Ok(RANDOM_EC_PRIVATE_KEY_PKCS8.1.into())
+}
+
+// ----
+// Identities ([`crate::identities`]): a certificate and its private key, by identity
+// ----
+
+pub fn fn_identity_alice() -> Result<Identity, FnError> {
+    Ok(Identity::Alice)
+}
+
+pub fn fn_identity_bob() -> Result<Identity, FnError> {
+    Ok(Identity::Bob)
+}
+
+pub fn fn_identity_eve() -> Result<Identity, FnError> {
+    Ok(Identity::Eve)
+}
+
+pub fn fn_identity_random_ec() -> Result<Identity, FnError> {
+    Ok(Identity::RandomEc)
+}
+
+pub fn fn_identity_rsa_pss() -> Result<Identity, FnError> {
+    Ok(Identity::RsaPss)
+}
+
+pub fn fn_identity_ecdsa_p384() -> Result<Identity, FnError> {
+    Ok(Identity::EcdsaP384)
+}
+
+pub fn fn_identity_ecdsa_p521() -> Result<Identity, FnError> {
+    Ok(Identity::EcdsaP521)
+}
+
+pub fn fn_identity_ed25519() -> Result<Identity, FnError> {
+    Ok(Identity::Ed25519)
+}
+
+pub fn fn_identity_ed448() -> Result<Identity, FnError> {
+    Ok(Identity::Ed448)
+}
+
+pub fn fn_identity_brainpool_p256() -> Result<Identity, FnError> {
+    Ok(Identity::BrainpoolP256r1)
+}
+
+pub fn fn_identity_brainpool_p384() -> Result<Identity, FnError> {
+    Ok(Identity::BrainpoolP384r1)
+}
+
+pub fn fn_identity_brainpool_p512() -> Result<Identity, FnError> {
+    Ok(Identity::BrainpoolP512r1)
+}
+
+pub fn fn_identity_sm2() -> Result<Identity, FnError> {
+    Ok(Identity::Sm2)
+}
+
+fn files_of_identity(identity: &Identity) -> Result<&'static IdentityFiles, FnError> {
+    identities::files_of(*identity)
+        .ok_or_else(|| FnError::Malformed(format!("Unknown identity {identity:?}")))
+}
+
+/// The certificate of `identity` (DER).
+pub fn fn_cert_of_id(identity: &Identity) -> Result<Vec<u8>, FnError> {
+    Ok(files_of_identity(identity)?.certificate.1.to_vec())
+}
+
+/// The private key of `identity` (DER: PKCS#8, PKCS#1 for Alice, Bob and Eve). Not Eve's: the
+/// attacker may hold the key of any other identity ([`identities::attacker_may_hold`]), and a
+/// trace that uses this symbol holds it ([`crate::tls::violation::TlsFacts`]).
+pub fn fn_key_of_id(identity: &Identity) -> Result<Vec<u8>, FnError> {
+    if !identities::attacker_may_hold(*identity) {
+        return Err(FnError::Malformed(format!(
+            "The attacker does not hold the key of {identity:?}"
+        )));
+    }
+    Ok(files_of_identity(identity)?.private_key.1.to_vec())
 }
 
 pub fn fn_certificate_entry_extensions(
@@ -95,8 +175,10 @@ pub fn fn_eve_pkcs1_signature() -> Result<Vec<u8>, FnError> {
 
 /// `sign(scheme, key, data)`: the signature of `data` with the private key `key` (DER: PKCS#8,
 /// PKCS#1 for RSA, SEC1 for EC) in the scheme `scheme`, for every scheme the mapper computes
-/// ([`crate::tls::crypto_tables::SCHEMES`]). Deterministic: the same signature wherever a trace
-/// refers to it. What is signed depends on the message ([`fn_certificate_verify_content13`],
+/// ([`crate::tls::crypto_tables::SCHEMES`]). An ECDSA scheme signs over the curve of `key` (the
+/// scheme's for a raw scalar) with the hash of the scheme. Deterministic: the same signature
+/// wherever a trace refers to it. What is signed depends on the message
+/// ([`fn_certificate_verify_content13`],
 /// [`fn_server_key_exchange_signed_content12`](super::fn_server_key_exchange_signed_content12)),
 /// not on this function.
 pub fn fn_sign(
@@ -104,7 +186,13 @@ pub fn fn_sign(
     key: &Vec<u8>,
     data: &Vec<u8>,
 ) -> Result<Vec<u8>, FnError> {
-    Ok(crypto::sign::sign(sig_alg(scheme)?, key, data)?)
+    let alg = match sig_alg(scheme)? {
+        SigAlg::Ecdsa(curve, hash) => {
+            SigAlg::Ecdsa(crypto::sign::ec_curve_of_key(key).unwrap_or(curve), hash)
+        }
+        alg => alg,
+    };
+    Ok(crypto::sign::sign(alg, key, data)?)
 }
 
 /// What a TLS 1.3 CertificateVerify signs (RFC 9846 §4.5.2): 64 spaces, the context string of the

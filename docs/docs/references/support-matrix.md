@@ -118,6 +118,12 @@ in the seed corpora). A builder sets them (`set(<capability> yes)` in
 | `tls13_aes_ccm` | negotiates `TLS_AES_128_CCM_SHA256` and `TLS_AES_128_CCM_8_SHA256` (CCM_8: at security level 0 on OpenSSL) | ≥ 1.1.1 | no (none, `main` included) | no (none, `openbsd/src` included) | with the option `aesccm` (on by default); 4.4.0: records of 64 bytes or more only with itself (AES-NI) |
 | `tls13_integrity_only` | negotiates `TLS_SHA256_SHA256` and `TLS_SHA384_SHA384` (RFC 9150; at security level 0 on OpenSSL) | ≥ 3.4.0 | no | no | with the option `nullcipher` (on by default); before 5.9.0 with an IV of 12 bytes, not the RFC's: only with itself |
 | `tls13_sm4` | negotiates `TLS_SM4_GCM_SM3` and `TLS_SM4_CCM_SM3` (RFC 8998), with a key share of curveSM2 only (the profile of RFC 8998 §3.3.1) | no (none, `master` included) | no | no | ≥ 5.6.4 with the option `sm` (off by default: wolfsm, GPL-2.0-or-later, at a pinned commit) |
+| `sigalg_ed25519` | signs and verifies with `ed25519` (RFC 8032, RFC 8422), TLS 1.2 and 1.3, with an Ed25519 identity | ≥ 1.1.1 | all | no (libcrypto only, `openbsd/src` included) | with the option `ed25519` (on by default) |
+| `sigalg_ed448` | … with `ed448` and an Ed448 identity | ≥ 1.1.1 | no (none, `main` included) | no | ≥ 4.5.0 with the option `ed448` (on by default) |
+| `sigalg_rsa_pss_pss` | holds an RSASSA-PSS identity and verifies `rsa_pss_pss_*` (signs with them: see the note below) | ≥ 1.1.1 | no (no RSASSA-PSS key) | ≥ 4.3.0 | ≥ 5.8.0 |
+| `sigalg_brainpool_tls13` | signs and verifies with `ecdsa_brainpoolP*r1tls13_*` in TLS 1.3 (RFC 8734), with a brainpool identity | ≥ 3.2.0 | no | no | ≥ 5.9.0 with the option `brainpool` |
+| `sigalg_sm2` | signs and verifies with `sm2sig_sm3` in TLS 1.3 (RFC 8998), with an SM2 identity | ≥ 4.0.0 | no | no | with the option `sm` (≥ 5.6.4) |
+| `sigalg_rsa_legacy13` | signs a client's TLS 1.3 CertificateVerify with `rsa_pkcs1_sha256_legacy` when the server offers it, and accepts it as a server that offers it (RFC 9963) | no | ≥ 0.20240913.0 (not the 1.1.1g+git commits) | no | no |
 | `group_x448` | negotiates the group x448 (RFC 7748), TLS 1.2 and 1.3 | ≥ 1.1.1 | no (none, `main` included) | no (none) | ≥ 4.4.0 with the option `curve448` (on by default) |
 | `group_ffdhe2048` … `group_ffdhe8192` | negotiates that FFDHE group of RFC 7919 in TLS 1.3 (one capability per group) | ≥ 3.0.0 | no (none) | no (none) | ffdhe2048: all; the others with the option `ffdhe` (on by default) |
 | `group_brainpool` | negotiates brainpoolP256r1, brainpoolP384r1, brainpoolP512r1 in TLS 1.2 (RFC 7027) | ≥ 1.0.2 | no (none) | all | with the option `brainpool` (on by default) |
@@ -144,6 +150,18 @@ builds of the CI matrix. The ML-KEM groups were measured with the seeds of `tls/
 `libressl441`, `wolfssl584` and `wolfssl594` (with `mlkem`), and `openssl411-asan`,
 `boringssl20261208-asan`, `libressl441-asan`, `wolfssl584-asan`, `wolfssl594-asan`; the bounds by
 version below these builds were read in the libraries' sources.
+
+The signature schemes (`sigalg_*`) were measured with the seeds of `tls/seeds_sigalgs.rs` (every
+family in every role, the claimed scheme checked, and the rules of the schemes) on `openssl101f`
+(ASan), `openssl102u`, `openssl111k`, `openssl312`, `openssl340`, `openssl341`, `openssl411` and
+the ASan builds of 3.1.2, 3.4.0 and 3.4.1; the two BoringSSL builds and `boringssl20260508-asan`;
+the three LibreSSL builds and `libressl421-asan`; `wolfssl430` to `wolfssl594` (4.3.0, 4.4.0,
+5.0.0, 5.1.0, 5.1.1, 5.2.0, 5.3.0, 5.4.0, 5.5.2, 5.7.2, 5.8.0, 5.8.4, 5.9.4), `wolfssl530-asan`
+and `wolfssl584-sm`. What a PUT does differently from the RFCs, by version, is in the predicates
+of `tls/seeds_sigalgs.rs` (`serves_rsa_pss_pss_alone`, `signs_rsa_pss_pss`,
+`binds_the_curve_to_the_scheme`, `refuses_the_legacy_scheme13`, …): a wolfSSL agent with an
+RSASSA-PSS key signs with `rsa_pss_rsae_*` (TLS 1.2, and TLS 1.3 before 5.9.0) and its server
+refuses an offer of `rsa_pss_pss_*` alone.
 
 ## SSH (*sshpuffin*)
 

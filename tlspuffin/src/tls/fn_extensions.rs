@@ -319,6 +319,70 @@ pub fn fn_sig_scheme_ecdsa_secp256r1_sha256() -> Result<SignatureScheme, FnError
     Ok(SignatureScheme::ECDSA_NISTP256_SHA256)
 }
 
+pub fn fn_sig_scheme_ecdsa_secp384r1_sha384() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::ECDSA_NISTP384_SHA384)
+}
+
+pub fn fn_sig_scheme_ecdsa_secp521r1_sha512() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::ECDSA_NISTP521_SHA512)
+}
+
+pub fn fn_sig_scheme_ed25519() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::ED25519)
+}
+
+pub fn fn_sig_scheme_ed448() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::ED448)
+}
+
+pub fn fn_sig_scheme_rsa_pss_pss_sha256() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::RSA_PSS_PSS_SHA256)
+}
+
+pub fn fn_sig_scheme_rsa_pss_pss_sha384() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::RSA_PSS_PSS_SHA384)
+}
+
+pub fn fn_sig_scheme_rsa_pss_pss_sha512() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::RSA_PSS_PSS_SHA512)
+}
+
+pub fn fn_sig_scheme_ecdsa_brainpool_p256_tls13_sha256() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::ECDSA_BRAINPOOLP256R1TLS13_SHA256)
+}
+
+pub fn fn_sig_scheme_ecdsa_brainpool_p384_tls13_sha384() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::ECDSA_BRAINPOOLP384R1TLS13_SHA384)
+}
+
+pub fn fn_sig_scheme_ecdsa_brainpool_p512_tls13_sha512() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::ECDSA_BRAINPOOLP512R1TLS13_SHA512)
+}
+
+pub fn fn_sig_scheme_sm2sig_sm3() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::SM2SIG_SM3)
+}
+
+pub fn fn_sig_scheme_rsa_pkcs1_sha256_legacy() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::RSA_PKCS1_SHA256_LEGACY)
+}
+
+pub fn fn_sig_scheme_rsa_pkcs1_sha384_legacy() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::RSA_PKCS1_SHA384_LEGACY)
+}
+
+pub fn fn_sig_scheme_rsa_pkcs1_sha512_legacy() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::RSA_PKCS1_SHA512_LEGACY)
+}
+
+pub fn fn_sig_scheme_rsa_pkcs1_sha1() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::RSA_PKCS1_SHA1)
+}
+
+pub fn fn_sig_scheme_ecdsa_sha1() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::ECDSA_SHA1_Legacy)
+}
+
 nyi_fn! {
     /// UseSRTP => 0x000e,
 }

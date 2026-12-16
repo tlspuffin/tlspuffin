@@ -9,7 +9,7 @@
 use std::ffi::CStr;
 
 use crate::tls::rustls::msgs::enums::{
-    CipherSuite, MaxFragmentLength, NamedGroup, SignatureScheme,
+    CipherSuite, Identity, MaxFragmentLength, NamedGroup, SignatureScheme,
 };
 
 /// One value a configuration can name.
@@ -266,6 +266,19 @@ pub static SIGNATURE_SCHEMES: &[NameRow<SignatureScheme>] = rows! { SignatureSch
     RSA_PSS_SHA512, c"rsa_pss_rsae_sha512", Some(c"RSA-PSS+SHA512");
     ED25519, c"ed25519", Some(c"ED25519");
     ED448, c"ed448", Some(c"ED448");
+    // wolfSSL's "PSS+SHA256", like its "RSA-PSS+SHA256", sets rsa_pss_rsae_sha256 and
+    // rsa_pss_pss_sha256 at once (SetSuitesHashSigAlgo): it cannot set one without the other
+    RSA_PSS_PSS_SHA256, c"rsa_pss_pss_sha256", Some(c"PSS+SHA256");
+    RSA_PSS_PSS_SHA384, c"rsa_pss_pss_sha384", Some(c"PSS+SHA384");
+    RSA_PSS_PSS_SHA512, c"rsa_pss_pss_sha512", Some(c"PSS+SHA512");
+    // OpenSSL < 4 names them ecdsa_brainpoolP256r1_sha256 (its harness renames them)
+    ECDSA_BRAINPOOLP256R1TLS13_SHA256, c"ecdsa_brainpoolP256r1tls13_sha256", Some(c"ECDSA-BRAINPOOL+SHA256");
+    ECDSA_BRAINPOOLP384R1TLS13_SHA384, c"ecdsa_brainpoolP384r1tls13_sha384", Some(c"ECDSA-BRAINPOOL+SHA384");
+    ECDSA_BRAINPOOLP512R1TLS13_SHA512, c"ecdsa_brainpoolP512r1tls13_sha512", Some(c"ECDSA-BRAINPOOL+SHA512");
+    SM2SIG_SM3, c"sm2sig_sm3", Some(c"SM2+SM3");
+    RSA_PKCS1_SHA256_LEGACY, c"rsa_pkcs1_sha256_legacy", None;
+    RSA_PKCS1_SHA384_LEGACY, c"rsa_pkcs1_sha384_legacy", None;
+    RSA_PKCS1_SHA512_LEGACY, c"rsa_pkcs1_sha512_legacy", None;
 };
 
 /// The maximum fragment lengths of RFC 6066 §4 (its names; alias: the number of bytes).
@@ -274,4 +287,21 @@ pub static MAX_FRAGMENT_LENGTHS: &[NameRow<MaxFragmentLength>] = rows! { MaxFrag
     Size1024, c"2^10", Some(c"1024");
     Size2048, c"2^11", Some(c"2048");
     Size4096, c"2^12", Some(c"4096");
+};
+
+/// The identities of tlspuffin ([`crate::identities`]: not a registry of the IANA, no alias).
+pub static IDENTITY_NAMES: &[NameRow<Identity>] = rows! { Identity:
+    Alice, c"alice", None;
+    Bob, c"bob", None;
+    Eve, c"eve", None;
+    RandomEc, c"random_ec", None;
+    RsaPss, c"rsa_pss", None;
+    EcdsaP384, c"ecdsa_p384", None;
+    EcdsaP521, c"ecdsa_p521", None;
+    Ed25519, c"ed25519", None;
+    Ed448, c"ed448", None;
+    BrainpoolP256r1, c"brainpool_p256r1", None;
+    BrainpoolP384r1, c"brainpool_p384r1", None;
+    BrainpoolP512r1, c"brainpool_p512r1", None;
+    Sm2, c"sm2", None;
 };

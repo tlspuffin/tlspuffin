@@ -79,6 +79,13 @@ which makes its library send `close_notify` (see [the alerts](./alerts)); it has
 policy, so both log and ignore it. OpenSSL refuses the suites of fewer than 80 bits from level 1 on
 (`TLS_AES_128_CCM_8_SHA256`, the integrity-only suites): the seeds of these suites set level 0.
 
+An option need not reach the harness: `identities` (a list of `Identity`, `c = false`) names the
+identities of an agent, of which it presents the first one the table knows; the harness receives
+the certificate and the key of that identity, as it always did, and the matching-conversation oracle
+expects that certificate (see [the identities](./identities)). Its domain is the table
+`IDENTITY_NAMES`; its values are the constants `fn_identity_*` of the terms, so a coherent
+replacement moves an identity in the terms and the configurations at once.
+
 ## The harness
 
 `TLS_AGENT_DESCRIPTOR` (`tlspuffin/include/puffin/tls.h`) carries the role, the version, the two

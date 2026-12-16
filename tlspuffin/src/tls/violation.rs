@@ -31,7 +31,10 @@ use security_claims::ClaimTLSVersion;
 
 use crate::claims::TlsClaim;
 use crate::config::probes::{session_probe, Scope};
-use crate::identities::{certificate_of_key_symbol, short_name, KEY_SYMBOLS};
+use crate::identities::{
+    certificate_of_key_symbol, certificates_of_key_of_identity, short_name, KEY_OF_IDENTITY_SYMBOL,
+    KEY_SYMBOLS,
+};
 use crate::protocol::{AgentType, TLSProtocolTypes};
 use crate::tls::conversation::{first_disagreement, relation, sessions, Relation, Session};
 
@@ -50,10 +53,26 @@ impl TlsFacts {
         let mut corrupted: Vec<&'static [u8]> = vec![];
         let mut visit = |term: &Term<TLSProtocolTypes>| {
             for subterm in term {
-                if let DYTerm::Application(function, _) = &subterm.term {
-                    if let Some(cert) = certificate_of_key_symbol(short_name(function.name())) {
-                        if !corrupted.contains(&cert.1) {
-                            corrupted.push(cert.1);
+                if let DYTerm::Application(function, arguments) = &subterm.term {
+                    let name = short_name(function.name());
+                    let certificates = if name == KEY_OF_IDENTITY_SYMBOL {
+                        // the identity its argument names when it is a constant, else any
+                        let argument = arguments.first().and_then(|a| match &a.term {
+                            DYTerm::Application(f, args) if args.is_empty() => {
+                                Some(short_name(f.name()))
+                            }
+                            _ => None,
+                        });
+                        certificates_of_key_of_identity(argument)
+                    } else {
+                        certificate_of_key_symbol(name)
+                            .map(|cert| cert.1)
+                            .into_iter()
+                            .collect()
+                    };
+                    for cert in certificates {
+                        if !corrupted.contains(&cert) {
+                            corrupted.push(cert);
                         }
                     }
                 }
@@ -76,9 +95,14 @@ impl TlsFacts {
     /// produces may be the attacker's.
     #[must_use]
     pub fn unknown_trace() -> Self {
-        Self {
-            corrupted: KEY_SYMBOLS.iter().map(|(_, cert)| cert.1).collect(),
+        let mut corrupted: Vec<&'static [u8]> =
+            KEY_SYMBOLS.iter().map(|(_, cert)| cert.1).collect();
+        for cert in certificates_of_key_of_identity(None) {
+            if !corrupted.contains(&cert) {
+                corrupted.push(cert);
+            }
         }
+        Self { corrupted }
     }
 
     /// Whether the attacker can authenticate as the holder of `certificate`.

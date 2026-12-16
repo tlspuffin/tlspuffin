@@ -22,6 +22,7 @@ use crate::tls::seeds_alert::*;
 use crate::tls::seeds_groups::*;
 use crate::tls::seeds_pq::*;
 use crate::tls::seeds_record::*;
+use crate::tls::seeds_sigalgs::*;
 use crate::tls::seeds_suites::*;
 
 pub fn create_corpus(
@@ -133,6 +134,62 @@ pub fn create_corpus(
         seed_successful_x25519mlkem768: put.supports("tls13") && put.supports("group_x25519mlkem768"),
         seed_successful_mlkem1024: put.supports("tls13") && put.supports("group_mlkem1024"),
         seed_client_attacker12_pq_then_p256: put.supports("tls12") && put.supports("group_x25519mlkem768") && sets_its_groups(put),
+        // Signature schemes besides RSA and ECDSA P-256 (seeds_sigalgs.rs), one per family and role,
+        // where the PUT has the family (`has_family`): its identity signs, the peer verifies. Not
+        // where a PUT deviates: a wolfSSL server with an RSASSA-PSS key refuses an offer of
+        // rsa_pss_pss_* alone, and signs with rsa_pss_rsae_* (TLS 1.2, and TLS 1.3 before 5.9.0);
+        // wolfSSL 4.4.0 does not sign with a P-521 key in TLS 1.3, nor wolfSSL before 5.0.0 with
+        // an Ed25519 key offered ed25519 alone in TLS 1.2
+        seed_server_attacker_ed25519: has_family(put, Family::Ed25519),
+        seed_server_attacker_ed448: has_family(put, Family::Ed448),
+        seed_server_attacker_ecdsa_p384: has_family(put, Family::EcdsaP384),
+        seed_server_attacker_ecdsa_p521: has_family(put, Family::EcdsaP521),
+        seed_server_attacker_rsa_pss_pss: has_family(put, Family::RsaPssPss),
+        seed_server_attacker_ecdsa_brainpool384: has_family(put, Family::BrainpoolP384r1),
+        seed_server_attacker_sm2: has_family(put, Family::Sm2),
+        seed_client_attacker_auth_ed25519: has_family(put, Family::Ed25519) && put.supports("client_authentication_transcript_extraction"),
+        seed_client_attacker_auth_ed448: has_family(put, Family::Ed448) && put.supports("client_authentication_transcript_extraction"),
+        seed_client_attacker_auth_ecdsa_p384: has_family(put, Family::EcdsaP384) && put.supports("client_authentication_transcript_extraction"),
+        seed_client_attacker_auth_ecdsa_p521: has_family(put, Family::EcdsaP521) && put.supports("client_authentication_transcript_extraction"),
+        seed_client_attacker_auth_rsa_pss_pss: has_family(put, Family::RsaPssPss) && put.supports("client_authentication_transcript_extraction"),
+        seed_client_attacker_auth_ecdsa_brainpool512: has_family(put, Family::BrainpoolP512r1) && put.supports("client_authentication_transcript_extraction"),
+        seed_client_attacker_auth_sm2: has_family(put, Family::Sm2) && put.supports("client_authentication_transcript_extraction"),
+        seed_client_attacker_ed25519: has_family(put, Family::Ed25519),
+        seed_client_attacker_ed448: has_family(put, Family::Ed448),
+        seed_client_attacker_ecdsa_p384: has_family(put, Family::EcdsaP384),
+        seed_client_attacker_ecdsa_p521: has_family(put, Family::EcdsaP521) && signs_with_a_p521_key13(put),
+        seed_client_attacker_rsa_pss_pss: has_family(put, Family::RsaPssPss) && serves_rsa_pss_pss_alone(put),
+        seed_client_attacker_ecdsa_brainpool256: has_family(put, Family::BrainpoolP256r1),
+        seed_client_attacker_sm2: has_family(put, Family::Sm2),
+        seed_successful_ed25519: has_family(put, Family::Ed25519),
+        seed_successful_ed448: has_family(put, Family::Ed448),
+        seed_successful_ecdsa_p384: has_family(put, Family::EcdsaP384),
+        seed_successful_ecdsa_p521: has_family(put, Family::EcdsaP521) && signs_with_a_p521_key13(put),
+        seed_successful_rsa_pss_pss: has_family(put, Family::RsaPssPss) && signs_rsa_pss_pss(put, true),
+        seed_successful_ecdsa_brainpool512: has_family(put, Family::BrainpoolP512r1),
+        seed_successful_sm2: has_family(put, Family::Sm2),
+        seed_successful_client_auth_ed25519: has_family(put, Family::Ed25519),
+        seed_successful_client_auth_ed448: has_family(put, Family::Ed448),
+        seed_successful_client_auth_ecdsa_p384: has_family(put, Family::EcdsaP384),
+        seed_successful_client_auth_ecdsa_p521: has_family(put, Family::EcdsaP521) && signs_with_a_p521_key13(put),
+        seed_successful_client_auth_rsa_pss_pss: has_family(put, Family::RsaPssPss) && signs_rsa_pss_pss(put, true),
+        seed_successful_client_auth_ecdsa_brainpool256: has_family(put, Family::BrainpoolP256r1),
+        seed_successful_client_auth_sm2: has_family(put, Family::Sm2),
+        seed_server_attacker12_ed25519: has_family12(put, Family::Ed25519),
+        seed_server_attacker12_ed448: has_family12(put, Family::Ed448),
+        seed_server_attacker12_ecdsa_p384: has_family12(put, Family::EcdsaP384),
+        seed_server_attacker12_ecdsa_p521: has_family12(put, Family::EcdsaP521),
+        seed_server_attacker12_rsa_pss_pss: has_family12(put, Family::RsaPssPss),
+        seed_client_attacker12_ed25519: has_family12(put, Family::Ed25519) && serves_ed25519_alone12(put),
+        seed_client_attacker12_ed448: has_family12(put, Family::Ed448),
+        seed_client_attacker12_ecdsa_p384: has_family12(put, Family::EcdsaP384),
+        seed_client_attacker12_ecdsa_p521: has_family12(put, Family::EcdsaP521),
+        seed_client_attacker12_rsa_pss_pss: has_family12(put, Family::RsaPssPss) && serves_rsa_pss_pss_alone(put),
+        seed_successful12_ed25519: has_family12(put, Family::Ed25519),
+        seed_successful12_ed448: has_family12(put, Family::Ed448),
+        seed_successful12_ecdsa_p384: has_family12(put, Family::EcdsaP384),
+        seed_successful12_ecdsa_p521: has_family12(put, Family::EcdsaP521),
+        seed_successful12_rsa_pss_pss: has_family12(put, Family::RsaPssPss) && signs_rsa_pss_pss(put, false),
     )
 }
 
@@ -250,6 +307,31 @@ pub fn create_extra_corpus(
         seed_server_attacker_groups_in_encrypted_extensions: put.supports("tls13"),
         // ML-KEM: a ClientHello past 2^14 bytes, with duplicate shares, in records
         seed_client_attacker_oversized_client_hello_records: put.supports("tls13") && put.supports("group_x25519mlkem768"),
+        // Signature schemes (seeds_sigalgs.rs): a CertificateVerify over a client's content, one per
+        // family the PUT has (it refuses it); the rules of the schemes, whose outcome each PUT
+        // chooses or the RFC sets: an ECDSA curve other than its scheme's in TLS 1.3, a scheme not
+        // offered, RSASSA-PKCS1-v1_5 in a TLS 1.3 CertificateVerify (SHA-256, SHA-1, the `_legacy`
+        // schemes of RFC 9963 from a server, from a client unoffered and offered), SHA-1 in TLS 1.2
+        // (RFC 9155)
+        seed_server_attacker_ed25519_client_context: has_family(put, Family::Ed25519),
+        seed_server_attacker_ed448_client_context: has_family(put, Family::Ed448),
+        seed_server_attacker_ecdsa_p384_client_context: has_family(put, Family::EcdsaP384),
+        seed_server_attacker_ecdsa_p521_client_context: has_family(put, Family::EcdsaP521),
+        seed_server_attacker_rsa_pss_pss_client_context: has_family(put, Family::RsaPssPss),
+        seed_server_attacker_ecdsa_brainpool384_client_context: has_family(put, Family::BrainpoolP384r1),
+        seed_server_attacker_sm2_client_context: has_family(put, Family::Sm2),
+        seed_server_attacker_ecdsa_curve_mismatch: put.supports("tls13"),
+        seed_server_attacker_unoffered_scheme: put.supports("tls13"),
+        seed_server_attacker_pkcs1_sha256: put.supports("tls13"),
+        seed_server_attacker_pkcs1_sha1: put.supports("tls13"),
+        seed_server_attacker_legacy: put.supports("tls13"),
+        seed_client_attacker_auth_legacy_unoffered: put.supports("tls13") && put.supports("client_authentication_transcript_extraction"),
+        seed_client_attacker_auth_legacy: put.supports("tls13") && put.supports("client_authentication_transcript_extraction"),
+        seed_successful_client_auth_legacy: put.supports("tls13"),
+        seed_server_attacker12_sha1: put.supports("tls12"),
+        seed_client_attacker12_sha1_only: put.supports("tls12"),
+        seed_client_attacker12_brainpool_tls13_scheme: put.supports("tls12")
+            && put.supports("sigalg_brainpool_tls13"),
     )
 }
 

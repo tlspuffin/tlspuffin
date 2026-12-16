@@ -92,8 +92,9 @@ pub enum SigAlg {
     SlhDsa(SlhDsaParam),
 }
 
-/// The distinguishing identifier of SM2 signatures in TLS 1.3 (RFC 8998 §3.2.1).
-pub const SM2_TLS13_DISTID: &str = "TLSv1.3";
+/// The SM2 identifier of the signatures of a TLS 1.3 key exchange, a CertificateVerify (RFC 8998
+/// §3.2.1). The signature of a certificate takes another one, "1234567812345678" (GM/T 0009-2012).
+pub const SM2_TLS13_DISTID: &str = "TLSv1.3+GM+Cipher+Suite";
 
 /// Sign `data` with the private key `key` (DER: PKCS#8, else PKCS#1 for RSA or SEC1 for an EC
 /// key; else the raw private value: an EC scalar, a 32-byte Ed25519 or 57-byte Ed448 key, a
@@ -199,6 +200,31 @@ fn rsa_pss_sign(
 }
 
 // ---- ECDSA and SM2
+
+/// The curve of the EC private key `key` (DER: PKCS#8 or SEC1), among [`Curve::ALL`]: the first
+/// that reads it. `None` for another key or a raw scalar. A SEC1 key without parameters gets the
+/// first curve of its size.
+pub fn ec_curve_of_key(key: &[u8]) -> Option<Curve> {
+    fn is<C>(key: &[u8]) -> bool
+    where
+        C: elliptic_curve::CurveArithmetic + pkcs8::AssociatedOid,
+        elliptic_curve::FieldBytesSize<C>: elliptic_curve::sec1::ModulusSize,
+        elliptic_curve::AffinePoint<C>:
+            elliptic_curve::sec1::FromSec1Point<C> + elliptic_curve::sec1::ToSec1Point<C>,
+    {
+        elliptic_curve::SecretKey::<C>::from_pkcs8_der(key).is_ok()
+            || elliptic_curve::SecretKey::<C>::from_sec1_der(key).is_ok()
+    }
+    Curve::ALL.into_iter().find(|curve| match curve {
+        Curve::P256 => is::<p256::NistP256>(key),
+        Curve::P384 => is::<p384::NistP384>(key),
+        Curve::P521 => is::<p521::NistP521>(key),
+        Curve::BrainpoolP256r1 => is::<bp256::BrainpoolP256r1>(key),
+        Curve::BrainpoolP384r1 => is::<bp384::BrainpoolP384r1>(key),
+        Curve::BrainpoolP512r1 => is::<bp512::BrainpoolP512r1>(key),
+        Curve::Sm2 => is::<sm2::Sm2>(key),
+    })
+}
 
 /// An EC private key of curve `C`: PKCS#8, SEC1, or a raw scalar.
 fn ec_secret_key<C>(curve: Curve, key: &[u8]) -> CryptoResult<elliptic_curve::SecretKey<C>>

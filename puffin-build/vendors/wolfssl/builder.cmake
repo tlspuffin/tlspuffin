@@ -9,6 +9,8 @@ option(curve448 "Build with X448 (RFC 7748): the group x448 in TLS 1.2 and 1.3, 
 option(ffdhe "Build with the FFDHE groups ffdhe3072 to ffdhe8192 (RFC 7919) and integers of 8192 bits" ON)
 option(brainpool "Build with the curves brainpoolP256/384/512r1 (RFC 7027; RFC 8734 in TLS 1.3 from 5.9.0 on)" ON)
 option(mlkem "Build with ML-KEM and its hybrids with ECDHE (FIPS 203, draft-ietf-tls-mlkem, RFC 10024), under their IANA code points from 5.8.0 on" ON)
+option(ed25519 "Build with Ed25519 (RFC 8032): the signature scheme ed25519 in TLS 1.2 and 1.3" ON)
+option(ed448 "Build with Ed448 (RFC 8032) and SHA-3 (SHAKE256): the signature scheme ed448 in TLS 1.2 and 1.3, from 4.5.0 on" ON)
 
 # The commit of wolfsm (the code of SM2, SM3 and SM4, without releases) for each version that takes the
 # option sm: the last one before the release of that version. A development branch is newer than every
@@ -40,6 +42,11 @@ set(v500_or_later "$<VERSION_GREATER_EQUAL:${VENDOR_VERSION_ORDER},5.0.0>")
 # ML-KEM alone (not in a hybrid) is a TLS group only with --enable-tls-mlkem-standalone.
 set(mlkem_on "$<AND:$<BOOL:${mlkem}>,$<VERSION_GREATER_EQUAL:${VENDOR_VERSION_ORDER},5.8.0>>")
 set(mlkem_standalone "$<AND:${mlkem_on},$<VERSION_GREATER_EQUAL:${VENDOR_VERSION_ORDER},5.9.0>>")
+# Ed448 needs SHAKE256, so SHA-3: on with ML-KEM or Ed448. --enable-ed448 appeared in 4.4.0, whose
+# compatibility layer does not compile with it (src/ssl.c calls wc_ed448_sign_msg without the
+# context it took in 4.5.0): from 4.5.0 on
+set(ed448_on "$<AND:$<BOOL:${ed448}>,$<VERSION_GREATER_EQUAL:${VENDOR_VERSION_ORDER},4.5.0>>")
+set(sha3_on "$<OR:${mlkem_on},${ed448_on}>")
 set(before_v520 "$<VERSION_LESS:${VENDOR_VERSION_ORDER},5.2.0>")
 set(require_define_xtime "$<AND:$<AND:${CPUT},${v440_or_later}>,${before_v520}>")
 
@@ -70,10 +77,13 @@ autotools_builder(
     --enable-tls13
     --enable-dtls
     --enable-sp
-    $<IF:${mlkem_on},--enable-sha3,--disable-sha3>
+    $<IF:${sha3_on},--enable-sha3,--disable-sha3>
     $<${mlkem_on}:--enable-mlkem>
     $<${mlkem_standalone}:--enable-tls-mlkem-standalone>
     --enable-curve25519
+    # Ed25519 and Ed448 are off by default
+    $<$<BOOL:${ed25519}>:--enable-ed25519>
+    $<${ed448_on}:--enable-ed448>
     --enable-renegotiation-indication # Adds a security layer above secure-renegotiation
     # --enable-secure-renegotiation   => cannot be used in conjunction of enable-renegotiation-indication
     --enable-psk # FIXME only 4.3.0
@@ -180,6 +190,26 @@ if(nullcipher)
 endif()
 if(sm)
   set(tls13_sm4 yes)
+endif()
+# Signature schemes besides RSA and ECDSA (src/internal.c, DecodeSigAlg and MatchSigAlgo of the
+# tags): ed25519 and ed448 with their options; the RSASSA-PSS keys and rsa_pss_pss_* from 5.8.0 on
+# (5.5.0 to 5.7.x load such a key and sign with it, but refuse a peer's certificate of one, measured
+# on 5.5.2 and 5.7.2; 5.8.0 "handles RSA-PSSk" in ProcessBufferTryDecode, ChangeLog); the brainpool
+# schemes of TLS 1.3 (RFC 8734) from 5.9.0 on, with brainpool; sm2sig_sm3 (RFC 8998) with sm
+if(ed25519)
+  set(sigalg_ed25519 yes)
+endif()
+if(ed448 AND VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "4.5.0")
+  set(sigalg_ed448 yes)
+endif()
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "5.8.0")
+  set(sigalg_rsa_pss_pss yes)
+endif()
+if(brainpool AND VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "5.9.0")
+  set(sigalg_brainpool_tls13 yes)
+endif()
+if(sm)
+  set(sigalg_sm2 yes)
 endif()
 # Key-exchange groups (wolfssl/ssl.h, src/tls.c): ffdhe2048 in every build (HAVE_FFDHE_2048), the
 # others with the options above; curveSM2 with sm (WOLFSSL_SM2)

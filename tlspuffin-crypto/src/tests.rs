@@ -2,6 +2,7 @@
 //! vectors when an RFC gives one, a round trip otherwise), is deterministic, and fails without
 //! panicking on malformed input.
 
+use pkcs8::DecodePrivateKey as _;
 use signature::hazmat::PrehashVerifier;
 use signature::{Keypair, Verifier};
 
@@ -975,5 +976,121 @@ fn x25519_x448_refuse_non_canonical_low_order_keys() {
                 "{alg:?} {peer:02x?}"
             );
         }
+    }
+}
+
+const IDENTITY: &[(&str, &[u8])] = &[
+    (
+        "ecdsa-p384",
+        include_bytes!("../../tlspuffin/assets/ecdsa-p384-key.der"),
+    ),
+    (
+        "ecdsa-p521",
+        include_bytes!("../../tlspuffin/assets/ecdsa-p521-key.der"),
+    ),
+    (
+        "brainpool-p256",
+        include_bytes!("../../tlspuffin/assets/brainpool-p256-key.der"),
+    ),
+    (
+        "brainpool-p384",
+        include_bytes!("../../tlspuffin/assets/brainpool-p384-key.der"),
+    ),
+    (
+        "brainpool-p512",
+        include_bytes!("../../tlspuffin/assets/brainpool-p512-key.der"),
+    ),
+    ("sm2", include_bytes!("../../tlspuffin/assets/sm2-key.der")),
+    (
+        "rsa-pss",
+        include_bytes!("../../tlspuffin/assets/rsa-pss-key.der"),
+    ),
+    (
+        "ed25519",
+        include_bytes!("../../tlspuffin/assets/ed25519-key.der"),
+    ),
+    (
+        "ed448",
+        include_bytes!("../../tlspuffin/assets/ed448-key.der"),
+    ),
+];
+
+fn identity_key(name: &str) -> &'static [u8] {
+    IDENTITY.iter().find(|(n, _)| *n == name).unwrap().1
+}
+
+#[test]
+fn ec_curve_of_key_reads_the_curve() {
+    use sign::ec_curve_of_key;
+    assert_eq!(ec_curve_of_key(P256_SEC1), Some(Curve::P256));
+    assert_eq!(ec_curve_of_key(P256_PKCS8), Some(Curve::P256));
+    assert_eq!(ec_curve_of_key(P384_SEC1), Some(Curve::P384));
+    assert_eq!(ec_curve_of_key(P384_PKCS8), Some(Curve::P384));
+    for (name, curve) in [
+        ("ecdsa-p384", Curve::P384),
+        ("ecdsa-p521", Curve::P521),
+        ("brainpool-p256", Curve::BrainpoolP256r1),
+        ("brainpool-p384", Curve::BrainpoolP384r1),
+        ("brainpool-p512", Curve::BrainpoolP512r1),
+        ("sm2", Curve::Sm2),
+    ] {
+        assert_eq!(ec_curve_of_key(identity_key(name)), Some(curve), "{name}");
+    }
+    // not an EC key, or a raw scalar: no curve
+    for key in [
+        ALICE_KEY,
+        RSA_PKCS8,
+        ED25519_PKCS8,
+        identity_key("rsa-pss"),
+        &[0x42; 32][..],
+    ] {
+        assert_eq!(ec_curve_of_key(key), None);
+    }
+}
+
+/// SM2 signs a key of PKCS#8 (`id-ecPublicKey` with the curve sm2) with the identifier of
+/// RFC 8998 §3.2.1, and the signature verifies with it only.
+#[test]
+fn sm2_identity_and_rfc8998_identifier() {
+    assert_eq!(sign::SM2_TLS13_DISTID, "TLSv1.3+GM+Cipher+Suite");
+    let key = identity_key("sm2");
+    let sig = sign(SigAlg::Sm2Sm3, key, b"tlspuffin").unwrap();
+    let secret = sm2::SecretKey::from_pkcs8_der(key).unwrap();
+    let sig = sm2::dsa::Signature::from_der(&sig).unwrap();
+    let vk = sm2::dsa::VerifyingKey::new(sign::SM2_TLS13_DISTID, secret.public_key()).unwrap();
+    vk.verify(b"tlspuffin", &sig).unwrap();
+    let other = sm2::dsa::VerifyingKey::new("1234567812345678", secret.public_key()).unwrap();
+    assert!(other.verify(b"tlspuffin", &sig).is_err());
+}
+
+/// The identities of the other schemes sign: an RSASSA-PSS key (PKCS#8 of OID `id-RSASSA-PSS`)
+/// with PSS, the EdDSA keys, ECDSA over the curve of each key.
+#[test]
+fn identity_keys_sign() {
+    let data = b"tlspuffin";
+    for hash in [HashAlg::Sha256, HashAlg::Sha384, HashAlg::Sha512] {
+        sign(SigAlg::RsaPss(hash), identity_key("rsa-pss"), data).unwrap();
+    }
+    assert_eq!(
+        sign(SigAlg::Ed25519, identity_key("ed25519"), data)
+            .unwrap()
+            .len(),
+        64
+    );
+    assert_eq!(
+        sign(SigAlg::Ed448, identity_key("ed448"), data)
+            .unwrap()
+            .len(),
+        114
+    );
+    for (name, curve, hash) in [
+        ("ecdsa-p384", Curve::P384, HashAlg::Sha384),
+        ("ecdsa-p521", Curve::P521, HashAlg::Sha512),
+        ("brainpool-p256", Curve::BrainpoolP256r1, HashAlg::Sha256),
+        ("brainpool-p384", Curve::BrainpoolP384r1, HashAlg::Sha384),
+        ("brainpool-p512", Curve::BrainpoolP512r1, HashAlg::Sha512),
+    ] {
+        sign(SigAlg::Ecdsa(curve, hash), identity_key(name), data)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
     }
 }
