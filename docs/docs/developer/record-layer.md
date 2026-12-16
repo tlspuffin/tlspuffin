@@ -111,13 +111,17 @@ cargo test -p tlspuffin --features=cputs --lib seeds_record               # the 
 ## Deviations of the PUTs
 
 `seeds_record` asserts them one by one, by library and version (`versions()`, not the name of a
-build), measured on every wolfSSL version of `presets.toml` the support matrix tests (4.3.0, 4.4.0,
-5.1.0 to 5.5.2, 5.7.2, 5.8.0, 5.8.4, 5.9.4): a new one, or one that disappears, fails it.
+build), measured on every version of `presets.toml` the support matrix tests (wolfSSL 4.3.0, 4.4.0,
+5.1.0 to 5.5.2, 5.7.2, 5.8.0, 5.8.4, 5.9.4; OpenSSL 1.0.1f to 4.1.1): a new one, or one that
+disappears, fails it.
 
 - BoringSSL completes a TLS 1.3 handshake with a protected handshake record of no content (RFC 9846
   §5.4: unexpected_message).
-- LibreSSL clients accept a `max_fragment_length` they did not request (they ignore every extension
-  they do not implement).
+- LibreSSL clients, and OpenSSL 1.0.1 and 1.0.2 clients, accept a `max_fragment_length` they did
+  not request (they ignore every extension they do not implement).
+- OpenSSL 1.0.1 and 1.0.2 servers read the version from the first record of the ClientHello alone:
+  a ClientHello cut after its 4-byte header ends the handshake ("record too small" in 1.0.2, "unknown
+  protocol" in 1.0.1f); 1.1.1j and later accept it.
 - wolfSSL 4.3.0 to 5.8.4 clients negotiate another maximum fragment length than the one they
   requested (RFC 6066 §4: illegal_parameter); the matching-conversation oracle reports it. 5.9.4
   compares the answer with the request.

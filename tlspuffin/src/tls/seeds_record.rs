@@ -1050,42 +1050,103 @@ mod tests {
         succeeds(put, seed_client_attacker_records.build_trace());
     }
 
-    /// wolfSSL 5.1.0 and 5.2.0 refuse every plaintext alert once the suite is chosen: `DoAlert`
-    /// takes the explicit IV of the AEAD suite off the size of the record before encryption is
-    /// on, and the two bytes of the alert are no longer `ALERT_SIZE` (`BUFFER_E`, "Buffer error");
-    /// 5.3.0 takes it off only once encryption is on. The valid TLS 1.2 seeds put a warning alert
-    /// between two fragments of a message before the ChangeCipherSpec (RFC 5246 §6.2.1 allows it):
-    /// on these versions their handshake fails. Measured on every wolfSSL version of `presets.toml`
-    /// that the support matrix tests: 5.1.0 and 5.2.0 refuse it; 4.3.0, 4.4.0 and 5.3.0 to 5.9.4
-    /// accept it.
-    const PLAINTEXT_ALERT_REFUSED: (&str, [u32; 3], [u32; 3]) = ("wolfssl", [5, 1, 0], [5, 3, 0]);
+    /// The versions `from..until` (`until` excluded) of a library.
+    struct Versions {
+        library: &'static str,
+        from: [u32; 3],
+        until: [u32; 3],
+    }
 
-    /// [`succeeds`], for a valid TLS 1.2 seed with a warning alert before the ChangeCipherSpec;
-    /// on the versions of [`PLAINTEXT_ALERT_REFUSED`], the handshake fails on that alert instead.
-    fn succeeds12_with_alert(put: &str, name: &str, trace: Trace<TLSProtocolTypes>) -> Option<Ctx> {
-        let (library_name, version) = library(put);
-        let (refusing, from, until) = PLAINTEXT_ALERT_REFUSED;
-        if library_name == refusing
-            && version.as_slice() >= &from[..]
-            && version.as_slice() < &until[..]
-        {
-            match run(put, trace) {
-                Err(error) => assert!(
-                    error.to_string().contains("Buffer error"),
-                    "{name} on {put}: {error}"
-                ),
-                Ok(_) => panic!("{name}: {put} no longer refuses a plaintext alert"),
+    impl Versions {
+        /// Every version of `library`.
+        const fn every(library: &'static str) -> Self {
+            Self {
+                library,
+                from: [0, 0, 0],
+                until: [u32::MAX, 0, 0],
             }
-            println!("RECORD-LAYER {name} {put}: refused (known deviation, plaintext alert)");
-            None
-        } else {
-            Some(succeeds(put, trace))
+        }
+
+        fn hold(&self, put: &str) -> bool {
+            let (name, version) = library(put);
+            name == self.library
+                && version.as_slice() >= &self.from[..]
+                && version.as_slice() < &self.until[..]
+        }
+    }
+
+    /// Valid seeds (what they do, the RFC allows) whose handshake some versions of a library
+    /// refuse, and the error they end on. Measured on every version of `presets.toml` that the
+    /// support matrix tests.
+    const REFUSALS: &[(&[&str], Versions, &str)] = &[
+        // wolfSSL 5.1.0 and 5.2.0 refuse every plaintext alert once the suite is chosen: `DoAlert`
+        // takes the explicit IV of the AEAD suite off the size of the record before encryption is
+        // on, and the two bytes of the alert are no longer `ALERT_SIZE` (`BUFFER_E`); 5.3.0 takes
+        // it off only once encryption is on. The valid TLS 1.2 seeds put a warning alert between
+        // two fragments of a message before the ChangeCipherSpec (RFC 5246 §6.2.1 allows it).
+        // 4.3.0, 4.4.0 and 5.3.0 to 5.9.4 accept it.
+        (
+            &[
+                "client_attacker12_records",
+                "server_attacker12_records",
+                "successful12_records",
+                "client_attacker12_mfl",
+            ],
+            Versions {
+                library: "wolfssl",
+                from: [5, 1, 0],
+                until: [5, 3, 0],
+            },
+            "Buffer error",
+        ),
+        // OpenSSL 1.0.1 and 1.0.2: the server of the version-flexible method reads the version
+        // from the first record of the ClientHello alone (`ssl23_get_client_hello`); 1.0.2 refuses
+        // a first record of fewer than 6 bytes ("record too small", against downgrades), 1.0.1f
+        // does not recognise it ("unknown protocol"). RFC 5246 §6.2.1 allows any fragmentation;
+        // the seeds cut the ClientHello after its 4-byte header, or inside it. 1.1.1j to 4.1.1
+        // accept it (there is no 1.1.0 preset).
+        (
+            &[
+                "client_attacker12_records",
+                "successful12_records",
+                "client_attacker12_records_header_split",
+                "client_attacker12_mfl",
+            ],
+            Versions {
+                library: "openssl",
+                from: [1, 0, 1],
+                until: [1, 1, 1],
+            },
+            "SSL23_GET_CLIENT_HELLO",
+        ),
+    ];
+
+    /// [`succeeds`], for a valid seed; on the versions of [`REFUSALS`] that refuse it, the
+    /// handshake fails with the error of the refusal instead.
+    fn succeeds_unless_refused(
+        put: &str,
+        name: &str,
+        trace: Trace<TLSProtocolTypes>,
+    ) -> Option<Ctx> {
+        match REFUSALS
+            .iter()
+            .find(|(seeds, versions, _)| seeds.contains(&name) && versions.hold(put))
+        {
+            Some((_, _, error)) => {
+                match run(put, trace) {
+                    Err(e) => assert!(e.to_string().contains(error), "{name} on {put}: {e}"),
+                    Ok(_) => panic!("{name}: {put} no longer refuses it ({error})"),
+                }
+                println!("RECORD-LAYER {name} {put}: refused (known refusal: {error})");
+                None
+            }
+            None => Some(succeeds(put, trace)),
         }
     }
 
     #[apply(test_puts, filter = tls12)]
     fn client_attacker12_records(put: &str) {
-        succeeds12_with_alert(
+        succeeds_unless_refused(
             put,
             "client_attacker12_records",
             seed_client_attacker12_records.build_trace(),
@@ -1099,7 +1160,7 @@ mod tests {
 
     #[apply(test_puts, filter = tls12)]
     fn server_attacker12_records(put: &str) {
-        succeeds12_with_alert(
+        succeeds_unless_refused(
             put,
             "server_attacker12_records",
             seed_server_attacker12_records.build_trace(),
@@ -1113,7 +1174,7 @@ mod tests {
 
     #[apply(test_puts, filter = tls12)]
     fn successful12_records(put: &str) {
-        succeeds12_with_alert(
+        succeeds_unless_refused(
             put,
             "successful12_records",
             seed_successful12_records.build_trace(),
@@ -1138,8 +1199,8 @@ mod tests {
 
     #[apply(test_puts, filter = all(tls12, max_fragment_length))]
     fn client_attacker12_mfl_negotiated(put: &str) {
-        // the seed of `client_attacker12_records`, with its alert
-        if let Some(ctx) = succeeds12_with_alert(
+        // the seed of `client_attacker12_records`
+        if let Some(ctx) = succeeds_unless_refused(
             put,
             "client_attacker12_mfl",
             seed_client_attacker12_mfl.build_trace(),
@@ -1151,8 +1212,13 @@ mod tests {
 
     #[apply(test_puts, filter = all(tls12, not(max_fragment_length)))]
     fn client_attacker12_mfl_refused(put: &str) {
-        let ctx = succeeds(put, seed_client_attacker12_mfl.build_trace());
-        negotiated_none(&ctx, A, AgentType::Server);
+        if let Some(ctx) = succeeds_unless_refused(
+            put,
+            "client_attacker12_mfl",
+            seed_client_attacker12_mfl.build_trace(),
+        ) {
+            negotiated_none(&ctx, A, AgentType::Server);
+        }
     }
 
     #[apply(test_puts, filter = all(tls13, max_fragment_length))]
@@ -1197,8 +1263,9 @@ mod tests {
 
     #[apply(test_puts, filter = all(tls12, not(wolfssl)))]
     fn client_attacker12_records_header_split(put: &str) {
-        succeeds(
+        succeeds_unless_refused(
             put,
+            "client_attacker12_records_header_split",
             seed_client_attacker12_records_header_split.build_trace(),
         );
     }
@@ -1223,18 +1290,34 @@ mod tests {
 
     /// The seeds whose handshake completes on a PUT although the RFC requires the receiver to
     /// abort it: deviations of the PUTs, asserted one by one so that a change is noticed.
-    const KNOWN_DEVIATIONS: &[(&str, &str)] = &[
+    const KNOWN_DEVIATIONS: &[(&str, Versions)] = &[
         // RFC 9846 §5.4: a protected handshake record of no content MUST end the connection;
         // BoringSSL passes empty records up (`tls_record.cc`: only their number is limited) and
         // its handshake reader skips them
         (
             "client_attacker_records_empty_handshake_record",
-            "boringssl",
+            Versions::every("boringssl"),
         ),
         // RFC 9846 §4.3 and RFC 5246 §7.4.1.4: a client MUST abort on an extension it did not
-        // request; LibreSSL ignores every extension it does not implement (`ssl_tlsext.c`)
-        ("server_attacker_mfl_unsolicited", "libressl"),
-        ("server_attacker12_mfl_unsolicited", "libressl"),
+        // request; LibreSSL ignores every extension it does not implement (`ssl_tlsext.c`), and so
+        // do OpenSSL 1.0.1 and 1.0.2, which implement no max_fragment_length (1.1.1j to 4.1.1
+        // abort)
+        (
+            "server_attacker_mfl_unsolicited",
+            Versions::every("libressl"),
+        ),
+        (
+            "server_attacker12_mfl_unsolicited",
+            Versions::every("libressl"),
+        ),
+        (
+            "server_attacker12_mfl_unsolicited",
+            Versions {
+                library: "openssl",
+                from: [1, 0, 1],
+                until: [1, 1, 1],
+            },
+        ),
     ];
 
     /// The name and version of the library of `put` (`("wolfssl", [5, 4, 0])`).
@@ -1322,7 +1405,7 @@ mod tests {
             }
         } else if KNOWN_DEVIATIONS
             .iter()
-            .any(|(seed, vendor)| *seed == name && put.contains(vendor))
+            .any(|(seed, versions)| *seed == name && versions.hold(put))
         {
             let ctx = run(put, trace).unwrap();
             assert!(
