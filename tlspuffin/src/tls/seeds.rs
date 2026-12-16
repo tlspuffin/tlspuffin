@@ -20,6 +20,7 @@ use crate::tls::rustls::msgs::handshake::{Random, ServerExtensions, SessionID};
 use crate::tls::rustls::msgs::message::{Message, OpaqueMessage};
 use crate::tls::seeds_alert::*;
 use crate::tls::seeds_record::*;
+use crate::tls::seeds_suites::*;
 
 pub fn create_corpus(
     put: &dyn puffin::put_registry::Factory<TLSProtocolBehavior>,
@@ -70,6 +71,20 @@ pub fn create_corpus(
         seed_server_attacker12_alerts: put.supports("tls12"),
         seed_successful_alerts: put.supports("tls13"),
         seed_successful12_alerts: put.supports("tls12"),
+        // TLS 1.3 suites besides AES-GCM (seeds_suites.rs): ChaCha20 everywhere, the others where
+        // the PUT has them (the integrity-only ones against an attacker: where the PUT protects
+        // them as RFC 9150 does). A PUT that offers or accepts a list of one suite must be able to
+        // set its list (allow_setting_tls13_ciphers): one that keeps its default runs another seed
+        // (and differs from the others in the differential corpus).
+        seed_client_attacker_chacha20: put.supports("tls13"),
+        seed_client_attacker_ccm8: put.supports("tls13") && put.supports("tls13_aes_ccm"),
+        seed_client_attacker_sha384_sha384: put.supports("tls13") && put.supports("tls13_integrity_only") && integrity_only_as_rfc9150(put),
+        seed_server_attacker_chacha20: put.supports("tls13") && put.supports("allow_setting_tls13_ciphers"),
+        seed_server_attacker_ccm: put.supports("tls13") && put.supports("tls13_aes_ccm") && aes_ccm_as_the_rfc(put),
+        seed_server_attacker_sha256_sha256: put.supports("tls13") && put.supports("tls13_integrity_only") && integrity_only_as_rfc9150(put),
+        seed_successful_chacha20: put.supports("tls13") && put.supports("allow_setting_tls13_ciphers"),
+        seed_successful_ccm8: put.supports("tls13") && put.supports("tls13_aes_ccm"),
+        seed_successful_sha384_sha384: put.supports("tls13") && put.supports("tls13_integrity_only"),
     )
 }
 
@@ -125,6 +140,25 @@ pub fn create_extra_corpus(
         seed_server_attacker12_alerts_protected_fatal: put.supports("tls12"),
         seed_successful_alerts_clear_fatal: put.supports("tls13"),
         seed_successful12_alerts_clear_fatal: put.supports("tls12"),
+        // TLS 1.3 suites (seeds_suites.rs), each breaking one rule: a Finished protected with the
+        // keys of another suite, a ServerHello picking a suite the client did not offer (the PUT
+        // must restrict its list), no suite in common
+        seed_client_attacker_chacha20_wrong_keys: put.supports("tls13"),
+        seed_client_attacker_ccm8_wrong_keys: put.supports("tls13") && put.supports("tls13_aes_ccm"),
+        seed_client_attacker_sha384_sha384_wrong_keys: put.supports("tls13") && put.supports("tls13_integrity_only") && integrity_only_as_rfc9150(put),
+        seed_server_attacker_chacha20_unoffered: put.supports("tls13") && put.supports("allow_setting_tls13_ciphers"),
+        seed_server_attacker_ccm_unoffered: put.supports("tls13") && put.supports("tls13_aes_ccm") && aes_ccm_as_the_rfc(put),
+        seed_server_attacker_sha256_sha256_unoffered: put.supports("tls13") && put.supports("tls13_integrity_only"),
+        seed_successful_chacha20_no_common: put.supports("tls13") && put.supports("allow_setting_tls13_ciphers"),
+        seed_successful_ccm8_no_common: put.supports("tls13") && put.supports("tls13_aes_ccm"),
+        seed_successful_sha384_sha384_no_common: put.supports("tls13") && put.supports("tls13_integrity_only"),
+        // TLS 1.3 suites: a TLS 1.2 ClientHello offering a TLS 1.3 suite only, a TLS 1.2
+        // ServerHello picking one, a ServerHello whose suite is not the HelloRetryRequest's, a
+        // resumption with a suite of another hash than the PSK's
+        seed_client_attacker12_tls13_suite_only: put.supports("tls12"),
+        seed_server_attacker12_tls13_suite: put.supports("tls12") && put.supports("tls13"),
+        seed_server_attacker_hrr_suite_changed: put.supports("tls13") && put.supports("allow_setting_tls13_ciphers"),
+        seed_session_resumption_dhe_other_hash: put.supports("tls13") && put.supports("tls13_session_resumption"),
     )
 }
 

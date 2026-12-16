@@ -61,7 +61,7 @@ pub(crate) fn input(agent: AgentName, recipe: T) -> Step<TLSProtocolTypes> {
 }
 
 /// `term` with every sub-term equal to `from` replaced by `to`.
-fn replace(term: &T, from: &T, to: &T) -> T {
+pub(crate) fn replace(term: &T, from: &T, to: &T) -> T {
     if term == from {
         return to.clone();
     }
