@@ -721,6 +721,64 @@ fn rsa_encryption_static_rsa() {
     assert!(rsa_pkcs1_encrypt(&[1, 2, 3], &premaster, b"seed").is_err());
 }
 
+/// Decryption reads what encryption writes; the raw RSAEP of the block that PKCS#1 v1.5 encodes
+/// gives the same ciphertext; a malformed block (RFC 8017 §7.2.2 step 3) does not give its message
+/// back: the decryption rejects it implicitly, deterministically.
+#[test]
+fn rsa_decryption_and_raw_blocks() {
+    use rsa::pkcs1::DecodeRsaPrivateKey;
+    use rsa::pkcs8::EncodePublicKey;
+    let key = rsa::PrivateKey::from_pkcs1_der(ALICE_KEY).unwrap();
+    let spki = key.to_public_key().to_public_key_der().unwrap();
+    let spki = spki.as_bytes();
+    let premaster = [3u8; 48];
+    let ct = rsa_pkcs1_encrypt(spki, &premaster, b"seed").unwrap();
+    assert_eq!(sign::rsa_pkcs1_decrypt(ALICE_KEY, &ct).unwrap(), premaster);
+    let k = sign::rsa_modulus_len(spki).unwrap();
+    assert_eq!(k, 256);
+    // 00 02 PS 00 M, PS non-zero: the raw encryption decrypts like a padded one
+    let block = |first: u8, typ: u8, ps: usize, sep: Option<u8>, msg: &[u8]| {
+        let mut b = vec![first, typ];
+        b.extend(std::iter::repeat_n(0x55, ps));
+        b.extend(sep);
+        b.extend_from_slice(msg);
+        b
+    };
+    let good = block(0, 2, k - 3 - 48, Some(0), &premaster);
+    let ct = sign::rsa_raw_encrypt(spki, &good).unwrap();
+    assert_eq!(ct.len(), k);
+    assert_eq!(sign::rsa_pkcs1_decrypt(ALICE_KEY, &ct).unwrap(), premaster);
+    for bad in [
+        block(1, 2, k - 3 - 48, Some(0), &premaster),
+        block(0, 1, k - 3 - 48, Some(0), &premaster),
+        block(0, 2, k - 2, None, &[]),
+        // a padding string shorter than 8 bytes
+        block(0, 2, 7, Some(0), &vec![9; k - 10]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(bad.1.len(), k);
+        let ct = sign::rsa_raw_encrypt(spki, &bad.1).unwrap();
+        // implicit rejection: a message drawn from the key and the ciphertext, not the block's
+        let out = sign::rsa_pkcs1_decrypt(ALICE_KEY, &ct).unwrap();
+        assert_ne!(out, premaster, "block {}", bad.0);
+        assert_eq!(out, sign::rsa_pkcs1_decrypt(ALICE_KEY, &ct).unwrap());
+    }
+    // a block that is not below the modulus, or longer than it: an error
+    assert!(sign::rsa_raw_encrypt(spki, &vec![0xff; k]).is_err());
+    assert!(sign::rsa_raw_encrypt(spki, &vec![0; k + 1]).is_err());
+    // a ciphertext of the wrong length, a wrong key: an error, never a panic
+    assert!(sign::rsa_pkcs1_decrypt(ALICE_KEY, &ct[1..]).is_err());
+    assert!(sign::rsa_pkcs1_decrypt(&[1, 2, 3], &ct).is_err());
+    for input in adversarial_inputs(&[16, 128, 256, 270]) {
+        let _ = sign::rsa_pkcs1_decrypt(ALICE_KEY, &input);
+        let _ = sign::rsa_raw_encrypt(spki, &input);
+        let _ = sign::rsa_raw_encrypt(&input, &premaster);
+        let _ = sign::rsa_modulus_len(&input);
+    }
+}
+
 #[test]
 fn ml_dsa() {
     for level in [

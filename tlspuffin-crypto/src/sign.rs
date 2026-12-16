@@ -129,15 +129,66 @@ pub fn sign(alg: SigAlg, key: &[u8], data: &[u8]) -> CryptoResult<Vec<u8>> {
 /// RSAES-PKCS1-v1_5 encryption (RFC 8017 §7.2) of `data` for the public key `public_key` (DER:
 /// SubjectPublicKeyInfo or PKCS#1 RSAPublicKey), the padding drawn from `seed` and `data`.
 pub fn rsa_pkcs1_encrypt(public_key: &[u8], data: &[u8], seed: &[u8]) -> CryptoResult<Vec<u8>> {
-    let key = rsa::PublicKey::from_public_key_der(public_key)
-        .or_else(|_| rsa::PublicKey::from_pkcs1_der(public_key))
-        .map_err(|_| CryptoError::new("RSA: an invalid public key"))?;
+    let key = rsa_public_key(public_key)?;
     let mut rng = DetRng::new(b"tlspuffin rsaes-pkcs1 padding", &[public_key, seed, data]);
     key.encrypt(&mut rng, rsa::Pkcs1v15Encrypt, data)
         .map_err(|e| CryptoError::new(format!("RSA encryption failed: {e}")))
 }
 
+/// RSAES-PKCS1-v1_5 decryption (RFC 8017 §7.2.2) of `ciphertext` with the private key `key` (DER:
+/// PKCS#1 RSAPrivateKey or PKCS#8): the message, or an error for a ciphertext of the wrong length
+/// or not below the modulus. A block whose padding is not that of RFC 8017 §7.2.1 is rejected
+/// implicitly (draft-irtf-cfrg-rsa-guidance §7.2, the `rsa` crate): a message derived from the key
+/// and the ciphertext, the same each time, in place of an error.
+pub fn rsa_pkcs1_decrypt(key: &[u8], ciphertext: &[u8]) -> CryptoResult<Vec<u8>> {
+    let key = rsa_private_key(key)?;
+    key.decrypt(rsa::Pkcs1v15Encrypt, ciphertext)
+        .map_err(|e| CryptoError::new(format!("RSA decryption failed: {e}")))
+}
+
+/// The length in bytes of the modulus of the RSA public key `public_key` (DER: SubjectPublicKeyInfo
+/// or PKCS#1 RSAPublicKey): `k` of RFC 8017, the length of a ciphertext and of an encoded block.
+pub fn rsa_modulus_len(public_key: &[u8]) -> CryptoResult<usize> {
+    use rsa::traits::PublicKeyParts;
+    Ok(rsa_public_key(public_key)?.size())
+}
+
+/// The raw RSA encryption (RSAEP, RFC 8017 §5.1.1) of the encoded block `block`, without any
+/// padding: `block^e mod n` on `k` bytes. For blocks no padding function makes (a malformed
+/// PKCS#1 v1.5 block). An error for a block longer than `k` bytes or not below the modulus.
+pub fn rsa_raw_encrypt(public_key: &[u8], block: &[u8]) -> CryptoResult<Vec<u8>> {
+    use rsa::traits::PublicKeyParts;
+    let key = rsa_public_key(public_key)?;
+    let k = key.size();
+    if block.len() > k {
+        return Err(CryptoError::new(format!(
+            "RSA: a block of {} bytes for a modulus of {k}",
+            block.len()
+        )));
+    }
+    let m = crypto_bigint::BoxedUint::from_be_slice(block, key.n_bits_precision())
+        .map_err(|_| CryptoError::new("RSA: a block wider than the modulus"))?;
+    if m >= *key.n().as_ref() {
+        return Err(CryptoError::new("RSA: a block not below the modulus"));
+    }
+    let c = crypto_bigint::modular::BoxedMontyForm::new(m, key.n_params())
+        .pow(key.e())
+        .retrieve();
+    let bytes = c.to_be_bytes();
+    let mut out = vec![0u8; k];
+    let skip = bytes.len().saturating_sub(k);
+    let bytes = &bytes[skip..];
+    out[k - bytes.len()..].copy_from_slice(bytes);
+    Ok(out)
+}
+
 // ---- RSA
+
+fn rsa_public_key(public_key: &[u8]) -> CryptoResult<rsa::PublicKey> {
+    rsa::PublicKey::from_public_key_der(public_key)
+        .or_else(|_| rsa::PublicKey::from_pkcs1_der(public_key))
+        .map_err(|_| CryptoError::new("RSA: an invalid public key"))
+}
 
 fn rsa_private_key(key: &[u8]) -> CryptoResult<rsa::PrivateKey> {
     rsa::PrivateKey::from_pkcs1_der(key)
