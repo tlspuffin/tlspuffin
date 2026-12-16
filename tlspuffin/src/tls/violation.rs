@@ -304,7 +304,10 @@ fn authentication(
     let opposite = |other: &&Session| {
         other.role != session.role
             && other.agent != session.agent
-            && other.expectations.own_certificate == certificate.as_slice()
+            && other
+                .expectations
+                .own_certificates
+                .contains(&certificate.as_slice())
     };
     let related = |other: &Session| match session.role {
         AgentType::Client => relation(session, other),

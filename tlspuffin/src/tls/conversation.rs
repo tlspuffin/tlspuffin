@@ -33,8 +33,8 @@ pub struct Expectations {
     pub negotiable: Vec<(&'static str, Vec<Encoded>)>,
     /// Whether the agent requires its peer to authenticate.
     pub authenticates_peer: bool,
-    /// The certificate the agent presents (DER).
-    pub own_certificate: &'static [u8],
+    /// The certificates of the identities the agent holds (DER): it presents one of them.
+    pub own_certificates: Vec<&'static [u8]>,
     /// The certificates the agent trusts (DER).
     pub trusted_certificates: Vec<&'static [u8]>,
 }
@@ -69,7 +69,10 @@ impl Expectations {
             config: config.clone(),
             negotiable,
             authenticates_peer: identities::authenticates_peer(config),
-            own_certificate: identities::own_certificate(config).1,
+            own_certificates: identities::own_files(config, &supports)
+                .iter()
+                .map(|files| files.certificate.1)
+                .collect(),
             trusted_certificates: identities::trusted_certificates(config)
                 .iter()
                 .map(|cert| cert.1)
@@ -316,6 +319,15 @@ pub struct Agreement {
     pub values: fn(&Session, &Session) -> Option<(Vec<u8>, Vec<u8>)>,
 }
 
+/// The certificate `holder` presented, as its partner's claim `held` tells it, if it is one of the
+/// identities `holder` holds; the first of them otherwise (the two then differ).
+fn presented_by(holder: &Session, held: Option<&[u8]>) -> Option<Vec<u8>> {
+    let own = &holder.expectations.own_certificates;
+    held.filter(|cert| own.contains(cert))
+        .or_else(|| own.first().copied())
+        .map(<[u8]>::to_vec)
+}
+
 fn both<T: AsRef<[u8]>>(client: Option<T>, server: Option<T>) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((client?.as_ref().to_vec(), server?.as_ref().to_vec()))
 }
@@ -440,10 +452,9 @@ pub const AGREEMENT: &[Agreement] = &[
         values: |c, s| {
             // what the client holds, against what the server presents
             let held = c.done.and_then(|d| d.peer_certificate.clone());
-            both(
-                held.filter(|cert| !cert.is_empty()),
-                Some(s.expectations.own_certificate.to_vec()),
-            )
+            let held = held.filter(|cert| !cert.is_empty());
+            let presented = presented_by(s, held.as_deref());
+            both(held, presented)
         },
     },
     Agreement {
@@ -451,10 +462,9 @@ pub const AGREEMENT: &[Agreement] = &[
         violation: "Mismatching peer identity",
         values: |c, s| {
             let held = s.done.and_then(|d| d.peer_certificate.clone());
-            both(
-                Some(c.expectations.own_certificate.to_vec()),
-                held.filter(|cert| !cert.is_empty()),
-            )
+            let held = held.filter(|cert| !cert.is_empty());
+            let presented = presented_by(c, held.as_deref());
+            both(presented, held)
         },
     },
 ];
@@ -713,6 +723,45 @@ mod tests {
         assert_eq!(
             check(&changed, &TlsFacts::default()),
             Some("Mismatching groups")
+        );
+    }
+
+    /// A server that holds several identities presents one of them: the certificate its client
+    /// claims is any of those it holds, not one it left out (two EC identities on a PUT that holds
+    /// one per type of key) nor one it was not given.
+    #[test]
+    fn the_peer_identity_is_one_of_the_identities_held() {
+        use crate::config::ListSetting;
+        use crate::tls::rustls::msgs::enums::Identity;
+
+        let client = Agent::new(AgentName::first(), AgentType::Client);
+        let mut config = config(AgentType::Server);
+        config.identities =
+            ListSetting::of(&[Identity::Alice, Identity::EcdsaP384, Identity::RandomEc]);
+        let server = Agent::with(AgentName::first().next(), config);
+        let claimed = |identity: Identity| {
+            let mut claims = handshake(&client, &server, 10);
+            for claim in &mut claims {
+                if claim.agent_name != client.name {
+                    continue;
+                }
+                if let ClaimData::Message(ClaimDataMessage::HandshakeDone(d)) = &mut claim.data {
+                    let files = identities::files_of(identity).unwrap();
+                    d.peer_certificate = Some(files.certificate.1.to_vec());
+                }
+            }
+            check(&claims, &TlsFacts::default())
+        };
+        assert_eq!(claimed(Identity::Alice), None);
+        assert_eq!(claimed(Identity::EcdsaP384), None);
+        // left out: the test's capabilities hold one identity per type of key
+        assert_eq!(
+            claimed(Identity::RandomEc),
+            Some("Mismatching peer identity")
+        );
+        assert_eq!(
+            claimed(Identity::Ed25519),
+            Some("Mismatching peer identity")
         );
     }
 

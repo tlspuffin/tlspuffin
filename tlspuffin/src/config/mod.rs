@@ -120,6 +120,38 @@ impl Choice for CloseNotify {
     const ALL: &'static [Self] = &[Self::Never, Self::Reply, Self::AfterHandshake];
 }
 
+/// Which credentials of a BoringSSL agent are used only for a peer that names their issuer in its
+/// `certificate_authorities` extension (`SSL_CREDENTIAL_set_must_match_issuer`; the certificates
+/// of the identities are self-signed: the issuer of one is its subject). `Off`: the library's
+/// default. `All`: with a peer that names no authority, no credential applies and the handshake
+/// fails, as the library documents it (expected, not a deviation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IssuerMatching {
+    /// No credential needs its issuer named.
+    Off,
+    /// Every credential but the last one: the specific ones first, a general one last (the use
+    /// BoringSSL's documentation describes).
+    AllButLast,
+    /// Every credential.
+    All,
+}
+
+impl IssuerMatching {
+    /// The value of the harness (`TLS_ISSUER_MATCHING_*`).
+    #[must_use]
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::AllButLast => 1,
+            Self::All => 2,
+        }
+    }
+}
+
+impl Choice for IssuerMatching {
+    const ALL: &'static [Self] = &[Self::Off, Self::AllButLast, Self::All];
+}
+
 /// The security level of OpenSSL-style libraries (`SSL_CTX_set_security_level`, OpenSSL >= 1.1.0,
 /// LibreSSL >= 3.6.0): the suites, groups, keys, signatures and versions below a level are refused.
 /// At level 1 and above OpenSSL refuses every suite of fewer than 80 bits, among them
@@ -475,12 +507,29 @@ tls_config! {
         13 => security_level: SecurityLevel = SecurityLevel::Default,
             kind = choice, roles = Both, reuse = true, c = true,
             capability = Some("allow_setting_security_level");
-        /// The identities of the agent, a certificate and its private key each
-        /// ([`crate::identities`]); default: the identity of its role (Alice for a server, Bob for
-        /// a client). The agent presents the first of the list (13b: chooses among them). Not
-        /// passed as a list: the harness receives the certificate and the key of that identity.
+        /// The identities of the agent, a certificate and its private key each, in order of
+        /// preference ([`crate::identities`]); default: the identity of its role (Alice for a
+        /// server, Bob for a client). The harness receives those the PUT can hold
+        /// ([`crate::identities::effective_identities`]: one without `multiple_credentials`), and
+        /// its library chooses the one it presents from what the peer offers.
         14 => identities: ListSetting<Identity> = ListSetting::Default,
-            kind = list(Identities), roles = Both, reuse = true, c = false, capability = None;
+            kind = list(Identities), roles = Both, reuse = true, c = true, capability = None;
+        /// The schemes of the signatures of certificates the agent accepts, sent in the
+        /// `signature_algorithms_cert` extension (RFC 9846 §4.3.3: a client's ClientHello, a
+        /// server's CertificateRequest); default: the library's (none of the presets sends it).
+        15 => signature_schemes_cert: ListSetting<SignatureScheme> = ListSetting::Default,
+            kind = list(SignatureSchemes), roles = Both, reuse = true, c = true,
+            capability = Some("allow_setting_sigalgs_cert");
+        /// The certificate authorities the agent names in the `certificate_authorities` extension
+        /// (RFC 9846 §4.3.4: a client's ClientHello, a server's CertificateRequest), by identity:
+        /// the subject of its certificate; default: none.
+        16 => certificate_authorities: ListSetting<Identity> = ListSetting::Default,
+            kind = list(Identities), roles = Both, reuse = true, c = true,
+            capability = Some("allow_setting_certificate_authorities");
+        /// Which credentials are used only for a peer that names their issuer (BoringSSL).
+        17 => issuer_matching: IssuerMatching = IssuerMatching::Off,
+            kind = choice, roles = Both, reuse = true, c = true,
+            capability = Some("credential_issuer_matching");
     }
 }
 

@@ -545,8 +545,9 @@ static bool openssl_set_sigalgs_list(void *ssl_ctx, const char *names)
 
 // The options of the descriptor this harness handles (tls.h): role, version, the two
 // authentications, the four lists, the maximum fragment length, the largest record sent, the
-// security level.
-PUFFIN_TLS_OPTIONS_HANDLED(12);
+// security level, the credentials, the schemes of certificates (no API: ignored), the certificate
+// authorities, the issuer matching (BoringSSL's: ignored).
+PUFFIN_TLS_OPTIONS_HANDLED(16);
 
 // Applies the version and the lists of <descriptor> to <ssl_ctx> (see TLS_CODEPOINT_LIST). Returns
 // false when a list cannot be applied: the agent would not have its configuration.
@@ -668,6 +669,33 @@ static bool openssl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *d
         return false;
     }
 
+    // No API sends signature_algorithms_cert (none in any version): ignored
+    if (descriptor->signature_schemes_cert.is_set)
+    {
+        _log(PUFFIN.warn, "OpenSSL cannot send signature_algorithms_cert: the list is ignored");
+    }
+    if (descriptor->issuer_matching != TLS_ISSUER_MATCHING_OFF)
+    {
+        _log(PUFFIN.warn, "OpenSSL has no issuer matching of its credentials: ignored");
+    }
+
+    // The certificate_authorities extension (OpenSSL >= 1.1.1): the ClientHello of TLS 1.3 and
+    // the CertificateRequest (SSL_CTX_set0_CA_list, which the CertificateRequest of TLS 1.2 uses
+    // too when no client CA list is set)
+    if (descriptor->certificate_authorities.is_set)
+    {
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L
+        STACK_OF(X509_NAME) *names = make_ca_names(&descriptor->certificate_authorities);
+        if (names == NULL)
+        {
+            return false;
+        }
+        SSL_CTX_set0_CA_list(ssl_ctx, names);
+#else
+        _log(PUFFIN.warn, "OpenSSL < 1.1.1 has no certificate_authorities: the list is ignored");
+#endif
+    }
+
     return true;
 }
 
@@ -697,8 +725,7 @@ AGENT openssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
 
     if (descriptor->client_authentication)
     {
-        ssl_ctx = set_cert(ssl_ctx, descriptor->cert);
-        ssl_ctx = set_pkey(ssl_ctx, descriptor->pkey);
+        ssl_ctx = set_credentials(ssl_ctx, &descriptor->credentials);
         if (ssl_ctx == NULL)
         {
             return NULL;
@@ -762,8 +789,7 @@ AGENT openssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
 
     SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL);
 
-    ssl_ctx = set_cert(ssl_ctx, descriptor->cert);
-    ssl_ctx = set_pkey(ssl_ctx, descriptor->pkey);
+    ssl_ctx = set_credentials(ssl_ctx, &descriptor->credentials);
     if (ssl_ctx == NULL)
     {
         return NULL;

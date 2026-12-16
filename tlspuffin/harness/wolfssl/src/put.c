@@ -54,9 +54,26 @@ static thread_local TYPETIME clock_value = 0;
 
 static AGENT make_agent(AGENT agent, TLS_AGENT_DESCRIPTOR const *descriptor);
 
+// A credential of a server with several, kept by the agent for its certificate callback (the
+// descriptor's buffers do not outlive the call to create).
+struct WOLFSSL_HARNESS_CREDENTIAL
+{
+    uint16_t identity;
+    uint8_t key_type;
+    uint8_t *cert;
+    size_t cert_length;
+    uint8_t *key;
+    size_t key_length;
+};
+
 struct AGENT_TYPE
 {
     uint8_t name;
+
+    // the credentials of a server with several (option identities), one of which the certificate
+    // callback loads on each connection (wolfssl_choose_credential); NULL with one
+    struct WOLFSSL_HARNESS_CREDENTIAL *credentials;
+    size_t credentials_length;
 
     TLS_AGENT_DESCRIPTOR descriptor;
 
@@ -1748,6 +1765,12 @@ static void wolfssl_destroy(AGENT agent)
         wolfSSL_CTX_free(agent->ctx);
         agent->ctx = NULL;
     }
+    for (size_t i = 0; i < agent->credentials_length; ++i)
+    {
+        free(agent->credentials[i].cert);
+        free(agent->credentials[i].key);
+    }
+    free(agent->credentials);
     free(agent);
     agent = NULL;
 }
@@ -2024,8 +2047,144 @@ static bool wolfssl_set_groups(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *des
 
 // The options of the descriptor this harness handles: role, version, the two authentications, the
 // four lists, the maximum fragment length, the largest record sent (logged: wolfSSL has no API),
-// the security level (logged: wolfSSL refuses no suite by its strength).
-PUFFIN_TLS_OPTIONS_HANDLED(12);
+// the security level (logged: wolfSSL refuses no suite by its strength), the credentials (several:
+// a server's certificate callback, from 5.7.2 on), the schemes of certificates (logged: no API
+// before the development branch), the certificate authorities (from 5.8.4 on), the issuer
+// matching (BoringSSL's: logged).
+PUFFIN_TLS_OPTIONS_HANDLED(16);
+
+// Whether a key of type <key_type> (TLS_KEY_TYPE_*) signs with the scheme <first>, <second> (its
+// TLS code point, TLS 1.2 and 1.3). wolfSSL signs with rsa_pss_rsae_* for an RSASSA-PSS key.
+static bool wolfssl_key_signs_with(uint8_t key_type, uint8_t first, uint8_t second)
+{
+    uint16_t scheme = (uint16_t)((first << 8) | second);
+    bool rsae = scheme >= 0x0804 && scheme <= 0x0806;
+    switch (key_type)
+    {
+    case TLS_KEY_TYPE_RSA:
+        // RSASSA-PKCS1-v1_5 (TLS 1.2), its _legacy schemes (RFC 9963), RSASSA-PSS of an
+        // rsaEncryption key
+        return second == 0x01 || (second == 0x20 && first >= 0x04 && first <= 0x06) || rsae;
+    case TLS_KEY_TYPE_RSA_PSS:
+        return (scheme >= 0x0809 && scheme <= 0x080b) || rsae;
+    case TLS_KEY_TYPE_EC:
+        return second == 0x03 || (scheme >= 0x081a && scheme <= 0x081c);
+    case TLS_KEY_TYPE_ED25519:
+        return scheme == 0x0807;
+    case TLS_KEY_TYPE_ED448:
+        return scheme == 0x0808;
+    case TLS_KEY_TYPE_SM2:
+        return scheme == 0x0708;
+    default:
+        return false;
+    }
+}
+
+// (the API: WOLFSSL_CERT_SETUP_CB from 5.8.x on, OPENSSL_EXTRA in 5.7.2)
+#if LIBWOLFSSL_VERSION_HEX >= 0x05007002 &&                                                        \
+    (defined(WOLFSSL_CERT_SETUP_CB) || defined(OPENSSL_EXTRA))
+// The certificate callback of a server with several credentials (wolfSSL holds one per context):
+// loads on the connection the first credential whose type of key signs with a scheme of the
+// client's signature_algorithms (RFC 9846 §4.5.1.2: the server's certificate MUST suit them), the
+// first credential if none does (or the client sent none). wolfSSL gives the client's lists to a
+// server only (wolfSSL_get_client_suites_sigalgs: in 5.7.2, not in 5.5.2).
+static int wolfssl_choose_credential(WOLFSSL *ssl, void *arg)
+{
+    AGENT agent = (AGENT)arg;
+    const byte *suites = NULL;
+    const byte *sigalgs = NULL;
+    word16 suites_length = 0;
+    word16 sigalgs_length = 0;
+    size_t chosen = 0;
+    if (wolfSSL_get_client_suites_sigalgs(ssl,
+                                          &suites,
+                                          &suites_length,
+                                          &sigalgs,
+                                          &sigalgs_length) == WOLFSSL_SUCCESS)
+    {
+        bool found = false;
+        for (size_t i = 0; !found && i < agent->credentials_length; ++i)
+        {
+            for (word16 j = 0; !found && j + 1 < sigalgs_length; j += 2)
+            {
+                if (wolfssl_key_signs_with(agent->credentials[i].key_type,
+                                           sigalgs[j],
+                                           sigalgs[j + 1]))
+                {
+                    chosen = i;
+                    found = true;
+                }
+            }
+        }
+    }
+    const struct WOLFSSL_HARNESS_CREDENTIAL *credential = &agent->credentials[chosen];
+    if (wolfSSL_use_certificate_buffer(ssl,
+                                       credential->cert,
+                                       (long)credential->cert_length,
+                                       SSL_FILETYPE_PEM) != WOLFSSL_SUCCESS ||
+        wolfSSL_use_PrivateKey_buffer(ssl,
+                                      credential->key,
+                                      (long)credential->key_length,
+                                      SSL_FILETYPE_PEM) != WOLFSSL_SUCCESS)
+    {
+        _log(PUFFIN.error,
+             "credential of identity %#06x: wolfSSL cannot load it",
+             credential->identity);
+        return 0;
+    }
+    _log(PUFFIN.debug, "credential of identity %#06x chosen", credential->identity);
+    return 1;
+}
+#endif
+
+// Keeps the credentials of <descriptor> in <agent> and sets the certificate callback that chooses
+// one of them on a server. Returns false if it cannot.
+static bool wolfssl_keep_credentials(AGENT agent, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    const TLS_CREDENTIAL_LIST *credentials = &descriptor->credentials;
+    if (credentials->length < 2)
+    {
+        return true;
+    }
+// (the API: WOLFSSL_CERT_SETUP_CB from 5.8.x on, OPENSSL_EXTRA in 5.7.2)
+#if LIBWOLFSSL_VERSION_HEX >= 0x05007002 &&                                                        \
+    (defined(WOLFSSL_CERT_SETUP_CB) || defined(OPENSSL_EXTRA))
+    agent->credentials = calloc(credentials->length, sizeof(*agent->credentials));
+    if (agent->credentials == NULL)
+    {
+        return false;
+    }
+    agent->credentials_length = credentials->length;
+    for (size_t i = 0; i < credentials->length; ++i)
+    {
+        const TLS_CREDENTIAL *from = &credentials->items[i];
+        struct WOLFSSL_HARNESS_CREDENTIAL *to = &agent->credentials[i];
+        to->identity = from->identity;
+        to->key_type = from->key_type;
+        to->cert = malloc(from->cert->length);
+        to->key = malloc(from->key->length);
+        if (to->cert == NULL || to->key == NULL)
+        {
+            return false;
+        }
+        memcpy(to->cert, from->cert->bytes, from->cert->length);
+        to->cert_length = from->cert->length;
+        memcpy(to->key, from->key->bytes, from->key->length);
+        to->key_length = from->key->length;
+    }
+    if (descriptor->role == SERVER)
+    {
+        wolfSSL_CTX_set_cert_cb(agent->ctx, wolfssl_choose_credential, agent);
+    }
+    else
+    {
+        _log(PUFFIN.debug, "a wolfSSL client presents its first credential");
+    }
+#else
+    _log(PUFFIN.warn, "this wolfSSL has no certificate callback: it holds the first credential");
+#endif
+    return true;
+}
 
 // Applies the lists of <descriptor> to <ctx> (see TLS_CODEPOINT_LIST). Returns false when a list
 // cannot be applied: the agent would not have its configuration.
@@ -2108,6 +2267,45 @@ static bool wolfssl_apply_config(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *d
     if (descriptor->security_level >= 0)
     {
         _log(PUFFIN.debug, "wolfSSL has no security level: the option is ignored");
+    }
+    if (descriptor->signature_schemes_cert.is_set)
+    {
+        _log(PUFFIN.warn, "wolfSSL cannot send signature_algorithms_cert: the list is ignored");
+    }
+    if (descriptor->issuer_matching != TLS_ISSUER_MATCHING_OFF)
+    {
+        _log(PUFFIN.warn, "wolfSSL has no issuer matching of its credentials: ignored");
+    }
+
+    // The certificate_authorities extension of a client's ClientHello and of a server's
+    // CertificateRequest (wolfSSL_CTX_set0_CA_list: in 5.8.4, not in 5.8.0)
+    if (descriptor->certificate_authorities.is_set)
+    {
+#if LIBWOLFSSL_VERSION_HEX >= 0x05008004
+        WOLF_STACK_OF(WOLFSSL_X509_NAME) *names = wolfSSL_sk_X509_NAME_new(NULL);
+        if (names == NULL)
+        {
+            return false;
+        }
+        for (size_t i = 0; i < descriptor->certificate_authorities.length; ++i)
+        {
+            const unsigned char *der = descriptor->certificate_authorities.items[i].bytes;
+            WOLFSSL_X509_NAME *name =
+                wolfSSL_d2i_X509_NAME(NULL,
+                                      &der,
+                                      (long)descriptor->certificate_authorities.items[i].length);
+            if (name == NULL || wolfSSL_sk_X509_NAME_push(names, name) <= 0)
+            {
+                _log(PUFFIN.error, "certificate authorities: wolfSSL cannot read name %zu", i);
+                wolfSSL_X509_NAME_free(name);
+                wolfSSL_sk_X509_NAME_pop_free(names, wolfSSL_X509_NAME_free);
+                return false;
+            }
+        }
+        wolfSSL_CTX_set0_CA_list(ctx, names);
+#else
+        _log(PUFFIN.warn, "wolfSSL < 5.8.4 cannot set certificate_authorities: ignored");
+#endif
     }
     return true;
 }
@@ -2221,9 +2419,12 @@ static AGENT wolfssl_create_agent(TLS_AGENT_DESCRIPTOR const *descriptor,
         // Ed25519 or Ed448 key: MatchSigAlgo) on 5.9.4, nor, before 5.0, a reference to the X509
         // it keeps (a use-after-free in fill_claim). wolfSSL_get_certificate makes the X509 of the
         // claims from the buffer.
+        // the first credential; a server with several chooses on each connection
+        // (wolfssl_keep_credentials)
+        const TLS_CREDENTIAL *first = &descriptor->credentials.items[0];
         int_retval = wolfSSL_CTX_use_certificate_buffer(agent->ctx,
-                                                        descriptor->cert->bytes,
-                                                        descriptor->cert->length,
+                                                        first->cert->bytes,
+                                                        first->cert->length,
                                                         SSL_FILETYPE_PEM);
         if (int_retval != WOLFSSL_SUCCESS)
         {
@@ -2231,12 +2432,17 @@ static AGENT wolfssl_create_agent(TLS_AGENT_DESCRIPTOR const *descriptor,
             goto ERROR__wolfssl_create_agent;
         }
         int_retval = wolfSSL_CTX_use_PrivateKey_buffer(agent->ctx,
-                                                       descriptor->pkey->bytes,
-                                                       descriptor->pkey->length,
+                                                       first->key->bytes,
+                                                       first->key->length,
                                                        SSL_FILETYPE_PEM);
         if (int_retval != WOLFSSL_SUCCESS)
         {
             snprintf(error_msg, 128, "wolfssl use private key failed: %d", int_retval);
+            goto ERROR__wolfssl_create_agent;
+        }
+        if (!wolfssl_keep_credentials(agent, descriptor))
+        {
+            snprintf(error_msg, 128, "wolfssl keeping the credentials failed");
             goto ERROR__wolfssl_create_agent;
         }
     }

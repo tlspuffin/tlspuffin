@@ -98,6 +98,10 @@ struct AGENT_TYPE
     // whether the agent closed its side of this connection (option close_notify)
     bool close_sent;
     uint8_t done_randoms[2 * SSL3_RANDOM_SIZE];
+
+    // the names of the certificate_authorities extension of a client (option
+    // certificate_authorities), set on each of its connections (SSL_set0_CA_names); NULL if none
+    STACK_OF(CRYPTO_BUFFER) * ca_names;
 };
 
 // ---------------------------------------------------------------------------
@@ -382,8 +386,74 @@ static void boringssl_msg_callback(int write_p,
 
 // The options of the descriptor this harness handles: role, version, the two authentications, the
 // four lists, the maximum fragment length (logged: BoringSSL implements none), the largest record
-// sent, the security level (logged: BoringSSL has none).
-PUFFIN_TLS_OPTIONS_HANDLED(12);
+// sent, the security level (logged: BoringSSL has none), the credentials (SSL_CREDENTIAL, from
+// API 32 on), the schemes of certificates (logged: no API sends signature_algorithms_cert), the
+// certificate authorities and the issuer matching (from API 40 on: absent in API 32).
+PUFFIN_TLS_OPTIONS_HANDLED(16);
+
+#if BORINGSSL_API_VERSION >= 40
+// The names of <names> (DER Names) as CRYPTO_BUFFERs, or NULL if one cannot be made (logged).
+static STACK_OF(CRYPTO_BUFFER) * boringssl_ca_names(const TLS_DN_LIST *names)
+{
+    STACK_OF(CRYPTO_BUFFER) *stack = sk_CRYPTO_BUFFER_new_null();
+    if (stack == NULL)
+    {
+        return NULL;
+    }
+    for (size_t i = 0; i < names->length; ++i)
+    {
+        CRYPTO_BUFFER *name =
+            CRYPTO_BUFFER_new(names->items[i].bytes, names->items[i].length, NULL);
+        if (name == NULL || sk_CRYPTO_BUFFER_push(stack, name) == 0)
+        {
+            _log(PUFFIN.error, "certificate authorities: BoringSSL cannot hold name %zu", i);
+            CRYPTO_BUFFER_free(name);
+            sk_CRYPTO_BUFFER_pop_free(stack, CRYPTO_BUFFER_free);
+            return NULL;
+        }
+    }
+    return stack;
+}
+
+// A copy of <names> (the buffers shared), or NULL.
+static STACK_OF(CRYPTO_BUFFER) * boringssl_copy_ca_names(STACK_OF(CRYPTO_BUFFER) * names)
+{
+    STACK_OF(CRYPTO_BUFFER) *copy = sk_CRYPTO_BUFFER_new_null();
+    for (size_t i = 0; copy != NULL && i < sk_CRYPTO_BUFFER_num(names); ++i)
+    {
+        CRYPTO_BUFFER *name = sk_CRYPTO_BUFFER_value(names, i);
+        CRYPTO_BUFFER_up_ref(name);
+        if (sk_CRYPTO_BUFFER_push(copy, name) == 0)
+        {
+            CRYPTO_BUFFER_free(name);
+            sk_CRYPTO_BUFFER_pop_free(copy, CRYPTO_BUFFER_free);
+            copy = NULL;
+        }
+    }
+    return copy;
+}
+#endif
+
+// Sets the names of the certificate_authorities extension of a client on its connection
+// <agent->ssl> (each connection: a reset makes a new one). Returns false if it cannot.
+static bool boringssl_set_ca_names(AGENT agent)
+{
+#if BORINGSSL_API_VERSION >= 40
+    if (agent->ca_names == NULL)
+    {
+        return true;
+    }
+    STACK_OF(CRYPTO_BUFFER) *copy = boringssl_copy_ca_names(agent->ca_names);
+    if (copy == NULL)
+    {
+        return false;
+    }
+    SSL_set0_CA_names(agent->ssl, copy);
+#else
+    (void)agent;
+#endif
+    return true;
+}
 
 static bool boringssl_set_cipher_list(void *ssl_ctx, const char *names)
 {
@@ -553,6 +623,38 @@ static bool boringssl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR 
     {
         _log(PUFFIN.debug, "BoringSSL has no security level: the option is ignored");
     }
+
+    // No API sends signature_algorithms_cert
+    if (descriptor->signature_schemes_cert.is_set)
+    {
+        _log(PUFFIN.warn, "BoringSSL cannot send signature_algorithms_cert: the list is ignored");
+    }
+
+    // The certificate_authorities extension: a server's CertificateRequest (its client CAs, here);
+    // a client's ClientHello on each connection (make_agent)
+    if (descriptor->certificate_authorities.is_set)
+    {
+#if BORINGSSL_API_VERSION >= 40
+        if (descriptor->role == SERVER)
+        {
+            STACK_OF(CRYPTO_BUFFER) *names =
+                boringssl_ca_names(&descriptor->certificate_authorities);
+            if (names == NULL)
+            {
+                return false;
+            }
+            SSL_CTX_set0_client_CAs(ssl_ctx, names);
+        }
+#else
+        _log(PUFFIN.warn, "BoringSSL < API 40: certificate_authorities is ignored");
+#endif
+    }
+#if BORINGSSL_API_VERSION < 40
+    if (descriptor->issuer_matching != TLS_ISSUER_MATCHING_OFF)
+    {
+        _log(PUFFIN.warn, "BoringSSL < API 40 has no issuer matching: ignored");
+    }
+#endif
     return true;
 }
 
@@ -620,6 +722,93 @@ AGENT boringssl_create(const TLS_AGENT_DESCRIPTOR *descriptor)
     return NULL;
 }
 
+// Gives <ssl_ctx> the credentials of <descriptor>, in order (BoringSSL uses the first one that
+// suits the peer): from API 32 on, one SSL_CREDENTIAL each, with the signature schemes of the
+// descriptor (SSL_CTX_set_signing_algorithm_prefs sets those of the legacy credential only) and the
+// issuer matching of the option; before, the certificate and key of the first one (tlspuffin
+// passes no more: no capability multiple_credentials). A credential BoringSSL cannot use is logged
+// and left out. Returns NULL (the context freed) if it loads none.
+static SSL_CTX *boringssl_set_credentials(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    if (ssl_ctx == NULL)
+    {
+        return NULL;
+    }
+    const TLS_CREDENTIAL_LIST *credentials = &descriptor->credentials;
+#if BORINGSSL_API_VERSION >= 32
+    size_t loaded = 0;
+    for (size_t i = 0; i < credentials->length; ++i)
+    {
+        const TLS_CREDENTIAL *credential = &credentials->items[i];
+        X509 *cert = load_inmem_cert(credential->cert);
+        EVP_PKEY *pkey = load_inmem_pkey(credential->key);
+        uint8_t *der = NULL;
+        int der_length = cert != NULL ? i2d_X509(cert, &der) : -1;
+        CRYPTO_BUFFER *buffer =
+            der_length > 0 ? CRYPTO_BUFFER_new(der, (size_t)der_length, NULL) : NULL;
+        SSL_CREDENTIAL *cred = SSL_CREDENTIAL_new_x509();
+        bool ok = buffer != NULL && pkey != NULL && cred != NULL &&
+                  SSL_CREDENTIAL_set1_cert_chain(cred, &buffer, 1) &&
+                  SSL_CREDENTIAL_set1_private_key(cred, pkey);
+        if (ok && descriptor->signature_schemes.is_set)
+        {
+            uint16_t ids[64] = {0};
+            size_t count = 0;
+            for (size_t j = 0; j < descriptor->signature_schemes.length; ++j)
+            {
+                uint16_t id = descriptor->signature_schemes.items[j].id;
+                if (count < sizeof(ids) / sizeof(ids[0]) &&
+                    SSL_CREDENTIAL_set1_signing_algorithm_prefs(cred, &id, 1))
+                {
+                    ids[count++] = id;
+                }
+            }
+            ok = count > 0 && SSL_CREDENTIAL_set1_signing_algorithm_prefs(cred, ids, count);
+        }
+#if BORINGSSL_API_VERSION >= 40
+        if (ok && (descriptor->issuer_matching == TLS_ISSUER_MATCHING_ALL ||
+                   (descriptor->issuer_matching == TLS_ISSUER_MATCHING_ALL_BUT_LAST &&
+                    i + 1 < credentials->length)))
+        {
+            SSL_CREDENTIAL_set_must_match_issuer(cred, 1);
+        }
+#endif
+        if (ok && SSL_CTX_add1_credential(ssl_ctx, cred))
+        {
+            ++loaded;
+        }
+        else
+        {
+            char *reason = get_error_reason(); // empties the error queue
+            _log(PUFFIN.warn,
+                 "credential of identity %#06x: BoringSSL cannot use it, left out (%s)",
+                 credential->identity,
+                 reason != NULL ? reason : "");
+            free(reason);
+        }
+        SSL_CREDENTIAL_free(cred);
+        CRYPTO_BUFFER_free(buffer);
+        OPENSSL_free(der);
+        EVP_PKEY_free(pkey);
+        X509_free(cert);
+    }
+    if (loaded == 0)
+    {
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
+    }
+    return ssl_ctx;
+#else
+    if (credentials->length == 0)
+    {
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
+    }
+    ssl_ctx = set_cert(ssl_ctx, credentials->items[0].cert);
+    return set_pkey(ssl_ctx, credentials->items[0].key);
+#endif
+}
+
 static AGENT boringssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     SSL_CTX *ssl_ctx = configure_common(descriptor);
@@ -632,8 +821,7 @@ static AGENT boringssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
 
     if (descriptor->client_authentication)
     {
-        ssl_ctx = set_cert(ssl_ctx, descriptor->cert);
-        ssl_ctx = set_pkey(ssl_ctx, descriptor->pkey);
+        ssl_ctx = boringssl_set_credentials(ssl_ctx, descriptor);
         if (ssl_ctx == NULL)
         {
             return NULL;
@@ -671,8 +859,7 @@ static AGENT boringssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
 
     SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL);
 
-    ssl_ctx = set_cert(ssl_ctx, descriptor->cert);
-    ssl_ctx = set_pkey(ssl_ctx, descriptor->pkey);
+    ssl_ctx = boringssl_set_credentials(ssl_ctx, descriptor);
     if (ssl_ctx == NULL)
     {
         return NULL;
@@ -756,6 +943,19 @@ static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor
     // can reach it from within BoringSSL internals.
     boringssl_set_agent_for_ssl(agent->ssl, agent);
 
+#if BORINGSSL_API_VERSION >= 40
+    if (descriptor->role == CLIENT && descriptor->certificate_authorities.is_set)
+    {
+        agent->ca_names = boringssl_ca_names(&descriptor->certificate_authorities);
+        if (agent->ca_names == NULL || !boringssl_set_ca_names(agent))
+        {
+            agent->ctx = NULL; // the caller frees it
+            boringssl_destroy(agent);
+            return NULL;
+        }
+    }
+#endif
+
     return agent;
 }
 
@@ -785,6 +985,12 @@ void boringssl_destroy(AGENT agent)
     {
         SSL_CTX_free(agent->ctx);
     }
+#if BORINGSSL_API_VERSION >= 40
+    if (agent->ca_names != NULL)
+    {
+        sk_CRYPTO_BUFFER_pop_free(agent->ca_names, CRYPTO_BUFFER_free);
+    }
+#endif
     free(agent);
     // the errors of the agent's calls stay in the thread's error queue until it is cleared: it is
     // emptied with the agent, so that they reach neither the messages of the next trace nor the
@@ -1003,6 +1209,10 @@ static bool recreate_ssl_from_agent_ctx(AGENT agent)
     agent->out = BIO_new(BIO_s_mem());
     SSL_set_bio(agent->ssl, agent->in, agent->out);
     setup_msg_callback(agent);
+    if (!boringssl_set_ca_names(agent))
+    {
+        return false;
+    }
 
     agent->claimQueueLen = 0;
     agent->has_cached_server_random = false;

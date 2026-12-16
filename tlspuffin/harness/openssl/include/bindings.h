@@ -15,8 +15,8 @@ void openssl_init();
 
 char *get_error_reason();
 
-SSL_CTX *set_cert(SSL_CTX *ssl_ctx, const PEM *pem_cert);
-SSL_CTX *set_pkey(SSL_CTX *ssl_ctx, const PEM *pem_pkey);
+SSL_CTX *set_credentials(SSL_CTX *ssl_ctx, const TLS_CREDENTIAL_LIST *credentials);
+STACK_OF(X509_NAME) * make_ca_names(const TLS_DN_LIST *names);
 SSL_CTX *set_store(SSL_CTX *ssl_ctx, const PEM *const *pems, size_t store_length);
 
 X509_STORE *make_store(const PEM *const *pems, size_t store_length);
