@@ -389,6 +389,20 @@ define_signature!(
     fn_named_group_secp256r1
     fn_named_group_secp384r1
     fn_named_group_x25519
+    fn_named_group_secp521r1
+    fn_named_group_x448
+    fn_named_group_ffdhe2048
+    fn_named_group_ffdhe3072
+    fn_named_group_ffdhe4096
+    fn_named_group_ffdhe6144
+    fn_named_group_ffdhe8192
+    fn_named_group_brainpoolp256r1
+    fn_named_group_brainpoolp384r1
+    fn_named_group_brainpoolp512r1
+    fn_named_group_brainpoolp256r1tls13
+    fn_named_group_brainpoolp384r1tls13
+    fn_named_group_brainpoolp512r1tls13
+    fn_named_group_curve_sm2
     fn_u64_to_u32 [get]
     fn_u32_to_u16 [get]
     fn_payload_u8
