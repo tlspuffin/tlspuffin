@@ -26,7 +26,8 @@ use crate::protocol::{
 };
 use crate::put_registry::bindings::{
     AGENT, CLAIMER_CB, PEM, TLS_AGENT_DESCRIPTOR, TLS_AGENT_ROLE, TLS_CODEPOINT,
-    TLS_CODEPOINT_LIST, TLS_PUT_INTERFACE, TLS_VERSION,
+    TLS_CODEPOINT_LIST, TLS_CREDENTIAL, TLS_CREDENTIAL_LIST, TLS_DN_LIST, TLS_PUT_INTERFACE,
+    TLS_VERSION,
 };
 use crate::tls::conversation::Expectations;
 use crate::tls::rustls::msgs::deframer::MessageDeframer;
@@ -194,8 +195,56 @@ impl CAgent {
     fn new(put: &CPut, config: TlsPutConfig) -> Result<Self, Error> {
         // the identity and the trust store the configuration gives, those the policy expects
         let protocol_config = &config.descriptor.protocol_config;
-        let cert = pem!(identities::own_certificate(protocol_config));
-        let pkey = pem!(identities::own_private_key(protocol_config));
+        let (_, left_out) = identities::effective_identities(protocol_config, |c| put.supports(c));
+        if !left_out.is_empty() {
+            log::warn!(
+                "agent {}: the PUT holds one credential{}: identities {left_out:?} left out",
+                config.descriptor.name,
+                if put.supports("multiple_credentials") {
+                    " per type of key"
+                } else {
+                    ""
+                }
+            );
+        }
+        let files = identities::own_files(protocol_config, |c| put.supports(c));
+        let pems: Vec<(PEM, PEM)> = files
+            .iter()
+            .map(|f| (pem!(f.certificate), pem!(f.private_key)))
+            .collect();
+        let credentials: Vec<TLS_CREDENTIAL> = files
+            .iter()
+            .zip(&pems)
+            .map(|(f, (cert, key))| TLS_CREDENTIAL {
+                identity: f.identity.code(),
+                key_type: identities::key_slot(f.identity).code(),
+                cert: cert as *const _,
+                key: key as *const _,
+            })
+            .collect();
+        let subjects: Vec<Vec<u8>> = match &protocol_config.certificate_authorities {
+            ListSetting::Explicit(list) => list
+                .iter()
+                .filter_map(|id| identities::files_of(*id))
+                .filter_map(|f| identities::subject_of(f.certificate.1).map(<[u8]>::to_vec))
+                .collect(),
+            ListSetting::Default => vec![],
+        };
+        let subject_pems: Vec<PEM> = subjects
+            .iter()
+            .map(|s| PEM {
+                bytes: s.as_ptr(),
+                length: s.len(),
+            })
+            .collect();
+        let authorities = TLS_DN_LIST {
+            is_set: matches!(
+                protocol_config.certificate_authorities,
+                ListSetting::Explicit(_)
+            ),
+            items: subject_pems.as_ptr(),
+            length: subject_pems.len(),
+        };
         let trusted: Vec<PEM> = identities::trusted_certificates(protocol_config)
             .into_iter()
             .map(|c| pem!(c))
@@ -204,7 +253,7 @@ impl CAgent {
         let lists = CodePointLists::of(protocol_config);
         let expectations = Rc::new(Expectations::of(protocol_config, |c| put.supports(c)));
 
-        let descriptor = make_descriptor(&config, &cert, &pkey, &store, &lists);
+        let descriptor = make_descriptor(&config, &credentials, &store, &lists, authorities);
 
         let c_agent = unsafe { (put.interface.create.unwrap())(&descriptor as *const _) };
         if c_agent.is_null() {
@@ -420,6 +469,7 @@ struct CodePointLists {
     cipher_suites_tls12: CodePoints,
     groups: CodePoints,
     signature_schemes: CodePoints,
+    signature_schemes_cert: CodePoints,
 }
 
 impl CodePointLists {
@@ -429,23 +479,20 @@ impl CodePointLists {
             cipher_suites_tls12: CodePoints::of::<CipherSuites12>(&config.cipher_suites_tls12),
             groups: CodePoints::of::<Groups>(&config.groups),
             signature_schemes: CodePoints::of::<SignatureSchemes>(&config.signature_schemes),
+            signature_schemes_cert: CodePoints::of::<SignatureSchemes>(
+                &config.signature_schemes_cert,
+            ),
         }
     }
 }
 
 fn make_descriptor(
     config: &TlsPutConfig,
-    cert: *const PEM,
-    pkey: *const PEM,
+    credentials: &[TLS_CREDENTIAL],
     store: &[*const PEM],
     lists: &CodePointLists,
+    certificate_authorities: TLS_DN_LIST,
 ) -> TLS_AGENT_DESCRIPTOR {
-    // eprintln!("{:?}", cert);
-    // eprintln!("{:?}", pkey);
-    // for pem in store.iter() {
-    //     eprintln!("store cert pem ptr: {:?}", pem);
-    // }
-
     TLS_AGENT_DESCRIPTOR {
         name: config.descriptor.name.into(),
         role: match config.descriptor.protocol_config.typ {
@@ -471,9 +518,13 @@ fn make_descriptor(
         max_send_fragment: config.descriptor.protocol_config.max_send_fragment.bytes(),
         close_notify: config.descriptor.protocol_config.close_notify.code(),
         security_level: config.descriptor.protocol_config.security_level.code(),
-
-        cert,
-        pkey,
+        credentials: TLS_CREDENTIAL_LIST {
+            items: credentials.as_ptr(),
+            length: credentials.len(),
+        },
+        signature_schemes_cert: lists.signature_schemes_cert.c(),
+        certificate_authorities,
+        issuer_matching: config.descriptor.protocol_config.issuer_matching.code(),
 
         store: store.as_ptr(),
         store_length: store.len() as libc::size_t,

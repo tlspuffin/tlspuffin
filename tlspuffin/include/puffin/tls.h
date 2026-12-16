@@ -55,12 +55,52 @@ extern "C"
         size_t length;
     } TLS_CODEPOINT_LIST;
 
+#define TLS_KEY_TYPE_RSA 0
+#define TLS_KEY_TYPE_RSA_PSS 1
+#define TLS_KEY_TYPE_EC 2
+#define TLS_KEY_TYPE_ED25519 3
+#define TLS_KEY_TYPE_ED448 4
+#define TLS_KEY_TYPE_SM2 5
+
+    /*
+     * A credential of the agent: a certificate and its private key, the type of the key
+     * (TLS_KEY_TYPE_*) and the tlspuffin code of its identity (for the logs).
+     */
+    typedef struct
+    {
+        uint16_t identity;
+        uint8_t key_type;
+        const PEM *cert;
+        const PEM *key;
+    } TLS_CREDENTIAL;
+
+    /*
+     * The credentials of the agent, in order of preference: at least one. A harness loads those
+     * its library can hold and lets the library choose (RFC 9846 §4.5.1.2); tlspuffin passes only
+     * those the PUT's capabilities say it holds (one without `multiple_credentials`).
+     */
+    typedef struct
+    {
+        const TLS_CREDENTIAL *items;
+        size_t length;
+    } TLS_CREDENTIAL_LIST;
+
+    /*
+     * A list of distinguished names (DER Names). `is_set` false: none (the library's default).
+     */
+    typedef struct
+    {
+        bool is_set;
+        const PEM *items;
+        size_t length;
+    } TLS_DN_LIST;
+
 /*
  * The number of options of TLS_AGENT_DESCRIPTOR (the role and the fields after it, up to the
  * certificates). Adding an option adds one: every harness declares the number it handles with
  * PUFFIN_TLS_OPTIONS_HANDLED, so that a harness that was not revisited does not compile.
  */
-#define PUFFIN_TLS_DESCRIPTOR_OPTIONS 12
+#define PUFFIN_TLS_DESCRIPTOR_OPTIONS 16
 
 #ifdef __cplusplus
 #define PUFFIN_TLS_OPTIONS_HANDLED(n)                                                              \
@@ -71,6 +111,10 @@ extern "C"
     _Static_assert((n) == PUFFIN_TLS_DESCRIPTOR_OPTIONS,                                           \
                    "this harness does not handle every option of TLS_AGENT_DESCRIPTOR")
 #endif
+
+#define TLS_ISSUER_MATCHING_OFF 0
+#define TLS_ISSUER_MATCHING_ALL_BUT_LAST 1
+#define TLS_ISSUER_MATCHING_ALL 2
 
 #define CLOSE_NOTIFY_NEVER 0
 #define CLOSE_NOTIFY_REPLY 1
@@ -109,9 +153,26 @@ extern "C"
          * than 80 bits (TLS_AES_128_CCM_8_SHA256, the integrity-only suites of RFC 9150).
          */
         int8_t security_level;
-
-        const PEM *cert;
-        const PEM *pkey;
+        /*
+         * The credentials of the agent (the option `identities`).
+         */
+        TLS_CREDENTIAL_LIST credentials;
+        /*
+         * The schemes of the signatures of certificates the agent accepts, sent in the
+         * signature_algorithms_cert extension (a client's ClientHello, a server's
+         * CertificateRequest).
+         */
+        TLS_CODEPOINT_LIST signature_schemes_cert;
+        /*
+         * The authorities the agent names in the certificate_authorities extension (a client's
+         * ClientHello, a server's CertificateRequest).
+         */
+        TLS_DN_LIST certificate_authorities;
+        /*
+         * TLS_ISSUER_MATCHING_*: which credentials are used only for a peer that names their
+         * issuer (BoringSSL's SSL_CREDENTIAL_set_must_match_issuer).
+         */
+        uint8_t issuer_matching;
 
         const PEM *const *const store;
         const size_t store_length;

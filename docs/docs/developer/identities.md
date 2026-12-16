@@ -40,6 +40,11 @@ leaves it out of the store and logs it.
   (PKCS#8 DER) of an identity. `fn_key_of_id` of Eve is an error: the attacker never holds Eve's
   key. The matching-conversation oracle counts the identity whose key a trace uses as corrupted
   (the constant's identity, or every identity but Eve's when the argument is not a constant).
+- `fn_subject_of_id(identity)`: the subject of its certificate (a DER `Name`), the issuer of its
+  self-signed certificate: the value of a `DistinguishedName` of the extension
+  `certificate_authorities` (`fn_distinguished_names_new`, `fn_distinguished_names_append`,
+  `fn_certificate_authorities_client_extension`, `fn_certificate_authorities_cert_req_extension`).
+  `fn_pk_of_id(identity)`: its `SubjectPublicKeyInfo` (DER).
 - `fn_sign(scheme, key, data)` signs with every scheme of `crypto_tables::SCHEMES` (see
   [the cryptography of the mapper](./mapper-crypto)); an ECDSA signature takes the curve of its
   key and the hash of its scheme, so that a term can sign over P-384 under `ecdsa_secp256r1_sha256`
@@ -47,10 +52,42 @@ leaves it out of the store and logs it.
 
 ## In the configuration
 
-The option `identities` (a list of `Identity`, both roles, compared by the reuse, not passed to
-the harness) names the identities of an agent; the agent presents the first one the table knows.
-Its values are the constants of the terms: a mutation that replaces `fn_identity_ed25519` by
-`fn_identity_ed448` in the terms and the configurations of a trace moves both at once.
+The option `identities` (a list of `Identity`, both roles, compared by the reuse) names the
+identities of an agent, in order of preference; its values are the constants of the terms: a
+mutation that replaces `fn_identity_ed25519` by `fn_identity_ed448` in the terms and the
+configurations of a trace moves both at once.
+
+An agent holds the identities its PUT can hold (`effective_identities`), and its library chooses
+the one it presents from what the peer accepts (RFC 9846 §4.5.1.2: its `signature_algorithms`, and
+`certificate_authorities` where the library reads it):
+
+| Capabilities of the PUT | The agent holds | Libraries |
+|---|---|---|
+| none | the first identity | OpenSSL < 1.1.1, wolfSSL < 5.7.2, BoringSSL of the 1.1.1g+git commits |
+| `multiple_credentials` | all of them (a server); the first one (a client) | wolfSSL ≥ 5.7.2 |
+| `multiple_credentials`, `multiple_client_credentials` | all of them | BoringSSL of the dated releases |
+| … and `credentials_by_key_type` | the first one of each type of key (RSA, RSASSA-PSS, EC, Ed25519, Ed448, SM2): every curve shares one slot | OpenSSL ≥ 1.1.1 |
+| … and `credentials_rsa_and_ec` | the first RSA (RSASSA-PSS included) and the first EC | LibreSSL |
+
+An identity left out is logged (warn) and the security policy does not expect it: the oracle
+expects the certificate the peer claims to be one of the identities the agent holds. How each
+library chooses:
+
+- OpenSSL and LibreSSL fill one slot per type of key (`SSL_CTX_use_certificate`) and choose a slot
+  from the peer's schemes. A LibreSSL client tries its EC slot, then its RSA slot.
+- BoringSSL keeps a list of `SSL_CREDENTIAL`s, in order, and uses the first one that suits the peer;
+  the harness gives each the signature schemes of the descriptor (`SSL_CTX_set_signing_algorithm_prefs`
+  sets those of its legacy credential only). With the option `issuer_matching`, a credential must
+  also have its issuer named by the peer (see [the agent configuration](./agent-configuration)).
+- wolfSSL holds one certificate per context: the harness keeps the list and its server's
+  certificate callback (`wolfSSL_CTX_set_cert_cb`) loads the first credential whose type of key
+  signs with a scheme the client offered (`wolfSSL_get_client_suites_sigalgs`), the first one if
+  none does. A client's callback runs before wolfSSL reads the CertificateRequest, which no API
+  gives: a wolfSSL client holds one identity.
+
+The seeds of `tls/seeds_credentials.rs` give an agent two identities whose keys differ in type (RSA
+and ECDSA P-384, RSA and Ed25519), which every PUT with the capabilities holds together, and a peer
+that accepts the schemes of one of them.
 
 ## Adding an identity
 

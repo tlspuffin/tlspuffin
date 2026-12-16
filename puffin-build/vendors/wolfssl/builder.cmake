@@ -208,6 +208,20 @@ endif()
 if(brainpool AND VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "5.9.0")
   set(sigalg_brainpool_tls13 yes)
 endif()
+# Several credentials: one per context in wolfSSL; the harness keeps a list and loads, in the
+# certificate callback (wolfSSL_CTX_set_cert_cb), the first one whose key has a scheme the peer
+# offered (wolfSSL_get_client_suites_sigalgs, wolfSSL_get_sigalg_info: in 5.7.2, not in 5.5.2, no
+# preset between them). A server only: on a client the callback runs before wolfSSL reads the
+# CertificateRequest (DoTls13CertificateRequest), and no API gives its schemes, so a client holds
+# one credential (no multiple_client_credentials). The certificate_authorities extension of the ClientHello and the
+# CertificateRequest (wolfSSL_CTX_set0_CA_list: in 5.8.4, not in 5.8.0; 5.7.2 writes it in a
+# CertificateRequest only)
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "5.7.2")
+  set(multiple_credentials yes)
+endif()
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "5.8.4")
+  set(allow_setting_certificate_authorities yes)
+endif()
 if(sm)
   set(sigalg_sm2 yes)
 endif()

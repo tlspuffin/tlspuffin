@@ -6,7 +6,9 @@
 //! what they give ([`crate::tls::violation`]): the two cannot disagree. By default the identity
 //! follows the role (Alice for a server, Bob for a client) and an agent trusts the identity of the
 //! other role, Eve's, and the identities of the signature schemes ([`SCHEME_IDENTITIES`]). The
-//! configuration option `identities` chooses the identity the agent presents.
+//! configuration option `identities` gives the identities the agent holds, in order of preference;
+//! a PUT holds those [`effective_identities`] keeps (its capabilities say how many it can hold),
+//! and its library chooses the one it presents from what the peer offers (RFC 9846 §4.5.1.2).
 
 use crate::config::ListSetting;
 use crate::protocol::{AgentType, TLSDescriptorConfig};
@@ -163,34 +165,125 @@ pub fn role_identity(config: &TLSDescriptorConfig) -> Identity {
     }
 }
 
-/// The identity the agent presents: the first identity of its configuration (`identities`) that
-/// the table knows, the identity of its role if there is none.
+/// The identities of the configuration (`identities`) that the table knows, in order, without
+/// repetition; the identity of its role if there is none.
 #[must_use]
-pub fn own_identity(config: &TLSDescriptorConfig) -> Identity {
-    match &config.identities {
-        ListSetting::Explicit(identities) => identities
-            .iter()
-            .copied()
-            .find(|id| files_of(*id).is_some())
-            .unwrap_or_else(|| role_identity(config)),
-        ListSetting::Default => role_identity(config),
+pub fn configured_identities(config: &TLSDescriptorConfig) -> Vec<Identity> {
+    let mut identities: Vec<Identity> = vec![];
+    if let ListSetting::Explicit(list) = &config.identities {
+        for identity in list {
+            if files_of(*identity).is_some() && !identities.contains(identity) {
+                identities.push(*identity);
+            }
+        }
+    }
+    if identities.is_empty() {
+        identities.push(role_identity(config));
+    }
+    identities
+}
+
+/// The slot of a library that holds one credential per type of key (OpenSSL's `SSL_PKEY_*`, the
+/// slot of the provider for SM2 in OpenSSL 4.x; LibreSSL's RSA and EC slots).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeySlot {
+    Rsa,
+    RsaPss,
+    Ec,
+    Ed25519,
+    Ed448,
+    Sm2,
+}
+
+impl KeySlot {
+    /// The type of key of the harness (`TLS_KEY_TYPE_*` of `tls.h`).
+    #[must_use]
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Rsa => 0,
+            Self::RsaPss => 1,
+            Self::Ec => 2,
+            Self::Ed25519 => 3,
+            Self::Ed448 => 4,
+            Self::Sm2 => 5,
+        }
     }
 }
 
-fn own_files(config: &TLSDescriptorConfig) -> &'static IdentityFiles {
-    files_of(own_identity(config)).expect("an identity of the table")
+/// The slot of the key of `identity`.
+#[must_use]
+pub fn key_slot(identity: Identity) -> KeySlot {
+    match identity {
+        Identity::Alice | Identity::Bob | Identity::Eve => KeySlot::Rsa,
+        Identity::RsaPss => KeySlot::RsaPss,
+        Identity::Ed25519 => KeySlot::Ed25519,
+        Identity::Ed448 => KeySlot::Ed448,
+        Identity::Sm2 => KeySlot::Sm2,
+        _ => KeySlot::Ec,
+    }
 }
 
-/// The certificate the agent presents.
+/// The identities an agent of configuration `config` holds on a PUT whose capabilities are those
+/// `supports` accepts, and those it leaves out:
+/// - without `multiple_credentials`, the first one ([`configured_identities`]); for a client,
+///   without `multiple_client_credentials` as well (a wolfSSL client presents the certificate it
+///   holds: its certificate callback runs before it reads the CertificateRequest);
+/// - with `credentials_by_key_type` (OpenSSL), the first of each type of key ([`key_slot`]): the
+///   library holds one certificate per type (`SSL_CTX_use_certificate` replaces the one of its
+///   slot), every elliptic curve in one slot;
+/// - with `credentials_rsa_and_ec` (LibreSSL), the first RSA (RSASSA-PSS included) and the first EC
+///   key (`ssl_cert_type`), the others left out;
+/// - else all of them (BoringSSL's credentials, wolfSSL's certificate callback).
+///
+/// The harness receives the identities kept, and the security policy expects the agent to present
+/// one of them (the peer's claim of its certificate).
 #[must_use]
-pub fn own_certificate(config: &TLSDescriptorConfig) -> &'static PEMDER {
-    own_files(config).certificate
+pub fn effective_identities(
+    config: &TLSDescriptorConfig,
+    supports: impl Fn(&str) -> bool,
+) -> (Vec<Identity>, Vec<Identity>) {
+    let configured = configured_identities(config);
+    if !supports("multiple_credentials")
+        || (config.typ == AgentType::Client && !supports("multiple_client_credentials"))
+    {
+        let left_out = configured[1..].to_vec();
+        return (configured[..1].to_vec(), left_out);
+    }
+    let slot: Option<fn(Identity) -> KeySlot> = if supports("credentials_by_key_type") {
+        Some(key_slot)
+    } else if supports("credentials_rsa_and_ec") {
+        Some(|identity| match key_slot(identity) {
+            KeySlot::Rsa | KeySlot::RsaPss => KeySlot::Rsa,
+            _ => KeySlot::Ec,
+        })
+    } else {
+        None
+    };
+    let Some(slot) = slot else {
+        return (configured, vec![]);
+    };
+    let (mut kept, mut left_out) = (vec![], vec![]);
+    for identity in configured {
+        if kept.iter().any(|k| slot(*k) == slot(identity)) {
+            left_out.push(identity);
+        } else {
+            kept.push(identity);
+        }
+    }
+    (kept, left_out)
 }
 
-/// The private key of [`own_certificate`].
+/// The files of the identities an agent holds ([`effective_identities`]).
 #[must_use]
-pub fn own_private_key(config: &TLSDescriptorConfig) -> &'static PEMDER {
-    own_files(config).private_key
+pub fn own_files(
+    config: &TLSDescriptorConfig,
+    supports: impl Fn(&str) -> bool,
+) -> Vec<&'static IdentityFiles> {
+    effective_identities(config, supports)
+        .0
+        .into_iter()
+        .map(|identity| files_of(identity).expect("an identity of the table"))
+        .collect()
 }
 
 /// The certificates the agent trusts: a peer that presents another one fails its authentication.
@@ -303,6 +396,42 @@ pub fn certificate_of_key_symbol(name: &str) -> Option<&'static PEMDER> {
         .map(|(_, cert)| *cert)
 }
 
+/// The subject of a DER certificate (its Name, DER), from `tbsCertificate` (RFC 5280 §4.1).
+#[must_use]
+pub fn subject_of(certificate: &[u8]) -> Option<&[u8]> {
+    // the header of a DER element at `at`: (start of its content, end of the element)
+    fn element(der: &[u8], at: usize) -> Option<(usize, usize)> {
+        let first = *der.get(at + 1)?;
+        let (length, header) = if first < 0x80 {
+            (usize::from(first), 2)
+        } else {
+            let count = usize::from(first & 0x7f);
+            if count == 0 || count > 4 {
+                return None;
+            }
+            let bytes = der.get(at + 2..at + 2 + count)?;
+            (
+                bytes.iter().fold(0, |n, b| (n << 8) | usize::from(*b)),
+                2 + count,
+            )
+        };
+        let start = at + header;
+        let end = start.checked_add(length)?;
+        (end <= der.len()).then_some((start, end))
+    }
+    let (certificate_content, _) = element(certificate, 0)?;
+    let (mut at, tbs_end) = element(certificate, certificate_content)?;
+    // [0] version (optional), serialNumber, signature, issuer, validity, subject
+    if *certificate.get(at)? == 0xa0 {
+        at = element(certificate, at)?.1;
+    }
+    for _ in 0..4 {
+        at = element(certificate, at)?.1;
+    }
+    let (_, subject_end) = element(certificate, at)?;
+    (subject_end <= tbs_end && *certificate.get(at)? == 0x30).then(|| &certificate[at..subject_end])
+}
+
 #[cfg(test)]
 mod tests {
     use puffin::algebra::signature::Signature;
@@ -410,24 +539,90 @@ mod tests {
         assert!(fn_cert_of_id(&Identity::Unknown(0x7777)).is_err());
     }
 
-    /// The agent presents the first known identity of its configuration, the identity of its role
-    /// without one; it trusts the identities of the schemes whatever its own.
+    /// The identities of the configuration the table knows, the identity of its role without one;
+    /// those an agent holds by the capabilities of its PUT; it trusts the identities of the schemes
+    /// whatever its own.
     #[test]
-    fn the_configuration_chooses_the_identity() {
+    fn the_configuration_chooses_the_identities() {
         let server = TLSDescriptorConfig::default();
-        assert_eq!(own_identity(&server), Identity::Alice);
+        assert_eq!(configured_identities(&server), [Identity::Alice]);
         let mut client = TLSDescriptorConfig {
             typ: AgentType::Client,
             ..TLSDescriptorConfig::default()
         };
-        assert_eq!(own_identity(&client), Identity::Bob);
-        client.identities =
-            ListSetting::of(&[Identity::Unknown(0x7777), Identity::Sm2, Identity::Alice]);
-        assert_eq!(own_identity(&client), Identity::Sm2);
-        assert_eq!(own_certificate(&client).1, SM2_CERT.1);
-        assert_eq!(own_private_key(&client).1, SM2_PRIVATE_KEY.1);
+        assert_eq!(configured_identities(&client), [Identity::Bob]);
+        client.identities = ListSetting::of(&[
+            Identity::Unknown(0x7777),
+            Identity::Sm2,
+            Identity::Alice,
+            Identity::Sm2,
+            Identity::RsaPss,
+            Identity::EcdsaP384,
+            Identity::RandomEc,
+        ]);
+        let all = [
+            Identity::Sm2,
+            Identity::Alice,
+            Identity::RsaPss,
+            Identity::EcdsaP384,
+            Identity::RandomEc,
+        ];
+        assert_eq!(configured_identities(&client), all);
+        let caps = |list: &'static [&'static str]| move |c: &str| list.contains(&c);
+        // one credential
+        let (kept, left_out) = effective_identities(&client, caps(&[]));
+        assert_eq!((kept.as_slice(), left_out.len()), (&all[..1], 4));
+        let files = own_files(&client, caps(&[]));
+        assert_eq!(files[0].certificate.1, SM2_CERT.1);
+        assert_eq!(files[0].private_key.1, SM2_PRIVATE_KEY.1);
+        // all of them; a client that cannot choose, the first one
+        let mut server_holding = server.clone();
+        server_holding.identities = client.identities.clone();
+        assert_eq!(
+            effective_identities(&server_holding, caps(&["multiple_credentials"])).0,
+            all
+        );
+        assert_eq!(
+            effective_identities(&client, caps(&["multiple_credentials"])).0,
+            all[..1]
+        );
+        assert_eq!(
+            effective_identities(
+                &client,
+                caps(&["multiple_credentials", "multiple_client_credentials"])
+            )
+            .0,
+            all
+        );
+        // OpenSSL: one per type of key, one EC slot
+        assert_eq!(
+            effective_identities(
+                &client,
+                caps(&[
+                    "multiple_credentials",
+                    "multiple_client_credentials",
+                    "credentials_by_key_type"
+                ])
+            ),
+            (all[..4].to_vec(), vec![Identity::RandomEc])
+        );
+        // LibreSSL: one RSA (RSASSA-PSS included), one EC
+        assert_eq!(
+            effective_identities(
+                &client,
+                caps(&[
+                    "multiple_credentials",
+                    "multiple_client_credentials",
+                    "credentials_rsa_and_ec"
+                ])
+            ),
+            (
+                vec![Identity::Sm2, Identity::Alice],
+                vec![Identity::RsaPss, Identity::EcdsaP384, Identity::RandomEc]
+            )
+        );
         client.identities = ListSetting::of(&[]);
-        assert_eq!(own_identity(&client), Identity::Bob);
+        assert_eq!(configured_identities(&client), [Identity::Bob]);
         for config in [&server, &client] {
             let trusted = trusted_certificates(config);
             for id in SCHEME_IDENTITIES {

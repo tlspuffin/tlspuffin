@@ -53,6 +53,13 @@ declare -a CAPABILITIES=(
     $<$<BOOL:@sigalg_brainpool_tls13@>:sigalg_brainpool_tls13>
     $<$<BOOL:@sigalg_sm2@>:sigalg_sm2>
     $<$<BOOL:@sigalg_rsa_legacy13@>:sigalg_rsa_legacy13>
+    $<$<BOOL:@multiple_credentials@>:multiple_credentials>
+    $<$<BOOL:@multiple_client_credentials@>:multiple_client_credentials>
+    $<$<BOOL:@credentials_by_key_type@>:credentials_by_key_type>
+    $<$<BOOL:@credentials_rsa_and_ec@>:credentials_rsa_and_ec>
+    $<$<BOOL:@allow_setting_sigalgs_cert@>:allow_setting_sigalgs_cert>
+    $<$<BOOL:@allow_setting_certificate_authorities@>:allow_setting_certificate_authorities>
+    $<$<BOOL:@credential_issuer_matching@>:credential_issuer_matching>
     $<$<BOOL:@group_x448@>:group_x448>
     $<$<BOOL:@group_ffdhe2048@>:group_ffdhe2048>
     $<$<BOOL:@group_ffdhe3072@>:group_ffdhe3072>

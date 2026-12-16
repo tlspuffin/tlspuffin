@@ -19,6 +19,7 @@ use crate::tls::rustls::msgs::enums::{CipherSuite, Compression, HandshakeType, P
 use crate::tls::rustls::msgs::handshake::{Random, ServerExtensions, SessionID};
 use crate::tls::rustls::msgs::message::{Message, OpaqueMessage};
 use crate::tls::seeds_alert::*;
+use crate::tls::seeds_credentials::*;
 use crate::tls::seeds_groups::*;
 use crate::tls::seeds_pq::*;
 use crate::tls::seeds_record::*;
@@ -181,6 +182,13 @@ pub fn create_corpus(
         seed_server_attacker12_ecdsa_p521: has_family12(put, Family::EcdsaP521),
         seed_server_attacker12_rsa_pss_pss: has_family12(put, Family::RsaPssPss),
         seed_client_attacker12_ed25519: has_family12(put, Family::Ed25519) && serves_ed25519_alone12(put),
+        // Several credentials (seeds_credentials.rs): an agent that holds two identities, RSA and
+        // ECDSA P-384 or Ed25519, presents the one whose key suits its peer's schemes
+        seed_client_attacker_credentials_ec: chooses_its_server_credential(put),
+        seed_client_attacker_credentials_rsa: chooses_its_server_credential(put),
+        seed_client_attacker_credentials_ed25519: holds_rsa_and_ed25519(put),
+        seed_successful_credentials: sets_the_offered_schemes(put),
+        seed_successful_client_auth_credentials: chooses_its_client_credential(put),
         seed_client_attacker12_ed448: has_family12(put, Family::Ed448),
         seed_client_attacker12_ecdsa_p384: has_family12(put, Family::EcdsaP384),
         seed_client_attacker12_ecdsa_p521: has_family12(put, Family::EcdsaP521),
@@ -332,6 +340,17 @@ pub fn create_extra_corpus(
         seed_client_attacker12_sha1_only: put.supports("tls12"),
         seed_client_attacker12_brainpool_tls13_scheme: put.supports("tls12")
             && put.supports("sigalg_brainpool_tls13"),
+        // Several credentials (seeds_credentials.rs): signature_algorithms_cert, empty
+        // extensions, the certificate_authorities a client sends, BoringSSL's issuer matching
+        seed_client_attacker_signature_algorithms_cert: chooses_its_server_credential(put),
+        seed_client_attacker_empty_signature_algorithms_cert: put.supports("tls13"),
+        seed_client_attacker_empty_certificate_authorities: put.supports("tls13"),
+        seed_server_attacker_certificate_authorities: put.supports("tls13") && put.supports("allow_setting_certificate_authorities"),
+        seed_client_attacker_issuer_matching: put.supports("tls13") && put.supports("credential_issuer_matching"),
+        seed_client_attacker_issuer_matching_fallback: put.supports("tls13") && put.supports("credential_issuer_matching"),
+        seed_client_attacker_issuer_matching_all: put.supports("tls13") && put.supports("credential_issuer_matching"),
+        seed_successful_issuer_matching: put.supports("tls13") && put.supports("credential_issuer_matching"),
+        seed_successful_client_auth_issuer_matching: put.supports("tls13") && put.supports("credential_issuer_matching"),
     )
 }
 

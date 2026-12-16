@@ -246,7 +246,10 @@ pub fn signature_algorithms(schemes: &[SignatureScheme]) -> T {
     term! { fn_signature_algorithm_extension((@list)) }
 }
 
-fn config_of(trace: &mut Trace<TLSProtocolTypes>, agent: AgentName) -> &mut TLSDescriptorConfig {
+pub(crate) fn config_of(
+    trace: &mut Trace<TLSProtocolTypes>,
+    agent: AgentName,
+) -> &mut TLSDescriptorConfig {
     &mut trace
         .descriptors
         .iter_mut()

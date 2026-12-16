@@ -110,6 +110,15 @@ set(sigalg_ed25519 yes)
 if((VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "0.20240913.0" AND VENDOR_VERSION_ORDER VERSION_LESS "1")
    OR VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "999999")
   set(sigalg_rsa_legacy13 yes)
+  # Several credentials (SSL_CREDENTIAL_new_x509, SSL_CTX_add1_credential: a list, the first one
+  # that suits the peer is used), the certificate_authorities extension (SSL_set0_CA_names,
+  # SSL_CTX_set0_client_CAs) and the issuer matching of a credential
+  # (SSL_CREDENTIAL_set_must_match_issuer), in every dated release; a client chooses as a server
+  # does
+  set(multiple_credentials yes)
+  set(multiple_client_credentials yes)
+  set(allow_setting_certificate_authorities yes)
+  set(credential_issuer_matching yes)
 endif()
 # ML-KEM groups (include/openssl/ssl.h of the tags): X25519MLKEM768 in every dated release from
 # 0.20240913.0 on (the first one checked), MLKEM1024 from 0.20250818.0 on (not in 0.20250807.0);

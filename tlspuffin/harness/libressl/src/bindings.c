@@ -124,7 +124,11 @@ X509_STORE *make_store(const PEM *const *pems, size_t store_length)
     return store;
 }
 
-SSL_CTX *set_cert(SSL_CTX *ssl_ctx, const PEM *pem_cert)
+// Loads into <ssl_ctx> the credentials of <credentials>, a certificate and its private key each,
+// in order (tlspuffin passes those the library can hold: one per type of key, identities.rs); the
+// library chooses the one it presents. A credential the library cannot read or use (a key type it
+// does not have) is logged and left out. Returns NULL (the context freed) if it loads none.
+SSL_CTX *set_credentials(SSL_CTX *ssl_ctx, const TLS_CREDENTIAL_LIST *credentials)
 {
     // NULL: an earlier step failed and freed the context
     if (ssl_ctx == NULL)
@@ -132,47 +136,35 @@ SSL_CTX *set_cert(SSL_CTX *ssl_ctx, const PEM *pem_cert)
         return NULL;
     }
 
-    X509 *cert = load_inmem_cert(pem_cert);
-    if (cert == NULL)
+    size_t loaded = 0;
+    for (size_t i = 0; i < credentials->length; ++i)
     {
-        SSL_CTX_free(ssl_ctx);
-        return NULL;
-    }
-
-    if (SSL_CTX_use_certificate(ssl_ctx, cert) != 1)
-    {
+        const TLS_CREDENTIAL *credential = &credentials->items[i];
+        X509 *cert = load_inmem_cert(credential->cert);
+        EVP_PKEY *pkey = load_inmem_pkey(credential->key);
+        if (cert != NULL && pkey != NULL && SSL_CTX_use_certificate(ssl_ctx, cert) == 1 &&
+            SSL_CTX_use_PrivateKey(ssl_ctx, pkey) == 1)
+        {
+            ++loaded;
+        }
+        else
+        {
+            char *reason = get_error_reason(); // empties the error queue
+            _log(PUFFIN.warn,
+                 "credential of identity %#06x: the library cannot use it, left out (%s)",
+                 credential->identity,
+                 reason != NULL ? reason : "");
+            free(reason);
+        }
         X509_free(cert);
-        SSL_CTX_free(ssl_ctx);
-        return NULL;
-    }
-
-    X509_free(cert);
-    return ssl_ctx;
-}
-
-SSL_CTX *set_pkey(SSL_CTX *ssl_ctx, const PEM *pem_pkey)
-{
-    // NULL: an earlier step failed and freed the context
-    if (ssl_ctx == NULL)
-    {
-        return NULL;
-    }
-
-    EVP_PKEY *pkey = load_inmem_pkey(pem_pkey);
-    if (pkey == NULL)
-    {
-        SSL_CTX_free(ssl_ctx);
-        return NULL;
-    }
-
-    if (SSL_CTX_use_PrivateKey(ssl_ctx, pkey) != 1)
-    {
         EVP_PKEY_free(pkey);
+    }
+    if (loaded == 0)
+    {
         SSL_CTX_free(ssl_ctx);
         return NULL;
     }
 
-    EVP_PKEY_free(pkey);
     return ssl_ctx;
 }
 

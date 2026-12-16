@@ -628,6 +628,56 @@ nyi_fn! {
     /// TicketEarlyDataInfo => 0x002e,
 }
 /// CertificateAuthorities => 0x002f,
+/// The `signature_algorithms_cert` extension of a ClientHello (RFC 9846 §4.3.3) with `schemes`.
+pub fn fn_signature_algorithms_cert_extension(
+    schemes: &Vec<SignatureScheme>,
+) -> Result<ClientExtension, FnError> {
+    Ok(ClientExtension::SignatureAlgorithmsCert(
+        SupportedSignatureSchemes(schemes.clone()),
+    ))
+}
+
+/// The `signature_algorithms_cert` extension of a TLS 1.3 CertificateRequest with `schemes`.
+pub fn fn_signature_algorithms_cert_cert_req_extension(
+    schemes: &Vec<SignatureScheme>,
+) -> Result<CertReqExtension, FnError> {
+    Ok(CertReqExtension::SignatureAlgorithmsCert(
+        SupportedSignatureSchemes(schemes.clone()),
+    ))
+}
+
+/// The `certificate_authorities` extension of a ClientHello (RFC 9846 §4.3.4) with `names`.
+pub fn fn_certificate_authorities_client_extension(
+    names: &DistinguishedNames,
+) -> Result<ClientExtension, FnError> {
+    Ok(ClientExtension::CertificateAuthorities(names.clone()))
+}
+
+/// The `certificate_authorities` extension of a TLS 1.3 CertificateRequest with `names`.
+pub fn fn_certificate_authorities_cert_req_extension(
+    names: &DistinguishedNames,
+) -> Result<CertReqExtension, FnError> {
+    Ok(CertReqExtension::AuthorityNames(names.clone()))
+}
+
+/// An empty list of distinguished names.
+pub fn fn_distinguished_names_new() -> Result<DistinguishedNames, FnError> {
+    Ok(VecU16OfPayloadU16(vec![]))
+}
+
+/// `names` and `name` after them.
+pub fn fn_distinguished_names_append(
+    names: &DistinguishedNames,
+    name: &DistinguishedName,
+) -> Result<DistinguishedNames, FnError> {
+    let mut names = names.clone();
+    names.0.push(name.clone());
+    Ok(names)
+}
+
+/// A `certificate_authorities` extension of a CertificateRequest with one name that is not a DER
+/// name (the bytes `inria.fr` in a SEQUENCE). Deprecated:
+/// [`fn_certificate_authorities_cert_req_extension`].
 pub fn fn_certificate_authorities_extension() -> Result<CertReqExtension, FnError> {
     let mut r = VecU16OfPayloadU16(Vec::new());
 
