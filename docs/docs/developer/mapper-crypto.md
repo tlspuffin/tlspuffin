@@ -16,7 +16,7 @@ record protection, key shares, signatures. All of it goes through one **provider
 | `hash` | SHA-1, SHA-224/256/384/512, SM3; HMAC; HKDF (RFC 5869); `HKDF-Expand-Label` and `Derive-Secret` (RFC 9846 §7.1); the TLS 1.2 PRF (RFC 5246 §5) |
 | `aead` | AES-128/256-GCM, ChaCha20-Poly1305, AES-128/256-CCM and CCM_8, SM4-GCM, SM4-CCM |
 | `block` | AES-128/256-CBC without padding (the TLS 1.2 CBC formats are built on it) |
-| `kx` | X25519, X448, ECDH over P-256/384/521, brainpoolP256/384/512r1 and curveSM2, the RFC 7919 FFDHE groups, Diffie-Hellman over peer-chosen `(p, g)` (TLS 1.2 DHE), ML-KEM-512/768/1024 |
+| `kx` | X25519, X448, ECDH over P-256/384/521, brainpoolP256/384/512r1 and curveSM2, the RFC 7919 FFDHE groups, Diffie-Hellman over peer-chosen `(p, g)` (TLS 1.2 DHE), ML-KEM-512/768/1024, and the hybrids of an ECDHE and ML-KEM (X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, curveSM2MLKEM768) |
 | `sign` | RSA PKCS#1 v1.5 and PSS, ECDSA over any hash, Ed25519, Ed448, SM2 (distinguishing identifier "TLSv1.3", RFC 8998), ML-DSA-44/65/87, the twelve SLH-DSA sets; RSAES-PKCS1-v1_5 (static RSA) |
 
 It is written on the RustCrypto crates, in pure Rust. A C libcrypto would share the binary with
@@ -136,7 +136,86 @@ the constants `fn_ec_point_format_uncompressed`, `_compressed_prime`, `_compress
 (ServerHello) send. A TLS 1.3 server may send its `supported_groups` in its EncryptedExtensions
 (RFC 9846 §4.3.7): `fn_support_group_server_extension(groups)`.
 
+A client may send several key shares, of which the server picks one (RFC 9846 §4.3.8):
+`fn_get_any_client_curve(extensions)` is the group of the first, `fn_get_client_curve_at(extensions,
+index)` that of the share at an index of type `KeyShareIndex` (`fn_key_share_index_0`, `_1`, `_2`).
+
 The seeds of the groups are in `tls/seeds_groups.rs`.
+
+### ML-KEM and the hybrids
+
+ML-KEM (FIPS 203; draft-ietf-tls-mlkem: MLKEM512, MLKEM768, MLKEM1024) and its hybrids with an
+ECDHE (RFC 10024: X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024;
+draft-yang-tls-hybrid-sm2-mlkem: curveSM2MLKEM768) are groups of TLS 1.3 only. A hybrid's share
+and secret are the concatenation of its two parts, ML-KEM first for X25519MLKEM768 and last for
+the others:
+
+| Group | client's share (encapsulation key) | server's share (ciphertext) | secret |
+|---|---|---|---|
+| MLKEM512 / 768 / 1024 | 800 / 1184 / 1568 | 768 / 1088 / 1568 | 32 |
+| X25519MLKEM768 | 1184 + 32 = 1216 | 1088 + 32 = 1120 | 32 + 32 |
+| SecP256r1MLKEM768, curveSM2MLKEM768 | 65 + 1184 = 1249 | 65 + 1088 = 1153 | 32 + 32 |
+| SecP384r1MLKEM1024 | 97 + 1568 = 1665 | 97 + 1568 = 1665 | 48 + 32 |
+
+The two roles differ: the client sends its encapsulation key, the server answers with a ciphertext
+encapsulated to it. The attacker's key pair of a KEM, ECDHE part included, comes from
+`ATTACKER_KX_SEED`, and its encapsulation is deterministic in the client's key
+(`encapsulate_deterministic`).
+
+- As a client, the attacker sends `fn_key_share_deterministic(group)` (its encapsulation key) and
+  decapsulates the server's ciphertext.
+- As a server, it answers with `fn_key_share_server(group, client_share)`, the ciphertext for the
+  client's key (`fn_get_client_key_share(client_extensions, group)`). For a Diffie-Hellman group
+  it gives the bytes of `fn_key_share_deterministic(group)`: the server-attacker seeds of
+  `seeds.rs` use it whatever the group.
+
+The key schedule's symbols take the peer's share only, so the attacker's role comes from that share
+(`key_exchange::tls13_key_exchange`): a share whose ML-KEM part passes the encapsulation key check
+of FIPS 203 §7.2 (its length, then each 12-bit coefficient below q = 3329) is a client's, and the
+attacker the server; a share of a ciphertext's length is a server's, which the attacker
+decapsulates; any other share is an `FnError`. ML-KEM-1024's key and ciphertext have the same
+length: a ciphertext taken for a key would need its 1024 coefficients below q, which happens for a
+uniform string with probability (3329/4096)^1024 ≈ 2^-306.
+
+The peer's share is validated as a conforming peer does: the encapsulation key check (the server
+MUST make it, RFC 10024 §4.2), the exact length of the ciphertext (the client MUST check it), the
+ECDHE part as for its curve (RFC 9846 §4.3.8.2, a non-zero X25519 secret). An altered ciphertext of
+the right length decapsulates to the implicit-rejection key (FIPS 203 §6.3): the secrets differ,
+and the handshake fails at the Finished.
+
+The variants of a KEM's share (`fn_key_share_variant` for the client's,
+`fn_key_share_server_variant(group, client_share, variant)` for the server's, both `[opaque]`):
+
+| Variant | ML-KEM, client's share | ML-KEM, server's share | hybrid |
+|---|---|---|---|
+| `fn_share_kem_modulus` | the first coefficient of the key set to q | — | idem, on the ML-KEM part (client) |
+| `fn_share_kem_altered` | — | the last bit of the ciphertext flipped | idem, on the ML-KEM part (server) |
+| `fn_share_truncated`, `fn_share_padded` | the share one byte short or long | idem | idem, the whole share |
+| the variants of a curve | — | — | the ECDHE part (its curve's variants; the point at infinity and the compressed point change its length) |
+
+A ClientHello with shares of every group the model computes takes about 12 kB, below the 2^14
+bytes of a record (RFC 9846 §5.1); past it, a ClientHello spans records
+(`fn_reframe_handshake_records`). A legitimate ClientHello past 2^14 bytes needs the `padding`
+extension (RFC 7685), which the model does not build. The seeds of ML-KEM are in `tls/seeds_pq.rs`.
+
+Two defects of wolfSSL with ML-KEM keep seeds off its versions from 5.8.0 to before 5.9.0
+(measured on `wolfssl:5.8.0,asan`, `wolfssl584` and `wolfssl584-asan`, built with `mlkem`; 5.9.4
+is sound, and these are all the wolfSSL presets with ML-KEM):
+
+- `frees_a_hybrid_share_twice`: a client given a server share of X25519MLKEM768 one byte short,
+  or of an X25519 part of zero, frees the key share twice (ASan: `heap-use-after-free` in
+  `ForceZero`, from `wolfSSL_free`, after `TLSX_KeyShare_ProcessPqcHybridClient` freed it; without
+  ASan the process aborts). `seed_server_attacker_x25519mlkem768_truncated` and `_x25519_zero` stay
+  off these versions; 5.9.4 refuses both shares ("Bad ECC Peer Key").
+- `mixes_up_ml_kem_shares`: a server given, besides the share it takes, a share of another ML-KEM
+  group it implements derives other handshake keys than those of its ServerHello (the handshake
+  fails at the Finished; no ASan report). The large ClientHellos stay off these versions.
+
+Measured besides: a wolfSSL 5.8.4 server does not check the client's encapsulation key (FIPS 203
+§7.2: the handshake fails at the Finished only), 5.9.4 does. A ClientHello past 2^14 bytes with
+duplicate shares of ML-KEM-1024, in records of 4096 bytes: OpenSSL 4.1.1 completes it (RFC 9846
+§4.2.8 lets a server refuse the duplicates), LibreSSL 4.4.1 and wolfSSL refuse the duplicate
+shares, BoringSSL refuses the size of the message (`EXCESSIVE_MESSAGE_SIZE`).
 
 ## Agility
 
