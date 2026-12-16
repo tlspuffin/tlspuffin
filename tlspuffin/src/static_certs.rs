@@ -83,13 +83,38 @@ macro_rules! identity_files {
 }
 
 identity_files!(RSA_PSS_CERT, RSA_PSS_PRIVATE_KEY, RSA_PSS_SPKI, "rsa-pss");
-identity_files!(ECDSA_P384_CERT, ECDSA_P384_PRIVATE_KEY, ECDSA_P384_SPKI, "ecdsa-p384");
-identity_files!(ECDSA_P521_CERT, ECDSA_P521_PRIVATE_KEY, ECDSA_P521_SPKI, "ecdsa-p521");
+identity_files!(
+    ECDSA_P384_CERT,
+    ECDSA_P384_PRIVATE_KEY,
+    ECDSA_P384_SPKI,
+    "ecdsa-p384"
+);
+identity_files!(
+    ECDSA_P521_CERT,
+    ECDSA_P521_PRIVATE_KEY,
+    ECDSA_P521_SPKI,
+    "ecdsa-p521"
+);
 identity_files!(ED25519_CERT, ED25519_PRIVATE_KEY, ED25519_SPKI, "ed25519");
 identity_files!(ED448_CERT, ED448_PRIVATE_KEY, ED448_SPKI, "ed448");
-identity_files!(BRAINPOOL_P256_CERT, BRAINPOOL_P256_PRIVATE_KEY, BRAINPOOL_P256_SPKI, "brainpool-p256");
-identity_files!(BRAINPOOL_P384_CERT, BRAINPOOL_P384_PRIVATE_KEY, BRAINPOOL_P384_SPKI, "brainpool-p384");
-identity_files!(BRAINPOOL_P512_CERT, BRAINPOOL_P512_PRIVATE_KEY, BRAINPOOL_P512_SPKI, "brainpool-p512");
+identity_files!(
+    BRAINPOOL_P256_CERT,
+    BRAINPOOL_P256_PRIVATE_KEY,
+    BRAINPOOL_P256_SPKI,
+    "brainpool-p256"
+);
+identity_files!(
+    BRAINPOOL_P384_CERT,
+    BRAINPOOL_P384_PRIVATE_KEY,
+    BRAINPOOL_P384_SPKI,
+    "brainpool-p384"
+);
+identity_files!(
+    BRAINPOOL_P512_CERT,
+    BRAINPOOL_P512_PRIVATE_KEY,
+    BRAINPOOL_P512_SPKI,
+    "brainpool-p512"
+);
 identity_files!(SM2_CERT, SM2_PRIVATE_KEY, SM2_SPKI, "sm2");
 
 /// Public keys of the identities of `assets/generate.sh` (SubjectPublicKeyInfo, DER), read from

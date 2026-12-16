@@ -823,6 +823,30 @@ enum_builder! {
 }
 
 enum_builder! {
+    /// An identity of tlspuffin: a certificate and its private key ([`crate::identities`]). Not a
+    /// TLS value: the code points are tlspuffin's, a type of terms and of the configuration
+    /// (`identities`). Eve's private key is no agent's unless its configuration says so, and never
+    /// the attacker's.
+    @U16
+    EnumName: Identity;
+    EnumVal{
+        Alice => 0x0001,
+        Bob => 0x0002,
+        Eve => 0x0003,
+        RandomEc => 0x0004,
+        RsaPss => 0x0005,
+        EcdsaP384 => 0x0006,
+        EcdsaP521 => 0x0007,
+        Ed25519 => 0x0008,
+        Ed448 => 0x0009,
+        BrainpoolP256r1 => 0x000a,
+        BrainpoolP384r1 => 0x000b,
+        BrainpoolP512r1 => 0x000c,
+        Sm2 => 0x000d
+    }
+}
+
+enum_builder! {
     /// The `PSKKeyExchangeMode` TLS protocol enum.
     ///
     /// Values in this enum are taken from the various RFCs covering TLS, and are listed by IANA. The `Unknown` item is used when processing unrecognised ordinals.

@@ -91,8 +91,9 @@ fn certificate_verify_content_follows_the_suite() {
 
 /// A private key of the algorithm of `scheme` (of its curve for ECDSA).
 fn key_of_scheme(scheme: SignatureScheme) -> Vec<u8> {
-    use crate::static_certs::*;
     use SignatureScheme as S;
+
+    use crate::static_certs::*;
     match scheme {
         S::ECDSA_NISTP256_SHA256 | S::ECDSA_SHA1_Legacy => RANDOM_EC_PRIVATE_KEY_PKCS8.1,
         S::ECDSA_NISTP384_SHA384 => ECDSA_P384_PRIVATE_KEY.1,
@@ -151,8 +152,7 @@ fn sign_every_scheme_deterministically() {
     let data = b"signed content".to_vec();
     for (scheme, _) in SCHEMES {
         let key = key_of_scheme(*scheme);
-        let sig = fn_sign(scheme, &key, &data)
-            .unwrap_or_else(|e| panic!("{scheme:?}: {e}"));
+        let sig = fn_sign(scheme, &key, &data).unwrap_or_else(|e| panic!("{scheme:?}: {e}"));
         assert_eq!(sig, fn_sign(scheme, &key, &data).unwrap(), "{scheme:?}");
         // a key of another algorithm is an error, not a panic (not of the length of a raw
         // scalar: a 48-byte Ed25519 PKCS#8 key is one of P-384)

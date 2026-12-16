@@ -222,6 +222,22 @@ define_signature!(
     fn_sig_scheme_rsa_pss_sha384
     fn_sig_scheme_rsa_pss_sha512
     fn_sig_scheme_ecdsa_secp256r1_sha256
+    fn_sig_scheme_ecdsa_secp384r1_sha384
+    fn_sig_scheme_ecdsa_secp521r1_sha512
+    fn_sig_scheme_ed25519
+    fn_sig_scheme_ed448
+    fn_sig_scheme_rsa_pss_pss_sha256
+    fn_sig_scheme_rsa_pss_pss_sha384
+    fn_sig_scheme_rsa_pss_pss_sha512
+    fn_sig_scheme_ecdsa_brainpool_p256_tls13_sha256
+    fn_sig_scheme_ecdsa_brainpool_p384_tls13_sha384
+    fn_sig_scheme_ecdsa_brainpool_p512_tls13_sha512
+    fn_sig_scheme_sm2sig_sm3
+    fn_sig_scheme_rsa_pkcs1_sha256_legacy
+    fn_sig_scheme_rsa_pkcs1_sha384_legacy
+    fn_sig_scheme_rsa_pkcs1_sha512_legacy
+    fn_sig_scheme_rsa_pkcs1_sha1
+    fn_sig_scheme_ecdsa_sha1
     fn_signature_algorithm_extension
     fn_signature_algorithm_cert_req_extension
     fn_empty_vec_of_vec
@@ -463,14 +479,31 @@ define_signature!(
     fn_transcript_point_certificate_verify
     fn_transcript_point_server_finished
     fn_transcript_point_client_finished
-    // certificate functions
-    fn_bob_cert
-    fn_bob_key
-    fn_alice_cert
-    fn_alice_key
-    fn_eve_cert
-    fn_random_ec_cert
-    fn_random_ec_key
+    // certificate functions; deprecated: the seeds, traces and witnesses use them, the fuzzer
+    // introduces fn_cert_of_id and fn_key_of_id instead (`no_mutate`)
+    fn_bob_cert [no_mutate]
+    fn_bob_key [no_mutate]
+    fn_alice_cert [no_mutate]
+    fn_alice_key [no_mutate]
+    fn_eve_cert [no_mutate]
+    fn_random_ec_cert [no_mutate]
+    fn_random_ec_key [no_mutate]
+    // identities: the certificate and the key of each (fn_key_of_id: not Eve's)
+    fn_identity_alice
+    fn_identity_bob
+    fn_identity_eve
+    fn_identity_random_ec
+    fn_identity_rsa_pss
+    fn_identity_ecdsa_p384
+    fn_identity_ecdsa_p521
+    fn_identity_ed25519
+    fn_identity_ed448
+    fn_identity_brainpool_p256
+    fn_identity_brainpool_p384
+    fn_identity_brainpool_p512
+    fn_identity_sm2
+    fn_cert_of_id [opaque]
+    fn_key_of_id [opaque]
     fn_certificate_from_vec_u8
     fn_certificate_entry_extensions
     fn_empty_certificate_chain

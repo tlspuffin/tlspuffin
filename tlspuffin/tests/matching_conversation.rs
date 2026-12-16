@@ -26,10 +26,12 @@ use tlspuffin::identities::short_name;
 use tlspuffin::protocol::{
     AgentType, MessageFlight, TLSProtocolBehavior, TLSProtocolTypes, TLSVersion,
 };
-use tlspuffin::static_certs::{ALICE_CERT, EVE_CERT, RANDOM_EC_CERT};
+use tlspuffin::static_certs::{ALICE_CERT, EVE_CERT, RANDOM_EC_CERT, SM2_CERT};
 use tlspuffin::test_utils::prelude::*;
 use tlspuffin::tls::conversation::{AGREEMENT, MISMATCHING_TRANSCRIPTS};
-use tlspuffin::tls::fn_impl::fn_bob_key;
+use tlspuffin::tls::fn_impl::{
+    fn_bob_key, fn_identity_alice, fn_identity_eve, fn_identity_sm2, fn_key_of_id,
+};
 use tlspuffin::tls::rustls::msgs::enums::{CipherSuite, NamedGroup, SignatureScheme};
 use tlspuffin::tls::seeds::*;
 use tlspuffin::tls::violation::{check, TlsFacts};
@@ -1221,6 +1223,50 @@ fn replace_symbol(term: &mut Term<TLSProtocolTypes>, name: &str, by: &Function<T
             replace_symbol(argument, name, by);
         }
     }
+}
+
+/// `term` with each application of the symbol `name` replaced by `by`.
+fn replace_application(term: &mut Term<TLSProtocolTypes>, name: &str, by: &Term<TLSProtocolTypes>) {
+    if let DYTerm::Application(function, arguments) = &mut term.term {
+        if short_name(function.name()) == name {
+            *term = by.clone();
+            return;
+        }
+        for argument in arguments.iter_mut() {
+            replace_application(argument, name, by);
+        }
+    }
+}
+
+/// `fn_key_of_id(identity)` gives the attacker the identity its constant argument names, and
+/// none for Eve (the symbol fails).
+#[test]
+fn the_key_of_an_identity_gives_that_identity() {
+    let with_key = |key: Term<TLSProtocolTypes>| {
+        let mut trace = seed_server_attacker_full.build_trace();
+        for step in trace.steps.iter_mut() {
+            if let Action::Input(input) = &mut step.action {
+                replace_application(&mut input.recipe, "fn_alice_key", &key);
+                for precomputation in input.precomputations.iter_mut() {
+                    replace_application(&mut precomputation.recipe, "fn_alice_key", &key);
+                }
+            }
+        }
+        TlsFacts::of(&trace).corrupted
+    };
+    assert_eq!(
+        with_key(term! { fn_key_of_id(fn_identity_sm2) }),
+        vec![SM2_CERT.1]
+    );
+    assert_eq!(
+        with_key(term! { fn_key_of_id(fn_identity_alice) }),
+        vec![ALICE_CERT.1]
+    );
+    assert!(with_key(term! { fn_key_of_id(fn_identity_eve) }).is_empty());
+    // a trace whose identity is not known: every one but Eve's
+    let unknown = TlsFacts::unknown_trace();
+    assert!(unknown.is_corrupted(SM2_CERT.1) && unknown.is_corrupted(ALICE_CERT.1));
+    assert!(!unknown.is_corrupted(EVE_CERT.1));
 }
 
 #[test]

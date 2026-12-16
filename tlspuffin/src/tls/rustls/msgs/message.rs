@@ -21,7 +21,7 @@ use crate::tls::rustls::msgs::enums::ContentType::ApplicationData;
 use crate::tls::rustls::msgs::enums::ProtocolVersion::TLSv1_3;
 use crate::tls::rustls::msgs::enums::{
     AlertDescription, AlertLevel, CipherSuite, Compression, ContentType, ECPointFormat,
-    HandshakeType, MaxFragmentLength, NamedGroup, ProtocolVersion, SignatureScheme,
+    HandshakeType, Identity, MaxFragmentLength, NamedGroup, ProtocolVersion, SignatureScheme,
 };
 use crate::tls::rustls::msgs::handshake::{
     CertReqExtension, CertificateEntries, CertificateEntry, CertificateExtension,
@@ -535,6 +535,7 @@ pub fn try_read_bytes(
         RecordPadding,
         RecordKeys,
         MaxFragmentLength,
+        Identity,
         AlertLevel,
         AlertDescription,
         OpaqueMessageFlight,

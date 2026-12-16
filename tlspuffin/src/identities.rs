@@ -5,38 +5,202 @@
 //! The harness receives what these functions give ([`crate::put`]) and the security policy expects
 //! what they give ([`crate::tls::violation`]): the two cannot disagree. Today the identity follows
 //! the role (Alice for a server, Bob for a client) and an agent trusts the identity of the other
-//! role and Eve's. A later configuration option (`identity`) replaces their bodies.
+//! role, Eve's, and the identities of the signature schemes ([`SCHEME_IDENTITIES`]). A later
+//! configuration option (`identities`) chooses the identity.
 
 use crate::protocol::{AgentType, TLSDescriptorConfig};
-use crate::static_certs::{
-    ALICE_CERT, ALICE_PRIVATE_KEY, BOB_CERT, BOB_PRIVATE_KEY, EVE_CERT, PEMDER, RANDOM_EC_CERT,
-};
+use crate::static_certs::*;
+use crate::tls::rustls::msgs::enums::Identity;
+
+/// The files of an identity.
+#[derive(Debug)]
+pub struct IdentityFiles {
+    pub identity: Identity,
+    /// The certificate (self-signed).
+    pub certificate: &'static PEMDER,
+    /// Its private key.
+    pub private_key: &'static PEMDER,
+    /// Its public key (SubjectPublicKeyInfo, DER).
+    pub public_key: &'static [u8],
+}
+
+const EVE_KEY: PEMDER = (
+    EVE_PRIVATE_KEY.0,
+    match EVE_PRIVATE_KEY.1 {
+        Some(der) => der,
+        None => &[],
+    },
+);
+
+/// Every identity: those of `assets/generate.sh` (Alice, Bob, Eve, RandomEc: RSA-2048 and P-256,
+/// one subject for all) and those of `assets/generate-identities.sh` (one per signature algorithm,
+/// each its own subject).
+pub static IDENTITIES: &[IdentityFiles] = &[
+    IdentityFiles {
+        identity: Identity::Alice,
+        certificate: &ALICE_CERT,
+        private_key: &ALICE_PRIVATE_KEY,
+        public_key: ALICE_SPKI,
+    },
+    IdentityFiles {
+        identity: Identity::Bob,
+        certificate: &BOB_CERT,
+        private_key: &BOB_PRIVATE_KEY,
+        public_key: BOB_SPKI,
+    },
+    IdentityFiles {
+        identity: Identity::Eve,
+        certificate: &EVE_CERT,
+        private_key: &EVE_KEY,
+        public_key: EVE_SPKI,
+    },
+    IdentityFiles {
+        identity: Identity::RandomEc,
+        certificate: &RANDOM_EC_CERT,
+        private_key: &RANDOM_EC_PRIVATE_KEY_PKCS8,
+        public_key: RANDOM_EC_SPKI,
+    },
+    IdentityFiles {
+        identity: Identity::RsaPss,
+        certificate: &RSA_PSS_CERT,
+        private_key: &RSA_PSS_PRIVATE_KEY,
+        public_key: RSA_PSS_SPKI,
+    },
+    IdentityFiles {
+        identity: Identity::EcdsaP384,
+        certificate: &ECDSA_P384_CERT,
+        private_key: &ECDSA_P384_PRIVATE_KEY,
+        public_key: ECDSA_P384_SPKI,
+    },
+    IdentityFiles {
+        identity: Identity::EcdsaP521,
+        certificate: &ECDSA_P521_CERT,
+        private_key: &ECDSA_P521_PRIVATE_KEY,
+        public_key: ECDSA_P521_SPKI,
+    },
+    IdentityFiles {
+        identity: Identity::Ed25519,
+        certificate: &ED25519_CERT,
+        private_key: &ED25519_PRIVATE_KEY,
+        public_key: ED25519_SPKI,
+    },
+    IdentityFiles {
+        identity: Identity::Ed448,
+        certificate: &ED448_CERT,
+        private_key: &ED448_PRIVATE_KEY,
+        public_key: ED448_SPKI,
+    },
+    IdentityFiles {
+        identity: Identity::BrainpoolP256r1,
+        certificate: &BRAINPOOL_P256_CERT,
+        private_key: &BRAINPOOL_P256_PRIVATE_KEY,
+        public_key: BRAINPOOL_P256_SPKI,
+    },
+    IdentityFiles {
+        identity: Identity::BrainpoolP384r1,
+        certificate: &BRAINPOOL_P384_CERT,
+        private_key: &BRAINPOOL_P384_PRIVATE_KEY,
+        public_key: BRAINPOOL_P384_SPKI,
+    },
+    IdentityFiles {
+        identity: Identity::BrainpoolP512r1,
+        certificate: &BRAINPOOL_P512_CERT,
+        private_key: &BRAINPOOL_P512_PRIVATE_KEY,
+        public_key: BRAINPOOL_P512_SPKI,
+    },
+    IdentityFiles {
+        identity: Identity::Sm2,
+        certificate: &SM2_CERT,
+        private_key: &SM2_PRIVATE_KEY,
+        public_key: SM2_SPKI,
+    },
+];
+
+/// The identities of the signature schemes ([`IDENTITIES`] but those of `generate.sh`): every
+/// agent trusts them.
+pub const SCHEME_IDENTITIES: &[Identity] = &[
+    Identity::RsaPss,
+    Identity::EcdsaP384,
+    Identity::EcdsaP521,
+    Identity::Ed25519,
+    Identity::Ed448,
+    Identity::BrainpoolP256r1,
+    Identity::BrainpoolP384r1,
+    Identity::BrainpoolP512r1,
+    Identity::Sm2,
+];
+
+/// The files of `identity`; `None` for an unknown code.
+#[must_use]
+pub fn files_of(identity: Identity) -> Option<&'static IdentityFiles> {
+    IDENTITIES.iter().find(|f| f.identity == identity)
+}
+
+/// The identity whose certificate is `certificate` (DER), if one is.
+#[must_use]
+pub fn identity_of_certificate(certificate: &[u8]) -> Option<Identity> {
+    IDENTITIES
+        .iter()
+        .find(|f| f.certificate.1 == certificate)
+        .map(|f| f.identity)
+}
+
+/// Whether the attacker may hold the private key of `identity`: of every identity but Eve's (an
+/// agent that accepts Eve as its peer, while no agent of the trace holds that identity, accepted a
+/// peer that did not prove it).
+#[must_use]
+pub fn attacker_may_hold(identity: Identity) -> bool {
+    identity != Identity::Eve && files_of(identity).is_some()
+}
+
+/// The identity of an agent of the role of `config` (Alice for a server, Bob for a client).
+#[must_use]
+pub fn role_identity(config: &TLSDescriptorConfig) -> Identity {
+    match config.typ {
+        AgentType::Server => Identity::Alice,
+        AgentType::Client => Identity::Bob,
+    }
+}
+
+/// The identity the agent presents.
+#[must_use]
+pub fn own_identity(config: &TLSDescriptorConfig) -> Identity {
+    role_identity(config)
+}
+
+fn own_files(config: &TLSDescriptorConfig) -> &'static IdentityFiles {
+    files_of(own_identity(config)).expect("an identity of the table")
+}
 
 /// The certificate the agent presents.
 #[must_use]
 pub fn own_certificate(config: &TLSDescriptorConfig) -> &'static PEMDER {
-    match config.typ {
-        AgentType::Server => &ALICE_CERT,
-        AgentType::Client => &BOB_CERT,
-    }
+    own_files(config).certificate
 }
 
 /// The private key of [`own_certificate`].
 #[must_use]
 pub fn own_private_key(config: &TLSDescriptorConfig) -> &'static PEMDER {
-    match config.typ {
-        AgentType::Server => &ALICE_PRIVATE_KEY,
-        AgentType::Client => &BOB_PRIVATE_KEY,
-    }
+    own_files(config).private_key
 }
 
 /// The certificates the agent trusts: a peer that presents another one fails its authentication.
+/// The identity of the other role, Eve's, and those of the signature schemes.
 #[must_use]
 pub fn trusted_certificates(config: &TLSDescriptorConfig) -> Vec<&'static PEMDER> {
-    match config.typ {
-        AgentType::Server => vec![&BOB_CERT, &EVE_CERT],
-        AgentType::Client => vec![&ALICE_CERT, &EVE_CERT],
-    }
+    let other_role = match config.typ {
+        AgentType::Server => &BOB_CERT,
+        AgentType::Client => &ALICE_CERT,
+    };
+    [other_role, &EVE_CERT]
+        .into_iter()
+        .chain(
+            SCHEME_IDENTITIES
+                .iter()
+                .filter_map(|id| files_of(*id))
+                .map(|f| f.certificate),
+        )
+        .collect()
 }
 
 /// Whether the agent requires its peer to authenticate: a client that requires the server to, a
@@ -49,10 +213,11 @@ pub fn authenticates_peer(config: &TLSDescriptorConfig) -> bool {
     }
 }
 
-/// The symbols of the mapper that produce a private key, and the certificate of that key: a trace
-/// that uses one of them gives the attacker that identity (it can sign as its holder). Eve's key
-/// has no symbol on purpose: an agent that accepts Eve as its peer, while no agent of the trace
-/// holds that identity, accepted a peer that did not prove it.
+/// The symbols of the mapper without argument that produce a private key, and the certificate of
+/// that key: a trace that uses one of them gives the attacker that identity (it can sign as its
+/// holder). Eve's key has no symbol on purpose: an agent that accepts Eve as its peer, while no
+/// agent of the trace holds that identity, accepted a peer that did not prove it.
+/// [`KEY_OF_IDENTITY_SYMBOL`] gives the key of an identity term.
 ///
 /// A symbol added to the mapper that produces a private key needs its line here
 /// (`tests::every_key_symbol_is_listed`).
@@ -61,6 +226,56 @@ pub const KEY_SYMBOLS: &[(&str, &PEMDER)] = &[
     ("fn_bob_key", &BOB_CERT),
     ("fn_random_ec_key", &RANDOM_EC_CERT),
 ];
+
+/// The symbol of the private key of an identity, `fn_key_of_id(identity)`: of the identity its
+/// argument names ([`IDENTITY_SYMBOLS`]), of any identity the attacker may hold
+/// ([`attacker_may_hold`]) for another argument.
+pub const KEY_OF_IDENTITY_SYMBOL: &str = "fn_key_of_id";
+
+/// The constants of the identities, by symbol.
+pub const IDENTITY_SYMBOLS: &[(&str, Identity)] = &[
+    ("fn_identity_alice", Identity::Alice),
+    ("fn_identity_bob", Identity::Bob),
+    ("fn_identity_eve", Identity::Eve),
+    ("fn_identity_random_ec", Identity::RandomEc),
+    ("fn_identity_rsa_pss", Identity::RsaPss),
+    ("fn_identity_ecdsa_p384", Identity::EcdsaP384),
+    ("fn_identity_ecdsa_p521", Identity::EcdsaP521),
+    ("fn_identity_ed25519", Identity::Ed25519),
+    ("fn_identity_ed448", Identity::Ed448),
+    ("fn_identity_brainpool_p256", Identity::BrainpoolP256r1),
+    ("fn_identity_brainpool_p384", Identity::BrainpoolP384r1),
+    ("fn_identity_brainpool_p512", Identity::BrainpoolP512r1),
+    ("fn_identity_sm2", Identity::Sm2),
+];
+
+/// The identity the constant `name` (its short name) gives, if it is one of [`IDENTITY_SYMBOLS`].
+#[must_use]
+pub fn identity_of_symbol(name: &str) -> Option<Identity> {
+    IDENTITY_SYMBOLS
+        .iter()
+        .find(|(symbol, _)| *symbol == name)
+        .map(|(_, id)| *id)
+}
+
+/// The certificates of the identities whose private key `fn_key_of_id(argument)` gives, `argument`
+/// the short name of the symbol of its argument when it is a constant (`None` otherwise).
+#[must_use]
+pub fn certificates_of_key_of_identity(argument: Option<&str>) -> Vec<&'static [u8]> {
+    match argument.and_then(identity_of_symbol) {
+        Some(identity) if attacker_may_hold(identity) => files_of(identity)
+            .map(|f| f.certificate.1)
+            .into_iter()
+            .collect(),
+        // Eve's key: the symbol fails, the attacker gets nothing
+        Some(_) => vec![],
+        None => IDENTITIES
+            .iter()
+            .filter(|f| attacker_may_hold(f.identity))
+            .map(|f| f.certificate.1)
+            .collect(),
+    }
+}
 
 /// The name of a symbol without its path: `fn_alice_key` for
 /// `tlspuffin::tls::fn_impl::fn_cert::fn_alice_key`.
@@ -85,7 +300,6 @@ mod tests {
 
     use super::*;
     use crate::protocol::TLSProtocolTypes;
-    use crate::static_certs::{EVE_PRIVATE_KEY, RANDOM_EC_PRIVATE_KEY_PKCS8};
     use crate::tls::TLS_SIGNATURE;
 
     /// Every symbol of the signature without argument that produces a private key of the static
@@ -95,12 +309,10 @@ mod tests {
     /// key it believes the attacker has would hide bypasses.
     #[test]
     fn every_key_symbol_is_listed() {
-        let keys: Vec<(&[u8], &PEMDER)> = vec![
-            (ALICE_PRIVATE_KEY.1, &ALICE_CERT),
-            (BOB_PRIVATE_KEY.1, &BOB_CERT),
-            (RANDOM_EC_PRIVATE_KEY_PKCS8.1, &RANDOM_EC_CERT),
-            (EVE_PRIVATE_KEY.1.unwrap(), &EVE_CERT),
-        ];
+        let keys: Vec<(&[u8], &PEMDER)> = IDENTITIES
+            .iter()
+            .map(|f| (f.private_key.1, f.certificate))
+            .collect();
         let signature: &Signature<TLSProtocolTypes> = &TLS_SIGNATURE;
         let mut found = vec![];
         for (shape, dynamic_fn) in signature.functions.iter() {
@@ -130,5 +342,62 @@ mod tests {
                 "{symbol} is in KEY_SYMBOLS but produces no private key"
             );
         }
+    }
+
+    /// Each identity of the table: its own certificate, key and public key (the certificate holds
+    /// the public key, the key signs what the public key verifies: checked by the signature
+    /// tests of the provider), distinct from the others'; every constant of the mapper names one.
+    #[test]
+    fn every_identity_has_its_files() {
+        for (i, files) in IDENTITIES.iter().enumerate() {
+            let cert = files.certificate.1;
+            assert!(
+                cert.windows(files.public_key.len())
+                    .any(|w| w == files.public_key),
+                "{:?}: the certificate does not hold the public key",
+                files.identity
+            );
+            assert!(!files.private_key.1.is_empty(), "{:?}", files.identity);
+            for other in &IDENTITIES[i + 1..] {
+                assert_ne!(files.identity, other.identity);
+                assert_ne!(cert, other.certificate.1, "{:?}", files.identity);
+                assert_ne!(files.public_key, other.public_key, "{:?}", files.identity);
+            }
+            assert_eq!(identity_of_certificate(cert), Some(files.identity));
+            assert!(
+                IDENTITY_SYMBOLS.iter().any(|(_, id)| *id == files.identity),
+                "{:?} has no constant",
+                files.identity
+            );
+        }
+        assert_eq!(IDENTITY_SYMBOLS.len(), IDENTITIES.len());
+    }
+
+    /// fn_key_of_id gives the key of every identity but Eve's, fn_cert_of_id every certificate,
+    /// and the constants of the mapper are those of IDENTITY_SYMBOLS.
+    #[test]
+    fn the_symbols_of_the_identities() {
+        use crate::tls::fn_impl::{fn_cert_of_id, fn_key_of_id};
+        let signature: &Signature<TLSProtocolTypes> = &TLS_SIGNATURE;
+        for (symbol, identity) in IDENTITY_SYMBOLS {
+            let (_, dynamic_fn) = signature
+                .functions
+                .iter()
+                .find(|(shape, _)| short_name(shape.name) == *symbol)
+                .unwrap_or_else(|| panic!("{symbol} is not in the signature"));
+            let value = dynamic_fn(&Vec::new()).unwrap();
+            assert_eq!(value.as_any().downcast_ref::<Identity>(), Some(identity));
+            let files = files_of(*identity).unwrap();
+            assert_eq!(fn_cert_of_id(identity).unwrap(), files.certificate.1);
+            match fn_key_of_id(identity) {
+                Ok(key) => {
+                    assert!(attacker_may_hold(*identity));
+                    assert_eq!(key, files.private_key.1);
+                }
+                Err(_) => assert_eq!(*identity, Identity::Eve),
+            }
+        }
+        assert!(fn_key_of_id(&Identity::Unknown(0x7777)).is_err());
+        assert!(fn_cert_of_id(&Identity::Unknown(0x7777)).is_err());
     }
 }
