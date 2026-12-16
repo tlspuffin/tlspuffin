@@ -334,7 +334,15 @@ enum_builder! {
         FFDHE3072 => 0x0101,
         FFDHE4096 => 0x0102,
         FFDHE6144 => 0x0103,
-        FFDHE8192 => 0x0104
+        FFDHE8192 => 0x0104,
+        // added after the others, so that the serde index of each existing value stays
+        brainpoolP256r1 => 0x001a,
+        brainpoolP384r1 => 0x001b,
+        brainpoolP512r1 => 0x001c,
+        brainpoolP256r1tls13 => 0x001f,
+        brainpoolP384r1tls13 => 0x0020,
+        brainpoolP512r1tls13 => 0x0021,
+        curveSM2 => 0x0029
     }
 }
 
