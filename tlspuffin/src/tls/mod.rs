@@ -317,6 +317,9 @@ define_signature!(
     fn_append_cipher_suite [list]
     fn_cipher_suite12
     fn_cipher_suite12_ecdhe_rsa_aes_256_gcm_sha384
+    fn_cipher_suite12_ecdhe_ecdsa_aes_128_gcm_sha256
+    fn_cipher_suite12_ecdhe_ecdsa_aes_256_gcm_sha384
+    fn_cipher_suite12_ecdhe_ecdsa_chacha20_poly1305_sha256
     fn_cipher_suite13_aes_128_gcm_sha256
     fn_cipher_suite13_aes_256_gcm_sha384
     fn_cipher_suite13_aes_128_ccm_sha256

@@ -127,6 +127,18 @@ pub const SUITES: &[SuiteParams] = &[
         AeadAlg::Aes256Gcm,
     ),
     tls12_chacha(CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256),
+    // the same with an ECDSA or EdDSA certificate (RFC 8422 §6, RFC 8422 §5.1.3)
+    tls12_gcm(
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        HashAlg::Sha256,
+        AeadAlg::Aes128Gcm,
+    ),
+    tls12_gcm(
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        HashAlg::Sha384,
+        AeadAlg::Aes256Gcm,
+    ),
+    tls12_chacha(CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256),
 ];
 
 impl SuiteParams {
