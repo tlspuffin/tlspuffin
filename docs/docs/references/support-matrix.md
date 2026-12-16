@@ -118,6 +118,11 @@ in the seed corpora). A builder sets them (`set(<capability> yes)` in
 | `tls13_aes_ccm` | negotiates `TLS_AES_128_CCM_SHA256` and `TLS_AES_128_CCM_8_SHA256` (CCM_8: at security level 0 on OpenSSL) | ≥ 1.1.1 | no (none, `main` included) | no (none, `openbsd/src` included) | with the option `aesccm` (on by default); 4.4.0: records of 64 bytes or more only with itself (AES-NI) |
 | `tls13_integrity_only` | negotiates `TLS_SHA256_SHA256` and `TLS_SHA384_SHA384` (RFC 9150; at security level 0 on OpenSSL) | ≥ 3.4.0 | no | no | with the option `nullcipher` (on by default); before 5.9.0 with an IV of 12 bytes, not the RFC's: only with itself |
 | `tls13_sm4` | negotiates `TLS_SM4_GCM_SM3` and `TLS_SM4_CCM_SM3` (RFC 8998), with a key share of curveSM2 only (the profile of RFC 8998 §3.3.1) | no (none, `master` included) | no | no | ≥ 5.6.4 with the option `sm` (off by default: wolfsm, GPL-2.0-or-later, at a pinned commit) |
+| `group_x448` | negotiates the group x448 (RFC 7748), TLS 1.2 and 1.3 | ≥ 1.1.1 | no (none, `main` included) | no (none) | ≥ 4.4.0 with the option `curve448` (on by default) |
+| `group_ffdhe2048` … `group_ffdhe8192` | negotiates that FFDHE group of RFC 7919 in TLS 1.3 (one capability per group) | ≥ 3.0.0 | no (none) | no (none) | ffdhe2048: all; the others with the option `ffdhe` (on by default) |
+| `group_brainpool` | negotiates brainpoolP256r1, brainpoolP384r1, brainpoolP512r1 in TLS 1.2 (RFC 7027) | ≥ 1.0.2 | no (none) | all | with the option `brainpool` (on by default) |
+| `group_brainpool_tls13` | negotiates brainpoolP256r1tls13, brainpoolP384r1tls13, brainpoolP512r1tls13 in TLS 1.3 (RFC 8734) | ≥ 3.2.0 | no | no | ≥ 5.9.0 with the option `brainpool` |
+| `group_curvesm2` | negotiates curveSM2 in TLS 1.3 (RFC 8998) | ≥ 4.0.0 | no | no | with the option `sm` (≥ 5.6.4) |
 
 Measured on the builds `openssl340`, `openssl411`, `boringssl20260508`, `boringssl20261208`,
 `libressl333`, `libressl421`, `libressl441`, `wolfssl580`, `wolfssl584` and `wolfssl594` (their
@@ -125,6 +130,10 @@ Measured on the builds `openssl340`, `openssl411`, `boringssl20260508`, `borings
 (`tls13_aes_ccm`, `tls13_integrity_only`, `tls13_sm4`) and `allow_setting_security_level` were
 measured on the PUTs with the seeds of `tls/seeds_suites.rs`: `openssl340`, `openssl411`, the two
 BoringSSL and the two LibreSSL builds, `wolfssl430` to `wolfssl594` and `wolfssl584-sm`, and the ASan
+builds of the CI matrix. The groups (`group_*`) were measured on the PUTs with the seeds of
+`tls/seeds_groups.rs` (every group in every role, the claimed group checked): `openssl101f` (ASan),
+`openssl102u`, `openssl111k`, `openssl312`, `openssl340`, `openssl341`, `openssl411`, the two
+BoringSSL and the three LibreSSL builds, `wolfssl430` to `wolfssl594`, `wolfssl584-sm`, and the ASan
 builds of the CI matrix.
 
 ## SSH (*sshpuffin*)
