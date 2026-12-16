@@ -259,7 +259,7 @@ mod tests {
     /// integer, RFC 5246 §7.4.8). The padded FFDHE value is the attacker's: the same secret.
     #[test_log::test]
     fn variants_break_their_rule() {
-        for (group, alg) in GROUPS {
+        for (group, alg) in GROUPS.iter().filter(|(_, alg)| !alg.is_kem()) {
             let share = deterministic_key_share(group).unwrap();
             let p = alg.modulus().unwrap();
             for variant in KeyShareVariant::ALL {

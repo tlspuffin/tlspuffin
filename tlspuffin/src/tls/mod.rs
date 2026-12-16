@@ -257,6 +257,7 @@ define_signature!(
     fn_certificate_authorities_extension
     fn_signature_algorithm_cert_extension
     fn_key_share_deterministic
+    fn_key_share_server [get]
     fn_key_share_extension_make
     fn_key_share_extension_new [list]
     fn_key_share_extension_append [list]
@@ -414,6 +415,13 @@ define_signature!(
     fn_named_group_brainpoolp384r1tls13
     fn_named_group_brainpoolp512r1tls13
     fn_named_group_curve_sm2
+    fn_named_group_mlkem512
+    fn_named_group_mlkem768
+    fn_named_group_mlkem1024
+    fn_named_group_x25519mlkem768
+    fn_named_group_secp256r1mlkem768
+    fn_named_group_secp384r1mlkem1024
+    fn_named_group_curvesm2mlkem768
     fn_key_share_variant [opaque]
     fn_share_zero
     fn_share_one
