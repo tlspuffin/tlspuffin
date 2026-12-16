@@ -517,21 +517,16 @@ static bool boringssl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR 
     _log(PUFFIN.debug, "this BoringSSL cannot set the TLS 1.3 suites: its default list is used");
 #endif
 
-    if (descriptor->groups.is_set)
+    // The groups: those of the descriptor, else BoringSSL's default, whose groups the model
+    // computes all (X25519, P-256, P-384; X25519MLKEM768 first in the releases of late 2026)
+    if (descriptor->groups.is_set && !puffin_apply_names(ssl_ctx,
+                                                         &descriptor->groups,
+                                                         true,
+                                                         ':',
+                                                         boringssl_set_groups_list,
+                                                         "groups"))
     {
-        if (!puffin_apply_names(ssl_ctx,
-                                &descriptor->groups,
-                                true,
-                                ':',
-                                boringssl_set_groups_list,
-                                "groups"))
-        {
-            return false;
-        }
-    }
-    else
-    {
-        SSL_CTX_set1_groups_list(ssl_ctx, "X25519:P-256:P-384");
+        return false;
     }
 
     if (descriptor->signature_schemes.is_set &&
