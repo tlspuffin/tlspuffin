@@ -67,6 +67,13 @@ pub fn group_term(group: NamedGroup) -> T {
         NamedGroup::brainpoolP384r1tls13 => term! { fn_named_group_brainpoolp384r1tls13 },
         NamedGroup::brainpoolP512r1tls13 => term! { fn_named_group_brainpoolp512r1tls13 },
         NamedGroup::curveSM2 => term! { fn_named_group_curve_sm2 },
+        NamedGroup::MLKEM512 => term! { fn_named_group_mlkem512 },
+        NamedGroup::MLKEM768 => term! { fn_named_group_mlkem768 },
+        NamedGroup::MLKEM1024 => term! { fn_named_group_mlkem1024 },
+        NamedGroup::X25519MLKEM768 => term! { fn_named_group_x25519mlkem768 },
+        NamedGroup::SecP256r1MLKEM768 => term! { fn_named_group_secp256r1mlkem768 },
+        NamedGroup::SecP384r1MLKEM1024 => term! { fn_named_group_secp384r1mlkem1024 },
+        NamedGroup::curveSM2MLKEM768 => term! { fn_named_group_curvesm2mlkem768 },
         other => panic!("{other:?}: no constant"),
     }
 }
@@ -107,7 +114,7 @@ fn set_config_groups(config: &mut TLSDescriptorConfig, groups: &[NamedGroup]) {
 }
 
 /// The first sub-term of the recipes of `trace` that applies the symbol `name`.
-fn find(trace: &Trace<TLSProtocolTypes>, name: &str) -> T {
+pub(crate) fn find(trace: &Trace<TLSProtocolTypes>, name: &str) -> T {
     fn find_in(term: &T, name: &str) -> Option<T> {
         match &term.term {
             DYTerm::Application(function, args) => {
@@ -130,7 +137,7 @@ fn find(trace: &Trace<TLSProtocolTypes>, name: &str) -> T {
 }
 
 /// The `supported_groups` of a ClientHello: `groups`, in order.
-fn supported_groups(groups: &[T]) -> T {
+pub(crate) fn supported_groups(groups: &[T]) -> T {
     let list = groups
         .iter()
         .fold(term! { fn_support_group_extension_new }, |list, g| {
@@ -140,7 +147,7 @@ fn supported_groups(groups: &[T]) -> T {
 }
 
 /// The `key_share` of a ClientHello: the entries `entries`, in order.
-fn key_shares(entries: &[T]) -> T {
+pub(crate) fn key_shares(entries: &[T]) -> T {
     let list = entries
         .iter()
         .fold(term! { fn_key_share_extension_new }, |list, e| {
@@ -150,19 +157,23 @@ fn key_shares(entries: &[T]) -> T {
 }
 
 /// The attacker's key share of `group`.
-fn share(group: &T) -> T {
+pub(crate) fn share(group: &T) -> T {
     term! { fn_key_share_deterministic((@group)) }
 }
 
 /// The key share entry of `group` whose value is `variant` of the attacker's.
-fn share_variant(group: &T, variant: KeyShareVariant) -> T {
+pub(crate) fn share_variant(group: &T, variant: KeyShareVariant) -> T {
     let v = variant_term(variant);
     term! { fn_key_share_extension((@group), (fn_payload_u16((fn_key_share_variant((@group), (@v)))))) }
 }
 
 /// In the ClientHello of `trace` (each copy of it), its `supported_groups` and its `key_share`
 /// become `groups` and `shares`.
-fn set_client_hello_groups(trace: &mut Trace<TLSProtocolTypes>, groups: &[T], shares: &[T]) {
+pub(crate) fn set_client_hello_groups(
+    trace: &mut Trace<TLSProtocolTypes>,
+    groups: &[T],
+    shares: &[T],
+) {
     let old_groups = find(trace, "fn_support_group_extension_make");
     replace_everywhere(trace, &old_groups, &supported_groups(groups));
     let old_shares = find(trace, "fn_key_share_extension_make");

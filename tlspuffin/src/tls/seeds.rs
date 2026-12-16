@@ -20,6 +20,7 @@ use crate::tls::rustls::msgs::handshake::{Random, ServerExtensions, SessionID};
 use crate::tls::rustls::msgs::message::{Message, OpaqueMessage};
 use crate::tls::seeds_alert::*;
 use crate::tls::seeds_groups::*;
+use crate::tls::seeds_pq::*;
 use crate::tls::seeds_record::*;
 use crate::tls::seeds_suites::*;
 
@@ -116,6 +117,22 @@ pub fn create_corpus(
         seed_successful12_p521: put.supports("tls12") && sets_its_groups(put),
         seed_successful12_x448: put.supports("tls12") && put.supports("group_x448"),
         seed_successful12_brainpool512: put.supports("tls12") && put.supports("group_brainpool"),
+        // ML-KEM and its hybrids (seeds_pq.rs), one per family and role, where the PUT has the
+        // group; a client's second key share; large ClientHellos (not on a server that mixes up
+        // the ML-KEM shares of a ClientHello, `mixes_up_ml_kem_shares`)
+        seed_client_attacker_mlkem768: put.supports("tls13") && put.supports("group_mlkem768"),
+        seed_client_attacker_mlkem1024: put.supports("tls13") && put.supports("group_mlkem1024"),
+        seed_client_attacker_x25519mlkem768: put.supports("tls13") && put.supports("group_x25519mlkem768"),
+        seed_client_attacker_hrr_x25519mlkem768: put.supports("tls13") && put.supports("group_x25519mlkem768"),
+        seed_client_attacker_large_client_hello: put.supports("tls13") && put.supports("group_x25519mlkem768") && !mixes_up_ml_kem_shares(put),
+        seed_client_attacker_large_client_hello_records: put.supports("tls13") && put.supports("group_x25519mlkem768") && !mixes_up_ml_kem_shares(put),
+        seed_server_attacker_mlkem1024: put.supports("tls13") && put.supports("group_mlkem1024"),
+        seed_server_attacker_x25519mlkem768: put.supports("tls13") && put.supports("group_x25519mlkem768"),
+        seed_server_attacker_hrr_x25519mlkem768: put.supports("tls13") && put.supports("group_x25519mlkem768") && !shares_its_first_pq_group(put),
+        seed_server_attacker_second_share: put.supports("tls13") && shares_two_listed_groups(put),
+        seed_successful_x25519mlkem768: put.supports("tls13") && put.supports("group_x25519mlkem768"),
+        seed_successful_mlkem1024: put.supports("tls13") && put.supports("group_mlkem1024"),
+        seed_client_attacker12_pq_then_p256: put.supports("tls12") && put.supports("group_x25519mlkem768") && sets_its_groups(put),
     )
 }
 
@@ -208,6 +225,21 @@ pub fn create_extra_corpus(
         seed_client_attacker12_point_formats_without_uncompressed: put.supports("tls12") && refuses_point_formats_without_uncompressed(put),
         seed_server_attacker12_unoffered_group: put.supports("tls12") && checks_the_tls12_curve(put) && sets_its_groups(put),
         seed_server_attacker12_p521_infinity: put.supports("tls12"),
+        // ML-KEM and its hybrids (seeds_pq.rs), each breaking one rule: an encapsulation key out of
+        // the modulus, a share one byte short, an X25519 part of zero, a ciphertext one bit off, no
+        // group in common, a ClientHello past 2^14 bytes in one record, a TLS 1.2 offer of a
+        // hybrid alone (the server's share one byte short or of an X25519 part of zero: not on a
+        // client that frees it twice, `frees_a_hybrid_share_twice`)
+        seed_client_attacker_x25519mlkem768_kem_modulus: put.supports("tls13") && put.supports("group_x25519mlkem768"),
+        seed_client_attacker_mlkem768_kem_modulus: put.supports("tls13") && put.supports("group_mlkem768"),
+        seed_client_attacker_x25519mlkem768_truncated: put.supports("tls13") && put.supports("group_x25519mlkem768"),
+        seed_client_attacker_x25519mlkem768_x25519_zero: put.supports("tls13") && put.supports("group_x25519mlkem768"),
+        seed_server_attacker_x25519mlkem768_truncated: put.supports("tls13") && put.supports("group_x25519mlkem768") && !frees_a_hybrid_share_twice(put),
+        seed_server_attacker_x25519mlkem768_kem_altered: put.supports("tls13") && put.supports("group_x25519mlkem768"),
+        seed_server_attacker_x25519mlkem768_x25519_zero: put.supports("tls13") && put.supports("group_x25519mlkem768") && !frees_a_hybrid_share_twice(put),
+        seed_successful_pq_no_common_group: put.supports("tls13") && put.supports("group_x25519mlkem768"),
+        seed_client_attacker_oversized_client_hello: put.supports("tls13") && put.supports("group_x25519mlkem768"),
+        seed_client_attacker12_pq_only: put.supports("tls12") && put.supports("group_x25519mlkem768") && sets_its_groups(put),
         // Key-exchange groups: rules whose outcome each PUT chooses (a duplicate group, a key share
         // out of the groups, two key shares of a group, FFDHE before a curve in TLS 1.2, the
         // server's groups in its EncryptedExtensions)
@@ -216,6 +248,8 @@ pub fn create_extra_corpus(
         seed_client_attacker_two_shares_of_a_group: put.supports("tls13"),
         seed_client_attacker12_ffdhe_before_curve: put.supports("tls12"),
         seed_server_attacker_groups_in_encrypted_extensions: put.supports("tls13"),
+        // ML-KEM: a ClientHello past 2^14 bytes, with duplicate shares, in records
+        seed_client_attacker_oversized_client_hello_records: put.supports("tls13") && put.supports("group_x25519mlkem768"),
     )
 }
 
