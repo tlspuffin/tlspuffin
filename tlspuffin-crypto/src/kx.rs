@@ -87,6 +87,37 @@ impl Curve {
             Curve::BrainpoolP512r1 => 64,
         }
     }
+
+    /// The prime `p` of the field, big-endian, of [`Curve::field_len`] bytes (SEC 2 §2.4-2.6 for
+    /// the NIST curves, RFC 5639 §3.4-3.7 for brainpool, GB/T 32918.5-2017 for curveSM2).
+    pub fn modulus(self) -> Vec<u8> {
+        let hex = match self {
+            Curve::P256 => "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+            Curve::P384 => {
+                "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe\
+                 ffffffff0000000000000000ffffffff"
+            }
+            Curve::P521 => {
+                "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\
+                 ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\
+                 ffff"
+            }
+            Curve::BrainpoolP256r1 => {
+                "a9fb57dba1eea9bc3e660a909d838d726e3bf623d52620282013481d1f6e5377"
+            }
+            Curve::BrainpoolP384r1 => {
+                "8cb91e82a3386d280f5d6f7e50e641df152f7109ed5456b412b1da197fb71123\
+                 acd3a729901d1a71874700133107ec53"
+            }
+            Curve::BrainpoolP512r1 => {
+                "aadd9db8dbe9c48b3fd4e6ae33c9fc07cb308db3b3c9d20ed6639cca70330871\
+                 7d4d9b009bc66842aecda12ae6a380e62881ff2f2d82c68528aa6056583a48f3"
+            }
+            Curve::Sm2 => "fffffffeffffffffffffffffffffffffffffffff00000000ffffffffffffffff",
+        };
+        // the constants are valid hexadecimal (checked by the provider tests)
+        hex::decode(hex).unwrap_or_default()
+    }
 }
 
 /// A finite-field group of RFC 7919.
@@ -151,6 +182,28 @@ pub enum KxAlg {
 }
 
 impl KxAlg {
+    /// The prime of the field of a Diffie-Hellman algorithm, big-endian: the modulus of an FFDHE
+    /// group (RFC 7919 §A), of the field of a curve ([`Curve::modulus`]), 2^255 - 19 for X25519 and
+    /// 2^448 - 2^224 - 1 for X448 (RFC 7748 §4.1-4.2); `None` for a KEM.
+    pub fn modulus(self) -> Option<Vec<u8>> {
+        match self {
+            KxAlg::X25519 => {
+                let mut p = vec![0xff; 32];
+                p[0] = 0x7f;
+                p[31] = 0xed;
+                Some(p)
+            }
+            KxAlg::X448 => {
+                let mut p = vec![0xff; 56];
+                p[27] = 0xfe;
+                Some(p)
+            }
+            KxAlg::Ecdh(curve) => Some(curve.modulus()),
+            KxAlg::Ffdhe(group) => Some(group.prime()),
+            KxAlg::MlKem(_) => None,
+        }
+    }
+
     /// Every algorithm the provider computes.
     pub fn all() -> Vec<KxAlg> {
         let mut all = vec![KxAlg::X25519, KxAlg::X448];
@@ -347,8 +400,12 @@ fn x448_base() -> [u8; 56] {
     base
 }
 
+/// `scalar` times `point`, refusing an all-zero result (RFC 7748 §6.2): `x448::x448` refuses the
+/// canonical encodings of the points of low order only, not a non-canonical one such as u = p,
+/// which RFC 7748 §5 reduces to 0.
 fn x448_mul(scalar: [u8; 56], point: [u8; 56]) -> CryptoResult<Vec<u8>> {
     x448::x448(scalar, point)
+        .filter(|out| out.iter().any(|b| *b != 0))
         .map(|out| out.to_vec())
         .ok_or_else(|| CryptoError::new("X448: a low-order public key"))
 }
