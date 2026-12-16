@@ -202,13 +202,57 @@ constants! { MaxFragmentLength:
     fn_max_fragment_length_255 => MaxFragmentLength::Unknown(255),
 }
 
+// The levels of RFC 9846 §6 and RFC 5246 §7.2, and the bounds of the enum (`(255)`): 3 to 254 come
+// from the bit-level mutations.
 constants! { AlertLevel:
     fn_alert_level_warning => AlertLevel::Warning,
     fn_alert_level_fatal => AlertLevel::Fatal,
+    fn_alert_level_zero => AlertLevel::Unknown(0),
+    fn_alert_level_unassigned => AlertLevel::Unknown(255),
 }
 
+// Every alert of the IANA registry "TLS Alerts", reserved ones (`_reserved`, "used in TLS versions
+// prior to 1.3") and the DTLS one (too_many_cids_requested, RFC 9147) included, and an unassigned
+// value: an unknown alert, which TLS 1.3 treats as an error alert (RFC 9846 §6).
 constants! { AlertDescription:
+    fn_alert_description_close_notify => AlertDescription::CloseNotify,
+    fn_alert_description_unexpected_message => AlertDescription::UnexpectedMessage,
+    fn_alert_description_bad_record_mac => AlertDescription::BadRecordMac,
+    fn_alert_description_decryption_failed_reserved => AlertDescription::DecryptionFailed,
+    fn_alert_description_record_overflow => AlertDescription::RecordOverflow,
+    fn_alert_description_decompression_failure_reserved => AlertDescription::DecompressionFailure,
+    fn_alert_description_handshake_failure => AlertDescription::HandshakeFailure,
+    fn_alert_description_no_certificate_reserved => AlertDescription::NoCertificate,
+    fn_alert_description_bad_certificate => AlertDescription::BadCertificate,
+    fn_alert_description_unsupported_certificate => AlertDescription::UnsupportedCertificate,
+    fn_alert_description_certificate_revoked => AlertDescription::CertificateRevoked,
+    fn_alert_description_certificate_expired => AlertDescription::CertificateExpired,
+    fn_alert_description_certificate_unknown => AlertDescription::CertificateUnknown,
+    fn_alert_description_illegal_parameter => AlertDescription::IllegalParameter,
+    fn_alert_description_unknown_ca => AlertDescription::UnknownCA,
+    fn_alert_description_access_denied => AlertDescription::AccessDenied,
+    fn_alert_description_decode_error => AlertDescription::DecodeError,
+    fn_alert_description_decrypt_error => AlertDescription::DecryptError,
+    fn_alert_description_too_many_cids_requested => AlertDescription::TooManyCidsRequested,
+    fn_alert_description_export_restriction_reserved => AlertDescription::ExportRestriction,
+    fn_alert_description_protocol_version => AlertDescription::ProtocolVersion,
+    fn_alert_description_insufficient_security => AlertDescription::InsufficientSecurity,
+    fn_alert_description_internal_error => AlertDescription::InternalError,
+    fn_alert_description_inappropriate_fallback => AlertDescription::InappropriateFallback,
     fn_alert_description_user_canceled => AlertDescription::UserCanceled,
+    fn_alert_description_no_renegotiation_reserved => AlertDescription::NoRenegotiation,
+    fn_alert_description_missing_extension => AlertDescription::MissingExtension,
+    fn_alert_description_unsupported_extension => AlertDescription::UnsupportedExtension,
+    fn_alert_description_certificate_unobtainable_reserved => AlertDescription::CertificateUnobtainable,
+    fn_alert_description_unrecognized_name => AlertDescription::UnrecognisedName,
+    fn_alert_description_bad_certificate_status_response => AlertDescription::BadCertificateStatusResponse,
+    fn_alert_description_bad_certificate_hash_value_reserved => AlertDescription::BadCertificateHashValue,
+    fn_alert_description_unknown_psk_identity => AlertDescription::UnknownPSKIdentity,
+    fn_alert_description_certificate_required => AlertDescription::CertificateRequired,
+    fn_alert_description_general_error => AlertDescription::GeneralError,
+    fn_alert_description_no_application_protocol => AlertDescription::NoApplicationProtocol,
+    fn_alert_description_ech_required => AlertDescription::EchRequired,
+    fn_alert_description_unassigned => AlertDescription::Unknown(255),
 }
 
 /// The number of bytes of a maximum fragment length: 2^(8 + code) for the codes 1 to 4 of RFC
@@ -778,9 +822,10 @@ mod tests {
     #[test]
     fn the_unread_bytes_of_a_flight_are_its_records_or_an_error() {
         let messages = handshake_messages();
-        // a record that reads as a message which encodes to other bytes (an alert of three
-        // bytes reads as an alert of two): read as a record, not as a message
-        let not_a_message = record(ContentType::Alert, &[1, 0, 9]);
+        // a record that reads as a message which encodes to other bytes (a change_cipher_spec of
+        // two bytes reads as one of one byte): read as a record, not as a message (an alert record
+        // of another length than two bytes reads back whole: TLS12EncryptedAlert)
+        let not_a_message = record(ContentType::ChangeCipherSpec, &[1, 9]);
         let bytes = [
             messages[0].get_encoding(),
             not_a_message.get_encoding(),
@@ -794,6 +839,12 @@ mod tests {
         // bytes that are no record
         let flight = MessageFlight::read_bytes(&with_payload(&bytes, 0, 1)).unwrap();
         assert!(fn_opaque_flight(&flight).is_err());
+        // an alert record of three bytes is a message of the flight
+        let alert = record(ContentType::Alert, &[1, 0, 9]);
+        let bytes = [messages[0].get_encoding(), alert.get_encoding()].concat();
+        let flight = MessageFlight::read_bytes(&bytes).unwrap();
+        assert_eq!(flight.messages.len(), 2);
+        assert!(flight.unread.is_empty());
     }
 
     fn handshake_messages() -> Vec<Message> {
@@ -1050,5 +1101,49 @@ mod tests {
         assert!(read(ContentType::Unknown(0)).unwrap().is_empty());
         assert!(read(ContentType::Unknown(99)).unwrap().is_empty());
         assert_eq!(read(ContentType::ChangeCipherSpec).unwrap().len(), 3);
+    }
+
+    /// The assigned values of the IANA registry "TLS Alerts" (December 2026).
+    const IANA_ALERTS: [u8; 37] = [
+        0, 10, 20, 21, 22, 30, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 60, 70, 71, 80,
+        86, 90, 100, 109, 110, 111, 112, 113, 114, 115, 116, 117, 120, 121,
+    ];
+
+    #[test]
+    fn every_alert_of_the_registry_has_a_constant_and_a_name() {
+        let symbols: Vec<_> = crate::tls::TLS_SIGNATURE
+            .functions
+            .iter()
+            .filter(|(shape, _)| shape.name.contains("fn_alert_description_"))
+            .collect();
+        let mut values: Vec<u8> = symbols
+            .iter()
+            .map(|(_, dynamic)| {
+                let value = dynamic(&vec![]).unwrap();
+                value
+                    .as_any()
+                    .downcast_ref::<AlertDescription>()
+                    .unwrap()
+                    .get_u8()
+            })
+            .collect();
+        values.sort_unstable();
+        let mut expected = IANA_ALERTS.to_vec();
+        expected.push(255);
+        assert_eq!(values, expected);
+        for value in IANA_ALERTS {
+            let description = AlertDescription::from(value);
+            assert!(
+                !matches!(description, AlertDescription::Unknown(_)),
+                "{value} has no name in the codec"
+            );
+            assert_eq!(
+                AlertDescription::read_bytes(&description.get_encoding()),
+                Some(description)
+            );
+        }
+        assert_eq!(AlertDescription::from(255), AlertDescription::Unknown(255));
+        assert_eq!(fn_alert_level_zero().unwrap().get_u8(), 0);
+        assert_eq!(fn_alert_level_unassigned().unwrap().get_u8(), 255);
     }
 }

@@ -36,6 +36,8 @@ struct AGENT_TYPE
 
     // the randoms of the last handshake whose end was claimed (CLAIM_HANDSHAKE_DONE), if any
     bool done_claimed;
+    // whether the agent closed its side of this connection (option close_notify)
+    bool close_sent;
     unsigned char done_randoms[2 * 32];
 };
 
@@ -178,24 +180,49 @@ void openssl_destroy(AGENT agent)
     ERR_clear_error();
 }
 
+// Closes the agent's side of the connection (its library sends close_notify) when its option
+// close_notify says so, once per connection: after the peer's close_notify, or as soon as the
+// handshake is done.
+static void close_if_configured(AGENT agent, bool peer_closed)
+{
+    uint8_t when = agent->descriptor.close_notify;
+    if (agent->close_sent || when == CLOSE_NOTIFY_NEVER)
+    {
+        return;
+    }
+    if (!peer_closed && !(when == CLOSE_NOTIFY_AFTER_HANDSHAKE && SSL_is_init_finished(agent->ssl)))
+    {
+        return;
+    }
+    agent->close_sent = true;
+    int ret = SSL_shutdown(agent->ssl);
+    _log(PUFFIN.debug, "close_notify: SSL_shutdown returned %d", ret);
+    // a shutdown during the handshake leaves an error the next result must not report
+    ERR_clear_error();
+}
+
 RESULT openssl_progress(AGENT agent)
 {
     if (!openssl_is_successful(agent))
     {
         // not connected yet -> do handshake
         int ret = SSL_do_handshake(agent->ssl);
+        bool peer_closed = SSL_get_error(agent->ssl, ret) == SSL_ERROR_ZERO_RETURN;
 
         RESULT result = get_result(agent, ret, true);
         claim_handshake_done(agent);
+        close_if_configured(agent, peer_closed);
         return result;
     }
 
     // trigger another read
     uint8_t buf[128];
     int ret = SSL_read(agent->ssl, &buf, 128);
+    bool peer_closed = ret <= 0 && SSL_get_error(agent->ssl, ret) == SSL_ERROR_ZERO_RETURN;
     RESULT result =
         ret > 0 ? get_result(agent, SSL_ERROR_NONE, false) : get_result(agent, ret, true);
     claim_handshake_done(agent);
+    close_if_configured(agent, peer_closed);
     return result;
 }
 
@@ -276,6 +303,8 @@ RESULT openssl_reset(AGENT agent, uint8_t new_name, uint8_t use_clear)
 
     agent->done_claimed = false;
 
+    agent->close_sent = false;
+
     if (use_clear)
     {
         agent->name = new_name;
@@ -339,9 +368,41 @@ static void release_claimer(AGENT agent)
     agent->claimer = &DEFAULT_CLAIMER_CB;
 }
 
+// Claims every alert the library writes or reads (CLAIM_ALERT). OpenSSL calls the message callback
+// for an alert it reads once it has checked that its record holds exactly two bytes, and for an
+// alert it writes when it dispatches it, in every version.
+static void openssl_msg_callback(int write_p,
+                                 int version,
+                                 int content_type,
+                                 const void *buf,
+                                 size_t len,
+                                 SSL *ssl,
+                                 void *arg)
+{
+    (void)version;
+    AGENT agent = (AGENT)arg;
+    if (agent == NULL || content_type != SSL3_RT_ALERT || len != 2)
+    {
+        return;
+    }
+    const uint8_t *alert = (const uint8_t *)buf;
+    Claim claim = {-1};
+    claim.typ = CLAIM_ALERT;
+    claim.write = write_p;
+    claim.server = agent->descriptor.role == SERVER;
+    claim.version.data = openssl_get_tls_version(ssl);
+    claim.alert_level = alert[0];
+    claim.alert_description = alert[1];
+    claim.handshake_done = SSL_is_init_finished(ssl) ? 1 : 0;
+    agent->claimer->notify(agent->claimer->context, &claim);
+}
+
 void openssl_register_claimer(AGENT agent, const CLAIMER_CB *claimer)
 {
     release_claimer(agent);
+
+    SSL_set_msg_callback(agent->ssl, openssl_msg_callback);
+    SSL_set_msg_callback_arg(agent->ssl, agent);
 
     if (claimer != &DEFAULT_CLAIMER_CB)
     {
@@ -457,7 +518,7 @@ static bool openssl_set_sigalgs_list(void *ssl_ctx, const char *names)
 
 // The options of the descriptor this harness handles (tls.h): role, version, the two
 // authentications, the four lists, the maximum fragment length, the largest record sent.
-PUFFIN_TLS_OPTIONS_HANDLED(10);
+PUFFIN_TLS_OPTIONS_HANDLED(11);
 
 // Applies the version and the lists of <descriptor> to <ssl_ctx> (see TLS_CODEPOINT_LIST). Returns
 // false when a list cannot be applied: the agent would not have its configuration.
@@ -705,6 +766,8 @@ static void keep_descriptor(AGENT agent, const TLS_AGENT_DESCRIPTOR *descriptor)
         .tls_version = descriptor->tls_version,
         .client_authentication = descriptor->client_authentication,
         .server_authentication = descriptor->server_authentication,
+        // read by progress (the shutdown of the option close_notify)
+        .close_notify = descriptor->close_notify,
     };
     memcpy((void *)&agent->descriptor, &kept, sizeof(kept));
 }
@@ -733,6 +796,7 @@ static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor
 
     agent->claimer = NULL;
     agent->done_claimed = false;
+    agent->close_sent = false;
     openssl_register_claimer(agent, &DEFAULT_CLAIMER_CB);
 
     SSL_set_bio(agent->ssl, agent->in, agent->out);

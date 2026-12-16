@@ -78,6 +78,11 @@ struct AGENT_TYPE
         enum ClaimType type;
         uint8_t transcript[EVP_MAX_MD_SIZE];
         int transcript_len;
+        // CLAIM_ALERT: the alert, its direction, and the state when the library read or wrote it
+        uint8_t alert[2];
+        int alert_write;
+        bool alert_handshake_done;
+        TLSVersion alert_version;
     } claimQueue[CLAIM_QUEUE_SIZE];
     int claimQueueLen;
 
@@ -90,6 +95,8 @@ struct AGENT_TYPE
 
     // the randoms of the last handshake whose end was claimed (CLAIM_HANDSHAKE_DONE), if any
     bool done_claimed;
+    // whether the agent closed its side of this connection (option close_notify)
+    bool close_sent;
     unsigned char done_randoms[2 * SSL3_RANDOM_SIZE];
 };
 
@@ -134,7 +141,7 @@ static bool libressl_set_groups_list(void *ssl_ctx, const char *names)
 // The options of the descriptor this harness handles: role, version, the two authentications, the
 // four lists (the signature schemes: by ignoring them, see below), the maximum fragment length
 // (logged: LibreSSL implements none), the largest record sent.
-PUFFIN_TLS_OPTIONS_HANDLED(10);
+PUFFIN_TLS_OPTIONS_HANDLED(11);
 
 // Applies the version and the lists of <descriptor> to <ssl_ctx> (see TLS_CODEPOINT_LIST). Returns
 // false when a list cannot be applied: the agent would not have its configuration.
@@ -755,6 +762,27 @@ static void libressl_msg_callback(int write_p,
         return;
     }
 
+    // An alert LibreSSL read or wrote: in TLS 1.2 every alert of two bytes; in TLS 1.3 the alerts
+    // it sends, and the closure alerts and fatal alerts it receives (tls13_legacy_alert_cb).
+    if (content_type == SSL3_RT_ALERT && len == 2)
+    {
+        if (agent->claimQueueLen < CLAIM_QUEUE_SIZE)
+        {
+            int idx = agent->claimQueueLen++;
+            agent->claimQueue[idx].type = CLAIM_ALERT;
+            agent->claimQueue[idx].transcript_len = 0;
+            memcpy(agent->claimQueue[idx].alert, buf, 2);
+            agent->claimQueue[idx].alert_write = write_p;
+            agent->claimQueue[idx].alert_handshake_done = SSL_is_init_finished(ssl);
+            agent->claimQueue[idx].alert_version = openssl_get_tls_version(ssl);
+        }
+        else
+        {
+            _log(PUFFIN.error, "claim queue full: the claim of an alert is lost");
+        }
+        return;
+    }
+
     uint8_t type = 0;
     // content_type 22 = handshake
     if (content_type == 22 && len >= 1)
@@ -1038,14 +1066,37 @@ void openssl_destroy(AGENT agent)
     ERR_clear_error();
 }
 
+// Closes the agent's side of the connection (its library sends close_notify) when its option
+// close_notify says so, once per connection: after the peer's close_notify, or as soon as the
+// handshake is done.
+static void close_if_configured(AGENT agent, bool peer_closed)
+{
+    uint8_t when = agent->descriptor.close_notify;
+    if (agent->close_sent || when == CLOSE_NOTIFY_NEVER)
+    {
+        return;
+    }
+    if (!peer_closed && !(when == CLOSE_NOTIFY_AFTER_HANDSHAKE && SSL_is_init_finished(agent->ssl)))
+    {
+        return;
+    }
+    agent->close_sent = true;
+    int ret = SSL_shutdown(agent->ssl);
+    _log(PUFFIN.debug, "close_notify: SSL_shutdown returned %d", ret);
+    // a shutdown during the handshake leaves an error the next result must not report
+    ERR_clear_error();
+}
+
 RESULT openssl_progress(AGENT agent)
 {
     RESULT result;
 
+    bool peer_closed;
     if (!openssl_is_successful(agent))
     {
         // not connected yet -> do handshake
         int ret = SSL_do_handshake(agent->ssl);
+        peer_closed = SSL_get_error(agent->ssl, ret) == SSL_ERROR_ZERO_RETURN;
         result = get_result(agent, ret, true);
     }
     else
@@ -1053,6 +1104,7 @@ RESULT openssl_progress(AGENT agent)
         // trigger another read
         uint8_t buf[128];
         int ret = SSL_read(agent->ssl, &buf, 128);
+        peer_closed = ret <= 0 && SSL_get_error(agent->ssl, ret) == SSL_ERROR_ZERO_RETURN;
         if (ret > 0)
         {
             result = get_result(agent, SSL_ERROR_NONE, false);
@@ -1062,6 +1114,8 @@ RESULT openssl_progress(AGENT agent)
             result = get_result(agent, ret, true);
         }
     }
+    // before the claims are flushed: the claim of the close_notify sent goes with them
+    close_if_configured(agent, peer_closed);
 
     // Process queued claims (deferred from msg_callback)
     if (agent->claimer != NULL && agent->claimer->notify != NULL && agent->claimQueueLen > 0)
@@ -1070,6 +1124,20 @@ RESULT openssl_progress(AGENT agent)
         {
             enum ClaimType ct = agent->claimQueue[i].type;
             int tlen = agent->claimQueue[i].transcript_len;
+
+            if (ct == CLAIM_ALERT)
+            {
+                struct Claim claim = {};
+                claim.typ = CLAIM_ALERT;
+                claim.write = agent->claimQueue[i].alert_write;
+                claim.server = agent->descriptor.role == SERVER;
+                claim.version.data = agent->claimQueue[i].alert_version;
+                claim.alert_level = agent->claimQueue[i].alert[0];
+                claim.alert_description = agent->claimQueue[i].alert[1];
+                claim.handshake_done = agent->claimQueue[i].alert_handshake_done ? 1 : 0;
+                agent->claimer->notify(agent->claimer->context, &claim);
+                continue;
+            }
 
             // For Finished-related transcripts, also emit a CLAIM_FINISHED first
             if (ct == CLAIM_TRANSCRIPT_CH_CLIENT_FIN || ct == CLAIM_TRANSCRIPT_CH_SERVER_FIN)
@@ -1146,6 +1214,7 @@ static bool recreate_ssl_from_agent_ctx(AGENT agent)
     memset(agent->cached_server_random, 0, SSL3_RANDOM_SIZE);
     memset(agent->cached_client_random, 0, SSL3_RANDOM_SIZE);
     agent->done_claimed = false;
+    agent->close_sent = false;
     setup_msg_callback(agent);
 
     if (agent->descriptor.role == CLIENT)
@@ -1177,6 +1246,7 @@ RESULT openssl_reset(AGENT agent, uint8_t new_name, uint8_t use_clear)
         memset(agent->cached_server_random, 0, SSL3_RANDOM_SIZE);
         memset(agent->cached_client_random, 0, SSL3_RANDOM_SIZE);
         agent->done_claimed = false;
+        agent->close_sent = false;
         int ret = SSL_clear(agent->ssl);
         setup_msg_callback(agent);
         if (ret == 0)
@@ -1406,6 +1476,8 @@ static void keep_descriptor(AGENT agent, const TLS_AGENT_DESCRIPTOR *descriptor)
         .tls_version = descriptor->tls_version,
         .client_authentication = descriptor->client_authentication,
         .server_authentication = descriptor->server_authentication,
+        // read by progress (the shutdown of the option close_notify)
+        .close_notify = descriptor->close_notify,
     };
     memcpy((void *)&agent->descriptor, &kept, sizeof(kept));
 }
@@ -1440,6 +1512,7 @@ static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor
     memset(agent->cached_server_random, 0, SSL3_RANDOM_SIZE);
     memset(agent->cached_client_random, 0, SSL3_RANDOM_SIZE);
     agent->done_claimed = false;
+    agent->close_sent = false;
 
     SSL_set_bio(agent->ssl, agent->in, agent->out);
     keep_descriptor(agent, descriptor);

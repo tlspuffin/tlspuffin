@@ -70,6 +70,10 @@ The kinds:
   server is the value they negotiate, or the PUT does not know it, or the handshake fails — never
   another value — and the pair patterns.
 
+An option of behaviour rather than of negotiation is declared the same way: `close_notify`
+(a choice: `never`, `reply`, `after_handshake`) says when the harness shuts the agent's side down,
+which makes its library send `close_notify` (see [the alerts](./alerts)); it has no probe.
+
 ## The harness
 
 `TLS_AGENT_DESCRIPTOR` (`tlspuffin/include/puffin/tls.h`) carries the role, the version, the two

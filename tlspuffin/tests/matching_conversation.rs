@@ -78,7 +78,9 @@ struct Finding {
 /// The seeds of the corpora on which the oracle reports a deviation: RFC 6066 §4 requires a client
 /// to abort when the server answers another maximum fragment length than the one it requested; a
 /// wolfSSL client before 5.9.4 negotiates the other value (measured on every wolfSSL version of
-/// `presets.toml` that the support matrix tests, as `KNOWN_DEVIATIONS`).
+/// `presets.toml` that the support matrix tests, as `KNOWN_DEVIATIONS`). RFC 9846 §6: an error
+/// alert is an error whatever its level; wolfSSL before 5.9.4 has no rule of TLS 1.3 for the alerts
+/// it receives and completes the handshake after a warning one (the alert oracle).
 const ORACLE_FINDINGS: &[Finding] = &[
     Finding {
         seed: "seed_server_attacker_mfl_other_value",
@@ -93,6 +95,20 @@ const ORACLE_FINDINGS: &[Finding] = &[
         from: [4, 3, 0],
         until: [5, 9, 4],
         violation: "Negotiated max fragment length was not requested by the agent",
+    },
+    Finding {
+        seed: "seed_client_attacker_alerts_error_as_warning",
+        library: "wolfssl",
+        from: [4, 3, 0],
+        until: [5, 9, 4],
+        violation: "Handshake completed after receiving a fatal alert",
+    },
+    Finding {
+        seed: "seed_server_attacker_alerts_error_as_warning",
+        library: "wolfssl",
+        from: [4, 3, 0],
+        until: [5, 9, 4],
+        violation: "Handshake completed after receiving a fatal alert",
     },
 ];
 

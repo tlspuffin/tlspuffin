@@ -16,8 +16,10 @@
 //! 3. **Authentication**: a completed handshake whose agent requires its peer to authenticate holds
 //!    a certificate it trusts; and if the attacker cannot sign as that identity (no symbol of the
 //!    trace gives its key, see [`TlsFacts`]), a partner holding that identity talked to it.
+//! 4. **Alerts**: no handshake completes after a fatal or closure alert of its connection, and the
+//!    levels of the alerts sent follow the RFC ([`crate::tls::alert_oracle`]).
 //!
-//! See `docs/docs/developer/matching-conversation.md`.
+//! See `docs/docs/developer/matching-conversation.md` and `docs/docs/developer/alerts.md`.
 
 use std::any::Any;
 
@@ -157,7 +159,8 @@ pub fn check(claims: &[TlsClaim], facts: &TlsFacts) -> Option<&'static str> {
         }
     }
 
-    None
+    // what an agent may do around an alert (RFC 9846 §6, RFC 5246 §7.2)
+    crate::tls::alert_oracle::check(claims)
 }
 
 /// The first field on which the two related handshakes disagree, logged.

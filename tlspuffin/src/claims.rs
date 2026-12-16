@@ -14,6 +14,7 @@ use smallvec::SmallVec;
 
 use crate::protocol::{AgentType, TLSProtocolTypes, TLSVersion};
 use crate::tls::conversation::Expectations;
+use crate::tls::rustls::msgs::enums::{AlertDescription, AlertLevel};
 
 #[derive(Debug, Clone, PartialEq, Comparable)]
 pub struct TlsTranscript(pub [u8; 64], pub i32);
@@ -486,6 +487,39 @@ pub struct HandshakeDone {
 }
 dummy_extract_knowledge_codec!(TLSProtocolTypes, HandshakeDone);
 
+/// An alert an agent sent or received (`CLAIM_ALERT`), once its library read or wrote it.
+#[derive(Debug, Clone, PartialEq, Comparable)]
+pub struct AlertClaim {
+    /// Whether the agent sent it (else it received it).
+    pub sent: bool,
+    pub level: AlertLevel,
+    pub description: AlertDescription,
+    /// Whether the handshake of the connection was complete when the library read or wrote it.
+    pub handshake_done: bool,
+    /// The version the library had negotiated then, `None` if not known yet.
+    #[comparable_ignore]
+    pub version: Option<ClaimTLSVersion>,
+}
+
+impl AlertClaim {
+    /// The alert claim of the C claim `claim`.
+    #[must_use]
+    pub fn of(claim: &security_claims::Claim) -> Self {
+        Self {
+            sent: claim.write != 0,
+            level: AlertLevel::from(claim.alert_level),
+            description: AlertDescription::from(claim.alert_description),
+            handshake_done: claim.handshake_done != 0,
+            version: match claim.version.data {
+                ClaimTLSVersion::CLAIM_TLS_VERSION_UNDEFINED => None,
+                version => Some(version),
+            },
+        }
+    }
+}
+
+dummy_extract_knowledge_codec!(TLSProtocolTypes, AlertClaim);
+
 impl HandshakeDone {
     /// The claim of the end of a handshake of the C claim `claim`, with the fields its bits name.
     #[must_use]
@@ -561,6 +595,7 @@ pub enum ClaimDataMessage {
     CertificateVerify(CertificateVerify),
     Finished(Finished),
     HandshakeDone(HandshakeDone),
+    Alert(AlertClaim),
 }
 
 #[derive(Debug, Clone, Comparable, PartialEq)]
@@ -580,6 +615,13 @@ pub struct TlsClaim {
     /// What the agent expects of its handshakes, from the configuration it runs with.
     #[comparable_ignore]
     pub expectations: Rc<Expectations>,
+    /// The connection of the agent that made the claim: the number of claims of the execution
+    /// when its claimer was registered (a new agent, a reset agent), so the same in every
+    /// execution of a trace. It tells apart the connections of an agent that a later sub-trace
+    /// takes over (two registrations with no claim between them share it: nothing to tell
+    /// apart).
+    #[comparable_ignore]
+    pub connection: u64,
 }
 
 dummy_codec!(TLSProtocolTypes, TlsClaim);
@@ -603,6 +645,7 @@ impl Claim for TlsClaim {
                 Message::CertificateVerify(_) => Type::of::<CertificateVerify>(),
                 Message::Finished(_) => Type::of::<Finished>(),
                 Message::HandshakeDone(_) => Type::of::<HandshakeDone>(),
+                Message::Alert(_) => Type::of::<AlertClaim>(),
             },
             ClaimData::Transcript(transcript) => match transcript {
                 Transcript::ClientHello(_) => Type::of::<TranscriptClientHello>(),
@@ -627,6 +670,7 @@ impl Claim for TlsClaim {
                 Message::CertificateVerify(claim) => claim.boxed(),
                 Message::Finished(claim) => claim.boxed(),
                 Message::HandshakeDone(claim) => claim.boxed(),
+                Message::Alert(claim) => claim.boxed(),
             },
             ClaimData::Transcript(transcript) => match transcript {
                 Transcript::ClientHello(claim) => claim.boxed(),
@@ -793,6 +837,9 @@ pub mod claims_helpers {
             security_claims::ClaimType::CLAIM_HANDSHAKE_DONE => Some(ClaimData::Message(
                 ClaimDataMessage::HandshakeDone(super::HandshakeDone::of(&claim)),
             )),
+            security_claims::ClaimType::CLAIM_ALERT => Some(ClaimData::Message(
+                ClaimDataMessage::Alert(super::AlertClaim::of(&claim)),
+            )),
             _ => None,
         }
     }
@@ -820,6 +867,7 @@ mod tests {
             data,
             step: None,
             expectations: Default::default(),
+            connection: 0,
         }
     }
 

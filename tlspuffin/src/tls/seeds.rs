@@ -18,6 +18,7 @@ use crate::tls::fn_impl::*;
 use crate::tls::rustls::msgs::enums::{CipherSuite, Compression, HandshakeType, ProtocolVersion};
 use crate::tls::rustls::msgs::handshake::{Random, ServerExtensions, SessionID};
 use crate::tls::rustls::msgs::message::{Message, OpaqueMessage};
+use crate::tls::seeds_alert::*;
 use crate::tls::seeds_record::*;
 
 pub fn create_corpus(
@@ -62,6 +63,13 @@ pub fn create_corpus(
         seed_server_attacker12_mfl: put.supports("tls12") && put.supports("max_fragment_length") && !kept_off(put, "seed_server_attacker12_mfl"),
         seed_successful_mfl: put.supports("tls13") && put.supports("max_fragment_length") && !kept_off(put, "seed_successful_mfl"),
         seed_successful12_mfl: put.supports("tls12") && put.supports("max_fragment_length") && !kept_off(put, "seed_successful12_mfl"),
+        // Alerts: warnings the PUTs ignore, in plaintext and protected, a close_notify at the end
+        seed_client_attacker_alerts: put.supports("tls13"),
+        seed_client_attacker12_alerts: put.supports("tls12"),
+        seed_server_attacker_alerts: put.supports("tls13"),
+        seed_server_attacker12_alerts: put.supports("tls12"),
+        seed_successful_alerts: put.supports("tls13"),
+        seed_successful12_alerts: put.supports("tls12"),
     )
 }
 
@@ -103,6 +111,20 @@ pub fn create_extra_corpus(
         seed_server_attacker_mfl_unsolicited: put.supports("tls13") && !kept_off(put, "seed_server_attacker_mfl_unsolicited"),
         seed_server_attacker12_mfl_other_value: put.supports("tls12") && put.supports("max_fragment_length") && !kept_off(put, "seed_server_attacker12_mfl_other_value"),
         seed_server_attacker12_mfl_unsolicited: put.supports("tls12"),
+        // Alerts: a fatal alert in plaintext or protected, an error alert of the level warning
+        // (TLS 1.3: an error all the same); the handshake fails
+        seed_client_attacker_alerts_clear_fatal: put.supports("tls13"),
+        seed_client_attacker_alerts_protected_fatal: put.supports("tls13"),
+        seed_client_attacker_alerts_error_as_warning: put.supports("tls13"),
+        seed_client_attacker12_alerts_clear_fatal: put.supports("tls12"),
+        seed_client_attacker12_alerts_protected_fatal: put.supports("tls12"),
+        seed_server_attacker_alerts_clear_fatal: put.supports("tls13"),
+        seed_server_attacker_alerts_protected_fatal: put.supports("tls13"),
+        seed_server_attacker_alerts_error_as_warning: put.supports("tls13"),
+        seed_server_attacker12_alerts_clear_fatal: put.supports("tls12"),
+        seed_server_attacker12_alerts_protected_fatal: put.supports("tls12"),
+        seed_successful_alerts_clear_fatal: put.supports("tls13"),
+        seed_successful12_alerts_clear_fatal: put.supports("tls12"),
     )
 }
 

@@ -20,10 +20,12 @@ pub mod crypto_tables;
 mod key_exchange;
 mod key_schedule;
 
+pub mod alert_oracle;
 pub mod conversation;
 pub mod differential_rfc_violations;
 pub mod rustls;
 pub mod seeds;
+pub mod seeds_alert;
 pub mod seeds_record;
 pub mod violation;
 pub mod vulnerabilities;
@@ -100,7 +102,46 @@ define_signature!(
     fn_alert
     fn_alert_level_warning
     fn_alert_level_fatal
+    fn_alert_level_zero
+    fn_alert_level_unassigned
+    fn_alert_description_close_notify
+    fn_alert_description_unexpected_message
+    fn_alert_description_bad_record_mac
+    fn_alert_description_decryption_failed_reserved
+    fn_alert_description_record_overflow
+    fn_alert_description_decompression_failure_reserved
+    fn_alert_description_handshake_failure
+    fn_alert_description_no_certificate_reserved
+    fn_alert_description_bad_certificate
+    fn_alert_description_unsupported_certificate
+    fn_alert_description_certificate_revoked
+    fn_alert_description_certificate_expired
+    fn_alert_description_certificate_unknown
+    fn_alert_description_illegal_parameter
+    fn_alert_description_unknown_ca
+    fn_alert_description_access_denied
+    fn_alert_description_decode_error
+    fn_alert_description_decrypt_error
+    fn_alert_description_too_many_cids_requested
+    fn_alert_description_export_restriction_reserved
+    fn_alert_description_protocol_version
+    fn_alert_description_insufficient_security
+    fn_alert_description_internal_error
+    fn_alert_description_inappropriate_fallback
     fn_alert_description_user_canceled
+    fn_alert_description_no_renegotiation_reserved
+    fn_alert_description_missing_extension
+    fn_alert_description_unsupported_extension
+    fn_alert_description_certificate_unobtainable_reserved
+    fn_alert_description_unrecognized_name
+    fn_alert_description_bad_certificate_status_response
+    fn_alert_description_bad_certificate_hash_value_reserved
+    fn_alert_description_unknown_psk_identity
+    fn_alert_description_certificate_required
+    fn_alert_description_general_error
+    fn_alert_description_no_application_protocol
+    fn_alert_description_ech_required
+    fn_alert_description_unassigned
     fn_application_data
     fn_certificate
     fn_certificate13

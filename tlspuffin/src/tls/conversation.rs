@@ -558,6 +558,7 @@ mod tests {
                 data,
                 step: None,
                 expectations: self.expectations.clone(),
+                connection: 0,
             }
         }
 
