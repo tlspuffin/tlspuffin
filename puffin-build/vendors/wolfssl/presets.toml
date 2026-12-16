@@ -37,6 +37,7 @@ sm = { default = false, doc = "SM2, SM3, SM4 from wolfsm (pinned commit, GPL-2.0
 curve448 = { default = true, doc = "--enable-curve448: the group x448 (RFC 7748), TLS 1.2 and 1.3, >= 4.4.0" }
 ffdhe = { default = true, doc = "the FFDHE groups ffdhe3072 to ffdhe8192 (RFC 7919) and DH primes of 8192 bits (ffdhe2048 is always there)" }
 brainpool = { default = true, doc = "--enable-ecccustcurves: brainpoolP256/384/512r1 (RFC 7027), their TLS 1.3 groups (RFC 8734) from 5.9.0 on" }
+mlkem = { default = true, doc = "--enable-mlkem and SHA-3: ML-KEM and its hybrids (FIPS 203, RFC 10024), >= 5.8.0 (ML-KEM alone also --enable-tls-mlkem-standalone, >= 5.9.0)" }
 
 # The builds of the Vuln benchmarks (group A and B) and of Perf, by the names their history has.
 [aliases]

@@ -1158,7 +1158,7 @@ mod tests {
         assert!(error("5.4.0,postauth,only-SDOS2").contains("needs no-postauth"));
         assert!(error("5.4.0,tls13").contains(
             "not a modifier of wolfssl (its modifiers: asan, sancov, gcov, llvm_cov, aesccm, \
-             brainpool, curve448, ffdhe, maxfragment, nullcipher, postauth, sm"
+             brainpool, curve448, ffdhe, maxfragment, mlkem, nullcipher, postauth, sm"
         ));
         assert!(error("5.4.0,only-NOSUCHBUG").contains("no bug of the wolfssl catalogue"));
         assert!(error("9.9.9").contains("neither a version nor a preset of wolfssl"));
