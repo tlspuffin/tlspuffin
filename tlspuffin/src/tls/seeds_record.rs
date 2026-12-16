@@ -945,7 +945,7 @@ pub fn seed_successful12_mfl(client: AgentName, server: AgentName) -> Trace<TLSP
 
 /// The seeds that, on a wolfSSL 4.3.0 to 5.4.0, make a peer reassemble a handshake message from
 /// several records (see [`kept_off`]).
-const REASSEMBLED_BEFORE_5_5_2: &[&str] = &[
+pub const REASSEMBLED_BEFORE_5_5_2: &[&str] = &[
     "client_attacker12_mfl",
     "client_attacker12_mfl_over_limit",
     "client_attacker12_records",
@@ -977,7 +977,7 @@ const REASSEMBLED_BEFORE_5_5_2: &[&str] = &[
 
 /// The seeds of [`REASSEMBLED_BEFORE_5_5_2`] that still read out of bounds on wolfSSL 5.5.2 (TLS
 /// 1.2 only).
-const REASSEMBLED_BEFORE_5_7_2: &[&str] = &[
+pub const REASSEMBLED_BEFORE_5_7_2: &[&str] = &[
     "client_attacker12_mfl",
     "client_attacker12_records",
     "client_attacker12_records_outer_type_not_authenticated",
