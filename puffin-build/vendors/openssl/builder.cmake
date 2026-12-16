@@ -177,5 +177,28 @@ endif()
 if(VENDOR_VERSION_ORDER VERSION_LESS "4.1.0")
   set(clear_reuse_other_version yes)
 endif()
+# Key-exchange groups besides X25519, P-256, P-384 and P-521 (providers/common/capabilities.c,
+# ssl/t1_lib.c of the tags): brainpoolP256/384/512r1 in TLS 1.2 from 1.0.2 on (RFC 7027; none in
+# the tag 1.0.1f), X448 from 1.1.1 on, the FFDHE groups of RFC 7919 in TLS 1.3 from 3.0.0 on,
+# brainpoolP*r1tls13 (RFC 8734) from 3.2.0 on, curveSM2 (RFC 8998, TLS 1.3) from 4.0.0 on
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "1.0.2")
+  set(group_brainpool yes)
+endif()
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "1.1.1")
+  set(group_x448 yes)
+endif()
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "3.0.0")
+  set(group_ffdhe2048 yes)
+  set(group_ffdhe3072 yes)
+  set(group_ffdhe4096 yes)
+  set(group_ffdhe6144 yes)
+  set(group_ffdhe8192 yes)
+endif()
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "3.2.0")
+  set(group_brainpool_tls13 yes)
+endif()
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "4.0.0")
+  set(group_curvesm2 yes)
+endif()
 
 list(APPEND INSTALL_COMMANDS COMMAND make -C "<SOURCE_DIR>" install_sw "prefix=${CMAKE_INSTALL_PREFIX}")

@@ -47,6 +47,15 @@ declare -a CAPABILITIES=(
     $<$<BOOL:@tls13_aes_ccm@>:tls13_aes_ccm>
     $<$<BOOL:@tls13_integrity_only@>:tls13_integrity_only>
     $<$<BOOL:@tls13_sm4@>:tls13_sm4>
+    $<$<BOOL:@group_x448@>:group_x448>
+    $<$<BOOL:@group_ffdhe2048@>:group_ffdhe2048>
+    $<$<BOOL:@group_ffdhe3072@>:group_ffdhe3072>
+    $<$<BOOL:@group_ffdhe4096@>:group_ffdhe4096>
+    $<$<BOOL:@group_ffdhe6144@>:group_ffdhe6144>
+    $<$<BOOL:@group_ffdhe8192@>:group_ffdhe8192>
+    $<$<BOOL:@group_curvesm2@>:group_curvesm2>
+    $<$<BOOL:@group_brainpool@>:group_brainpool>
+    $<$<BOOL:@group_brainpool_tls13@>:group_brainpool_tls13>
 )
 
 declare -a INSTRUMENTATION=(

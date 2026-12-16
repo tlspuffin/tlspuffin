@@ -99,3 +99,7 @@ set(allow_setting_tls13_ciphers yes)
 if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "3.6.0")
   set(allow_setting_security_level yes)
 endif()
+# Key-exchange groups: the curves 1 to 29 of ssl/t1_lib.c, brainpoolP256/384/512r1 (RFC 7027) among
+# them; neither X448 nor an FFDHE group (tlsfuzzer's TLS 1.3 FFDHE and X448 tests are among the
+# "unsupported" ones of regress/lib/libssl/tlsfuzzer, master included), nor curveSM2
+set(group_brainpool yes)
