@@ -823,7 +823,7 @@ pub fn _seed_server_attacker_full_transcripts(
                   (fn_server_extensions_append(
                       fn_server_extensions_new,
                       (fn_key_share_server_extension(
-                          (fn_key_share_deterministic((@curve)))
+                          (fn_key_share_server((@curve), (fn_get_client_key_share(((client, 0)), (@curve)))))
                       ))
                   )),
                   fn_supported_versions13_server_extension
@@ -1050,7 +1050,7 @@ pub fn seed_server_attacker(client: AgentName) -> Trace<TLSProtocolTypes> {
                   (fn_server_extensions_append(
                       fn_server_extensions_new,
                       (fn_key_share_server_extension(
-                          (fn_key_share_deterministic((@curve)))
+                          (fn_key_share_server((@curve), (fn_get_client_key_share(((client, 0)), (@curve)))))
                       ))
                   )),
                   fn_supported_versions13_server_extension
@@ -1173,7 +1173,7 @@ pub fn seed_server_attacker_full_coalesced(client: AgentName) -> Trace<TLSProtoc
                   (fn_server_extensions_append(
                       fn_server_extensions_new,
                       (fn_key_share_server_extension(
-                          (fn_key_share_deterministic((@curve)))
+                          (fn_key_share_server((@curve), (fn_get_client_key_share(((client, 0)), (@curve)))))
                       ))
                   )),
                   fn_supported_versions13_server_extension
@@ -1363,7 +1363,7 @@ pub fn seed_server_attacker_with_hello_retry_request(client: AgentName) -> Trace
                   (fn_server_extensions_append(
                       fn_server_extensions_new,
                       (fn_key_share_server_extension(
-                          (fn_key_share_deterministic((@curve)))
+                          (fn_key_share_server((@curve), (fn_get_client_key_share(((client, 1)), (@curve)))))
                       ))
                   )),
                   fn_supported_versions13_server_extension

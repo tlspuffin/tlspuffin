@@ -263,8 +263,19 @@ pub fn seed_server_attacker_group_variant(
         "fn_key_share_server_extension",
     )[0]
     .clone();
-    let curve = args(&entry, "fn_key_share_deterministic")[0].clone();
-    replace_everywhere(&mut trace, &entry, &share_variant(&curve, variant));
+    let answer = args(&entry, "fn_key_share_server");
+    let (curve, client_share) = (&answer[0], &answer[1]);
+    let v = variant_term(variant);
+    replace_everywhere(
+        &mut trace,
+        &entry,
+        &term! {
+            fn_key_share_extension(
+                (@curve),
+                (fn_payload_u16((fn_key_share_server_variant((@curve), (@client_share), (@v)))))
+            )
+        },
+    );
     trace
 }
 
