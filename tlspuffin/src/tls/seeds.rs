@@ -19,6 +19,7 @@ use crate::tls::rustls::msgs::enums::{CipherSuite, Compression, HandshakeType, P
 use crate::tls::rustls::msgs::handshake::{Random, ServerExtensions, SessionID};
 use crate::tls::rustls::msgs::message::{Message, OpaqueMessage};
 use crate::tls::seeds_alert::*;
+use crate::tls::seeds_groups::*;
 use crate::tls::seeds_record::*;
 use crate::tls::seeds_suites::*;
 
@@ -87,6 +88,34 @@ pub fn create_corpus(
         seed_successful_chacha20: put.supports("tls13") && put.supports("allow_setting_tls13_ciphers"),
         seed_successful_ccm8: put.supports("tls13") && put.supports("tls13_aes_ccm") && aes_ccm_as_the_rfc(put),
         seed_successful_sha384_sha384: put.supports("tls13") && put.supports("tls13_integrity_only") && integrity_only_as_rfc9150(put),
+        // Key-exchange groups besides P-384 (seeds_groups.rs), one per family and role, where the
+        // PUT has the group (P-521 everywhere)
+        seed_client_attacker_ffdhe2048: put.supports("tls13") && put.supports("group_ffdhe2048"),
+        seed_client_attacker_x448: put.supports("tls13") && put.supports("group_x448"),
+        seed_client_attacker_p521: put.supports("tls13"),
+        seed_client_attacker_brainpool256: put.supports("tls13") && put.supports("group_brainpool_tls13"),
+        seed_client_attacker_curve_sm2: put.supports("tls13") && serves_curve_sm2(put),
+        seed_client_attacker_hrr_ffdhe4096: put.supports("tls13") && put.supports("group_ffdhe4096"),
+        seed_server_attacker_ffdhe8192: put.supports("tls13") && put.supports("group_ffdhe8192"),
+        seed_server_attacker_brainpool384: put.supports("tls13") && put.supports("group_brainpool_tls13"),
+        seed_server_attacker_hrr_ffdhe2048: put.supports("tls13") && put.supports("group_ffdhe2048"),
+        seed_server_attacker_hrr_x448: put.supports("tls13") && put.supports("group_x448"),
+        seed_server_attacker_hrr_p521: put.supports("tls13"),
+        seed_server_attacker_hrr_curve_sm2: put.supports("tls13") && put.supports("group_curvesm2"),
+        seed_successful_ffdhe3072: put.supports("tls13") && put.supports("group_ffdhe3072"),
+        seed_successful_x448: put.supports("tls13") && put.supports("group_x448"),
+        seed_successful_p521: put.supports("tls13"),
+        seed_successful_brainpool512: put.supports("tls13") && put.supports("group_brainpool_tls13"),
+        seed_successful_curve_sm2: put.supports("tls13") && serves_curve_sm2(put),
+        seed_client_attacker12_p521: put.supports("tls12") && sets_its_groups(put),
+        seed_client_attacker12_x448: put.supports("tls12") && put.supports("group_x448"),
+        seed_client_attacker12_brainpool256: put.supports("tls12") && put.supports("group_brainpool"),
+        seed_server_attacker12_p521: put.supports("tls12"),
+        seed_server_attacker12_x448: put.supports("tls12") && put.supports("group_x448"),
+        seed_server_attacker12_brainpool384: put.supports("tls12") && put.supports("group_brainpool"),
+        seed_successful12_p521: put.supports("tls12") && sets_its_groups(put),
+        seed_successful12_x448: put.supports("tls12") && put.supports("group_x448"),
+        seed_successful12_brainpool512: put.supports("tls12") && put.supports("group_brainpool"),
     )
 }
 
@@ -161,6 +190,32 @@ pub fn create_extra_corpus(
         seed_server_attacker12_tls13_suite: put.supports("tls12") && put.supports("tls13"),
         seed_server_attacker_hrr_suite_changed: put.supports("tls13") && put.supports("allow_setting_tls13_ciphers"),
         seed_session_resumption_dhe_other_hash: put.supports("tls13") && put.supports("tls13_session_resumption"),
+        // Key-exchange groups (seeds_groups.rs), each breaking one rule: a key share a peer must
+        // refuse, no group in common, a group the client did not offer, a HelloRetryRequest for a
+        // group not offered or already shared, point formats without `uncompressed`
+        seed_client_attacker_ffdhe2048_share_one: put.supports("tls13") && put.supports("group_ffdhe2048"),
+        seed_client_attacker_x448_share_zero: put.supports("tls13") && put.supports("group_x448"),
+        seed_client_attacker_p521_off_curve: put.supports("tls13"),
+        seed_client_attacker_curve_sm2_off_curve: put.supports("tls13") && serves_curve_sm2(put),
+        seed_client_attacker_no_common_group: put.supports("tls13"),
+        seed_server_attacker_ffdhe2048_share_p_minus_one: put.supports("tls13") && put.supports("group_ffdhe2048"),
+        seed_server_attacker_unoffered_group: put.supports("tls13"),
+        seed_server_attacker_hrr_unoffered_group: put.supports("tls13"),
+        seed_server_attacker_hrr_shared_group: put.supports("tls13"),
+        seed_successful_no_common_group: put.supports("tls13"),
+        seed_client_attacker12_p521_off_curve: put.supports("tls12") && sets_its_groups(put),
+        seed_client_attacker12_x448_share_zero: put.supports("tls12") && put.supports("group_x448"),
+        seed_client_attacker12_point_formats_without_uncompressed: put.supports("tls12") && refuses_point_formats_without_uncompressed(put),
+        seed_server_attacker12_unoffered_group: put.supports("tls12") && checks_the_tls12_curve(put) && sets_its_groups(put),
+        seed_server_attacker12_p521_infinity: put.supports("tls12"),
+        // Key-exchange groups: rules whose outcome each PUT chooses (a duplicate group, a key share
+        // out of the groups, two key shares of a group, FFDHE before a curve in TLS 1.2, the
+        // server's groups in its EncryptedExtensions)
+        seed_client_attacker_duplicate_group: put.supports("tls13"),
+        seed_client_attacker_share_not_in_supported_groups: put.supports("tls13"),
+        seed_client_attacker_two_shares_of_a_group: put.supports("tls13"),
+        seed_client_attacker12_ffdhe_before_curve: put.supports("tls12"),
+        seed_server_attacker_groups_in_encrypted_extensions: put.supports("tls13"),
     )
 }
 
