@@ -1626,7 +1626,13 @@ static RESULT wolfssl_reset(AGENT agent, uint8_t new_name, uint8_t use_clear)
     forget_handshake(agent);
     if (use_clear)
     {
+        // The agent keeps its handshake resources (wolfSSL_KeepHandshakeResources, in make_agent)
+        // for the claim of the end: free them first, as wolfSSL frees them once a handshake is done
+        // without that option, so that wolfSSL_clear starts from the same state as without it; then
+        // keep those of the next handshake.
+        wolfSSL_FreeHandshakeResources(agent->ssl);
         int ret = wolfSSL_clear(agent->ssl);
+        wolfSSL_KeepHandshakeResources(agent->ssl);
         memset((void *)&agent->claimer, 0, sizeof(CLAIMER_CB));
         agent->name = new_name;
         // a new handshake: no transcript of the previous one is pending or claimed
