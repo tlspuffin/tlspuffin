@@ -100,7 +100,7 @@ extern "C"
  * certificates). Adding an option adds one: every harness declares the number it handles with
  * PUFFIN_TLS_OPTIONS_HANDLED, so that a harness that was not revisited does not compile.
  */
-#define PUFFIN_TLS_DESCRIPTOR_OPTIONS 18
+#define PUFFIN_TLS_DESCRIPTOR_OPTIONS 20
 
 #ifdef __cplusplus
 #define PUFFIN_TLS_OPTIONS_HANDLED(n)                                                              \
@@ -129,6 +129,12 @@ extern "C"
 #define TLS_DH_FFDHE8192 6
 #define TLS_DH_MODP1024 7
 #define TLS_DH_MODP2048 8
+
+#define TLS_ETM_DEFAULT 0
+#define TLS_ETM_DISABLED 1
+
+#define TLS_TRUNCATED_HMAC_DEFAULT 0
+#define TLS_TRUNCATED_HMAC_ENABLED 1
 
 #define CLOSE_NOTIFY_NEVER 0
 #define CLOSE_NOTIFY_REPLY 1
@@ -198,6 +204,16 @@ extern "C"
          * RFC 7919 Appendix A, RFC 2409 §6.2 or RFC 3526 §3. Clients ignore it.
          */
         uint8_t dh_parameters;
+        /*
+         * TLS_ETM_*: encrypt-then-MAC of TLS 1.2 CBC records (RFC 7366), the library's default or
+         * disabled (neither offered nor accepted).
+         */
+        uint8_t encrypt_then_mac;
+        /*
+         * TLS_TRUNCATED_HMAC_*: a client asks for a MAC truncated to 80 bits (RFC 6066 §7), or not
+         * (the default). Servers ignore it.
+         */
+        uint8_t truncated_hmac;
 
         const PEM *const *const store;
         const size_t store_length;

@@ -531,6 +531,8 @@ fn make_descriptor(
             .extended_master_secret
             .code(),
         dh_parameters: config.descriptor.protocol_config.dh_parameters.code(),
+        encrypt_then_mac: config.descriptor.protocol_config.encrypt_then_mac.code(),
+        truncated_hmac: config.descriptor.protocol_config.truncated_hmac.code(),
 
         store: store.as_ptr(),
         store_length: store.len() as libc::size_t,
