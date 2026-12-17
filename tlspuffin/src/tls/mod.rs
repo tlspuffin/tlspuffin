@@ -485,6 +485,11 @@ define_signature!(
     fn_master_secret12 [opaque]
     fn_extended_master_secret12 [opaque]
     fn_record_keys12_of [opaque]
+    fn_record_mode12 [opaque]
+    fn_mac_then_encrypt
+    fn_encrypt_then_mac
+    fn_mac_length_full
+    fn_mac_length_truncated
     fn_open_record12 [opaque] [no_gen]
     fn_client_verify_data12 [opaque]
     fn_server_verify_data12 [opaque]
