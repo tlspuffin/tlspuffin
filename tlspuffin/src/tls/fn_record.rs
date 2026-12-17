@@ -628,7 +628,7 @@ pub(crate) fn protect_record(
                 master_secret,
             );
             let side = if *client { Side::Client } else { Side::Server };
-            let (_, encrypter) = secrets.make_cipher_pair(side);
+            let (_, encrypter) = secrets.make_cipher_pair(side)?;
             let plain = inner.clone().into_plain_message();
             let mut record = encrypter.encrypt(plain.borrow(), sequence).map_err(error)?;
             record.typ = outer;
@@ -956,7 +956,7 @@ mod tests {
                 assert_eq!(protected.typ, ContentType::ApplicationData);
                 assert_eq!(
                     protected.payload.0.len(),
-                    4 + 1 + usize::from(padding) + params.aead.tag_len()
+                    4 + 1 + usize::from(padding) + params.aead().unwrap().tag_len()
                 );
                 let opened = decrypter.decrypt(protected.clone(), 5).unwrap();
                 assert_eq!((opened.typ, opened.payload.0), (inner, vec![1, 2, 3, 4]));
@@ -1021,9 +1021,9 @@ mod tests {
             let n = params.hash.output_len();
             assert_eq!(
                 (
-                    params.aead.key_len(),
-                    params.aead.nonce_len(),
-                    params.aead.tag_len(),
+                    params.aead().unwrap().key_len(),
+                    params.aead().unwrap().nonce_len(),
+                    params.aead().unwrap().tag_len(),
                     params.fixed_iv_len
                 ),
                 (n, n, n, n),
@@ -1046,11 +1046,11 @@ mod tests {
             };
             let key = params
                 .hash
-                .hkdf_expand_label(secret, b"key", &[], params.aead.key_len())
+                .hkdf_expand_label(secret, b"key", &[], params.aead().unwrap().key_len())
                 .unwrap();
             let iv = params
                 .hash
-                .hkdf_expand_label(secret, b"iv", &[], params.aead.nonce_len())
+                .hkdf_expand_label(secret, b"iv", &[], params.aead().unwrap().nonce_len())
                 .unwrap();
             let mut nonce = iv.clone();
             nonce[n - 1] ^= 3;
@@ -1080,7 +1080,7 @@ mod tests {
             &[5; 48],
         );
         // the server decrypts what the client protects
-        let (decrypter, _) = secrets.make_cipher_pair(Side::Server);
+        let (decrypter, _) = secrets.make_cipher_pair(Side::Server).unwrap();
         for typ in [
             ContentType::Alert,
             ContentType::ChangeCipherSpec,
@@ -1142,6 +1142,7 @@ mod tests {
             for (side, client) in [(Side::Client, true), (Side::Server, false)] {
                 let former = secrets
                     .make_cipher_pair(side)
+                    .unwrap()
                     .1
                     .encrypt(message.clone().into_plain_message().borrow(), 2)
                     .unwrap();

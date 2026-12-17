@@ -56,9 +56,10 @@ impl ConnectionSecrets {
     }
 
     /// The decrypter and encrypter of `side`, from the key block (RFC 5246 §6.3).
-    pub fn make_cipher_pair(&self, side: Side) -> MessageCipherPair {
+    pub fn make_cipher_pair(&self, side: Side) -> CryptoResult<MessageCipherPair> {
         let params = &self.params;
-        let key_len = params.aead.key_len();
+        let aead = params.aead()?;
+        let key_len = aead.key_len();
         let key_block = self.make_key_block();
 
         let (client_write_key, rest) = key_block.split_at(key_len);
@@ -82,15 +83,15 @@ impl ConnectionSecrets {
         };
 
         let explicit = params.explicit_nonce_len > 0;
-        (
+        Ok((
             Box::new(Tls12MessageDecrypter {
-                aead: params.aead,
+                aead,
                 key: read_key.to_vec(),
                 iv: Iv::copy(read_iv),
                 explicit_nonce: explicit,
             }),
             Box::new(Tls12MessageEncrypter {
-                aead: params.aead,
+                aead,
                 key: write_key.to_vec(),
                 // GCM: the 4-byte salt followed by the first explicit nonce, which the extra
                 // bytes of the key block give, as rustls does (any value is valid)
@@ -104,12 +105,12 @@ impl ConnectionSecrets {
                 },
                 explicit_nonce: explicit,
             }),
-        )
+        ))
     }
 
     fn make_key_block(&self) -> Vec<u8> {
         let params = &self.params;
-        let len = (params.aead.key_len() + params.fixed_iv_len) * 2 + params.explicit_nonce_len;
+        let len = (params.cipher.key_len() + params.fixed_iv_len) * 2 + params.explicit_nonce_len;
         // NOTE: opposite order to the master secret's
         let randoms = join_randoms(&self.randoms.server, &self.randoms.client);
         params

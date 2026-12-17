@@ -597,7 +597,7 @@ pub fn fn_open_record12(
     );
     // the reader's decrypter: the server's reads what the client writes
     let reader = if *client { Side::Server } else { Side::Client };
-    let (decrypter, _) = secrets.make_cipher_pair(reader);
+    let (decrypter, _) = secrets.make_cipher_pair(reader)?;
     let opaque = PlainMessage::from(record.clone()).into_unencrypted_opaque();
     let plain = decrypter
         .decrypt(opaque, *sequence)

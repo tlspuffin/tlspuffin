@@ -344,6 +344,18 @@ define_signature!(
     fn_cipher_suite12_dh_anon_aes_128_gcm_sha256
     fn_cipher_suite12_dh_anon_aes_256_gcm_sha384
     fn_cipher_suite12_ecdh_anon_aes_128_cbc_sha
+    fn_cipher_suite12_ecdhe_rsa_aes_128_cbc_sha
+    fn_cipher_suite12_ecdhe_rsa_aes_256_cbc_sha
+    fn_cipher_suite12_ecdhe_rsa_aes_128_cbc_sha256
+    fn_cipher_suite12_ecdhe_rsa_aes_256_cbc_sha384
+    fn_cipher_suite12_ecdhe_rsa_3des_ede_cbc_sha
+    fn_cipher_suite12_ecdhe_rsa_null_sha
+    fn_cipher_suite12_dhe_rsa_aes_256_cbc_sha256
+    fn_cipher_suite12_ecdhe_ecdsa_aes_128_ccm
+    fn_cipher_suite12_ecdhe_ecdsa_aes_256_ccm
+    fn_cipher_suite12_ecdhe_ecdsa_aes_128_ccm_8
+    fn_cipher_suite12_ecdhe_ecdsa_aes_256_ccm_8
+    fn_cipher_suite12_rsa_aes_128_ccm_8
     fn_cipher_suite13_aes_128_gcm_sha256
     fn_cipher_suite13_aes_256_gcm_sha384
     fn_cipher_suite13_aes_128_ccm_sha256
