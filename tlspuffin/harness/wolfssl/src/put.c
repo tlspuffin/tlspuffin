@@ -1498,10 +1498,14 @@ static void wolfssl_message_callback(int write_p,
     }
 
     // The session hash of TLS 1.2 (RFC 7627 §3), with the extended master secret only. A TLS 1.2
-    // client gives its ClientKeyExchange with its record header (`SendClientKeyExchange`: the
-    // record it writes), once hashed: the transcript now ends with it.
+    // client gives its ClientKeyExchange once hashed: the transcript now ends with it. wolfSSL
+    // gives the record it writes (`SendClientKeyExchange`), from 5.5.2 on with its record header;
+    // before, AddPacketInfo strips the header (`data + RECORD_HEADER_SZ`).
+    const uint8_t *sent = (const uint8_t *)buf;
+    bool sent_cke = record_holds_handshake_message(sent, len, 0x10) ||
+                    (len >= 4 && sent[0] == 0x10 && handshake_length_correct(sent, len));
     if (write_p == 1 && content_type == 22 && agent->ssl->version.minor != TLSv1_3_MINOR &&
-        record_holds_handshake_message((const uint8_t *)buf, len, 0x10) && wolfssl_uses_ems(agent))
+        sent_cke && wolfssl_uses_ems(agent))
     {
         claim_transcript(agent, CLAIM_TRANSCRIPT_CH_CKE);
     }
