@@ -1223,9 +1223,56 @@ mod tests {
         }
     }
 
+    /// A rule a library breaks, measured by version (`from` included, `until` excluded, as
+    /// `library_of` reads the version: `1.0.1f` is `[1, 0, 1]`): the seed of the rule completes
+    /// on those versions. Kept visible, not patched; the tests assert that the deviation holds.
+    struct Deviation {
+        seed: &'static str,
+        library: &'static str,
+        from: [u32; 3],
+        until: [u32; 3],
+    }
+
+    const DEVIATIONS: &[Deviation] = &[
+        // RFC 7919 §3.1 (a client refuses a group of fewer than 2048 bits, 512 a fortiori): a
+        // client of OpenSSL 1.0.1 accepts DH parameters of 512 bits. Measured on 1.0.1f (ASan);
+        // 1.0.2u refuses ("dh key too small"), as every later build.
+        Deviation {
+            seed: "server_attacker12_dhe_weak512",
+            library: "openssl",
+            from: [1, 0, 1],
+            until: [1, 0, 2],
+        },
+        // RFC 5246 §7.4.7.1 (a block of the wrong length is a premaster secret of random bytes):
+        // a server of wolfSSL before 5.7.2 takes the first 48 bytes of a decrypted message of 49,
+        // and the handshake of the attacker that computed its keys from them completes. Measured
+        // on 4.3.0, 4.4.0, 5.1.0, 5.3.0 (and ASan), 5.4.0 and 5.5.2; 5.7.2, 5.8.0, 5.8.4 and 5.9.4
+        // refuse, as they refuse the control. The sources of 5.5.2 have no
+        // check of the length in DoClientKeyExchange, those of 5.7.2 have it (`lenErrMask`).
+        Deviation {
+            seed: "client_attacker12_rsa_premaster_49",
+            library: "wolfssl",
+            from: [4, 3, 0],
+            until: [5, 7, 2],
+        },
+    ];
+
+    /// Whether the seed `seed` completes on `put` by a deviation of [`DEVIATIONS`].
+    fn deviates(put: &str, seed: &str) -> bool {
+        let runner = default_runner_for(put);
+        let (library, version) = library_of(runner.registry.default());
+        DEVIATIONS.iter().any(|d| {
+            d.seed == seed
+                && d.library == library
+                && version.as_slice() >= d.from.as_slice()
+                && version.as_slice() < d.until.as_slice()
+        })
+    }
+
     /// The seeds of the `extra` corpus that break a MUST end without a completed handshake, the
-    /// oracle silent; the others (a MAY, a SHOULD, the partial seeds) are measured (`KX12R`
-    /// lines). How far each runs is printed for the report.
+    /// oracle silent, but on the versions of [`DEVIATIONS`], where they complete; the others (a
+    /// MAY, a SHOULD, the partial seeds) are measured (`KX12R` lines). How far each runs is
+    /// printed for the report.
     #[apply(test_puts, filter = tls12)]
     fn rules_end_the_handshake(put: &str) {
         // a MAY or a SHOULD: measured only
@@ -1249,7 +1296,9 @@ mod tests {
             };
             let error = result.err().map(|e| e.to_string()).unwrap_or_default();
             println!("KX12R {name} {put}: step {until}/{steps} completed {completed} {error}");
-            if !MEASURED.contains(&name.as_str()) {
+            if deviates(put, &name) {
+                assert!(completed, "{name} on {put}: the deviation is gone");
+            } else if !MEASURED.contains(&name.as_str()) {
                 assert!(!completed, "{name} on {put}: the handshake completed");
             }
         }
@@ -1274,7 +1323,7 @@ mod tests {
     /// RFC 5246 §7.4.7.1: a server answers each malformed RSA block (each padding, a premaster
     /// secret of another version) as it answers a well-formed block of another premaster secret
     /// (`rsa_other_premaster`): the handshake ends at the same step with the same error, no
-    /// alert before the Finished.
+    /// alert before the Finished; but on the versions of [`DEVIATIONS`], where it completes.
     #[apply(test_puts, filter = kx_rsa)]
     fn rsa_blocks_look_alike(put: &str) {
         let outcome = |trace: Trace<TLSProtocolTypes>| {
@@ -1296,7 +1345,11 @@ mod tests {
             {
                 let got = outcome(trace);
                 println!("KX12RSA {name} {put}: {got:?}");
-                assert_eq!(got, control, "{name} on {put}");
+                if deviates(put, &name) {
+                    assert!(got.1, "{name} on {put}: the deviation is gone");
+                } else {
+                    assert_eq!(got, control, "{name} on {put}");
+                }
             }
         }
     }
