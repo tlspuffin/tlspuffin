@@ -29,3 +29,4 @@ asan = { default = false, doc = "AddressSanitizer: memory errors abort with a re
 sancov = { default = true, doc = "SanitizerCoverage: the edge coverage the fuzzer's feedback reads" }
 gcov = { default = false, doc = "gcov counters, to measure coverage (a build that is not fuzzed: implies no-sancov)" }
 llvm_cov = { default = false, doc = "LLVM source-based coverage counters, to measure coverage" }
+weak_ssl_ciphers = { default = true, doc = "enable-weak-ssl-ciphers (>= 1.1.0): the TLS 1.2 suites of Triple DES, which >= 1.1.1 does not compile otherwise" }

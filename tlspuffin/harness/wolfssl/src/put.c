@@ -54,6 +54,7 @@ static thread_local TYPETIME clock_value = 0;
 #endif
 
 static AGENT make_agent(AGENT agent, TLS_AGENT_DESCRIPTOR const *descriptor);
+static void wolfssl_apply_record_mode(WOLFSSL *ssl, const TLS_AGENT_DESCRIPTOR *descriptor);
 
 // A credential of a server with several, kept by the agent for its certificate callback (the
 // descriptor's buffers do not outlive the call to create).
@@ -1994,6 +1995,7 @@ static AGENT make_agent(AGENT agent, TLS_AGENT_DESCRIPTOR const *descriptor)
         }
 #endif
     }
+    wolfssl_apply_record_mode(agent->ssl, descriptor);
 
     keep_descriptor(agent, descriptor);
 
@@ -2142,8 +2144,39 @@ static bool wolfssl_set_groups(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *des
 // the security level (logged: wolfSSL refuses no suite by its strength), the credentials (several:
 // a server's certificate callback, from 5.7.2 on), the schemes of certificates (logged: no API
 // before the development branch), the certificate authorities (from 5.8.4 on), the issuer
-// matching (BoringSSL's: logged), the extended master secret, the Diffie-Hellman group of a server.
-PUFFIN_TLS_OPTIONS_HANDLED(18);
+// matching (BoringSSL's: logged), the extended master secret, the Diffie-Hellman group of a server,
+// encrypt-then-MAC and the truncated MAC (wolfssl_apply_record_mode, on the agent's WOLFSSL).
+PUFFIN_TLS_OPTIONS_HANDLED(20);
+
+// Encrypt-then-MAC (RFC 7366, HAVE_ENCRYPT_THEN_MAC, on by default) and the truncated MAC of a
+// client (RFC 6066 §7, HAVE_TRUNCATED_HMAC: the modifier truncatedhmac), set on the WOLFSSL once
+// its side is set (wolfSSL_set_connect_state and wolfSSL_set_accept_state re-initialise options of
+// the side). A server built with the truncated MAC accepts it whatever it is told.
+static void wolfssl_apply_record_mode(WOLFSSL *ssl, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    if (descriptor->encrypt_then_mac == TLS_ETM_DISABLED)
+    {
+#if defined(HAVE_ENCRYPT_THEN_MAC) && !defined(WOLFSSL_AEAD_ONLY)
+        if (wolfSSL_AllowEncryptThenMac(ssl, 0) != WOLFSSL_SUCCESS)
+        {
+            _log(PUFFIN.warn, "wolfSSL refuses to disable encrypt-then-MAC");
+        }
+#else
+        _log(PUFFIN.debug, "wolfSSL is built without encrypt-then-MAC: nothing to disable");
+#endif
+    }
+    if (descriptor->truncated_hmac == TLS_TRUNCATED_HMAC_ENABLED && descriptor->role == CLIENT)
+    {
+#ifdef HAVE_TRUNCATED_HMAC
+        if (wolfSSL_UseTruncatedHMAC(ssl) != WOLFSSL_SUCCESS)
+        {
+            _log(PUFFIN.warn, "wolfSSL refuses to ask for the truncated MAC");
+        }
+#else
+        _log(PUFFIN.warn, "wolfSSL is built without the truncated MAC: the setting is ignored");
+#endif
+    }
+}
 
 // The extended master secret of TLS 1.2 (RFC 7627, HAVE_EXTENDED_MASTER, on by default): a client
 // can disable it (wolfSSL_CTX_DisableExtendedMasterSecret); a server can disable or require it

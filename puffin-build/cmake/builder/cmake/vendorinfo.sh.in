@@ -87,6 +87,15 @@ declare -a CAPABILITIES=(
     $<$<BOOL:@allow_disabling_ems_client@>:allow_disabling_ems_client>
     $<$<BOOL:@allow_requiring_ems@>:allow_requiring_ems>
     $<$<BOOL:@allow_setting_dh_parameters@>:allow_setting_dh_parameters>
+    $<$<BOOL:@cipher_cbc@>:cipher_cbc>
+    $<$<BOOL:@cipher_cbc_sha384@>:cipher_cbc_sha384>
+    $<$<BOOL:@cipher_3des@>:cipher_3des>
+    $<$<BOOL:@cipher_null@>:cipher_null>
+    $<$<BOOL:@cipher_ccm12@>:cipher_ccm12>
+    $<$<BOOL:@cipher_chacha12@>:cipher_chacha12>
+    $<$<BOOL:@encrypt_then_mac@>:encrypt_then_mac>
+    $<$<BOOL:@allow_disabling_etm@>:allow_disabling_etm>
+    $<$<BOOL:@truncated_hmac@>:truncated_hmac>
 )
 
 declare -a INSTRUMENTATION=(

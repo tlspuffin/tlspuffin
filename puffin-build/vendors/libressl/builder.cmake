@@ -130,3 +130,11 @@ set(kx_rsa yes)
 set(kx_dh_anon yes)
 set(kx_ecdh_anon yes)
 set(allow_setting_dh_parameters yes)
+# The record protections of TLS 1.2 (tlspuffin crypto_tables, fn_record): AES-CBC with HMAC-SHA1,
+# -SHA256 and, with ECDHE, -SHA384; Triple DES; the NULL cipher (at security level 0 from 3.6.0
+# on); ChaCha20-Poly1305. No AES-CCM, no encrypt-then-MAC (RFC 7366), no truncated MAC.
+set(cipher_cbc yes)
+set(cipher_cbc_sha384 yes)
+set(cipher_3des yes)
+set(cipher_null yes)
+set(cipher_chacha12 yes)

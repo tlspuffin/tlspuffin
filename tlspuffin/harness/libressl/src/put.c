@@ -148,8 +148,9 @@ static bool libressl_set_groups_list(void *ssl_ctx, const char *names)
 // the credentials (one RSA and one EC: tlspuffin passes no more, identities.rs), and by ignoring
 // them (logged: LibreSSL has none of them) the schemes of certificates, the certificate
 // authorities and the issuer matching; the extended master secret (logged: LibreSSL implements
-// none, RFC 7627); the Diffie-Hellman group of a server.
-PUFFIN_TLS_OPTIONS_HANDLED(18);
+// none, RFC 7627); the Diffie-Hellman group of a server; encrypt-then-MAC and the truncated MAC
+// (logged: LibreSSL implements neither).
+PUFFIN_TLS_OPTIONS_HANDLED(20);
 
 // The Diffie-Hellman group of a server (DHE, DH_anon): LibreSSL has no DHE without one. TLS_DH_AUTO
 // lets LibreSSL choose by the strength of the suite (SSL_CTX_set_dh_auto); the others set the prime
@@ -202,6 +203,14 @@ static bool libressl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *
     if (descriptor->extended_master_secret != TLS_EMS_DEFAULT)
     {
         _log(PUFFIN.warn, "LibreSSL has no extended master secret: the setting is ignored");
+    }
+    if (descriptor->encrypt_then_mac != TLS_ETM_DEFAULT)
+    {
+        _log(PUFFIN.debug, "LibreSSL has no encrypt-then-MAC: nothing to disable");
+    }
+    if (descriptor->truncated_hmac != TLS_TRUNCATED_HMAC_DEFAULT)
+    {
+        _log(PUFFIN.warn, "LibreSSL has no truncated MAC: the setting is ignored");
     }
     if (descriptor->role == SERVER && !libressl_apply_dh(ssl_ctx, descriptor->dh_parameters))
     {
