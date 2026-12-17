@@ -75,6 +75,9 @@ pub enum Kx12 {
     Rsa,
     /// DH_anon: no certificate, an unsigned ServerKeyExchange (RFC 5246 §7.4.3).
     DhAnon(Dh),
+    /// ECDH_anon with P-384: no certificate, an unsigned ServerKeyExchange (RFC 8422 §2.5). Its
+    /// suites are CBC and NULL ones only: its suite is AES-128-CBC-SHA.
+    EcdhAnon,
 }
 
 impl Kx12 {
@@ -86,15 +89,17 @@ impl Kx12 {
             Kx12::Dhe(_) => CipherSuite::TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,
             Kx12::Rsa => CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256,
             Kx12::DhAnon(_) => CipherSuite::TLS_DH_anon_WITH_AES_256_GCM_SHA384,
+            Kx12::EcdhAnon => CipherSuite::TLS_ECDH_anon_WITH_AES_128_CBC_SHA,
         }
     }
 
-    fn suite_term(self) -> T {
+    pub(crate) fn suite_term(self) -> T {
         match self {
             Kx12::Ecdhe => term! { fn_cipher_suite12 },
             Kx12::Dhe(_) => term! { fn_cipher_suite12_dhe_rsa_aes_128_gcm_sha256 },
             Kx12::Rsa => term! { fn_cipher_suite12_rsa_aes_128_gcm_sha256 },
             Kx12::DhAnon(_) => term! { fn_cipher_suite12_dh_anon_aes_256_gcm_sha384 },
+            Kx12::EcdhAnon => term! { fn_cipher_suite12_ecdh_anon_aes_128_cbc_sha },
         }
     }
 
@@ -110,7 +115,7 @@ impl Kx12 {
 
     /// Whether the server sends a certificate.
     fn certificate(self) -> bool {
-        !matches!(self, Kx12::DhAnon(_))
+        !matches!(self, Kx12::DhAnon(_) | Kx12::EcdhAnon)
     }
 
     /// Whether the server sends a ServerKeyExchange.
@@ -126,12 +131,13 @@ impl Kx12 {
             Kx12::Dhe(_) => "kx_dhe",
             Kx12::Rsa => "kx_rsa",
             Kx12::DhAnon(_) => "kx_dh_anon",
+            Kx12::EcdhAnon => "kx_ecdh_anon",
         }
     }
 
     /// The configuration of a PUT of the seed (`server`: its role): its suite alone; a server's
     /// DH group; security level 0 for an anonymous suite.
-    fn configure(self, config: &mut TLSDescriptorConfig, server: bool) {
+    pub(crate) fn configure(self, config: &mut TLSDescriptorConfig, server: bool) {
         config.cipher_suites_tls12 = ListSetting::of(&[self.suite()]);
         match self {
             Kx12::Dhe(dh) if server => config.dh_parameters = dh.option(),
@@ -141,6 +147,7 @@ impl Kx12 {
                 }
                 config.security_level = SecurityLevel::Level0;
             }
+            Kx12::EcdhAnon => config.security_level = SecurityLevel::Level0,
             _ => {}
         }
     }
@@ -294,7 +301,7 @@ fn client_handshake(server: AgentName, kx: Kx12, ems: bool) -> ClientHandshake {
     );
 
     let (body, premaster) = match kx {
-        Kx12::Ecdhe => (
+        Kx12::Ecdhe | Kx12::EcdhAnon => (
             term! { fn_encode_ec_pubkey12((fn_payload_u8((fn_new_pubkey12(fn_named_group_secp384r1))))) },
             term! { fn_premaster_ecdh12((fn_decode_server_ecdh_pubkey((@ske))), fn_named_group_secp384r1) },
         ),
@@ -444,75 +451,6 @@ pub fn client_attacker12_resume(
     }
 }
 
-/// A seed where an attacker client offers ECDH_anon (TLS_ECDH_anon_WITH_AES_128_CBC_SHA, RFC 8422
-/// §2.5) to the PUT `server` (at security level 0), which answers with its unsigned
-/// ServerKeyExchange and its ServerHelloDone. Partial: the records of a CBC suite are out of the
-/// mapper (n° 15), the seed ends there.
-#[must_use]
-pub fn client_attacker12_ecdh_anon_partial(server: AgentName) -> Trace<TLSProtocolTypes> {
-    let suite = term! { fn_cipher_suite12_ecdh_anon_aes_128_cbc_sha };
-    let client_hello = client_hello_with(
-        &suite,
-        &term! { fn_named_group_secp384r1 },
-        false,
-        &term! { fn_new_session_id },
-    );
-    let mut descriptor = TLSDescriptorConfig::new_server(server, TLSVersion::V1_2);
-    descriptor.protocol_config.cipher_suites_tls12 =
-        ListSetting::of(&[CipherSuite::TLS_ECDH_anon_WITH_AES_128_CBC_SHA]);
-    descriptor.protocol_config.security_level = SecurityLevel::Level0;
-    Trace {
-        prior_traces: vec![],
-        descriptors: vec![descriptor],
-        steps: vec![input(server, client_hello)],
-        ..Default::default()
-    }
-}
-
-/// A seed where the attacker is an ECDH_anon server (unsigned ServerKeyExchange of P-384) of the
-/// PUT `client` (at security level 0), which answers with its ClientKeyExchange. Partial, as
-/// [`client_attacker12_ecdh_anon_partial`].
-#[must_use]
-pub fn server_attacker12_ecdh_anon_partial(client: AgentName) -> Trace<TLSProtocolTypes> {
-    let suite = term! { fn_cipher_suite12_ecdh_anon_aes_128_cbc_sha };
-    let server_hello = term! {
-        fn_server_hello(
-            fn_protocol_version12,
-            fn_new_random,
-            ((client, 0)[Some(TlsQueryMatcher::Handshake(Some(HandshakeType::ClientHello)))]),
-            (@suite),
-            fn_compression,
-            (fn_server_extensions_make(
-                (fn_server_extensions_append(
-                    fn_server_extensions_new,
-                    (fn_renegotiation_info_server_extension((fn_payload_u8(fn_empty_bytes_vec))))
-                ))
-            ))
-        )
-    };
-    let ske = term! {
-        fn_server_key_exchange(
-            (fn_ecdh_params12(fn_named_group_secp384r1, (fn_new_pubkey12(fn_named_group_secp384r1))))
-        )
-    };
-    let mut descriptor = TLSDescriptorConfig::new_client(client, TLSVersion::V1_2);
-    descriptor.protocol_config.cipher_suites_tls12 =
-        ListSetting::of(&[CipherSuite::TLS_ECDH_anon_WITH_AES_128_CBC_SHA]);
-    descriptor.protocol_config.security_level = SecurityLevel::Level0;
-    descriptor.protocol_config.groups = ListSetting::of(&[NamedGroup::secp384r1]);
-    Trace {
-        prior_traces: vec![],
-        descriptors: vec![descriptor],
-        steps: vec![
-            OutputAction::new_step(client),
-            input(client, server_hello),
-            input(client, ske),
-            input(client, term! { fn_server_hello_done }),
-        ],
-        ..Default::default()
-    }
-}
-
 /// A seed where the attacker is the server of the PUT `client`, with `kx`; with the extended master
 /// secret if `ems` (the client offers it: a PUT with `extended_master_secret`). The attacker
 /// presents Alice's certificate and signs with rsa_pkcs1_sha256 (`seeds.rs`). The handshake
@@ -553,10 +491,15 @@ pub fn server_attacker12_kx(client: AgentName, kx: Kx12, ems: bool) -> Trace<TLS
 
     // the parameters and the premaster secret of the key exchange
     let (server_key_exchange, premaster) = match kx {
-        Kx12::Ecdhe => {
+        Kx12::Ecdhe | Kx12::EcdhAnon => {
             let params = term! { fn_ecdh_params12(fn_named_group_secp384r1, (fn_new_pubkey12(fn_named_group_secp384r1))) };
+            let ske = if kx.certificate() {
+                signed_key_exchange(&params, &client_random)
+            } else {
+                term! { fn_server_key_exchange((@params)) }
+            };
             (
-                Some(signed_key_exchange(&params, &client_random)),
+                Some(ske),
                 term! { fn_premaster_ecdh12((fn_decode_client_ecdh_pubkey((@cke))), fn_named_group_secp384r1) },
             )
         }
@@ -776,12 +719,9 @@ kx12_seeds! {
         trace
     };
 
-    // the `extra` corpus: partial seeds (ECDH_anon) and seeds that break one rule, the PUT must
-    // end the handshake (or, the rule a MAY or a SHOULD, its outcome is measured)
-    /// ECDH_anon up to the ServerHelloDone of the PUT.
-    seed_client_attacker12_ecdh_anon(server) => client_attacker12_ecdh_anon_partial(server);
-    /// ECDH_anon up to the ClientKeyExchange of the PUT.
-    seed_server_attacker12_ecdh_anon(client) => server_attacker12_ecdh_anon_partial(client);
+    // the `extra` corpus: seeds that break one rule, the PUT must end the handshake (or, the rule
+    // a MAY or a SHOULD, its outcome is measured); the seeds of ECDH_anon, whose suites are CBC
+    // ones, are in `seeds_record12.rs`
     /// RFC 7627 §5.3: a session of the extended master secret resumed by a ClientHello without it:
     /// the server MUST abort.
     seed_client_attacker12_resume_ems_dropped(initial_server, server) => client_attacker12_resume(initial_server, server, true, false);
@@ -1035,14 +975,6 @@ mod tests {
             two(seed_successful12_rsa, "successful12_rsa"),
             two(seed_successful12_dh_anon, "successful12_dh_anon"),
             two(seed_successful12_ems_disabled, "successful12_ems_disabled"),
-            one(
-                seed_client_attacker12_ecdh_anon,
-                "client_attacker12_ecdh_anon",
-            ),
-            one(
-                seed_server_attacker12_ecdh_anon,
-                "server_attacker12_ecdh_anon",
-            ),
             two(
                 seed_client_attacker12_resume_ems_dropped,
                 "client_attacker12_resume_ems_dropped",
@@ -1276,12 +1208,10 @@ mod tests {
     #[apply(test_puts, filter = tls12)]
     fn rules_end_the_handshake(put: &str) {
         // a MAY or a SHOULD: measured only
-        const MEASURED: [&str; 5] = [
+        const MEASURED: [&str; 3] = [
             "client_attacker12_resume_no_ems",
             "server_attacker12_dhe_group_not_offered",
             "server_attacker12_dhe_g_one",
-            "client_attacker12_ecdh_anon",
-            "server_attacker12_ecdh_anon",
         ];
         for (name, trace) in corpus_of(put, true) {
             let steps = trace.steps.len();
@@ -1364,6 +1294,7 @@ mod tests {
             Kx12::Dhe(Dh::Modp2048),
             Kx12::Rsa,
             Kx12::DhAnon(Dh::Ffdhe2048),
+            Kx12::EcdhAnon,
         ] {
             for ems in [false, true] {
                 let client = client_attacker12_kx(a, kx, ems);

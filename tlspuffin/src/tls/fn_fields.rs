@@ -387,6 +387,22 @@ pub fn fn_cipher_suite12_rsa_aes_128_ccm_8() -> Result<CipherSuite, FnError> {
     Ok(CipherSuite::TLS_RSA_WITH_AES_128_CCM_8)
 }
 
+pub fn fn_cipher_suite12_rsa_aes_128_cbc_sha() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_RSA_WITH_AES_128_CBC_SHA)
+}
+
+pub fn fn_cipher_suite12_rsa_3des_ede_cbc_sha() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_RSA_WITH_3DES_EDE_CBC_SHA)
+}
+
+pub fn fn_cipher_suite12_rsa_null_sha256() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_RSA_WITH_NULL_SHA256)
+}
+
+pub fn fn_cipher_suite12_rsa_aes_256_ccm() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_RSA_WITH_AES_256_CCM)
+}
+
 pub fn fn_cipher_suite13_aes_128_gcm_sha256() -> Result<CipherSuite, FnError> {
     Ok(CipherSuite::TLS13_AES_128_GCM_SHA256)
 }

@@ -658,7 +658,7 @@ pub enum ServerAttacker12 {
     UnsolicitedMaxFragmentLength,
 }
 
-fn with_server_extension(server_hello: &T, extension: &T) -> T {
+pub(crate) fn with_server_extension(server_hello: &T, extension: &T) -> T {
     let mut a = args(server_hello, "fn_server_hello");
     let extensions = args(&a[5], "fn_server_extensions_make").remove(0);
     a[5] = term! { fn_server_extensions_make((fn_server_extensions_append((@extensions), (@extension)))) };

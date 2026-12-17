@@ -31,6 +31,7 @@ pub mod seeds_groups;
 pub mod seeds_kx12;
 pub mod seeds_pq;
 pub mod seeds_record;
+pub mod seeds_record12;
 pub mod seeds_sigalgs;
 pub mod seeds_suites;
 pub mod violation;
@@ -360,6 +361,10 @@ define_signature!(
     fn_cipher_suite12_ecdhe_ecdsa_aes_128_ccm_8
     fn_cipher_suite12_ecdhe_ecdsa_aes_256_ccm_8
     fn_cipher_suite12_rsa_aes_128_ccm_8
+    fn_cipher_suite12_rsa_aes_128_cbc_sha
+    fn_cipher_suite12_rsa_3des_ede_cbc_sha
+    fn_cipher_suite12_rsa_null_sha256
+    fn_cipher_suite12_rsa_aes_256_ccm
     fn_cipher_suite13_aes_128_gcm_sha256
     fn_cipher_suite13_aes_256_gcm_sha384
     fn_cipher_suite13_aes_128_ccm_sha256
@@ -422,6 +427,8 @@ define_signature!(
     fn_fragment_length_4096
     fn_fragment_length_16384
     fn_fragment_length_16385
+    fn_fragment_length_18432
+    fn_filler_bytes [opaque]
     fn_record_padding_0
     fn_record_padding_1
     fn_record_padding_16

@@ -277,6 +277,9 @@ constants! { FragmentLength:
     fn_fragment_length_4096 => FragmentLength(4096),
     fn_fragment_length_16384 => FragmentLength(16384),
     fn_fragment_length_16385 => FragmentLength(16385),
+    // 2^14 + 2048: the ciphertext of a record of this plaintext exceeds the bound of RFC 5246
+    // §6.2.3
+    fn_fragment_length_18432 => FragmentLength(18432),
 }
 
 constants! { RecordPadding:
@@ -408,6 +411,12 @@ pub fn fn_alert(level: &AlertLevel, description: &AlertDescription) -> Result<Me
 // ----
 
 /// The plaintext record of a message: its type, its version and its encoding.
+/// `length` bytes of filler (0x2a): the plaintext of an application data record of a given length,
+/// up to the largest of a record (RFC 5246 §6.2.1: 2^14) and beyond it.
+pub fn fn_filler_bytes(length: &FragmentLength) -> Result<Vec<u8>, FnError> {
+    Ok(vec![0x2a; usize::from(length.0)])
+}
+
 pub fn fn_opaque_message(message: &Message) -> Result<OpaqueMessage, FnError> {
     Ok(PlainMessage::from(message.clone()).into_unencrypted_opaque())
 }
