@@ -40,6 +40,8 @@ brainpool = { default = true, doc = "--enable-ecccustcurves: brainpoolP256/384/5
 mlkem = { default = true, doc = "--enable-mlkem and SHA-3: ML-KEM and its hybrids (FIPS 203, RFC 10024), >= 5.8.0 (ML-KEM alone also --enable-tls-mlkem-standalone, >= 5.9.0)" }
 ed25519 = { default = true, doc = "--enable-ed25519: the signature scheme ed25519 (RFC 8032), TLS 1.2 and 1.3" }
 ed448 = { default = true, doc = "--enable-ed448 and SHA-3: the signature scheme ed448 (RFC 8032), TLS 1.2 and 1.3, >= 4.5.0" }
+static_rsa = { default = true, doc = "-DWOLFSSL_STATIC_RSA: the static RSA key exchange of TLS 1.2 (AES128-GCM-SHA256, AES256-GCM-SHA384)" }
+anon = { default = true, doc = "--enable-anon: the key exchange DH_anon of TLS 1.2 (ADH-AES256-GCM-SHA384), offered with wolfSSL_CTX_allow_anon_cipher" }
 
 # The builds of the Vuln benchmarks (group A and B) and of Perf, by the names their history has.
 [aliases]

@@ -131,6 +131,11 @@ if((VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "0.20250818.0" AND VENDOR_VERSION
    OR VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "999999")
   set(group_mlkem1024 yes)
 endif()
+# The key exchanges of TLS 1.2 (tlspuffin fn_kx12): static RSA (in the default list); no DHE nor
+# anonymous key exchange in any dated release. The extended master secret (RFC 7627), always offered
+# and accepted, with no setting.
+set(kx_rsa yes)
+set(extended_master_secret yes)
 
 list(APPEND INSTALL_COMMANDS COMMAND ${CMAKE_COMMAND} -E make_directory "<INSTALL_DIR>/${CMAKE_INSTALL_LIBDIR}/")
 list(APPEND INSTALL_COMMANDS COMMAND ${CMAKE_COMMAND} -E make_directory "<INSTALL_DIR>/${CMAKE_INSTALL_INCLUDEDIR}/")

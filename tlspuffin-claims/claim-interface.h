@@ -58,6 +58,12 @@ typedef enum ClaimType
     // or written its two bytes: `alert_level`, `alert_description`, `handshake_done`, and
     // `version` (the negotiated version, or CLAIM_TLS_VERSION_UNDEFINED if not known yet).
     CLAIM_ALERT,
+
+    // The session hash of TLS 1.2 (RFC 7627 §3): the hash of the handshake messages from the
+    // ClientHello to the ClientKeyExchange included, with the hash of the PRF of the suite. Made by
+    // both roles once the ClientKeyExchange is in their transcript (written by a client, read by a
+    // server), with or without the extended master secret.
+    CLAIM_TRANSCRIPT_CH_CKE,
 } ClaimType;
 
 /*
@@ -82,6 +88,9 @@ typedef enum ClaimType
  *   §4, 1 to 4 for 2^9 to 2^12; wolfSSL also knows 5 and 6) that applies to the session, 0 if none.
  *   A library that implements no maximum fragment length (BoringSSL, LibreSSL) tells 0: it never
  *   negotiates one.
+ * - EXTENDED_MASTER_SECRET: `extended_master_secret`, 1 if the TLS 1.2 handshake used the extended
+ *   master secret (RFC 7627; a resumed one: if the session it resumes did), 0 if not. A library
+ *   that implements none (LibreSSL) leaves the bit unset.
  */
 typedef enum ClaimField
 {
@@ -102,6 +111,7 @@ typedef enum ClaimField
     CLAIM_FIELD_RESUMPTION_SECRET = 14,
     CLAIM_FIELD_MASTER_SECRET_12 = 15,
     CLAIM_FIELD_MAX_FRAGMENT_LENGTH = 16,
+    CLAIM_FIELD_EXTENDED_MASTER_SECRET = 17,
 } ClaimField;
 
 #define CLAIM_FIELD_BIT(field) (((uint64_t)1) << (field))
@@ -238,6 +248,9 @@ typedef struct Claim
     uint8_t alert_level;
     uint8_t alert_description;
     uint8_t handshake_done;
+
+    // CLAIM_FIELD_EXTENDED_MASTER_SECRET
+    uint8_t extended_master_secret;
 } Claim;
 
 typedef void (*claim_t)(Claim claim, void *ctx);

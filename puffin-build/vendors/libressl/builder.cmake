@@ -121,3 +121,12 @@ set(group_brainpool yes)
 if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "4.3.0")
   set(group_x25519mlkem768 yes)
 endif()
+# The key exchanges of TLS 1.2 (tlspuffin fn_kx12): DHE with the DH group the harness sets
+# (dh_parameters: LibreSSL has no DHE without one, SSL_CTX_set_dh_auto or SSL_CTX_set_tmp_dh), no
+# group of RFC 7919 negotiated; static RSA; DH_anon and ECDH_anon (the anonymous suites at security
+# level 0 from 3.6.0 on). No extended master secret in any version (RFC 7627 is not implemented).
+set(kx_dhe yes)
+set(kx_rsa yes)
+set(kx_dh_anon yes)
+set(kx_ecdh_anon yes)
+set(allow_setting_dh_parameters yes)

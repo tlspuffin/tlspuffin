@@ -12,8 +12,16 @@
 #include <openssl/ssl.h>
 
 #include <claim-interface.h>
+#include <puffin/dh_groups.h>
 #include <puffin/tls.h>
 #include <puffin/tls_config.h>
+
+#include <openssl/bn.h>
+#include <openssl/dh.h>
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+#include <openssl/core_names.h>
+#include <openssl/param_build.h>
+#endif
 
 #include "bindings.h"
 #include "rng.h"
@@ -226,6 +234,92 @@ RESULT openssl_progress(AGENT agent)
     return result;
 }
 
+#ifdef HAS_CLAIMS
+// The code point of the group of RFC 7919 of the DH key <key> (its p and g), 0 if it is none.
+static uint16_t openssl_ffdhe_group_of(EVP_PKEY *key)
+{
+    if (key == NULL || EVP_PKEY_base_id(key) != EVP_PKEY_DH)
+    {
+        return 0;
+    }
+    uint16_t group = 0;
+    BIGNUM *p = NULL;
+    BIGNUM *g = NULL;
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    if (EVP_PKEY_get_bn_param(key, OSSL_PKEY_PARAM_FFC_P, &p) != 1 ||
+        EVP_PKEY_get_bn_param(key, OSSL_PKEY_PARAM_FFC_G, &g) != 1)
+    {
+        BN_free(p);
+        BN_free(g);
+        return 0;
+    }
+    const BIGNUM *cp = p;
+    const BIGNUM *cg = g;
+#else
+    const DH *dh = EVP_PKEY_get0_DH(key);
+    const BIGNUM *cp = NULL;
+    const BIGNUM *cg = NULL;
+    if (dh == NULL)
+    {
+        return 0;
+    }
+    DH_get0_pqg(dh, &cp, NULL, &cg);
+#endif
+    uint8_t pb[1024];
+    uint8_t gb[16];
+    if (cp != NULL && cg != NULL && BN_num_bytes(cp) <= (int)sizeof(pb) &&
+        BN_num_bytes(cg) <= (int)sizeof(gb))
+    {
+        size_t pl = (size_t)BN_bn2bin(cp, pb);
+        size_t gl = (size_t)BN_bn2bin(cg, gb);
+        group = puffin_ffdhe_group_of(pb, pl, gb, gl);
+    }
+    BN_free(p);
+    BN_free(g);
+    return group;
+}
+
+// The group of a TLS 1.2 DHE key exchange, which OpenSSL does not keep (its session holds the
+// group of ECDHE only): the group of RFC 7919 of the server's parameters, the bit unset for a
+// group of the server's own (no code point) or when they are not known. A client reads them in
+// the key of its peer; a server, whose key is freed with the ClientKeyExchange, in its
+// configuration (dh_parameters; with TLS_DH_AUTO or none, unknown).
+static void openssl_dhe_group(AGENT agent, Claim *claim)
+{
+    const SSL_CIPHER *cipher = SSL_get_current_cipher(agent->ssl);
+    if (claim->version.data != CLAIM_TLS_VERSION_V1_2 || claim->resumed || cipher == NULL ||
+        SSL_CIPHER_get_kx_nid(cipher) != NID_kx_dhe ||
+        (claim->present & CLAIM_FIELD_BIT(CLAIM_FIELD_GROUP)) == 0 || claim->tmp_skey_group_id != 0)
+    {
+        return;
+    }
+    uint16_t group = 0;
+    if (agent->descriptor.role == CLIENT)
+    {
+        // a new reference to the server's key
+        EVP_PKEY *key = NULL;
+        if (SSL_get_server_tmp_key(agent->ssl, &key) == 1)
+        {
+            group = openssl_ffdhe_group_of(key);
+            EVP_PKEY_free(key);
+        }
+    }
+    else if (agent->descriptor.dh_parameters >= TLS_DH_FFDHE2048 &&
+             agent->descriptor.dh_parameters <= TLS_DH_FFDHE8192)
+    {
+        group = (uint16_t)(0x0100 + agent->descriptor.dh_parameters - TLS_DH_FFDHE2048);
+    }
+    if (group != 0)
+    {
+        claim->tmp_skey_group_id = group;
+    }
+    else
+    {
+        claim->present &= ~CLAIM_FIELD_BIT(CLAIM_FIELD_GROUP);
+    }
+}
+#endif
+
 // Claims the end of the handshake (CLAIM_HANDSHAKE_DONE) once, when the library says it is
 // finished: a handshake is told apart from the previous one by its randoms (a renegotiation).
 static void claim_handshake_done(AGENT agent)
@@ -248,6 +342,7 @@ static void claim_handshake_done(AGENT agent)
 
     Claim claim = {-1};
     puffin_fill_done_claim(agent->ssl, &claim);
+    openssl_dhe_group(agent, &claim);
     _inner_claimer(claim, agent);
 #else
     (void)agent;
@@ -546,14 +641,126 @@ static bool openssl_set_sigalgs_list(void *ssl_ctx, const char *names)
 // The options of the descriptor this harness handles (tls.h): role, version, the two
 // authentications, the four lists, the maximum fragment length, the largest record sent, the
 // security level, the credentials, the schemes of certificates (no API: ignored), the certificate
-// authorities, the issuer matching (BoringSSL's: ignored).
-PUFFIN_TLS_OPTIONS_HANDLED(16);
+// authorities, the issuer matching (BoringSSL's: ignored), the extended master secret, the
+// Diffie-Hellman group of a server.
+PUFFIN_TLS_OPTIONS_HANDLED(18);
+
+// The extended master secret of TLS 1.2 (RFC 7627): OpenSSL offers and accepts it from 1.1.0 on,
+// can disable it from 3.0 on (SSL_OP_NO_EXTENDED_MASTER_SECRET), and has no setting to require it.
+static void openssl_apply_ems(SSL_CTX *ssl_ctx, uint8_t setting)
+{
+    switch (setting)
+    {
+    case TLS_EMS_DEFAULT:
+        break;
+    case TLS_EMS_DISABLED:
+#ifdef SSL_OP_NO_EXTENDED_MASTER_SECRET
+        SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_EXTENDED_MASTER_SECRET);
+#else
+        _log(PUFFIN.warn, "OpenSSL < 3.0 cannot disable the extended master secret: ignored");
+#endif
+        break;
+    default:
+        _log(PUFFIN.warn, "OpenSSL cannot require the extended master secret: ignored");
+        break;
+    }
+}
+
+// The Diffie-Hellman group of a server (DHE, DH_anon): OpenSSL has no DHE without one. TLS_DH_AUTO
+// lets OpenSSL choose by the strength of the suite (SSL_CTX_set_dh_auto, 1.0.2 on); the others set
+// the prime of puffin/dh_groups.h and the generator 2. Returns false when OpenSSL refuses them.
+static bool openssl_apply_dh(SSL_CTX *ssl_ctx, uint8_t code)
+{
+    if (code == TLS_DH_DEFAULT)
+    {
+        return true;
+    }
+    if (code == TLS_DH_AUTO)
+    {
+#ifdef SSL_CTX_set_dh_auto
+        SSL_CTX_set_dh_auto(ssl_ctx, 1);
+#else
+        _log(PUFFIN.warn, "OpenSSL < 1.0.2 cannot choose its DH group: ignored");
+#endif
+        return true;
+    }
+    const char *hex = puffin_dh_prime_hex(code);
+    if (hex == NULL)
+    {
+        _log(PUFFIN.error, "unknown DH parameters %u", code);
+        return false;
+    }
+    BIGNUM *p = NULL;
+    BIGNUM *g = BN_new();
+    if (BN_hex2bn(&p, hex) == 0 || g == NULL || BN_set_word(g, 2) != 1)
+    {
+        BN_free(p);
+        BN_free(g);
+        return false;
+    }
+    bool ok = false;
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    OSSL_PARAM_BLD *build = OSSL_PARAM_BLD_new();
+    OSSL_PARAM *params = NULL;
+    EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_from_name(NULL, "DH", NULL);
+    EVP_PKEY *pkey = NULL;
+    if (build != NULL && pctx != NULL && OSSL_PARAM_BLD_push_BN(build, OSSL_PKEY_PARAM_FFC_P, p) &&
+        OSSL_PARAM_BLD_push_BN(build, OSSL_PKEY_PARAM_FFC_G, g) &&
+        (params = OSSL_PARAM_BLD_to_param(build)) != NULL && EVP_PKEY_fromdata_init(pctx) == 1 &&
+        EVP_PKEY_fromdata(pctx, &pkey, EVP_PKEY_KEY_PARAMETERS, params) == 1)
+    {
+        // SSL_CTX_set0_tmp_dh_pkey takes the key when it succeeds
+        ok = SSL_CTX_set0_tmp_dh_pkey(ssl_ctx, pkey) == 1;
+        if (!ok)
+        {
+            EVP_PKEY_free(pkey);
+        }
+    }
+    OSSL_PARAM_free(params);
+    OSSL_PARAM_BLD_free(build);
+    EVP_PKEY_CTX_free(pctx);
+    BN_free(p);
+    BN_free(g);
+#else
+    DH *dh = DH_new();
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L
+    if (dh != NULL && DH_set0_pqg(dh, p, NULL, g) == 1)
+    {
+        p = NULL;
+        g = NULL;
+#else
+    if (dh != NULL)
+    {
+        dh->p = p;
+        dh->g = g;
+        p = NULL;
+        g = NULL;
+#endif
+        // SSL_CTX_set_tmp_dh keeps its own reference (or copy)
+        ok = SSL_CTX_set_tmp_dh(ssl_ctx, dh) == 1;
+    }
+    DH_free(dh);
+    BN_free(p);
+    BN_free(g);
+#endif
+    if (!ok)
+    {
+        _log(PUFFIN.error, "OpenSSL refuses the DH parameters %s", puffin_dh_name(code));
+    }
+    return ok;
+}
 
 // Applies the version and the lists of <descriptor> to <ssl_ctx> (see TLS_CODEPOINT_LIST). Returns
 // false when a list cannot be applied: the agent would not have its configuration.
 static bool openssl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     openssl_set_protocol_version(ssl_ctx, descriptor->tls_version);
+
+    openssl_apply_ems(ssl_ctx, descriptor->extended_master_secret);
+    if (descriptor->role == SERVER && !openssl_apply_dh(ssl_ctx, descriptor->dh_parameters))
+    {
+        return false;
+    }
 
     // The security level (OpenSSL >= 1.1.0): at level 1 and above, the suites of fewer than 80
     // bits (TLS_AES_128_CCM_8_SHA256, the integrity-only suites) are refused
@@ -831,6 +1038,8 @@ static void keep_descriptor(AGENT agent, const TLS_AGENT_DESCRIPTOR *descriptor)
         .server_authentication = descriptor->server_authentication,
         // read by progress (the shutdown of the option close_notify)
         .close_notify = descriptor->close_notify,
+        // read by the claim of the end of the handshake (the group of a DHE server)
+        .dh_parameters = descriptor->dh_parameters,
     };
     memcpy((void *)&agent->descriptor, &kept, sizeof(kept));
 }

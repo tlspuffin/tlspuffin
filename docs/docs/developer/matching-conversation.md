@@ -19,11 +19,16 @@ it), never compared — a zero is a value. The fields: version, randoms, cipher 
 exchange of this handshake (0 if none), signature schemes made and verified in this handshake (0 if
 none), the certificate of the peer (DER, empty if none), whether the handshake resumed a session, the
 TLS 1.3 secrets (early, handshake, master, client and server application traffic before any
-KeyUpdate, exporter, resumption), the TLS 1.2 master secret, and the maximum fragment length of the
-session (RFC 6066 §4, its code, 0 if none).
+KeyUpdate, exporter, resumption), the TLS 1.2 master secret, the maximum fragment length of the
+session (RFC 6066 §4, its code, 0 if none), and whether a TLS 1.2 handshake used the extended master
+secret (RFC 7627; bit `CLAIM_FIELD_EXTENDED_MASTER_SECRET`).
 
 **The transcripts.** The TLS 1.3 transcript hashes each agent claims at each point (see
-[how to read an agent's claims](./howto)).
+[how to read an agent's claims](./howto)), and in TLS 1.2 the session hash of RFC 7627 §3, the
+transcript up to the ClientKeyExchange (`CLAIM_TRANSCRIPT_CH_CKE`, `TranscriptPoint::ClientKeyExchange`):
+every harness claims it in a handshake of the extended master secret only, where the master secret
+is computed over it (OpenSSL computes it only then: `PUFFIN_CLAIM_SESSION_HASH` in `t1_enc.c`;
+LibreSSL, which implements no extended master secret, never).
 
 **The expectations of the agent.** Every claim carries what its agent expects of its handshakes
 (`Expectations`, built in `put.rs` when the agent is created), from the configuration it really runs
@@ -49,19 +54,28 @@ master secret): the attacker could only relay their messages.
 1. **Conformance**, for every completed handshake: the version is one the agent allows, and for each
    option with a session probe of scope `Own`, the values the handshake used are in the agent's list
    (the suite of the negotiated version and the group: chosen among those both agents have, RFC 9846
-   §4.2.1). An option of scope `Peer`, the signature schemes, is checked between partners: the
+   §4.2.1). In TLS 1.2, the extended master secret is the one its option asks (`Disabled`: not
+   used, `Required`: used), where the PUT applies that value (`Expectations::extended_master_secret`);
+   a TLS 1.2 server that negotiates an FFDHE group with a client that offered FFDHE groups picked
+   one of them (RFC 7919 §4), checked between partners. An option of scope `Peer`, the signature
+   schemes, is checked between partners: the
    scheme an agent signed with is one its partner offered (RFC 9846 §4.5.2: a MUST on the signer).
    Its own list is a preference of its library (wolfSSL before 5.7.2 signs with a scheme of the
    client outside its own list), and a receiver may accept a scheme it did not offer (wolfSSL before
    5.8.4 does): neither is a violation.
 2. **Agreement**, for every pair of partners of which one completed: every field of the table
-   `AGREEMENT` that both tell, and the transcripts at every point both claimed. A partner that has not
+   `AGREEMENT` that both tell (the extended master secret included), and the transcripts at every
+   point both claimed (the TLS 1.2 session hash: when both used the extended master secret). A
+   partner that has not
    completed tells its version, randoms, suite and transcripts. Two linked handshakes with another key
    exchange: the attacker ran one with each of them; legitimate only if each one that completed and
    required its peer to authenticate holds a certificate the attacker can authenticate as.
 3. **Authentication**, for every completed handshake whose agent requires its peer to authenticate:
    it holds a certificate of its peer (or resumed a session), one it trusts, and if the attacker cannot
-   authenticate as that identity, a partner holding that identity talked to it. This is what makes an
+   authenticate as that identity, a partner holding that identity talked to it. An anonymous suite
+   (DH_anon, ECDH_anon: no certificate, RFC 5246 §7.4.2) that the agent's list of TLS 1.2 suites holds
+   needs none; one its list does not hold (the library's default, which the oracle does not know) is
+   checked as any other. This is what makes an
    accepted signature that the attacker could not produce visible, between two PUTs or with one.
 
 What it does not do: compare handshakes nobody completed; check a server's choice among values both
@@ -77,6 +91,9 @@ preference and is gone); compare the outcome of the extensions that no option ma
 | `Mismatching groups`, `Mismatching resumption status`, `Mismatching early secrets`, `Mismatching handshake secrets`, `Mismatching traffic secrets`, `Mismatching exporter secrets`, `Mismatching resumption secrets`, `Mismatching peer identity`, `Mismatching transcripts` | idem, new fields |
 | `Version undefined after handshake`, `Negotiated version is not allowed by the agent's configuration` | conformance |
 | `Mismatching max fragment lengths` | partners disagree on the maximum fragment length |
+| `Mismatching extended master secret` | partners disagree on the extended master secret |
+| `Negotiated extended master secret contradicts the configuration` | conformance: `extended_master_secret` `Disabled` and used, or `Required` and not |
+| `Negotiated FFDHE group was not offered by the peer` | a TLS 1.2 server negotiated an FFDHE group its partner did not offer |
 | `Negotiated cipher is not in agent's configured ciphers list`, `Negotiated group is not in agent's configured groups list`, `Signature scheme not offered by the peer`, `Negotiated max fragment length was not requested by the agent` | conformance, from the session probes |
 | `Authentication bypass` | authentication |
 
@@ -102,6 +119,8 @@ harness that stops filling a field fails it). "yes": both roles, TLS 1.2 and 1.3
 | handshake, master, application traffic, resumption secrets | yes | yes | yes | yes from 4.4.0 |
 | exporter secret | yes | yes | yes | no (the builds derive none: `HAVE_KEYING_MATERIAL`) |
 | TLS 1.2 master secret | yes | yes | yes | yes |
+| extended master secret (TLS 1.2) | yes from 1.1.0 | yes | no (no implementation) | yes |
+| group of a TLS 1.2 DHE handshake | its FFDHE code point, from the server's parameters (1.1.1: not told); a group of its own: not told | — (no DHE) | not told | its FFDHE code point; a group of its own: not told |
 
 OpenSSL 1.0.1 and 1.0.2 are not instrumented: no claim, the oracle checks nothing there.
 

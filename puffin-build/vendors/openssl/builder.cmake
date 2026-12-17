@@ -238,5 +238,27 @@ endif()
 if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "4.0.0")
   set(group_curvesm2mlkem768 yes)
 endif()
+# The key exchanges of TLS 1.2 (tlspuffin fn_kx12): DHE with the DH group the harness sets
+# (dh_parameters: OpenSSL has no DHE without one), static RSA, DH_anon and ECDH_anon (the anonymous
+# suites at security level 0 from 1.1.0 on); RFC 7919 groups negotiated in TLS 1.2 from 4.0.0 on
+# (tls1_shared_group with FFDHE in supported_groups). The extended master secret (RFC 7627) from
+# 1.1.0 on, disabled with SSL_OP_NO_EXTENDED_MASTER_SECRET from 3.0.0 on (both roles), never
+# required.
+set(kx_dhe yes)
+set(kx_rsa yes)
+set(kx_dh_anon yes)
+set(kx_ecdh_anon yes)
+set(allow_setting_dh_parameters yes)
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "4.0.0")
+  set(ffdhe_tls12 yes)
+endif()
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "1.1.0")
+  set(extended_master_secret yes)
+endif()
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "3.0.0")
+  set(allow_setting_ems yes)
+  set(allow_disabling_ems yes)
+  set(allow_disabling_ems_client yes)
+endif()
 
 list(APPEND INSTALL_COMMANDS COMMAND make -C "<SOURCE_DIR>" install_sw "prefix=${CMAKE_INSTALL_PREFIX}")

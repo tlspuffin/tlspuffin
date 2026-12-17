@@ -18,12 +18,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::claims::{
     AlertClaim, ClaimedTranscripts, HandshakeDone, TlsClaim, TranscriptCertificate,
-    TranscriptClientFinished, TranscriptClientHello, TranscriptPartialClientHello, TranscriptPoint,
-    TranscriptServerFinished, TranscriptServerHello,
+    TranscriptClientFinished, TranscriptClientHello, TranscriptClientKeyExchange,
+    TranscriptPartialClientHello, TranscriptPoint, TranscriptServerFinished, TranscriptServerHello,
 };
 use crate::debug::{debug_message_with_info, debug_opaque_message_with_info};
 use crate::query::TlsQueryMatcher;
 use crate::tls::fn_impl::fn_key_share::{KeyShareIndex, KeyShareVariant};
+use crate::tls::fn_impl::fn_kx12::{DhParams, MasterSecret12, PreMasterSecret12, RsaPadding};
 use crate::tls::fn_impl::fn_record::{
     messages_of_records, FragmentLength, RecordKeys, RecordPadding,
 };
@@ -342,6 +343,10 @@ atom_extract_knowledge!(TLSProtocolTypes, FragmentLength);
 atom_extract_knowledge!(TLSProtocolTypes, RecordPadding);
 atom_extract_knowledge!(TLSProtocolTypes, KeyShareVariant);
 atom_extract_knowledge!(TLSProtocolTypes, KeyShareIndex);
+atom_extract_knowledge!(TLSProtocolTypes, PreMasterSecret12);
+atom_extract_knowledge!(TLSProtocolTypes, MasterSecret12);
+atom_extract_knowledge!(TLSProtocolTypes, DhParams);
+atom_extract_knowledge!(TLSProtocolTypes, RsaPadding);
 atom_extract_knowledge!(TLSProtocolTypes, RecordKeys);
 atom_extract_knowledge!(TLSProtocolTypes, ServerExtension);
 atom_extract_knowledge!(TLSProtocolTypes, SessionID);
@@ -465,6 +470,9 @@ impl ProtocolTypes for TLSProtocolTypes {
             TypeId::of::<TranscriptPartialClientHello>(),
             TypeId::of::<TranscriptServerFinished>(),
             TypeId::of::<TranscriptServerHello>(),
+            // the TLS 1.2 session hash, claimed in a handshake of the extended master secret only:
+            // a library that implements none (LibreSSL) claims none
+            TypeId::of::<TranscriptClientKeyExchange>(),
         ])
     }
 
@@ -507,7 +515,14 @@ impl ProtocolTypes for TLSProtocolTypes {
             // predicts a second key share (LibreSSL >= 4.4) predicts X25519, not P-384, which is
             // the group seed_server_attacker_with_hello_retry_request asks for: an HRR for a group
             // the client already key-shared is illegal (RFC 9846 §4.3.8, illegal_parameter).
-            if config.groups == ListSetting::Default {
+            // An agent of TLS 1.2 without an (EC)DH suite on curves keeps its library's groups:
+            // they only choose its FFDHE group then, and a server of RFC 7919 (OpenSSL >= 4.0)
+            // refuses DHE when the client offers FFDHE groups none of which its list holds (RFC
+            // 7919 §4).
+            let curves_unused = config.tls_version == TLSVersion::V1_2
+                && matches!(&config.cipher_suites_tls12, ListSetting::Explicit(suites)
+                    if !suites.iter().any(|suite| format!("{suite:?}").contains("ECDH")));
+            if config.groups == ListSetting::Default && !curves_unused {
                 config.groups = ListSetting::of(&[
                     NamedGroup::secp256r1,
                     NamedGroup::X25519,
@@ -556,6 +571,13 @@ impl ProtocolTypes for TLSProtocolTypes {
             if only_server_groups_differ(diff) {
                 return false;
             }
+            // and the ec_point_formats of a TLS 1.2 ServerHello: OpenSSL keeps the client's formats
+            // of a full handshake only and leaves the extension out of a resumed ServerHello,
+            // BoringSSL sends it. It tells nothing: RFC 8422 §5.1.2 deprecates every format but
+            // the uncompressed one, which every party must support.
+            if only_one_server_hello_extension_differs(diff, "ECPointFormats") {
+                return false;
+            }
         }
         true
     }
@@ -578,6 +600,25 @@ fn only_server_groups_differ(diff: &str) -> bool {
         change
             .strip_prefix(kind)
             .and_then(|c| c.strip_suffix(", NamedGroups)"))
+            .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// Whether the one change of the ServerHello that `diff` describes is the extension `name`, one
+/// side has and the other has not (`ServerExtensionsChange([Added(<index>, <name>)])`, or
+/// `Removed`).
+fn only_one_server_hello_extension_differs(diff: &str, name: &str) -> bool {
+    const START: &str = "[Payload(BothServerHello([SortedExtensions(ServerExtensionsChange([";
+    let Some(change) = diff
+        .strip_prefix(START)
+        .and_then(|rest| rest.strip_suffix("]))]))]"))
+    else {
+        return false;
+    };
+    ["Removed(", "Added("].iter().any(|kind| {
+        change
+            .strip_prefix(kind)
+            .and_then(|c| c.strip_suffix(&format!(", {name})")))
             .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
     })
 }
@@ -716,5 +757,28 @@ mod tests {
             "seeds in no registered corpus, so not in `-c all`: {}",
             missing.join(", ")
         );
+    }
+
+    /// The ServerHello filter of the differential: one extension added or removed, nothing else.
+    #[test]
+    fn only_one_server_hello_extension_differs_is_that_change_alone() {
+        use super::only_one_server_hello_extension_differs as differs;
+        let added = "[Payload(BothServerHello([SortedExtensions(ServerExtensionsChange([Added(0, \
+                     ECPointFormats)]))]))]";
+        assert!(differs(added, "ECPointFormats"));
+        assert!(differs(
+            &added.replace("Added(", "Removed("),
+            "ECPointFormats"
+        ));
+        assert!(!differs(added, "ExtendedMasterSecretAck"));
+        assert!(!differs(&added.replace("(0,", "(,"), "ECPointFormats"));
+        // another change besides
+        let two = added.replace(
+            "ECPointFormats)])",
+            "ECPointFormats), Added(1, ExtendedMasterSecretAck)])",
+        );
+        assert!(!differs(&two, "ECPointFormats"));
+        let other = added.replace("BothServerHello", "BothClientHello");
+        assert!(!differs(&other, "ECPointFormats"));
     }
 }

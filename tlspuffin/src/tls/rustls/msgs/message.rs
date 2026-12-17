@@ -10,6 +10,7 @@ use puffin::protocol::{EvaluatedTerm, ProtocolMessage};
 use crate::claims::*;
 use crate::protocol::{MessageFlight, OpaqueMessageFlight, TLSProtocolTypes};
 use crate::tls::fn_impl::fn_key_share::{KeyShareIndex, KeyShareVariant};
+use crate::tls::fn_impl::fn_kx12::{DhParams, MasterSecret12, PreMasterSecret12, RsaPadding};
 use crate::tls::fn_impl::fn_record::{FragmentLength, RecordKeys, RecordPadding};
 use crate::tls::rustls::error::Error;
 use crate::tls::rustls::hash_hs::HandshakeHash;
@@ -607,6 +608,10 @@ pub fn try_read_bytes(
         ECPointFormat,
         KeyShareVariant,
         KeyShareIndex,
+        PreMasterSecret12,
+        MasterSecret12,
+        DhParams,
+        RsaPadding,
         // PSKKeyExchangeModes,
         // Vec<PSKKeyExchangeMode>,
         // PSKKeyExchangeMode,

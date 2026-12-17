@@ -318,6 +318,15 @@ static void boringssl_msg_callback(int write_p,
             // - server reading client cert (client authentication)
             ENQUEUE_CLAIM(agent, CLAIM_TRANSCRIPT_CH_CERT);
             break;
+        case SSL3_MT_CLIENT_KEY_EXCHANGE:
+            // The session hash of TLS 1.2 (RFC 7627 §3): up to the client's ClientKeyExchange, in a
+            // handshake of the extended master secret only (as every harness: OpenSSL computes it
+            // only then)
+            if (SSL_get_extms_support(ssl))
+            {
+                ENQUEUE_CLAIM(agent, CLAIM_TRANSCRIPT_CH_CKE);
+            }
+            break;
         case SSL3_MT_CERTIFICATE_VERIFY:
             // CertificateVerify transcript — framework maps CLAIM_CERTIFICATE_VERIFY
             // to TranscriptServerFinished, used by fn_server_finished_transcript
@@ -354,6 +363,13 @@ static void boringssl_msg_callback(int write_p,
             // Server sending ServerHello — use stored transcript
             ENQUEUE_CLAIM_WITH_STORED_TRANSCRIPT(agent, CLAIM_TRANSCRIPT_CH_SH);
             break;
+        case SSL3_MT_CLIENT_KEY_EXCHANGE:
+            // The session hash of TLS 1.2 (RFC 7627 §3), with the extended master secret only
+            if (SSL_get_extms_support(ssl))
+            {
+                ENQUEUE_CLAIM(agent, CLAIM_TRANSCRIPT_CH_CKE);
+            }
+            break;
         case SSL3_MT_FINISHED: // Finished outbound
             // Extract CH+SH transcript and handshake secret if not done yet.
             if (agent->stored_ch_sh_transcript_len == 0)
@@ -388,8 +404,10 @@ static void boringssl_msg_callback(int write_p,
 // four lists, the maximum fragment length (logged: BoringSSL implements none), the largest record
 // sent, the security level (logged: BoringSSL has none), the credentials (SSL_CREDENTIAL, from
 // API 32 on), the schemes of certificates (logged: no API sends signature_algorithms_cert), the
-// certificate authorities and the issuer matching (from API 40 on: absent in API 32).
-PUFFIN_TLS_OPTIONS_HANDLED(16);
+// certificate authorities and the issuer matching (from API 40 on: absent in API 32), and by
+// ignoring them (logged) the extended master secret (always offered and accepted, no setting) and
+// the Diffie-Hellman group (BoringSSL has no DHE).
+PUFFIN_TLS_OPTIONS_HANDLED(18);
 
 #if BORINGSSL_API_VERSION >= 40
 // The names of <names> (DER Names) as CRYPTO_BUFFERs, or NULL if one cannot be made (logged).
@@ -622,6 +640,16 @@ static bool boringssl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR 
     if (descriptor->security_level >= 0)
     {
         _log(PUFFIN.debug, "BoringSSL has no security level: the option is ignored");
+    }
+    if (descriptor->extended_master_secret != TLS_EMS_DEFAULT)
+    {
+        _log(PUFFIN.warn,
+             "BoringSSL always offers and accepts the extended master secret: the setting is "
+             "ignored");
+    }
+    if (descriptor->dh_parameters != TLS_DH_DEFAULT)
+    {
+        _log(PUFFIN.warn, "BoringSSL has no DHE: the DH parameters are ignored");
     }
 
     // No API sends signature_algorithms_cert

@@ -95,6 +95,26 @@ static inline ClaimType puffin_hkdf_claim_type(const unsigned char *label, size_
         (s)->claim(claim, (s)->claim_ctx);                                                         \
     } while (0)
 
+/*
+ * TLS 1.2 with the extended master secret (RFC 7627): claim the session hash the master secret is
+ * derived from, the transcript up to the ClientKeyExchange (tls1_generate_master_secret, after it
+ * computed the hash: nothing of the connection changes). Without it the library hashes nothing
+ * there, and nothing is claimed.
+ */
+#define PUFFIN_CLAIM_SESSION_HASH(s, hash, hashlen)                                                \
+    do                                                                                             \
+    {                                                                                              \
+        if ((s)->claim != NULL && (hashlen) <= CLAIM_MAX_SECRET_SIZE)                              \
+        {                                                                                          \
+            Claim claim = {-1};                                                                    \
+            claim.typ = CLAIM_TRANSCRIPT_CH_CKE;                                                   \
+            claim.write = !(s)->server;                                                            \
+            memcpy(claim.transcript.data, (hash), (hashlen));                                      \
+            claim.transcript.length = (int)(hashlen);                                              \
+            (s)->claim(claim, (s)->claim_ctx);                                                     \
+        }                                                                                          \
+    } while (0)
+
 ClaimType puffin_read_claim_type(int hand_state);
 ClaimType puffin_write_claim_type(int hand_state);
 

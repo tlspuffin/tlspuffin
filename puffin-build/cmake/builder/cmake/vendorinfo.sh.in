@@ -76,6 +76,17 @@ declare -a CAPABILITIES=(
     $<$<BOOL:@group_secp256r1mlkem768@>:group_secp256r1mlkem768>
     $<$<BOOL:@group_secp384r1mlkem1024@>:group_secp384r1mlkem1024>
     $<$<BOOL:@group_curvesm2mlkem768@>:group_curvesm2mlkem768>
+    $<$<BOOL:@kx_dhe@>:kx_dhe>
+    $<$<BOOL:@kx_rsa@>:kx_rsa>
+    $<$<BOOL:@kx_dh_anon@>:kx_dh_anon>
+    $<$<BOOL:@kx_ecdh_anon@>:kx_ecdh_anon>
+    $<$<BOOL:@ffdhe_tls12@>:ffdhe_tls12>
+    $<$<BOOL:@extended_master_secret@>:extended_master_secret>
+    $<$<BOOL:@allow_setting_ems@>:allow_setting_ems>
+    $<$<BOOL:@allow_disabling_ems@>:allow_disabling_ems>
+    $<$<BOOL:@allow_disabling_ems_client@>:allow_disabling_ems_client>
+    $<$<BOOL:@allow_requiring_ems@>:allow_requiring_ems>
+    $<$<BOOL:@allow_setting_dh_parameters@>:allow_setting_dh_parameters>
 )
 
 declare -a INSTRUMENTATION=(

@@ -78,3 +78,14 @@ puffin_insert(ssl/statem/statem_srvr.c
 puffin_insert(ssl/tls13_enc.c
   ANCHOR "unsigned char *out, size_t outlen, int fatal)\n{\n"
   AFTER "    PUFFIN_TLS13_HKDF_CLAIM(s, label, labellen, data, datalen);\n\n")
+
+# -- t1_enc.c: the session hash of TLS 1.2 with the extended master secret (RFC 7627)
+# (4.0 reindented the condition)
+if(VENDOR_VERSION VERSION_GREATER_EQUAL "4.0.0")
+  set(puffin_session_hash_or "            || ")
+else()
+  set(puffin_session_hash_or "                || ")
+endif()
+puffin_insert(ssl/t1_enc.c
+  ANCHOR "        if (!ssl3_digest_cached_records(s, 1)\n${puffin_session_hash_or}!ssl_handshake_hash(s, hash, sizeof(hash), &hashlen)) {\n            /* SSLfatal() already called */\n            return 0;\n        }\n"
+  AFTER "        PUFFIN_CLAIM_SESSION_HASH(s, hash, hashlen);\n")

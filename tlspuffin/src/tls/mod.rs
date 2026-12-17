@@ -28,6 +28,7 @@ pub mod seeds;
 pub mod seeds_alert;
 pub mod seeds_credentials;
 pub mod seeds_groups;
+pub mod seeds_kx12;
 pub mod seeds_pq;
 pub mod seeds_record;
 pub mod seeds_sigalgs;
@@ -43,6 +44,7 @@ pub mod fn_impl {
     pub mod fn_extensions;
     pub mod fn_fields;
     pub mod fn_key_share;
+    pub mod fn_kx12;
     pub mod fn_messages;
     pub mod fn_record;
     pub mod fn_transcript;
@@ -53,6 +55,7 @@ pub mod fn_impl {
     pub use fn_extensions::*;
     pub use fn_fields::*;
     pub use fn_key_share::*;
+    pub use fn_kx12::*;
     pub use fn_messages::*;
     pub use fn_record::*;
     pub use fn_transcript::*;
@@ -281,8 +284,11 @@ define_signature!(
     fn_signature_algorithms_cert_cert_req_extension
     fn_certificate_authorities_client_extension
     fn_certificate_authorities_cert_req_extension
-    fn_distinguished_names_new [list]
-    fn_distinguished_names_append [list]
+    // not [list]: a [list] symbol's value encodes as the concatenation of its elements (puffin
+    // finds a payload in it by that), and DistinguishedNames has a length prefix, which an append
+    // changes: the names it appends to are not in its encoding, hence [opaque]
+    fn_distinguished_names_new
+    fn_distinguished_names_append [opaque]
     fn_key_share_deterministic
     fn_key_share_server [get]
     fn_key_share_extension_make
@@ -330,6 +336,14 @@ define_signature!(
     fn_cipher_suite12_ecdhe_ecdsa_aes_128_gcm_sha256
     fn_cipher_suite12_ecdhe_ecdsa_aes_256_gcm_sha384
     fn_cipher_suite12_ecdhe_ecdsa_chacha20_poly1305_sha256
+    fn_cipher_suite12_dhe_rsa_aes_128_gcm_sha256
+    fn_cipher_suite12_dhe_rsa_aes_256_gcm_sha384
+    fn_cipher_suite12_dhe_rsa_chacha20_poly1305_sha256
+    fn_cipher_suite12_rsa_aes_128_gcm_sha256
+    fn_cipher_suite12_rsa_aes_256_gcm_sha384
+    fn_cipher_suite12_dh_anon_aes_128_gcm_sha256
+    fn_cipher_suite12_dh_anon_aes_256_gcm_sha384
+    fn_cipher_suite12_ecdh_anon_aes_128_cbc_sha
     fn_cipher_suite13_aes_128_gcm_sha256
     fn_cipher_suite13_aes_256_gcm_sha384
     fn_cipher_suite13_aes_128_ccm_sha256
@@ -426,6 +440,42 @@ define_signature!(
     fn_new_pubkey12 [opaque]
     fn_encrypt12 [opaque]
     fn_decrypt12 [no_gen]
+    // TLS 1.2 key exchanges: premaster secret, master secret, its uses (fn_kx12)
+    fn_premaster_ecdh12 [opaque]
+    // [opaque]: the parameters of a group, or with another generator, hold neither the group
+    // nor the parameters given
+    fn_dh_params_of_group [opaque]
+    fn_dh_params_modp1024
+    fn_dh_params_modp2048
+    fn_dh_params_weak512
+    fn_dh_params_with_g_one [opaque]
+    fn_dh_params_make
+    fn_decode_server_dh_params [opaque]
+    fn_decode_server_dh_public [opaque]
+    fn_decode_client_dh_public [opaque]
+    fn_dh_public12 [opaque]
+    fn_dh_public_variant12 [opaque]
+    fn_dh_params12
+    fn_encode_dh_public12
+    fn_premaster_dh12 [opaque]
+    fn_premaster_rsa12 [opaque]
+    fn_rsa_encrypt_premaster12 [opaque]
+    fn_rsa_encrypt_premaster_variant12 [opaque]
+    fn_rsa_decrypt_premaster12 [opaque] [no_gen]
+    fn_rsa_padding_bad_first_byte
+    fn_rsa_padding_bad_block_type
+    fn_rsa_padding_no_separator
+    fn_rsa_padding_short_padding
+    fn_rsa_padding_premaster_47
+    fn_rsa_padding_premaster_49
+    fn_rsa_padding_empty_premaster
+    fn_cert_public_key [opaque]
+    fn_master_secret12 [opaque]
+    fn_extended_master_secret12 [opaque]
+    fn_record_keys12_of [opaque]
+    fn_open_record12 [opaque] [no_gen]
+    fn_client_verify_data12 [opaque]
+    fn_server_verify_data12 [opaque]
     fn_new_certificate
     fn_new_certificates [list]
     fn_append_certificate [list]
@@ -492,6 +542,7 @@ define_signature!(
     fn_transcript_point_certificate_verify
     fn_transcript_point_server_finished
     fn_transcript_point_client_finished
+    fn_transcript_point_client_key_exchange
     // certificate functions; deprecated: the seeds, traces and witnesses use them, the fuzzer
     // introduces fn_cert_of_id and fn_key_of_id instead (`no_mutate`)
     fn_bob_cert [no_mutate]

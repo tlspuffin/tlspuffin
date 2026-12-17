@@ -5,6 +5,7 @@
 #include <wolfssl/wolfcrypt/cryptocb.h>
 #include <wolfssl/wolfcrypt/settings.h>
 
+#include <puffin/dh_groups.h>
 #include <puffin/puffin.h>
 #include <puffin/tls.h>
 #include <puffin/tls_config.h>
@@ -772,8 +773,11 @@ static void fill_done_claim(AGENT agent, struct Claim *claim)
     // the signatures of this handshake: a resumed one has none. TLS 1.2: a server signs its
     // ServerKeyExchange with the scheme wolfSSL keeps, which its client verifies (and a client
     // that signs a CertificateVerify overwrites it: the scheme it verified is then not known).
-    bool signed_kex =
-        ssl->specs.kea == ecc_diffie_hellman_kea || ssl->specs.kea == diffie_hellman_kea;
+    // A static ECDH key exchange signs nothing, nor does DH_anon (its suite has no signature
+    // algorithm).
+    bool signed_kex = ((ssl->specs.kea == ecc_diffie_hellman_kea && !ssl->specs.static_ecdh) ||
+                       ssl->specs.kea == diffie_hellman_kea) &&
+                      ssl->specs.sig_algo != anonymous_sa_algo;
     present |= CLAIM_FIELD_BIT(CLAIM_FIELD_SIGALG) | CLAIM_FIELD_BIT(CLAIM_FIELD_PEER_SIGALG);
     if (resumed)
     {
@@ -827,6 +831,20 @@ static void fill_done_claim(AGENT agent, struct Claim *claim)
         claim->tmp_skey_group_id = named_group;
         present |= CLAIM_FIELD_BIT(CLAIM_FIELD_GROUP);
     }
+    else if (ssl->specs.kea == diffie_hellman_kea)
+    {
+        // parameters set or received rather than negotiated: the group of RFC 7919 they are, if
+        // one; else the bit stays unset (a group of the server's own has no code point)
+        uint16_t group = puffin_ffdhe_group_of(ssl->buffers.serverDH_P.buffer,
+                                               ssl->buffers.serverDH_P.length,
+                                               ssl->buffers.serverDH_G.buffer,
+                                               ssl->buffers.serverDH_G.length);
+        if (group != 0)
+        {
+            claim->tmp_skey_group_id = group;
+            present |= CLAIM_FIELD_BIT(CLAIM_FIELD_GROUP);
+        }
+    }
 
     // fill_claim took the DER of the certificate of the peer, if the claim can hold it
     claim->peer_authentication = claim->peer_cert.data_length > 0;
@@ -877,6 +895,11 @@ static void fill_done_claim(AGENT agent, struct Claim *claim)
     {
         // fill_claim took it from the arrays or, once they are freed, from the session
         present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MASTER_SECRET_12);
+#ifdef HAVE_EXTENDED_MASTER
+        // the extended master secret (RFC 7627): a resumed handshake takes it from its session
+        claim->extended_master_secret = ssl->options.haveEMS ? 1 : 0;
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_EXTENDED_MASTER_SECRET);
+#endif
     }
 
     // the maximum fragment length that applies (RFC 6066 §4; wolfSSL also knows 2^8 and 2^13),
@@ -1149,6 +1172,18 @@ static int handshake_length_correct(const uint8_t *msg, size_t len)
     return len >= 4 && 4 + handshake_length(msg) == len;
 }
 
+// Whether `record` (`len` bytes) is a plaintext handshake record that holds one whole handshake
+// message of type `type`: record header (type 22, version, length), then the message.
+static bool record_holds_handshake_message(const uint8_t *record, size_t len, uint8_t type)
+{
+    if (len < 5 + 4 || record[0] != 22 || record[5] != type)
+    {
+        return false;
+    }
+    size_t record_length = ((size_t)record[3] << 8) | record[4];
+    return 5 + record_length == len && handshake_length_correct(record + 5, record_length);
+}
+
 // Claim `type` with the transcript the agent has now.
 static void claim_transcript(AGENT agent, enum ClaimType type)
 {
@@ -1208,6 +1243,18 @@ static int transcript_with_message(AGENT agent,
         break;
     }
     return ret == 0 ? hash_size : 0;
+}
+
+// Whether the TLS 1.2 handshake of `agent` uses the extended master secret, once the hellos are
+// read (`haveEMS`: what this side wants, then what the hellos negotiated).
+static bool wolfssl_uses_ems(AGENT agent)
+{
+#ifdef HAVE_EXTENDED_MASTER
+    return agent->ssl->options.haveEMS != 0;
+#else
+    (void)agent;
+    return false;
+#endif
 }
 
 // Claim `type` with the transcript up to and including `message`, the handshake message a read
@@ -1401,6 +1448,15 @@ static void wolfssl_message_callback(int write_p,
                 agent->peer_sig_wire_value = ((uint16_t)body[4] << 8) | body[5];
             }
             break;
+        case 0x10:
+            // the session hash of TLS 1.2 (RFC 7627 §3), in a handshake of the extended master
+            // secret only (as every harness: OpenSSL computes it only then): a read callback
+            // comes before the ClientKeyExchange is hashed
+            if (!tls13 && wolfssl_uses_ems(agent))
+            {
+                claim_transcript_with_message(agent, CLAIM_TRANSCRIPT_CH_CKE, buf, len);
+            }
+            break;
         case 0x14:
             if (tls13 && agent->descriptor.role == CLIENT && !agent->ch_server_fin_claimed)
             {
@@ -1435,7 +1491,23 @@ static void wolfssl_message_callback(int write_p,
                 const uint8_t *body = (const uint8_t *)buf;
                 agent->local_sig_wire_value = ((uint16_t)body[4] << 8) | body[5];
             }
+            break;
+        default:
+            break;
         }
+    }
+
+    // The session hash of TLS 1.2 (RFC 7627 §3), with the extended master secret only. A TLS 1.2
+    // client gives its ClientKeyExchange once hashed: the transcript now ends with it. wolfSSL
+    // gives the record it writes (`SendClientKeyExchange`), from 5.5.2 on with its record header;
+    // before, AddPacketInfo strips the header (`data + RECORD_HEADER_SZ`).
+    const uint8_t *sent = (const uint8_t *)buf;
+    bool sent_cke = record_holds_handshake_message(sent, len, 0x10) ||
+                    (len >= 4 && sent[0] == 0x10 && handshake_length_correct(sent, len));
+    if (write_p == 1 && content_type == 22 && agent->ssl->version.minor != TLSv1_3_MINOR &&
+        sent_cke && wolfssl_uses_ems(agent))
+    {
+        claim_transcript(agent, CLAIM_TRANSCRIPT_CH_CKE);
     }
 
     // TLS 1.2 (TLS 1.3: claim_tls13_transcripts)
@@ -1554,7 +1626,13 @@ static RESULT wolfssl_reset(AGENT agent, uint8_t new_name, uint8_t use_clear)
     forget_handshake(agent);
     if (use_clear)
     {
+        // The agent keeps its handshake resources (wolfSSL_KeepHandshakeResources, in make_agent)
+        // for the claim of the end: free them first, as wolfSSL frees them once a handshake is done
+        // without that option, so that wolfSSL_clear starts from the same state as without it; then
+        // keep those of the next handshake.
+        wolfSSL_FreeHandshakeResources(agent->ssl);
         int ret = wolfSSL_clear(agent->ssl);
+        wolfSSL_KeepHandshakeResources(agent->ssl);
         memset((void *)&agent->claimer, 0, sizeof(CLAIMER_CB));
         agent->name = new_name;
         // a new handshake: no transcript of the previous one is pending or claimed
@@ -1809,6 +1887,11 @@ static AGENT make_agent(AGENT agent, TLS_AGENT_DESCRIPTOR const *descriptor)
 
     agent->name = descriptor->name;
 
+    // Keep what wolfSSL frees once a handshake is done (FreeHandshakeResources): the TLS 1.2
+    // transcript hashes and the DH parameters, which the claim of the end reads. They are freed
+    // with the SSL object.
+    wolfSSL_KeepHandshakeResources(agent->ssl);
+
     if (!is_server)
     {
         int_retval = wolfSSL_UseSessionTicket(agent->ssl);
@@ -1901,6 +1984,15 @@ static AGENT make_agent(AGENT agent, TLS_AGENT_DESCRIPTOR const *descriptor)
     else
     {
         wolfSSL_set_connect_state(agent->ssl);
+#ifdef HAVE_EXTENDED_MASTER
+        // wolfSSL_set_connect_state enables the extended master secret of a TLS client again
+        // (InitSSL_Side), whatever its context says: a client that disables it disables it on its
+        // SSL too, after
+        if (descriptor->extended_master_secret == TLS_EMS_DISABLED)
+        {
+            wolfSSL_DisableExtendedMasterSecret(agent->ssl);
+        }
+#endif
     }
 
     keep_descriptor(agent, descriptor);
@@ -2050,8 +2142,79 @@ static bool wolfssl_set_groups(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *des
 // the security level (logged: wolfSSL refuses no suite by its strength), the credentials (several:
 // a server's certificate callback, from 5.7.2 on), the schemes of certificates (logged: no API
 // before the development branch), the certificate authorities (from 5.8.4 on), the issuer
-// matching (BoringSSL's: logged).
-PUFFIN_TLS_OPTIONS_HANDLED(16);
+// matching (BoringSSL's: logged), the extended master secret, the Diffie-Hellman group of a server.
+PUFFIN_TLS_OPTIONS_HANDLED(18);
+
+// The extended master secret of TLS 1.2 (RFC 7627, HAVE_EXTENDED_MASTER, on by default): a client
+// can disable it (wolfSSL_CTX_DisableExtendedMasterSecret); a server can disable or require it
+// from 5.9.4 on, not before (it then always accepts it).
+static void wolfssl_apply_ems(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    uint8_t setting = descriptor->extended_master_secret;
+    if (setting == TLS_EMS_DEFAULT)
+    {
+        return;
+    }
+#ifdef HAVE_EXTENDED_MASTER
+#if LIBWOLFSSL_VERSION_HEX >= 0x05009004
+    int ret = setting == TLS_EMS_DISABLED ? wolfSSL_CTX_DisableExtendedMasterSecret(ctx)
+                                          : wolfSSL_CTX_RequireExtendedMasterSecret(ctx);
+    if (ret != WOLFSSL_SUCCESS)
+    {
+        _log(PUFFIN.warn, "wolfSSL refuses the extended master secret setting %u", setting);
+    }
+#else
+    if (setting == TLS_EMS_DISABLED && descriptor->role == CLIENT)
+    {
+        wolfSSL_CTX_DisableExtendedMasterSecret(ctx);
+    }
+    else
+    {
+        _log(PUFFIN.warn,
+             "wolfSSL < 5.9.4 can only disable the extended master secret of a client: the "
+             "setting %u is ignored",
+             setting);
+    }
+#endif
+#else
+    _log(PUFFIN.warn,
+         "wolfSSL is built without the extended master secret: the setting is ignored");
+#endif
+}
+
+// The Diffie-Hellman group of a server (DHE, DH_anon): the prime of puffin/dh_groups.h and the
+// generator 2 (wolfSSL_CTX_SetTmpDH). Without one, wolfSSL takes a group of RFC 7919 that the
+// client offers (an FFDHE group in supported_groups), else no DHE. wolfSSL has no automatic choice:
+// TLS_DH_AUTO is logged and ignored. Returns false when wolfSSL refuses the group (its size limits:
+// WOLFSSL_MIN_DHKEY_BITS, WOLFSSL_MAX_DHKEY_BITS).
+static bool wolfssl_apply_dh(WOLFSSL_CTX *ctx, uint8_t code)
+{
+    if (code == TLS_DH_DEFAULT)
+    {
+        return true;
+    }
+#ifdef NO_DH
+    _log(PUFFIN.warn, "wolfSSL is built without DH: the DH parameters are ignored");
+    return true;
+#else
+    if (code == TLS_DH_AUTO)
+    {
+        _log(PUFFIN.warn, "wolfSSL cannot choose its DH group: ignored");
+        return true;
+    }
+    const char *hex = puffin_dh_prime_hex(code);
+    uint8_t p[1024];
+    size_t p_len = hex == NULL ? 0 : puffin_hex_to_bytes(hex, p, sizeof(p));
+    static const unsigned char g[] = {2};
+    if (p_len == 0 ||
+        wolfSSL_CTX_SetTmpDH(ctx, p, (int)p_len, g, (int)sizeof(g)) != WOLFSSL_SUCCESS)
+    {
+        _log(PUFFIN.error, "wolfSSL refuses the DH parameters %s", puffin_dh_name(code));
+        return false;
+    }
+    return true;
+#endif
+}
 
 // Whether a key of type <key_type> (TLS_KEY_TYPE_*) signs with the scheme <first>, <second> (its
 // TLS code point, TLS 1.2 and 1.3). wolfSSL signs with rsa_pss_rsae_* for an RSASSA-PSS key.
@@ -2190,6 +2353,12 @@ static bool wolfssl_keep_credentials(AGENT agent, const TLS_AGENT_DESCRIPTOR *de
 // cannot be applied: the agent would not have its configuration.
 static bool wolfssl_apply_config(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
 {
+    wolfssl_apply_ems(ctx, descriptor);
+    if (descriptor->role == SERVER && !wolfssl_apply_dh(ctx, descriptor->dh_parameters))
+    {
+        return false;
+    }
+
     // One list of suites, the TLS 1.3 suites by their IANA names then the TLS 1.2 suites by
     // OpenSSL's names, whatever the versions of the agent: wolfSSL takes one list for all versions
     // (and a client offers every suite of it, whatever its versions). An agent that should list the
@@ -2219,6 +2388,22 @@ static bool wolfssl_apply_config(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *d
     if (!applied)
     {
         return false;
+    }
+
+    // An anonymous suite (DH_anon, HAVE_ANON: the modifier anon) in the list: wolfSSL negotiates it
+    // only once allowed (a client offers it, a server accepts it)
+    for (size_t i = 0; i < n12; ++i)
+    {
+        uint16_t id = tls12->items[i].id;
+        if (id == 0x00a6 || id == 0x00a7 || id == 0x0034 || id == 0x003a)
+        {
+#ifdef HAVE_ANON
+            wolfSSL_CTX_allow_anon_cipher(ctx);
+#else
+            _log(PUFFIN.warn, "wolfSSL is built without anon: its anonymous suites are unknown");
+#endif
+            break;
+        }
     }
 
     if (descriptor->groups.is_set && !wolfssl_set_groups(ctx, descriptor))

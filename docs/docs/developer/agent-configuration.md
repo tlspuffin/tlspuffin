@@ -79,6 +79,25 @@ which makes its library send `close_notify` (see [the alerts](./alerts)); it has
 policy, so both log and ignore it. OpenSSL refuses the suites of fewer than 80 bits from level 1 on
 (`TLS_AES_128_CCM_8_SHA256`, the integrity-only suites): the seeds of these suites set level 0.
 
+Two options of TLS 1.2 (tags 18 and 19, `tls.h`: `TLS_EMS_*`, `TLS_DH_*`):
+
+- `extended_master_secret` (a choice, both roles: `Default`, `Disabled`, `Required`; RFC 7627) turns
+  the extension off or makes it mandatory. Its capability depends on the value
+  (`EmsSetting::capability`): `allow_disabling_ems_client` for a client that disables it (OpenSSL
+  ≥ 3.0.0, every wolfSSL), `allow_disabling_ems` for a server (OpenSSL ≥ 3.0.0, wolfSSL ≥ 5.9.4),
+  `allow_requiring_ems` to require it (wolfSSL ≥ 5.9.4); `allow_setting_ems` says that the PUT
+  applies at least one value. A PUT without the capability of the value logs and ignores it, and the
+  oracle expects nothing of it. wolfSSL re-enables the extension of a client in
+  `wolfSSL_set_connect_state`: its harness disables it on the agent's `WOLFSSL` too, after.
+- `dh_parameters` (a choice, server only: `Default`, `Auto`, `Ffdhe2048` … `Ffdhe8192`, `Modp1024`,
+  `Modp2048`; capability `allow_setting_dh_parameters`: OpenSSL, LibreSSL, wolfSSL) gives a server
+  the Diffie-Hellman group of DHE and DH_anon, which OpenSSL and LibreSSL need to negotiate DHE at
+  all. `Auto` is the library's automatic choice (`SSL_CTX_set_dh_auto`; wolfSSL has none and ignores
+  it). The primes are in `include/puffin/dh_groups.h`, read by the harnesses and checked against
+  the provider by a test (`dh_groups_header_matches_the_provider`). A server of RFC 7919 (OpenSSL
+  ≥ 4.0.0, wolfSSL: capability `ffdhe_tls12`) picks an FFDHE group its client offers rather than
+  these parameters.
+
 `identities` (a list of `Identity`) names the credentials of an agent, in order of preference: a
 certificate and its private key each. The harness receives those the PUT can hold
 (`identities::effective_identities`), as `TLS_CREDENTIAL_LIST credentials`, and the library chooses

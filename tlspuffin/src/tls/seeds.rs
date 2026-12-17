@@ -21,6 +21,7 @@ use crate::tls::rustls::msgs::message::{Message, OpaqueMessage};
 use crate::tls::seeds_alert::*;
 use crate::tls::seeds_credentials::*;
 use crate::tls::seeds_groups::*;
+use crate::tls::seeds_kx12::*;
 use crate::tls::seeds_pq::*;
 use crate::tls::seeds_record::*;
 use crate::tls::seeds_sigalgs::*;
@@ -198,6 +199,31 @@ pub fn create_corpus(
         seed_successful12_ecdsa_p384: has_family12(put, Family::EcdsaP384),
         seed_successful12_ecdsa_p521: has_family12(put, Family::EcdsaP521),
         seed_successful12_rsa_pss_pss: has_family12(put, Family::RsaPssPss) && signs_rsa_pss_pss(put, false),
+        // TLS 1.2 key exchanges besides ECDHE (seeds_kx12.rs), one per key exchange and role where
+        // the PUT has it, with the extended master secret where the PUT has it; a resumption of a
+        // session of the extended master secret. The anonymous suites where the oracle knows the
+        // list of the PUT (`anonymous_suites_known`).
+        seed_client_attacker12_ems: put.supports("tls12") && put.supports("extended_master_secret"),
+        seed_server_attacker12_ems: put.supports("tls12") && put.supports("extended_master_secret"),
+        seed_client_attacker12_dhe: put.supports("kx_dhe") && !put.supports("extended_master_secret"),
+        seed_client_attacker12_dhe_ems: put.supports("kx_dhe") && put.supports("extended_master_secret"),
+        seed_server_attacker12_dhe: put.supports("kx_dhe") && !put.supports("extended_master_secret"),
+        seed_server_attacker12_dhe_ems: put.supports("kx_dhe") && put.supports("extended_master_secret"),
+        seed_server_attacker12_dhe_modp2048: put.supports("kx_dhe"),
+        seed_successful12_dhe: put.supports("kx_dhe"),
+        seed_successful12_dhe_modp2048: put.supports("kx_dhe"),
+        seed_client_attacker12_rsa: put.supports("kx_rsa") && !put.supports("extended_master_secret"),
+        seed_client_attacker12_rsa_ems: put.supports("kx_rsa") && put.supports("extended_master_secret"),
+        seed_server_attacker12_rsa: put.supports("kx_rsa") && !put.supports("extended_master_secret"),
+        seed_server_attacker12_rsa_ems: put.supports("kx_rsa") && put.supports("extended_master_secret"),
+        seed_successful12_rsa: put.supports("kx_rsa"),
+        seed_client_attacker12_dh_anon: anonymous_suites_known(put) && !put.supports("extended_master_secret"),
+        seed_client_attacker12_dh_anon_ems: anonymous_suites_known(put) && put.supports("extended_master_secret"),
+        seed_server_attacker12_dh_anon: anonymous_suites_known(put) && !put.supports("extended_master_secret"),
+        seed_server_attacker12_dh_anon_ems: anonymous_suites_known(put) && put.supports("extended_master_secret"),
+        seed_successful12_dh_anon: anonymous_suites_known(put),
+        seed_successful12_ems_disabled: put.supports("tls12") && put.supports("allow_disabling_ems_client"),
+        seed_client_attacker12_resume_ems: put.supports("extended_master_secret") && resumes_by_session_id(put),
     )
 }
 
@@ -351,6 +377,37 @@ pub fn create_extra_corpus(
         seed_client_attacker_issuer_matching_all: put.supports("tls13") && put.supports("credential_issuer_matching"),
         seed_successful_issuer_matching: put.supports("tls13") && put.supports("credential_issuer_matching"),
         seed_successful_client_auth_issuer_matching: put.supports("tls13") && put.supports("credential_issuer_matching"),
+        // TLS 1.2 key exchanges (seeds_kx12.rs): partial ECDH_anon seeds (no CBC record layer, n° 15);
+        // seeds that break one rule of RFC 5246, RFC 7919 or RFC 7627, the PUT must end the
+        // handshake; seeds of a MAY or a SHOULD, whose outcome the tests measure
+        seed_client_attacker12_ecdh_anon: put.supports("kx_ecdh_anon"),
+        seed_server_attacker12_ecdh_anon: put.supports("kx_ecdh_anon"),
+        seed_client_attacker12_resume_ems_dropped: put.supports("extended_master_secret") && resumes_by_session_id(put),
+        seed_client_attacker12_resume_ems_added: put.supports("extended_master_secret") && resumes_by_session_id(put),
+        seed_client_attacker12_resume_no_ems: put.supports("tls12") && resumes_by_session_id(put),
+        seed_client_attacker12_dhe_y_one: put.supports("kx_dhe"),
+        seed_client_attacker12_dhe_y_p_minus_1: put.supports("kx_dhe"),
+        seed_server_attacker12_dhe_y_one: put.supports("kx_dhe"),
+        seed_server_attacker12_dhe_y_p_minus_1: put.supports("kx_dhe"),
+        seed_server_attacker12_dhe_weak512: put.supports("kx_dhe"),
+        seed_server_attacker12_dhe_g_one: put.supports("kx_dhe"),
+        seed_server_attacker12_dhe_group_not_offered: put.supports("kx_dhe"),
+        seed_server_attacker12_dhe_unsigned: put.supports("kx_dhe"),
+        seed_server_attacker12_dh_anon_signed: anonymous_suites_known(put),
+        seed_server_attacker12_rsa_key_exchange: put.supports("kx_rsa"),
+        seed_client_attacker12_rsa_bad_first_byte: put.supports("kx_rsa"),
+        seed_client_attacker12_rsa_bad_block_type: put.supports("kx_rsa"),
+        seed_client_attacker12_rsa_no_separator: put.supports("kx_rsa"),
+        seed_client_attacker12_rsa_short_padding: put.supports("kx_rsa"),
+        seed_client_attacker12_rsa_premaster_47: put.supports("kx_rsa"),
+        seed_client_attacker12_rsa_premaster_49: put.supports("kx_rsa"),
+        seed_client_attacker12_rsa_empty_premaster: put.supports("kx_rsa"),
+        seed_client_attacker12_rsa_other_premaster: put.supports("kx_rsa"),
+        seed_client_attacker12_rsa_version: put.supports("kx_rsa"),
+        seed_server_attacker12_ems_unsolicited: put.supports("tls12") && (put.supports("allow_disabling_ems_client") || !put.supports("extended_master_secret")),
+        seed_client_attacker12_ems_required: put.supports("tls12") && put.supports("allow_requiring_ems"),
+        seed_server_attacker12_ems_required: put.supports("tls12") && put.supports("allow_requiring_ems"),
+        seed_client_attacker12_dh_anon_refused: anonymous_suites_known(put) && put.supports("allow_setting_security_level"),
     )
 }
 

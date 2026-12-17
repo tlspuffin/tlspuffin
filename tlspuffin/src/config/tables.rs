@@ -126,6 +126,12 @@ pub static CIPHER_SUITES_TLS12: &[NameRow<CipherSuite>] = rows! { CipherSuite:
     TLS_PSK_WITH_CHACHA20_POLY1305_SHA256, c"TLS_PSK_WITH_CHACHA20_POLY1305_SHA256", Some(c"PSK-CHACHA20-POLY1305");
     TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256, c"TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256", Some(c"ECDHE-PSK-CHACHA20-POLY1305");
     TLS_DHE_PSK_WITH_CHACHA20_POLY1305_SHA256, c"TLS_DHE_PSK_WITH_CHACHA20_POLY1305_SHA256", Some(c"DHE-PSK-CHACHA20-POLY1305");
+    // the anonymous key exchanges (RFC 5288, RFC 8422 §6), not in the default list: OpenSSL and
+    // LibreSSL offer them at security level 0 only, wolfSSL with `allow_anon_cipher`
+    TLS_DH_anon_WITH_AES_128_GCM_SHA256, c"TLS_DH_anon_WITH_AES_128_GCM_SHA256", Some(c"ADH-AES128-GCM-SHA256");
+    TLS_DH_anon_WITH_AES_256_GCM_SHA384, c"TLS_DH_anon_WITH_AES_256_GCM_SHA384", Some(c"ADH-AES256-GCM-SHA384");
+    TLS_ECDH_anon_WITH_AES_128_CBC_SHA, c"TLS_ECDH_anon_WITH_AES_128_CBC_SHA", Some(c"AECDH-AES128-SHA");
+    TLS_ECDH_anon_WITH_AES_256_CBC_SHA, c"TLS_ECDH_anon_WITH_AES_256_CBC_SHA", Some(c"AECDH-AES256-SHA");
 };
 
 /// The default TLS 1.3 cipher suites of an agent, in order of preference.
@@ -137,7 +143,8 @@ pub static DEFAULT_CIPHER_SUITES_TLS13: &[CipherSuite] = &[
 
 /// The default TLS 1.2 cipher suites of an agent, in order of preference: every row of
 /// [`CIPHER_SUITES_TLS12`] but `TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256` (excluded from the
-/// default before this table existed; the mutations may still bring it in).
+/// default before this table existed; the mutations may still bring it in) and the anonymous
+/// suites (a configuration names them explicitly).
 pub static DEFAULT_CIPHER_SUITES_TLS12: &[CipherSuite] = &[
     CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
     CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,

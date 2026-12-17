@@ -17,7 +17,7 @@ use crate::claims::{
     TranscriptPoint,
 };
 use crate::config::probes::session_probe;
-use crate::config::Declared;
+use crate::config::{Declared, EmsSetting};
 use crate::identities;
 use crate::protocol::{AgentType, TLSDescriptorConfig, TLSVersion};
 
@@ -37,6 +37,10 @@ pub struct Expectations {
     pub own_certificates: Vec<&'static [u8]>,
     /// The certificates the agent trusts (DER).
     pub trusted_certificates: Vec<&'static [u8]>,
+    /// Whether a TLS 1.2 handshake of the agent uses the extended master secret, if its
+    /// configuration decides it and the PUT applies it (option `extended_master_secret`,
+    /// [`EmsSetting::capability`]): `Disabled` false, `Required` true.
+    pub extended_master_secret: Option<bool>,
 }
 
 impl Expectations {
@@ -77,6 +81,15 @@ impl Expectations {
                 .iter()
                 .map(|cert| cert.1)
                 .collect(),
+            extended_master_secret: {
+                let setting = config.extended_master_secret;
+                let applied = setting.capability(config.typ).is_some_and(&supports);
+                match setting {
+                    EmsSetting::Disabled if applied => Some(false),
+                    EmsSetting::Required if applied => Some(true),
+                    _ => None,
+                }
+            },
         }
     }
 
@@ -442,6 +455,11 @@ pub const AGREEMENT: &[Agreement] = &[
         values: |c, s| done_field(c, s, |d| d.resumption_secret.clone()),
     },
     Agreement {
+        name: "extended master secret",
+        violation: "Mismatching extended master secret",
+        values: |c, s| done_field(c, s, |d| d.extended_master_secret.map(|e| [u8::from(e)])),
+    },
+    Agreement {
         name: "max fragment length",
         violation: "Mismatching max fragment lengths",
         values: |c, s| done_field(c, s, |d| d.max_fragment_length.map(|m| [m])),
@@ -495,8 +513,21 @@ pub fn first_disagreement(client: &Session, server: &Session) -> Option<(&'stati
             }
         }
     }
-    // TLS 1.3 only: the harnesses claim TLS 1.2 transcripts at points that mean other messages on
-    // the two sides
+    // TLS 1.2: the session hash (RFC 7627 §3), when both used the extended master secret, which
+    // binds the master secret to it; without it, two partners of one master secret may have
+    // different transcripts (RFC 7627 §1), a case TLS 1.2 allows
+    let tls12 = |s: &Session| s.version() == Some(ClaimTLSVersion::CLAIM_TLS_VERSION_V1_2);
+    let ems = |s: &Session| s.done.and_then(|d| d.extended_master_secret) == Some(true);
+    if tls12(client) && tls12(server) && ems(client) && ems(server) {
+        let point = TranscriptPoint::ClientKeyExchange;
+        if let (Some(c), Some(s)) = (client.transcript_at(point), server.transcript_at(point)) {
+            if c != s {
+                return Some((MISMATCHING_TRANSCRIPTS, format!("transcript at {point:?}")));
+            }
+        }
+    }
+    // TLS 1.3 only: the harnesses claim the other TLS 1.2 transcripts at points that mean other
+    // messages on the two sides
     let tls13 = |s: &Session| s.version() == Some(ClaimTLSVersion::CLAIM_TLS_VERSION_V1_3);
     if !tls13(client) || !tls13(server) {
         return None;
@@ -640,6 +671,7 @@ mod tests {
             resumption_secret: secret(7),
             master_secret_12: None,
             max_fragment_length: Some(0),
+            extended_master_secret: None,
         }
     }
 

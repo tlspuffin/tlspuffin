@@ -391,6 +391,10 @@ void puffin_fill_done_claim(SSL *s, Claim *claim)
     else if (sc->version == TLS1_2_VERSION && sc->session != NULL)
     {
         present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MASTER_SECRET_12);
+        // the extended master secret (RFC 7627), a flag of the session: of the session a resumed
+        // handshake resumes
+        claim->extended_master_secret = (sc->session->flags & SSL_SESS_FLAG_EXTMS) != 0;
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_EXTENDED_MASTER_SECRET);
     }
 
     claim->present = present;

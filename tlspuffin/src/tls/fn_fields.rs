@@ -5,7 +5,9 @@ use puffin::algebra::error::FnError;
 use puffin::codec::{Codec, Reader};
 
 use crate::tls::crypto_tables::SuiteParams;
-use crate::tls::key_exchange::tls12_new_secrets;
+use crate::tls::fn_impl::fn_kx12::{
+    ecdhe_master_secret12, fn_client_verify_data12, fn_server_verify_data12,
+};
 use crate::tls::key_schedule::dhe_key_schedule;
 use crate::tls::rustls::hash_hs::HandshakeHash;
 use crate::tls::rustls::key_log::NoKeyLog;
@@ -209,6 +211,10 @@ pub fn fn_verify_data_server(
 // seed_client_attacker12()
 // ----
 
+/// The client's `verify_data` (RFC 5246 §7.4.9) of an ECDHE key exchange:
+/// [`fn_client_verify_data12`] of the master secret
+/// of `fn_premaster_ecdh12` and `fn_master_secret12`. The transcript is hashed with the PRF hash
+/// of the suite, or is the digest read from a claim or a payload.
 pub fn fn_client_sign_transcript(
     server_random: &Random,
     server_ecdh_pubkey: &Vec<u8>,
@@ -217,21 +223,17 @@ pub fn fn_client_sign_transcript(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<Vec<u8>, FnError> {
-    let params = SuiteParams::tls12(suite)?;
-
-    let secrets = tls12_new_secrets(
+    let master = ecdhe_master_secret12(
         server_random,
         server_ecdh_pubkey,
         group,
         client_random,
-        params,
+        suite,
     )?;
-
-    // the transcript hash with the PRF hash of the suite (RFC 5246 §7.4.9), or the digest read
-    // from a claim or a payload
-    Ok(secrets.client_verify_data(&transcript.hash(params.hash)))
+    fn_client_verify_data12(&master, transcript, suite)
 }
 
+/// The server's `verify_data` of an ECDHE key exchange, as [`fn_client_sign_transcript`].
 pub fn fn_server_sign_transcript(
     server_random: &Random,
     client_ecdh_pubkey: &Vec<u8>,
@@ -240,17 +242,14 @@ pub fn fn_server_sign_transcript(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<Vec<u8>, FnError> {
-    let params = SuiteParams::tls12(suite)?;
-
-    let secrets = tls12_new_secrets(
+    let master = ecdhe_master_secret12(
         server_random,
         client_ecdh_pubkey,
         group,
         client_random,
-        params,
+        suite,
     )?;
-
-    Ok(secrets.server_verify_data(&transcript.hash(params.hash)))
+    fn_server_verify_data12(&master, transcript, suite)
 }
 
 // ----
@@ -301,6 +300,38 @@ pub fn fn_cipher_suite12_ecdhe_ecdsa_aes_256_gcm_sha384() -> Result<CipherSuite,
 
 pub fn fn_cipher_suite12_ecdhe_ecdsa_chacha20_poly1305_sha256() -> Result<CipherSuite, FnError> {
     Ok(CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256)
+}
+
+pub fn fn_cipher_suite12_dhe_rsa_aes_128_gcm_sha256() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_DHE_RSA_WITH_AES_128_GCM_SHA256)
+}
+
+pub fn fn_cipher_suite12_dhe_rsa_aes_256_gcm_sha384() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_DHE_RSA_WITH_AES_256_GCM_SHA384)
+}
+
+pub fn fn_cipher_suite12_dhe_rsa_chacha20_poly1305_sha256() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256)
+}
+
+pub fn fn_cipher_suite12_rsa_aes_128_gcm_sha256() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256)
+}
+
+pub fn fn_cipher_suite12_rsa_aes_256_gcm_sha384() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_RSA_WITH_AES_256_GCM_SHA384)
+}
+
+pub fn fn_cipher_suite12_dh_anon_aes_128_gcm_sha256() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_DH_anon_WITH_AES_128_GCM_SHA256)
+}
+
+pub fn fn_cipher_suite12_dh_anon_aes_256_gcm_sha384() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_DH_anon_WITH_AES_256_GCM_SHA384)
+}
+
+pub fn fn_cipher_suite12_ecdh_anon_aes_128_cbc_sha() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_ECDH_anon_WITH_AES_128_CBC_SHA)
 }
 
 pub fn fn_cipher_suite13_aes_128_gcm_sha256() -> Result<CipherSuite, FnError> {

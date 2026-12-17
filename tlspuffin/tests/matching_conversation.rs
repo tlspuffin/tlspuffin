@@ -34,6 +34,7 @@ use tlspuffin::tls::fn_impl::{
 };
 use tlspuffin::tls::rustls::msgs::enums::{CipherSuite, NamedGroup, SignatureScheme};
 use tlspuffin::tls::seeds::*;
+use tlspuffin::tls::seeds_kx12::seed_successful12_ems_disabled;
 use tlspuffin::tls::violation::{check, TlsFacts};
 
 type T = Trace<TLSProtocolTypes>;
@@ -501,6 +502,7 @@ fn fields(done: &HandshakeDone) -> BTreeSet<&'static str> {
     add(done.resumption_secret.is_some(), "resumption");
     add(done.master_secret_12.is_some(), "master_12");
     add(done.max_fragment_length.is_some(), "max_fragment_length");
+    add(done.extended_master_secret.is_some(), "ems");
     fields
 }
 
@@ -546,6 +548,10 @@ fn expected_fields(put: &str, tls13: bool, role: AgentType) -> BTreeSet<&'static
         ]);
     } else {
         fields.insert("master_12");
+    }
+    // whether a TLS 1.2 handshake used the extended master secret: where the PUT has it
+    if !tls13 && supports(put, "extended_master_secret") {
+        fields.insert("ems");
     }
     let mut remove = |gone: &[&'static str]| {
         for field in gone {
@@ -706,6 +712,20 @@ const ALL: &[&str] = &[
 
 const BOTH: &[&str] = &["seed_successful_both_versions"];
 
+/// TLS 1.2, the client's option `extended_master_secret` `Disabled`.
+const EMS_DISABLED: &[&str] = &["seed_successful12_ems_disabled"];
+
+/// The other value of the extended master secret than the one told.
+fn other_extended_master_secret(d: &mut HandshakeDone) -> bool {
+    match &mut d.extended_master_secret {
+        Some(ems) => {
+            *ems = !*ems;
+            true
+        }
+        None => false,
+    }
+}
+
 /// Another maximum fragment length than the one told: none for one, 2^9 for none.
 fn other_max_fragment_length(d: &mut HandshakeDone) -> bool {
     match &mut d.max_fragment_length {
@@ -718,6 +738,30 @@ fn other_max_fragment_length(d: &mut HandshakeDone) -> bool {
 }
 
 const CHANGES: &[Change] = &[
+    Change {
+        name: "extended master secret of the server",
+        agent: 1,
+        seeds: TLS12,
+        change: other_extended_master_secret,
+        violation: "Mismatching extended master secret",
+        unless: None,
+        other_tells: Some(|d| d.extended_master_secret.is_some()),
+    },
+    Change {
+        name: "extended master secret of a client that disables it",
+        agent: 0,
+        seeds: EMS_DISABLED,
+        change: other_extended_master_secret,
+        violation: "Negotiated extended master secret contradicts the configuration",
+        // a PUT that cannot disable it: nothing expected of its configuration, then the server
+        // disagrees
+        unless: Some((
+            "allow_disabling_ems_client",
+            "allow_disabling_ems_client",
+            "Mismatching extended master secret",
+        )),
+        other_tells: Some(|d| d.extended_master_secret.is_some()),
+    },
     Change {
         name: "max fragment length of the server",
         agent: 1,
@@ -1026,6 +1070,7 @@ fn seed_named(name: &str) -> T {
         "seed_successful" => seed_successful.build_trace(),
         "seed_successful_client_auth" => seed_successful_client_auth.build_trace(),
         "seed_successful12_forward" => seed_successful12_forward.build_trace(),
+        "seed_successful12_ems_disabled" => seed_successful12_ems_disabled.build_trace(),
         "seed_successful_both_versions" => {
             let mut trace = seed_successful.build_trace();
             for descriptor in trace.descriptors.iter_mut() {
@@ -1042,7 +1087,7 @@ fn seed_named(name: &str) -> T {
 /// skipped, the matrix test says which).
 #[apply(test_puts, filter = all(tls12, tls13))]
 fn a_changed_claim_is_a_violation(put: &str) {
-    for name in ALL.iter().chain(BOTH) {
+    for name in ALL.iter().chain(BOTH).chain(EMS_DISABLED) {
         let trace = seed_named(name);
         for change in CHANGES.iter().filter(|c| c.seeds.contains(name)) {
             let ctx = run_checked(put, &trace, name).unwrap();
@@ -1061,7 +1106,7 @@ fn a_changed_claim_is_a_violation(put: &str) {
                 log::info!("{put} {name} {}: not told, skipped", change.name);
                 continue;
             }
-            let tls13 = !TLS12.contains(name);
+            let tls13 = !TLS12.contains(name) && !EMS_DISABLED.contains(name);
             let expected = match change.unless {
                 Some((capability13, capability12, violation))
                     if !supports(put, if tls13 { capability13 } else { capability12 }) =>
@@ -1119,6 +1164,34 @@ fn a_changed_transcript_is_a_violation(put: &str) {
     }
 }
 
+/// TLS 1.2 with the extended master secret: the session hash (the transcript up to the
+/// ClientKeyExchange) the server claimed, changed: a violation (RFC 7627 §4: the partners hash the
+/// same messages).
+#[apply(test_puts, filter = all(tls12, extended_master_secret))]
+fn a_changed_session_hash_is_a_violation(put: &str) {
+    let trace = seed_successful12_forward.build_trace();
+    let server = trace.descriptors[1].name;
+    let ctx = run_checked(put, &trace, "seed_successful12_forward").unwrap();
+    {
+        let mut claims = ctx.claims().deref_borrow_mut();
+        let mut changed = false;
+        for claim in claims.iter_mut().filter(|c| c.agent_name == server) {
+            if ClaimedTranscript::point_of(claim) == Some(TranscriptPoint::ClientKeyExchange) {
+                if let ClaimData::Transcript(data) = &mut claim.data {
+                    change_transcript(data);
+                    changed = true;
+                }
+            }
+        }
+        assert!(changed, "{put}: the server claims no session hash");
+    }
+    let violation = ctx.verify_security_violations();
+    assert!(
+        matches!(&violation, Err(Error::SecurityClaim(v)) if *v == MISMATCHING_TRANSCRIPTS),
+        "{put}: session hash changed, the policy says {violation:?}"
+    );
+}
+
 fn change_transcript(data: &mut ClaimDataTranscript) {
     use ClaimDataTranscript as D;
     let transcript = match data {
@@ -1129,6 +1202,7 @@ fn change_transcript(data: &mut ClaimDataTranscript) {
         D::CertificateVerify(t) => &mut t.0,
         D::ServerFinished(t) => &mut t.0,
         D::ClientFinished(t) => &mut t.0,
+        D::ClientKeyExchange(t) => &mut t.0,
     };
     transcript.0[0] ^= 0xff;
 }

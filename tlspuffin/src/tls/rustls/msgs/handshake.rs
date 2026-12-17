@@ -1896,11 +1896,105 @@ impl codec::Codec for ECDHEServerKeyExchange {
     }
 }
 
+/// The `dh_Yc` of a ClientKeyExchange of a Diffie-Hellman key exchange (RFC 5246 §7.4.7.2, the
+/// explicit form): `opaque dh_Yc<1..2^16-1>`.
+#[derive(Debug)]
+pub struct ClientDHParams {
+    pub public: PayloadU16,
+}
+
+impl codec::Codec for ClientDHParams {
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        self.public.encode(bytes);
+    }
+
+    fn read(r: &mut codec::Reader) -> Option<Self> {
+        Some(Self {
+            public: PayloadU16::read(r)?,
+        })
+    }
+}
+
+/// The ClientKeyExchange of the RSA key exchange (RFC 5246 §7.4.7.1): the premaster secret
+/// encrypted with the server's public key, `opaque<0..2^16-1>`.
+#[derive(Debug)]
+pub struct EncryptedPreMasterSecret(pub PayloadU16);
+
+impl codec::Codec for EncryptedPreMasterSecret {
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        self.0.encode(bytes);
+    }
+
+    fn read(r: &mut codec::Reader) -> Option<Self> {
+        Some(Self(PayloadU16::read(r)?))
+    }
+}
+
+/// The parameters of a Diffie-Hellman key exchange that a server sends in its ServerKeyExchange
+/// (RFC 5246 §7.4.3): the prime `dh_p`, the generator `dh_g` and its public value `dh_Ys`, each
+/// `opaque<1..2^16-1>`.
+#[derive(Debug, Clone, Extractable, Comparable)]
+#[extractable(TLSProtocolTypes)]
+pub struct ServerDHParams {
+    #[extractable_ignore]
+    #[comparable_ignore]
+    pub dh_p: PayloadU16,
+    #[extractable_ignore]
+    #[comparable_ignore]
+    pub dh_g: PayloadU16,
+    #[extractable_ignore]
+    #[comparable_ignore]
+    pub dh_ys: PayloadU16,
+}
+
+impl codec::Codec for ServerDHParams {
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        self.dh_p.encode(bytes);
+        self.dh_g.encode(bytes);
+        self.dh_ys.encode(bytes);
+    }
+
+    fn read(r: &mut codec::Reader) -> Option<Self> {
+        Some(Self {
+            dh_p: PayloadU16::read(r)?,
+            dh_g: PayloadU16::read(r)?,
+            dh_ys: PayloadU16::read(r)?,
+        })
+    }
+}
+
+/// The ServerKeyExchange of DHE_DSS and DHE_RSA (RFC 5246 §7.4.3): the parameters, then their
+/// signature. A DH_anon one is the parameters alone.
+#[derive(Debug, Clone, Extractable, Comparable)]
+#[extractable(TLSProtocolTypes)]
+pub struct DHEServerKeyExchange {
+    pub params: ServerDHParams,
+    #[extractable_ignore]
+    pub dss: DigitallySignedStruct,
+}
+
+impl codec::Codec for DHEServerKeyExchange {
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        self.params.encode(bytes);
+        self.dss.encode(bytes);
+    }
+
+    fn read(r: &mut codec::Reader) -> Option<Self> {
+        let params = ServerDHParams::read(r)?;
+        let dss = DigitallySignedStruct::read(r)?;
+        Some(Self { params, dss })
+    }
+}
+
+/// A ServerKeyExchange: read as `Unknown`, its form depending on the negotiated key exchange
+/// ([`ServerKeyExchangePayload::unwrap_given_kxa`], [`ServerKeyExchangePayload::unwrap_dhe`]).
+/// `DHE` comes after `Unknown`: the order of the variants is that of their serialized index.
 #[derive(Debug, Clone, Extractable, Comparable)]
 #[extractable(TLSProtocolTypes)]
 pub enum ServerKeyExchangePayload {
     ECDHE(ECDHEServerKeyExchange),
     Unknown(Payload),
+    DHE(DHEServerKeyExchange),
 }
 
 impl codec::Codec for ServerKeyExchangePayload {
@@ -1908,6 +2002,7 @@ impl codec::Codec for ServerKeyExchangePayload {
         match *self {
             ServerKeyExchangePayload::ECDHE(ref x) => x.encode(bytes),
             ServerKeyExchangePayload::Unknown(ref x) => x.encode(bytes),
+            ServerKeyExchangePayload::DHE(ref x) => x.encode(bytes),
         }
     }
 
@@ -1934,6 +2029,26 @@ impl ServerKeyExchangePayload {
         }
 
         None
+    }
+
+    /// The Diffie-Hellman parameters of the ServerKeyExchange, and their signature if `signed`
+    /// (DHE_DSS, DHE_RSA) or none (DH_anon, whose signature then reads as empty): the whole
+    /// payload, or nothing.
+    pub fn unwrap_dhe(&self, signed: bool) -> Option<DHEServerKeyExchange> {
+        match self {
+            ServerKeyExchangePayload::DHE(x) => Some(x.clone()),
+            ServerKeyExchangePayload::Unknown(unk) => {
+                let mut rd = codec::Reader::init(&unk.0);
+                let params = ServerDHParams::read(&mut rd)?;
+                let dss = if signed {
+                    DigitallySignedStruct::read(&mut rd)?
+                } else {
+                    DigitallySignedStruct::new(SignatureScheme::Unknown(0), vec![])
+                };
+                (!rd.any_left()).then_some(DHEServerKeyExchange { params, dss })
+            }
+            ServerKeyExchangePayload::ECDHE(_) => None,
+        }
     }
 }
 

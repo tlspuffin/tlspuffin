@@ -196,6 +196,110 @@ impl Choice for SecurityLevel {
     ];
 }
 
+/// The extended master secret of TLS 1.2 (RFC 7627) of an agent. `Default`: the library's (every
+/// library of the presets but LibreSSL offers and accepts it). `Disabled`: the agent neither
+/// offers nor accepts it (OpenSSL >= 3.0 `SSL_OP_NO_EXTENDED_MASTER_SECRET`; wolfSSL: a client from
+/// 4.3, a server from 5.9.4). `Required`: the agent refuses a handshake without it (wolfSSL >=
+/// 5.9.4; RFC 7627 §5.2-5.3 let an implementation abort). A value the PUT cannot apply is logged
+/// and left out: its capability (`allow_disabling_ems`, `allow_disabling_ems_client`,
+/// `allow_requiring_ems`) says which apply ([`EmsSetting::capability`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EmsSetting {
+    Default,
+    Disabled,
+    Required,
+}
+
+impl EmsSetting {
+    /// The value of the harness (`TLS_EMS_*`).
+    #[must_use]
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Default => 0,
+            Self::Disabled => 1,
+            Self::Required => 2,
+        }
+    }
+
+    /// The capability of a PUT whose agent of role `role` applies this value; `None`: every PUT.
+    #[must_use]
+    pub fn capability(self, role: AgentType) -> Option<&'static str> {
+        match (self, role) {
+            (Self::Default, _) => None,
+            (Self::Disabled, AgentType::Client) => Some("allow_disabling_ems_client"),
+            (Self::Disabled, AgentType::Server) => Some("allow_disabling_ems"),
+            (Self::Required, _) => Some("allow_requiring_ems"),
+        }
+    }
+}
+
+impl Choice for EmsSetting {
+    const ALL: &'static [Self] = &[Self::Default, Self::Disabled, Self::Required];
+}
+
+/// The Diffie-Hellman group of a TLS 1.2 server for DHE and DH_anon (RFC 5246 §7.4.3).
+/// `Default`: nothing set, the library's own behaviour (OpenSSL and LibreSSL then have no DHE,
+/// wolfSSL takes a group of RFC 7919 the client offers). `Auto`: the library chooses by the
+/// strength of the suite (OpenSSL, LibreSSL `SSL_CTX_set_dh_auto`). `Ffdhe*`: the groups of RFC
+/// 7919 Appendix A, `Modp*`: those of RFC 2409 §6.2 and RFC 3526 §3, set as parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DhParameters {
+    Default,
+    Auto,
+    Ffdhe2048,
+    Ffdhe3072,
+    Ffdhe4096,
+    Ffdhe6144,
+    Ffdhe8192,
+    Modp1024,
+    Modp2048,
+}
+
+impl DhParameters {
+    /// The value of the harness (`TLS_DH_*`).
+    #[must_use]
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Default => 0,
+            Self::Auto => 1,
+            Self::Ffdhe2048 => 2,
+            Self::Ffdhe3072 => 3,
+            Self::Ffdhe4096 => 4,
+            Self::Ffdhe6144 => 5,
+            Self::Ffdhe8192 => 6,
+            Self::Modp1024 => 7,
+            Self::Modp2048 => 8,
+        }
+    }
+
+    /// The named group of RFC 7919 of these parameters, if they are one.
+    #[must_use]
+    pub fn named_group(self) -> Option<NamedGroup> {
+        match self {
+            Self::Ffdhe2048 => Some(NamedGroup::FFDHE2048),
+            Self::Ffdhe3072 => Some(NamedGroup::FFDHE3072),
+            Self::Ffdhe4096 => Some(NamedGroup::FFDHE4096),
+            Self::Ffdhe6144 => Some(NamedGroup::FFDHE6144),
+            Self::Ffdhe8192 => Some(NamedGroup::FFDHE8192),
+            _ => None,
+        }
+    }
+}
+
+impl Choice for DhParameters {
+    const ALL: &'static [Self] = &[
+        Self::Default,
+        Self::Auto,
+        Self::Ffdhe2048,
+        Self::Ffdhe3072,
+        Self::Ffdhe4096,
+        Self::Ffdhe6144,
+        Self::Ffdhe8192,
+        Self::Modp1024,
+        Self::Modp2048,
+    ];
+}
+
 impl Choice for TLSVersion {
     const ALL: &'static [Self] = &[Self::V1_3, Self::V1_2, Self::Both];
 }
@@ -530,6 +634,16 @@ tls_config! {
         17 => issuer_matching: IssuerMatching = IssuerMatching::Off,
             kind = choice, roles = Both, reuse = true, c = true,
             capability = Some("credential_issuer_matching");
+        /// The extended master secret of TLS 1.2 (RFC 7627): the library's, disabled or
+        /// required. The capability is that of the PUTs that apply a value at least; which values
+        /// each applies, [`EmsSetting::capability`].
+        18 => extended_master_secret: EmsSetting = EmsSetting::Default,
+            kind = choice, roles = Both, reuse = true, c = true,
+            capability = Some("allow_setting_ems");
+        /// The Diffie-Hellman group of a TLS 1.2 server (DHE, DH_anon).
+        19 => dh_parameters: DhParameters = DhParameters::Default,
+            kind = choice, roles = Server, reuse = true, c = true,
+            capability = Some("allow_setting_dh_parameters");
     }
 }
 

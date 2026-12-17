@@ -100,7 +100,7 @@ extern "C"
  * certificates). Adding an option adds one: every harness declares the number it handles with
  * PUFFIN_TLS_OPTIONS_HANDLED, so that a harness that was not revisited does not compile.
  */
-#define PUFFIN_TLS_DESCRIPTOR_OPTIONS 16
+#define PUFFIN_TLS_DESCRIPTOR_OPTIONS 18
 
 #ifdef __cplusplus
 #define PUFFIN_TLS_OPTIONS_HANDLED(n)                                                              \
@@ -115,6 +115,20 @@ extern "C"
 #define TLS_ISSUER_MATCHING_OFF 0
 #define TLS_ISSUER_MATCHING_ALL_BUT_LAST 1
 #define TLS_ISSUER_MATCHING_ALL 2
+
+#define TLS_EMS_DEFAULT 0
+#define TLS_EMS_DISABLED 1
+#define TLS_EMS_REQUIRED 2
+
+#define TLS_DH_DEFAULT 0
+#define TLS_DH_AUTO 1
+#define TLS_DH_FFDHE2048 2
+#define TLS_DH_FFDHE3072 3
+#define TLS_DH_FFDHE4096 4
+#define TLS_DH_FFDHE6144 5
+#define TLS_DH_FFDHE8192 6
+#define TLS_DH_MODP1024 7
+#define TLS_DH_MODP2048 8
 
 #define CLOSE_NOTIFY_NEVER 0
 #define CLOSE_NOTIFY_REPLY 1
@@ -173,6 +187,17 @@ extern "C"
          * issuer (BoringSSL's SSL_CREDENTIAL_set_must_match_issuer).
          */
         uint8_t issuer_matching;
+        /*
+         * TLS_EMS_*: the extended master secret of TLS 1.2 (RFC 7627), the library's default,
+         * disabled (neither offered nor accepted) or required (a handshake without it fails).
+         */
+        uint8_t extended_master_secret;
+        /*
+         * TLS_DH_*: the Diffie-Hellman group of a TLS 1.2 server (DHE, DH_anon): nothing set (the
+         * library's default), chosen by the library (dh_auto), or the parameters of a group of
+         * RFC 7919 Appendix A, RFC 2409 §6.2 or RFC 3526 §3. Clients ignore it.
+         */
+        uint8_t dh_parameters;
 
         const PEM *const *const store;
         const size_t store_length;

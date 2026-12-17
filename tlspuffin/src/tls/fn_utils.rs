@@ -11,10 +11,9 @@ use crate::tls::fn_impl::fn_record::{
     fn_application_keys13, fn_handshake_keys13, fn_opaque_message, fn_record_head,
     fn_record_keys12, fn_record_tail, messages_of_records, protect_record, FragmentLength,
 };
-use crate::tls::key_exchange::{tls12_new_secrets, tls12_public_key};
+use crate::tls::key_exchange::tls12_public_key;
 use crate::tls::key_schedule::*;
 use crate::tls::rustls::cipher::MessageDecrypter;
-use crate::tls::rustls::conn::Side;
 use crate::tls::rustls::hash_hs::HandshakeHash;
 use crate::tls::rustls::key::Certificate;
 use crate::tls::rustls::msgs::base::{Payload, PayloadU16, PayloadU8};
@@ -790,6 +789,9 @@ pub fn fn_encrypt12(
     protect_record(&record, record.typ, 0, &keys, *sequence)
 }
 
+/// The message of the TLS 1.2 record `message` that the peer wrote, read by the client (`client`)
+/// or by the server: [`fn_open_record12`](crate::tls::fn_impl::fn_open_record12) with the peer's
+/// keys of [`fn_record_keys12`].
 pub fn fn_decrypt12(
     message: &Message,
     server_random: &Random,
@@ -800,29 +802,15 @@ pub fn fn_decrypt12(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<Message, FnError> {
-    let params = SuiteParams::tls12(suite)?;
-
-    let secrets = tls12_new_secrets(
+    let writer_keys = fn_record_keys12(
         server_random,
         peer_ecdh_pubkey,
         group,
+        &!*client,
         client_random,
-        params,
+        suite,
     )?;
-
-    let (decrypter, _encrypter) = secrets.make_cipher_pair(match *client {
-        true => Side::Client,
-        false => Side::Server,
-    });
-
-    let opaque = PlainMessage::from(message.clone()).into_unencrypted_opaque();
-
-    let plain = decrypter
-        .decrypt(opaque, *sequence)
-        .map_err(|_err| FnError::Crypto("Failed to decrypt it fn_decrypt12".to_string()))?;
-
-    Message::try_from(plain)
-        .map_err(|_| FnError::Codec("Failed to parse decrypted TLS 1.2 message".to_string()))
+    crate::tls::fn_impl::fn_open_record12(message, &writer_keys, sequence)
 }
 
 pub fn fn_new_certificate() -> Result<Certificate, FnError> {

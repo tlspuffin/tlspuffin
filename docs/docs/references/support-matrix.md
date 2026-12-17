@@ -141,6 +141,16 @@ in the seed corpora). A builder sets them (`set(<capability> yes)` in
 | `group_x25519mlkem768` | negotiates X25519MLKEM768 in TLS 1.3 (RFC 10024) | ≥ 3.5.0 | ≥ 0.20240913.0, the earliest release checked (not the 1.1.1g+git commits, which have the draft Kyber only) | ≥ 4.3.0 | ≥ 5.8.0 with the option `mlkem` |
 | `group_secp256r1mlkem768`, `group_secp384r1mlkem1024` | negotiates SecP256r1MLKEM768, SecP384r1MLKEM1024 in TLS 1.3 (RFC 10024) | ≥ 3.5.0 | no | no | ≥ 5.8.0 with the option `mlkem` |
 | `group_curvesm2mlkem768` | negotiates curveSM2MLKEM768 in TLS 1.3 (draft-yang-tls-hybrid-sm2-mlkem) | ≥ 4.0.0 | no | no | no |
+| `kx_dhe` | negotiates DHE_RSA in TLS 1.2 (`TLS_DHE_RSA_WITH_AES_128_GCM_SHA256`, …): a server needs a group, the option `dh_parameters` (wolfSSL: or an FFDHE group its client offers) | all | no (none, `main` included) | all | all |
+| `kx_rsa` | negotiates the static RSA key exchange of TLS 1.2 (`TLS_RSA_WITH_AES_128_GCM_SHA256`, …) | all | all | all | with the option `static_rsa` (on by default) |
+| `kx_dh_anon` | negotiates DH_anon in TLS 1.2 (`TLS_DH_anon_WITH_AES_*_GCM_*`), at security level 0 where the PUT has levels | all | no | all | with the option `anon` (on by default; AES-256-GCM only) |
+| `kx_ecdh_anon` | negotiates ECDH_anon in TLS 1.2 (CBC suites only: the seeds stop before the records, n° 15) | all | no | all | no (none) |
+| `ffdhe_tls12` | negotiates the FFDHE groups of RFC 7919 in TLS 1.2: a client offers them, a server picks one its client offers | ≥ 4.0.0 | no | no | all |
+| `extended_master_secret` | uses the extended master secret (RFC 7627) and tells it in its claims | ≥ 1.1.0 | all | no (none, `openbsd/src` included) | all |
+| `allow_setting_ems` | applies a value of the option `extended_master_secret` | ≥ 3.0.0 | no (no API) | no | all |
+| `allow_disabling_ems_client`, `allow_disabling_ems` | disables it as a client, as a server | ≥ 3.0.0 (`SSL_OP_NO_EXTENDED_MASTER_SECRET`) | no | no | client: all; server: ≥ 5.9.4 |
+| `allow_requiring_ems` | requires it (`Required`) | no (no API) | no | no | ≥ 5.9.4 |
+| `allow_setting_dh_parameters` | applies the option `dh_parameters` | all | no | all | all (not `Auto`) |
 
 Measured on the builds `openssl340`, `openssl411`, `boringssl20260508`, `boringssl20261208`,
 `libressl333`, `libressl421`, `libressl441`, `wolfssl580`, `wolfssl584` and `wolfssl594` (their
@@ -182,6 +192,18 @@ the schemes a server accepts. What a PUT does with `signature_algorithms_cert` a
 extensions is in the predicates of `tls/seeds_credentials.rs`
 (`scheme_under_signature_algorithms_cert`, `refuses_an_empty_signature_algorithms_cert`,
 `refuses_empty_certificate_authorities`, `completes_with_an_unoffered_client_scheme`).
+
+The TLS 1.2 key exchanges and the extended master secret (`kx_*`, `ffdhe_tls12`,
+`extended_master_secret`, `allow_*ems*`, `allow_setting_dh_parameters`) were measured with the seeds
+of `tls/seeds_kx12.rs` (every key exchange in every role, with and without the extended master
+secret, a resumption, the seeds of the rules) on `openssl111k`, `openssl340`, `openssl411`,
+`boringssl20260508`, `libressl333`, `libressl421`, `wolfssl584`, `wolfssl594` and the ASan builds
+`openssl340-asan`, `boringssl20260508-asan`, `libressl421-asan`, `wolfssl584-asan`; the bounds by
+version below these builds were read in the libraries' sources. What the PUTs do with the rules of
+RFC 5246, RFC 7627 and RFC 7919 is in the tests of `tls/seeds_kx12.rs` (`rules_end_the_handshake`,
+`rsa_blocks_look_alike`) and in the report of the PR: a client of LibreSSL or of wolfSSL accepts a
+ServerHello with the extended master secret it did not offer and fails at the Finished only; a
+LibreSSL or wolfSSL client accepts DH parameters of generator 1.
 
 ## SSH (*sshpuffin*)
 

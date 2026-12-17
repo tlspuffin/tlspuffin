@@ -22,7 +22,7 @@ use puffin::codec::{Codec, Reader};
 
 use crate::protocol::{records_of, MessageFlight, OpaqueMessageFlight};
 use crate::tls::crypto_tables::{SuiteParams, SuiteVersion};
-use crate::tls::key_exchange::tls12_new_secrets;
+use crate::tls::fn_impl::fn_kx12::{ecdhe_master_secret12, fn_record_keys12_of};
 use crate::tls::key_schedule::{tls13_application_traffic_secret, tls13_handshake_traffic_secret};
 use crate::tls::rustls::conn::{ConnectionRandoms, Side};
 use crate::tls::rustls::hash_hs::HandshakeHash;
@@ -558,7 +558,8 @@ pub fn fn_application_keys13(
 }
 
 /// The TLS 1.2 write keys of the client (`client`) or of the server, from the attacker's ECDHE key
-/// and the peer's public key (RFC 5246 §6.3, §8.1).
+/// and the peer's public key (RFC 5246 §6.3, §8.1): [`fn_record_keys12_of`] of the master secret of
+/// `fn_premaster_ecdh12` and `fn_master_secret12`.
 pub fn fn_record_keys12(
     server_random: &Random,
     peer_ecdh_pubkey: &Vec<u8>,
@@ -567,21 +568,9 @@ pub fn fn_record_keys12(
     client_random: &Random,
     suite: &CipherSuite,
 ) -> Result<RecordKeys, FnError> {
-    let params = SuiteParams::tls12(suite)?;
-    let secrets = tls12_new_secrets(
-        server_random,
-        peer_ecdh_pubkey,
-        group,
-        client_random,
-        params,
-    )?;
-    Ok(RecordKeys::Tls12 {
-        suite: *suite,
-        master_secret: secrets.master_secret,
-        client_random: *client_random,
-        server_random: *server_random,
-        client: *client,
-    })
+    let master =
+        ecdhe_master_secret12(server_random, peer_ecdh_pubkey, group, client_random, suite)?;
+    fn_record_keys12_of(&master, client_random, server_random, client, suite)
 }
 
 /// `inner` protected with `keys` and the sequence number `sequence`, in a record of type `outer`.

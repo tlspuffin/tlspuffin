@@ -8,7 +8,6 @@ use crate::tls::crypto::kx::KxAlg;
 use crate::tls::crypto_tables::{attacker_dh_private, kx_alg, SuiteParams, ATTACKER_KX_SEED};
 use crate::tls::rustls::conn::ConnectionRandoms;
 use crate::tls::rustls::msgs::enums::NamedGroup;
-use crate::tls::rustls::msgs::handshake::Random;
 use crate::tls::rustls::tls12::ConnectionSecrets;
 
 /// The attacker's key share for `group` as a client: its public key, or for a KEM or a hybrid
@@ -107,23 +106,26 @@ pub fn tls12_premaster(peer_public: &[u8], group: &NamedGroup) -> Result<Vec<u8>
     })
 }
 
-/// The TLS 1.2 secrets of a connection whose peer's ECDHE public key is `peer_ecdh_pubkey`.
-pub fn tls12_new_secrets(
-    server_random: &Random,
-    peer_ecdh_pubkey: &[u8],
-    group: &NamedGroup,
-    client_random: &Random,
+/// The master secret of `premaster` (RFC 5246 §8.1) with the PRF hash of `params`.
+pub fn tls12_master_secret(
+    premaster: &[u8],
+    randoms: ConnectionRandoms,
     params: SuiteParams,
-) -> Result<ConnectionSecrets, FnError> {
+) -> Vec<u8> {
+    ConnectionSecrets::from_premaster(premaster, None, randoms, params).master_secret
+}
+
+/// The extended master secret of `premaster` given the session hash `session_hash` (RFC 7627 §4).
+pub fn tls12_extended_master_secret(
+    premaster: &[u8],
+    session_hash: &[u8],
+    params: SuiteParams,
+) -> Vec<u8> {
     let randoms = ConnectionRandoms {
-        client: client_random.0,
-        server: server_random.0,
+        client: [0; 32],
+        server: [0; 32],
     };
-    let premaster = tls12_premaster(peer_ecdh_pubkey, group)
-        .map_err(|_err| FnError::Crypto("Failed to shared secrets for TLS 1.2".to_string()))?;
-    Ok(ConnectionSecrets::from_premaster(
-        &premaster, None, randoms, params,
-    ))
+    ConnectionSecrets::from_premaster(premaster, Some(session_hash), randoms, params).master_secret
 }
 
 #[cfg(test)]
