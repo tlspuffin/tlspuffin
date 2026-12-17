@@ -217,6 +217,66 @@ duplicate shares of ML-KEM-1024, in records of 4096 bytes: OpenSSL 4.1.1 complet
 §4.2.8 lets a server refuse the duplicates), LibreSSL 4.4.1 and wolfSSL refuse the duplicate
 shares, BoringSSL refuses the size of the message (`EXCESSIVE_MESSAGE_SIZE`).
 
+## TLS 1.2: premaster secret, master secret, their uses
+
+`tls/fn_kx12.rs` gives every step of the TLS 1.2 key schedule its own symbol, so that a trace names
+each input and a mutation replaces one at a time:
+
+```text
+premaster secret ──▶ master secret ──▶ record keys, Finished verify_data
+(per key exchange)   (RFC 5246 §8.1,     (fn_record_keys12_of, fn_open_record12,
+                      RFC 7627 §4)        fn_client_verify_data12, fn_server_verify_data12)
+```
+
+| Key exchange | The client attacker | The server attacker |
+|---|---|---|
+| ECDHE | `fn_premaster_ecdh12(fn_decode_server_ecdh_pubkey(ske), group)` | `fn_premaster_ecdh12(fn_decode_client_ecdh_pubkey(cke), group)` |
+| DHE, DH_anon | `fn_premaster_dh12(fn_decode_server_dh_params(ske), fn_decode_server_dh_public(ske))`; its public value `fn_dh_public12(params)` | `fn_premaster_dh12(params, fn_decode_client_dh_public(cke))`; its `ServerDHParams` `fn_dh_params12(params, fn_dh_public12(params))` |
+| RSA | `fn_premaster_rsa12(version)` (the version, 46 bytes), sent as `fn_rsa_encrypt_premaster12(premaster, fn_cert_public_key(chain))` | `fn_rsa_decrypt_premaster12(cke, fn_key_of_id(identity))` |
+
+- **The DH parameters** (`DhParams`, p and g) are a value: `fn_dh_params_of_group(group)` (the
+  groups of RFC 7919), `fn_dh_params_modp1024` (RFC 2409 §6.2), `fn_dh_params_modp2048` (RFC 3526
+  §3), `fn_dh_params_weak512` (a 512-bit safe prime, the size RFC 7919 §3.1 requires a client to
+  refuse), `fn_dh_params_with_g_one(params)` and `fn_dh_params_make(p, g)`. The attacker's key is
+  the same seed as its other keys (`ATTACKER_KX_SEED`), over any parameters. `fn_dh_public_variant12
+  (params, variant)` gives the values a peer must refuse (`fn_share_one`, `fn_share_p_minus_one`,
+  … as for the key shares above). The DH premaster secret drops its leading zero bytes (RFC 5246
+  §8.1.2).
+- **RSA.** `fn_rsa_encrypt_premaster_variant12(premaster, key, padding)` encrypts a malformed block
+  (`RsaPadding`: `fn_rsa_padding_bad_first_byte`, `_bad_block_type`, `_no_separator`,
+  `_short_padding`, `_premaster_47`, `_premaster_49`, `_empty_premaster`). The decryption of the
+  provider rejects implicitly (`rsa_pkcs1_decrypt`: a malformed block gives a deterministic
+  pseudo-message, not an error, as RFC 5246 §7.4.7.1 asks of a server); `fn_rsa_decrypt_premaster12`
+  is an error only when the message is not 48 bytes. It is `[no_gen]` (in `ignore_eval`): only a
+  ciphertext made for the key given decrypts to 48 bytes, which random terms never build.
+- **The master secret**: `fn_master_secret12(premaster, client_random, server_random, suite)` or,
+  with the extended master secret, `fn_extended_master_secret12(premaster, session_hash, suite)`,
+  the session hash being the transcript up to the ClientKeyExchange (RFC 7627 §4). Both have the
+  same type: a mutation swaps one for the other.
+- **Its uses.** `fn_record_keys12_of(master, client_random, server_random, client, suite)` gives the
+  keys of a writer (`fn_protect_record` protects a record with them); `fn_open_record12(message,
+  keys, seq)` opens a record of the opposite writer (`[no_gen]`, as `fn_decrypt12`);
+  `fn_client_verify_data12` and `fn_server_verify_data12(master, transcript, suite)` the
+  `verify_data` of the Finished messages.
+
+The former symbols compute through this chain and give the same bytes:
+`fn_client_sign_transcript`, `fn_server_sign_transcript`, `fn_record_keys12` and `fn_decrypt12` are
+the ECDHE premaster secret (`ecdhe_master_secret12`), then the symbols above (the test
+`former_symbols_compute_through_the_chain`; the traces of the corpora and of the catalogue give the
+same execution, measured before and after).
+
+### Adding a TLS 1.2 key exchange
+
+1. The codec of its messages (`rustls/msgs/handshake.rs`): a variant at the end of
+   `ServerKeyExchangePayload`, the body of its ClientKeyExchange.
+2. Its premaster secret as a symbol (`fn_kx12.rs`), from the values each side has (decoded from
+   the messages by `[opaque]` symbols), and its constants; nothing else changes: the master secret
+   and its uses take any premaster secret.
+3. Its suites in `crypto_tables.rs` (`SUITES`) and in `config/tables.rs` (`CIPHER_SUITES_TLS12`), so
+   that the agents can be configured with them.
+4. A capability `kx_<name>` per builder that has it, and its seeds (`tls/seeds_kx12.rs`: the enum
+   `Kx12`, the builders of the three roles).
+
 ## Agility
 
 Changing a suite, a group or a scheme in a term keeps the messages valid when it changes
