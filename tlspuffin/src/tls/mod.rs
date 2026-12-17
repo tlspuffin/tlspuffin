@@ -281,8 +281,11 @@ define_signature!(
     fn_signature_algorithms_cert_cert_req_extension
     fn_certificate_authorities_client_extension
     fn_certificate_authorities_cert_req_extension
-    fn_distinguished_names_new [list]
-    fn_distinguished_names_append [list]
+    // not [list]: a [list] symbol's value encodes as the concatenation of its elements (puffin
+    // finds a payload in it by that), and DistinguishedNames has a length prefix, which an append
+    // changes: the names it appends to are not in its encoding, hence [opaque]
+    fn_distinguished_names_new
+    fn_distinguished_names_append [opaque]
     fn_key_share_deterministic
     fn_key_share_server [get]
     fn_key_share_extension_make
