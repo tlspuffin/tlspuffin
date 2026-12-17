@@ -516,6 +516,13 @@ pub struct HandshakeDone {
     /// Whether the TLS 1.2 handshake used the extended master secret (RFC 7627).
     #[comparable_ignore]
     pub extended_master_secret: Option<bool>,
+    /// Whether the CBC records of the TLS 1.2 connection are encrypt-then-MAC (RFC 7366).
+    #[comparable_ignore]
+    pub encrypt_then_mac: Option<bool>,
+    /// The length of the MAC of the TLS 1.2 records the agent sends: 0 for an AEAD suite, 10 for
+    /// a truncated MAC (RFC 6066 §7).
+    #[comparable_ignore]
+    pub mac_length: Option<u8>,
 }
 dummy_extract_knowledge_codec!(TLSProtocolTypes, HandshakeDone);
 
@@ -602,6 +609,9 @@ impl HandshakeDone {
                 .then_some(claim.max_fragment_length),
             extended_master_secret: has(F::CLAIM_FIELD_EXTENDED_MASTER_SECRET)
                 .then_some(claim.extended_master_secret != 0),
+            encrypt_then_mac: has(F::CLAIM_FIELD_ENCRYPT_THEN_MAC)
+                .then_some(claim.encrypt_then_mac != 0),
+            mac_length: has(F::CLAIM_FIELD_MAC_LENGTH).then_some(claim.mac_length),
         }
     }
 }

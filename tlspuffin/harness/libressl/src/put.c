@@ -794,6 +794,18 @@ static void fill_done_claim(AGENT agent, struct Claim *claim)
     else if (claim->version.data == CLAIM_TLS_VERSION_V1_2 && SSL_get_session(ssl) != NULL)
     {
         present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MASTER_SECRET_12);
+        // LibreSSL implements no encrypt-then-MAC (RFC 7366) and no truncated MAC: the MAC of the
+        // suite's HMAC, none for an AEAD
+        claim->encrypt_then_mac = 0;
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_ENCRYPT_THEN_MAC);
+        const SSL_CIPHER *cipher = SSL_get_current_cipher(ssl);
+        if (cipher != NULL)
+        {
+            int nid = SSL_CIPHER_get_digest_nid(cipher);
+            const EVP_MD *md = nid == NID_undef ? NULL : EVP_get_digestbynid(nid);
+            claim->mac_length = md == NULL ? 0 : (uint8_t)EVP_MD_size(md);
+            present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MAC_LENGTH);
+        }
     }
 
     // LibreSSL implements no max_fragment_length (RFC 6066 §4): it never negotiates one

@@ -901,6 +901,22 @@ static void fill_done_claim(AGENT agent, struct Claim *claim)
         claim->extended_master_secret = ssl->options.haveEMS ? 1 : 0;
         present |= CLAIM_FIELD_BIT(CLAIM_FIELD_EXTENDED_MASTER_SECRET);
 #endif
+        // the record protection: encrypt-then-MAC (RFC 7366; SetCipherSpecs clears it for a suite
+        // that is no block one), and the MAC of the records, truncated to 10 bytes (RFC 6066 §7)
+        // for a suite that is no AEAD one
+        claim->encrypt_then_mac = 0;
+#if defined(HAVE_ENCRYPT_THEN_MAC) && !defined(WOLFSSL_AEAD_ONLY)
+        claim->encrypt_then_mac = ssl->options.encThenMac ? 1 : 0;
+#endif
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_ENCRYPT_THEN_MAC);
+        claim->mac_length = ssl->specs.cipher_type == aead ? 0 : ssl->specs.hash_size;
+#ifdef HAVE_TRUNCATED_HMAC
+        if (ssl->truncated_hmac && ssl->specs.cipher_type != aead)
+        {
+            claim->mac_length = TRUNCATED_HMAC_SZ;
+        }
+#endif
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MAC_LENGTH);
     }
 
     // the maximum fragment length that applies (RFC 6066 §4; wolfSSL also knows 2^8 and 2^13),

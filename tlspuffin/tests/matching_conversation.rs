@@ -503,6 +503,8 @@ fn fields(done: &HandshakeDone) -> BTreeSet<&'static str> {
     add(done.master_secret_12.is_some(), "master_12");
     add(done.max_fragment_length.is_some(), "max_fragment_length");
     add(done.extended_master_secret.is_some(), "ems");
+    add(done.encrypt_then_mac.is_some(), "etm");
+    add(done.mac_length.is_some(), "mac_length");
     fields
 }
 
@@ -547,7 +549,9 @@ fn expected_fields(put: &str, tls13: bool, role: AgentType) -> BTreeSet<&'static
             "resumption",
         ]);
     } else {
-        fields.insert("master_12");
+        // the record protection of TLS 1.2: every harness tells it (BoringSSL and LibreSSL
+        // encrypt-then-MAC 0, they implement none)
+        fields.extend(["master_12", "etm", "mac_length"]);
     }
     // whether a TLS 1.2 handshake used the extended master secret: where the PUT has it
     if !tls13 && supports(put, "extended_master_secret") {
@@ -726,6 +730,28 @@ fn other_extended_master_secret(d: &mut HandshakeDone) -> bool {
     }
 }
 
+/// The other value of encrypt-then-MAC than the one told.
+fn other_encrypt_then_mac(d: &mut HandshakeDone) -> bool {
+    match &mut d.encrypt_then_mac {
+        Some(etm) => {
+            *etm = !*etm;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Another MAC length than the one told: that of HMAC-SHA1 for none, none for one.
+fn other_mac_length(d: &mut HandshakeDone) -> bool {
+    match &mut d.mac_length {
+        Some(m) => {
+            *m = if *m == 0 { 20 } else { 0 };
+            true
+        }
+        None => false,
+    }
+}
+
 /// Another maximum fragment length than the one told: none for one, 2^9 for none.
 fn other_max_fragment_length(d: &mut HandshakeDone) -> bool {
     match &mut d.max_fragment_length {
@@ -738,6 +764,39 @@ fn other_max_fragment_length(d: &mut HandshakeDone) -> bool {
 }
 
 const CHANGES: &[Change] = &[
+    Change {
+        name: "encrypt-then-MAC of the server",
+        agent: 1,
+        seeds: TLS12,
+        change: other_encrypt_then_mac,
+        violation: "Mismatching encrypt-then-MAC",
+        unless: None,
+        other_tells: Some(|d| d.encrypt_then_mac.is_some()),
+    },
+    Change {
+        name: "MAC length of the server",
+        agent: 1,
+        seeds: TLS12,
+        change: other_mac_length,
+        violation: "Mismatching MAC lengths",
+        unless: None,
+        other_tells: Some(|d| d.mac_length.is_some()),
+    },
+    Change {
+        name: "truncated MAC of a client that did not ask for it",
+        agent: 0,
+        seeds: TLS12,
+        change: |d| match d.mac_length {
+            Some(_) => {
+                d.mac_length = Some(10);
+                true
+            }
+            None => false,
+        },
+        violation: "Truncated MAC not asked for",
+        unless: None,
+        other_tells: None,
+    },
     Change {
         name: "extended master secret of the server",
         agent: 1,

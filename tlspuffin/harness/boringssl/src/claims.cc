@@ -429,6 +429,18 @@ extern "C" void boringssl_fill_done_claim(void *agent_opaque, Claim *claim)
         // the extended master secret (RFC 7627), of the session a resumed handshake resumes
         claim->extended_master_secret = SSL_get_extms_support(ssl) ? 1 : 0;
         present |= CLAIM_FIELD_BIT(CLAIM_FIELD_EXTENDED_MASTER_SECRET);
+        // BoringSSL implements no encrypt-then-MAC (RFC 7366) and no truncated MAC: the MAC of
+        // the suite's HMAC, none for an AEAD
+        claim->encrypt_then_mac = 0;
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_ENCRYPT_THEN_MAC);
+        const SSL_CIPHER *cipher = SSL_get_current_cipher(ssl);
+        if (cipher != NULL)
+        {
+            int nid = SSL_CIPHER_get_digest_nid(cipher);
+            const EVP_MD *md = nid == NID_undef ? NULL : EVP_get_digestbynid(nid);
+            claim->mac_length = md == NULL ? 0 : (uint8_t)EVP_MD_size(md);
+            present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MAC_LENGTH);
+        }
     }
 
     // BoringSSL implements no max_fragment_length (RFC 6066 §4): it never negotiates one

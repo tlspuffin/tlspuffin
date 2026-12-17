@@ -395,6 +395,17 @@ void puffin_fill_done_claim(SSL *s, Claim *claim)
         // handshake resumes
         claim->extended_master_secret = (sc->session->flags & SSL_SESS_FLAG_EXTMS) != 0;
         present |= CLAIM_FIELD_BIT(CLAIM_FIELD_EXTENDED_MASTER_SECRET);
+        // the record protection (RFC 7366: encrypt-then-MAC of the records this agent writes, a
+        // flag of the connection, renegotiated in each handshake; no truncated MAC in OpenSSL)
+        claim->encrypt_then_mac = (PUFFIN_S3(sc).flags & TLS1_FLAGS_ENCRYPT_THEN_MAC_WRITE) != 0;
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_ENCRYPT_THEN_MAC);
+        if (cipher != NULL)
+        {
+            int nid = SSL_CIPHER_get_digest_nid(cipher);
+            const EVP_MD *md = nid == NID_undef ? NULL : EVP_get_digestbynid(nid);
+            claim->mac_length = md == NULL ? 0 : (uint8_t)EVP_MD_size(md);
+            present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MAC_LENGTH);
+        }
     }
 
     claim->present = present;
