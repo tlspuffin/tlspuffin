@@ -390,6 +390,14 @@ define_signature!(
     fn_application_keys13 [opaque]
     fn_record_keys12 [opaque]
     fn_protect_record [opaque]
+    fn_protect_record_flawed [opaque]
+    fn_record_flaw_none
+    fn_record_flaw_padding_byte
+    fn_record_flaw_padding_length
+    fn_record_flaw_mac
+    fn_record_flaw_not_block_aligned
+    fn_record_flaw_too_short
+    fn_record_flaw_empty
     fn_max_fragment_length_bytes [opaque]
     fn_content_type_invalid
     fn_content_type_change_cipher_spec

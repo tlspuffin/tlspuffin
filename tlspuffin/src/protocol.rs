@@ -26,7 +26,7 @@ use crate::query::TlsQueryMatcher;
 use crate::tls::fn_impl::fn_key_share::{KeyShareIndex, KeyShareVariant};
 use crate::tls::fn_impl::fn_kx12::{DhParams, MasterSecret12, PreMasterSecret12, RsaPadding};
 use crate::tls::fn_impl::fn_record::{
-    messages_of_records, FragmentLength, MacLength, MacOrder, RecordKeys, RecordPadding,
+    messages_of_records, FragmentLength, MacLength, MacOrder, RecordFlaw, RecordKeys, RecordPadding,
 };
 use crate::tls::fn_impl::{
     fn_decrypt_handshake_flight_with_secret, fn_false, fn_finished_get_cipher,
@@ -343,6 +343,7 @@ atom_extract_knowledge!(TLSProtocolTypes, FragmentLength);
 atom_extract_knowledge!(TLSProtocolTypes, RecordPadding);
 atom_extract_knowledge!(TLSProtocolTypes, MacOrder);
 atom_extract_knowledge!(TLSProtocolTypes, MacLength);
+atom_extract_knowledge!(TLSProtocolTypes, RecordFlaw);
 atom_extract_knowledge!(TLSProtocolTypes, KeyShareVariant);
 atom_extract_knowledge!(TLSProtocolTypes, KeyShareIndex);
 atom_extract_knowledge!(TLSProtocolTypes, PreMasterSecret12);

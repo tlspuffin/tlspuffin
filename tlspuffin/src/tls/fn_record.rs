@@ -36,7 +36,8 @@ use crate::tls::rustls::msgs::enums::{
 use crate::tls::rustls::msgs::handshake::{HandshakeMessagePayload, Random};
 use crate::tls::rustls::msgs::message::{Message, MessagePayload, OpaqueMessage, PlainMessage};
 use crate::tls::rustls::tls12::record::TRUNCATED_MAC_LEN;
-use crate::tls::rustls::tls12::{ConnectionSecrets, DirectionKeys, RecordFlaw, RecordMode};
+pub use crate::tls::rustls::tls12::RecordFlaw;
+use crate::tls::rustls::tls12::{ConnectionSecrets, DirectionKeys, RecordMode};
 use crate::tls::rustls::tls13;
 
 // ----
@@ -296,6 +297,17 @@ constants! { MacOrder:
 constants! { MacLength:
     fn_mac_length_full => MacLength::Full,
     fn_mac_length_truncated => MacLength::Truncated,
+}
+
+// The flaws of a protected record (RecordFlaw): see fn_protect_record_flawed
+constants! { RecordFlaw:
+    fn_record_flaw_none => RecordFlaw::None,
+    fn_record_flaw_padding_byte => RecordFlaw::PaddingByte,
+    fn_record_flaw_padding_length => RecordFlaw::PaddingLength,
+    fn_record_flaw_mac => RecordFlaw::Mac,
+    fn_record_flaw_not_block_aligned => RecordFlaw::NotBlockAligned,
+    fn_record_flaw_too_short => RecordFlaw::TooShort,
+    fn_record_flaw_empty => RecordFlaw::Empty,
 }
 
 constants! { MaxFragmentLength:
@@ -720,6 +732,24 @@ pub fn fn_protect_record(
     sequence: &u64,
 ) -> Result<OpaqueMessage, FnError> {
     protect_record(inner, *outer, padding.0, keys, *sequence)
+}
+
+/// [`fn_protect_record`] with the flaw `flaw` (RFC 5246 §6.2.3, RFC 7366 §3): a padding byte that
+/// is not the padding length, a padding length longer than the record, a flipped bit in the MAC or
+/// the AEAD tag, a ciphertext that is not a whole number of blocks, a fragment too short for the
+/// protection, an empty fragment ([`RecordFlaw`]). Every flaw but the MAC's keeps a MAC computed
+/// over what it protects: a receiver finds it at the step the flaw names. A flaw that does not
+/// apply to the protection (a padding in an AEAD or NULL record) leaves the record well formed;
+/// TLS 1.3 records are AEAD records.
+pub fn fn_protect_record_flawed(
+    inner: &OpaqueMessage,
+    outer: &ContentType,
+    padding: &RecordPadding,
+    keys: &RecordKeys,
+    sequence: &u64,
+    flaw: &RecordFlaw,
+) -> Result<OpaqueMessage, FnError> {
+    protect_record_flawed(inner, *outer, padding.0, keys, *sequence, *flaw)
 }
 
 pub(crate) fn protect_record(
@@ -1523,6 +1553,108 @@ mod tests {
             fn_record_mode12(&keys13, &MacOrder::EncryptThenMac, &MacLength::Truncated).unwrap(),
             keys13
         );
+    }
+
+    /// Each flaw makes the peer refuse the record at the step it names, in every record protection
+    /// and mode; a flaw that does not apply leaves the record well formed.
+    #[test]
+    fn each_flaw_fails_at_its_step() {
+        use crate::tls::rustls::tls12::OpenError;
+        let suites = [
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8,
+            CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384,
+            CipherSuite::TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA,
+            CipherSuite::TLS_ECDHE_RSA_WITH_NULL_SHA,
+        ];
+        for suite in suites {
+            let cbc = matches!(
+                SuiteParams::tls12(&suite).unwrap().cipher,
+                RecordCipher::Block { .. }
+            );
+            for (etm, truncated) in [(false, false), (true, false), (false, true), (true, true)] {
+                let keys = keys12(suite, true, etm, truncated);
+                let reader = keys.tls12_write_keys().unwrap();
+                for len in [0, 5, 300] {
+                    for flaw in RecordFlaw::ALL {
+                        let protected = fn_protect_record_flawed(
+                            &record(ContentType::Handshake, &vec![3; len]),
+                            &ContentType::Handshake,
+                            &RecordPadding(0),
+                            &keys,
+                            &4,
+                            &flaw,
+                        )
+                        .unwrap();
+                        let expected = match flaw {
+                            RecordFlaw::None => None,
+                            RecordFlaw::PaddingByte | RecordFlaw::PaddingLength if cbc => {
+                                Some(OpenError::Padding)
+                            }
+                            RecordFlaw::NotBlockAligned if cbc => Some(OpenError::Alignment),
+                            RecordFlaw::PaddingByte
+                            | RecordFlaw::PaddingLength
+                            | RecordFlaw::NotBlockAligned => None,
+                            RecordFlaw::Mac => Some(OpenError::Mac),
+                            RecordFlaw::TooShort | RecordFlaw::Empty => Some(OpenError::Length),
+                        };
+                        assert_eq!(
+                            reader.open(protected.clone(), 4).err(),
+                            expected,
+                            "{suite:?} {etm} {truncated} {len} {flaw:?}"
+                        );
+                        if flaw == RecordFlaw::Empty {
+                            assert!(protected.payload.0.is_empty());
+                        }
+                        // MAC-then-encrypt: the MAC of a bad padding holds
+                        if cbc && !etm && flaw == RecordFlaw::PaddingByte {
+                            let RecordCipher::Block { cipher, mac } = reader.cipher else {
+                                unreachable!()
+                            };
+                            let body = &protected.payload.0;
+                            let block = cipher.block_len();
+                            let plain = cipher
+                                .cbc_decrypt(&reader.key, &body[..block], &body[block..])
+                                .unwrap();
+                            let mac_len = if truncated { 10 } else { mac.output_len() };
+                            let mut header = 4u64.to_be_bytes().to_vec();
+                            header.extend_from_slice(&[22, 3, 3, (len >> 8) as u8, len as u8]);
+                            let tag = mac.hmac(&reader.mac_key, &[&header, &plain[..len]]);
+                            assert_eq!(&plain[len..len + mac_len], &tag[..mac_len]);
+                        }
+                    }
+                }
+            }
+        }
+        // TLS 1.3: the flaws of an AEAD record
+        let keys = tls13_keys(CipherSuite::TLS13_AES_128_GCM_SHA256);
+        let RecordKeys::Tls13 { secret, .. } = &keys else {
+            unreachable!()
+        };
+        let params = SuiteParams::tls13(&CipherSuite::TLS13_AES_128_GCM_SHA256).unwrap();
+        let decrypter = tls13::derive_decrypter(&params, secret).unwrap();
+        for flaw in RecordFlaw::ALL {
+            let protected = fn_protect_record_flawed(
+                &record(ContentType::Handshake, &[1, 2, 3]),
+                &ContentType::ApplicationData,
+                &RecordPadding(0),
+                &keys,
+                &0,
+                &flaw,
+            )
+            .unwrap();
+            let fails = matches!(
+                flaw,
+                RecordFlaw::Mac | RecordFlaw::TooShort | RecordFlaw::Empty
+            );
+            assert_eq!(decrypter.decrypt(protected, 0).is_err(), fails, "{flaw:?}");
+        }
+        for flaw in RecordFlaw::ALL {
+            assert_eq!(RecordFlaw::read_bytes(&flaw.get_encoding()), Some(flaw));
+        }
+        assert_eq!(RecordFlaw::read_bytes(&[7]), None);
     }
 
     /// A decrypted record of type application_data or of an unknown type: the former reading of

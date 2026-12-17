@@ -12,7 +12,7 @@ use crate::protocol::{MessageFlight, OpaqueMessageFlight, TLSProtocolTypes};
 use crate::tls::fn_impl::fn_key_share::{KeyShareIndex, KeyShareVariant};
 use crate::tls::fn_impl::fn_kx12::{DhParams, MasterSecret12, PreMasterSecret12, RsaPadding};
 use crate::tls::fn_impl::fn_record::{
-    FragmentLength, MacLength, MacOrder, RecordKeys, RecordPadding,
+    FragmentLength, MacLength, MacOrder, RecordFlaw, RecordKeys, RecordPadding,
 };
 use crate::tls::rustls::error::Error;
 use crate::tls::rustls::hash_hs::HandshakeHash;
@@ -538,6 +538,7 @@ pub fn try_read_bytes(
         RecordPadding,
         MacOrder,
         MacLength,
+        RecordFlaw,
         RecordKeys,
         MaxFragmentLength,
         Identity,
