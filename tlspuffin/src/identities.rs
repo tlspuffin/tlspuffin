@@ -399,6 +399,21 @@ pub fn certificate_of_key_symbol(name: &str) -> Option<&'static PEMDER> {
 /// The subject of a DER certificate (its Name, DER), from `tbsCertificate` (RFC 5280 §4.1).
 #[must_use]
 pub fn subject_of(certificate: &[u8]) -> Option<&[u8]> {
+    tbs_field(certificate, 3).filter(|name| name.first() == Some(&0x30))
+}
+
+/// The public key of a DER certificate (its SubjectPublicKeyInfo, DER), from `tbsCertificate`
+/// (RFC 5280 §4.1): the key a TLS 1.2 RSA key exchange encrypts its premaster secret with (RFC
+/// 5246 §7.4.7.1).
+#[must_use]
+pub fn public_key_of(certificate: &[u8]) -> Option<&[u8]> {
+    tbs_field(certificate, 4).filter(|spki| spki.first() == Some(&0x30))
+}
+
+/// The field of `tbsCertificate` (DER) after its optional `version` and `index + 1` other fields:
+/// 3 the subject, 4 the subjectPublicKeyInfo (RFC 5280 §4.1); none if the certificate does not
+/// parse that far.
+fn tbs_field(certificate: &[u8], index: usize) -> Option<&[u8]> {
     // the header of a DER element at `at`: (start of its content, end of the element)
     fn element(der: &[u8], at: usize) -> Option<(usize, usize)> {
         let first = *der.get(at + 1)?;
@@ -421,15 +436,16 @@ pub fn subject_of(certificate: &[u8]) -> Option<&[u8]> {
     }
     let (certificate_content, _) = element(certificate, 0)?;
     let (mut at, tbs_end) = element(certificate, certificate_content)?;
-    // [0] version (optional), serialNumber, signature, issuer, validity, subject
+    // [0] version (optional), serialNumber, signature, issuer, validity, subject,
+    // subjectPublicKeyInfo
     if *certificate.get(at)? == 0xa0 {
         at = element(certificate, at)?.1;
     }
-    for _ in 0..4 {
+    for _ in 0..index + 1 {
         at = element(certificate, at)?.1;
     }
-    let (_, subject_end) = element(certificate, at)?;
-    (subject_end <= tbs_end && *certificate.get(at)? == 0x30).then(|| &certificate[at..subject_end])
+    let (_, end) = element(certificate, at)?;
+    (end <= tbs_end).then(|| &certificate[at..end])
 }
 
 #[cfg(test)]

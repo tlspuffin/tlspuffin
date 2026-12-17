@@ -25,7 +25,8 @@ use crate::put_registry::tls_registry;
 use crate::tls::fn_impl::{
     fn_certificate_transcript, fn_claimed_transcript, fn_client_finished_transcript, fn_decrypt12,
     fn_decrypt_application, fn_decrypt_multiple_handshake_messages, fn_derive_psk,
-    fn_server_finished_transcript, fn_server_hello_transcript,
+    fn_open_record12, fn_rsa_decrypt_premaster12, fn_server_finished_transcript,
+    fn_server_hello_transcript,
 };
 use crate::tls::seeds::seed_successful;
 use crate::tls::TLS_SIGNATURE;
@@ -314,6 +315,11 @@ pub fn ignore_eval() -> HashSet<String> {
         fn_decrypt_application.name(),
         fn_decrypt_multiple_handshake_messages.name(),
         fn_decrypt12.name(),
+        // the same for a TLS 1.2 record: only a record protected with the keys given opens
+        fn_open_record12.name(),
+        // the same for an RSA-encrypted premaster secret: only a ciphertext made for the key
+        // given decrypts to 48 bytes
+        fn_rsa_decrypt_premaster12.name(),
     ]
     .iter()
     .map(|fn_name| fn_name.to_string())
