@@ -639,6 +639,8 @@ struct WatchDog {
     channel: Option<mpsc::Sender<()>>,
     /// Set when this watchdog's timeout expires, before its first SIGUSR1
     fired: Arc<AtomicBool>,
+    /// The thread of the watchdog, joined when it is dropped
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl WatchDog {
@@ -646,6 +648,7 @@ impl WatchDog {
         Self {
             channel: None,
             fired: Arc::new(AtomicBool::new(false)),
+            thread: None,
         }
     }
 
@@ -665,7 +668,7 @@ impl WatchDog {
         self.channel = Some(send);
         let fired = self.fired.clone();
 
-        std::thread::spawn(move || {
+        self.thread = Some(std::thread::spawn(move || {
             // NOTE wait on the channel, not with a sleep: when the execution ends first, the
             // watchdog is dropped with its sender and the thread leaves without
             // signaling. A sleeping watchdog sent its SIGUSR1 anyway, which the next
@@ -687,7 +690,20 @@ impl WatchDog {
                     Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-        });
+        }));
+    }
+}
+
+impl Drop for WatchDog {
+    fn drop(&mut self) {
+        // Close the channel: the thread leaves at once (Disconnected). Then wait for it, so that
+        // the next fork() never happens while this thread is still exiting. Under ASan (LLVM 14)
+        // the allocator is not fork-safe: a child forked at that moment can inherit one of its
+        // locks and hang until its timeout.
+        self.channel.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
