@@ -144,13 +144,22 @@ in the seed corpora). A builder sets them (`set(<capability> yes)` in
 | `kx_dhe` | negotiates DHE_RSA in TLS 1.2 (`TLS_DHE_RSA_WITH_AES_128_GCM_SHA256`, …): a server needs a group, the option `dh_parameters` (wolfSSL: or an FFDHE group its client offers) | all | no (none, `main` included) | all | all |
 | `kx_rsa` | negotiates the static RSA key exchange of TLS 1.2 (`TLS_RSA_WITH_AES_128_GCM_SHA256`, …) | all | all | all | with the option `static_rsa` (on by default) |
 | `kx_dh_anon` | negotiates DH_anon in TLS 1.2 (`TLS_DH_anon_WITH_AES_*_GCM_*`), at security level 0 where the PUT has levels | all | no | all | with the option `anon` (on by default; AES-256-GCM only) |
-| `kx_ecdh_anon` | negotiates ECDH_anon in TLS 1.2 (CBC suites only: the seeds stop before the records, n° 15) | all | no | all | no (none) |
+| `kx_ecdh_anon` | negotiates ECDH_anon in TLS 1.2 (CBC suites only); its seeds need `allow_setting_tls12_ciphers` too (the oracle exempts an anonymous suite of the agent's list only) | all | no | all | no (none) |
 | `ffdhe_tls12` | negotiates the FFDHE groups of RFC 7919 in TLS 1.2: a client offers them, a server picks one its client offers | ≥ 4.0.0 | no | no | all |
 | `extended_master_secret` | uses the extended master secret (RFC 7627) and tells it in its claims | ≥ 1.1.0 | all | no (none, `openbsd/src` included) | all |
 | `allow_setting_ems` | applies a value of the option `extended_master_secret` | ≥ 3.0.0 | no (no API) | no | all |
 | `allow_disabling_ems_client`, `allow_disabling_ems` | disables it as a client, as a server | ≥ 3.0.0 (`SSL_OP_NO_EXTENDED_MASTER_SECRET`) | no | no | client: all; server: ≥ 5.9.4 |
 | `allow_requiring_ems` | requires it (`Required`) | no (no API) | no | no | ≥ 5.9.4 |
 | `allow_setting_dh_parameters` | applies the option `dh_parameters` | all | no | all | all (not `Auto`) |
+| `cipher_cbc` | negotiates the TLS 1.2 AES-CBC suites with HMAC-SHA1 and -SHA256 (RFC 5246 §6.2.3.2) | all | all (SHA-1, and of SHA-256 `TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256` only) | all | all |
+| `cipher_cbc_sha384` | … and `TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384` | all | no | all | all |
+| `cipher_3des` | negotiates the Triple DES suites (`*_3DES_EDE_CBC_SHA`) | < 1.1.1, and with the option `weak_ssl_ciphers` (on by default) | all | all | with the option `des3` (on by default) |
+| `cipher_null` | negotiates the NULL suites (RFC 5246 §6.2.3.1), at security level 0 where the PUT has levels | all | no | all | with the option `nullcipher` (on by default) |
+| `cipher_ccm12` | negotiates the TLS 1.2 AES-CCM and CCM_8 suites (RFC 6655, RFC 7251) | ≥ 1.1.1 | no | no | with the option `aesccm` (on by default) |
+| `cipher_chacha12` | negotiates the TLS 1.2 ChaCha20-Poly1305 suites (RFC 7905), ECDHE_ECDSA included | ≥ 1.1.0 | all | all | all |
+| `encrypt_then_mac` | negotiates encrypt-then-MAC (RFC 7366), offers and echoes it by default | ≥ 1.1.0 | no (none) | no (none) | all |
+| `allow_disabling_etm` | applies the option `encrypt_then_mac` | ≥ 1.1.0 | no | no | all |
+| `truncated_hmac` | negotiates the truncated MAC (RFC 6066 §7): a client asks for it with the option `truncated_hmac`, a server accepts it | no (none) | no (none) | no (none) | with the option `truncatedhmac` (on by default); from 5.5.2 its client refuses the server's answer |
 
 Measured on the builds `openssl340`, `openssl411`, `boringssl20260508`, `boringssl20261208`,
 `libressl333`, `libressl421`, `libressl441`, `wolfssl580`, `wolfssl584` and `wolfssl594` (their
@@ -192,6 +201,17 @@ the schemes a server accepts. What a PUT does with `signature_algorithms_cert` a
 extensions is in the predicates of `tls/seeds_credentials.rs`
 (`scheme_under_signature_algorithms_cert`, `refuses_an_empty_signature_algorithms_cert`,
 `refuses_empty_certificate_authorities`, `completes_with_an_unoffered_client_scheme`).
+
+The TLS 1.2 record ciphers (`cipher_*`, `encrypt_then_mac`, `allow_disabling_etm`,
+`truncated_hmac`) were measured with the seeds of `tls/seeds_record12.rs` (every cipher in every
+role, the claimed mode checked, the records and the extensions a PUT must refuse) on `openssl111k`,
+`openssl340`, `openssl411`, `boringssl20260508`, `boringssl20261208`, `libressl333`, `libressl421`,
+`wolfssl540`, `wolfssl584`, `wolfssl594` and the ASan builds of the four default versions; what a
+PUT does differently from the RFCs, by version, is the table `DEVIATIONS` of that file and the
+[record layer](../developer/record-layer). The modifiers `weak_ssl_ciphers` (OpenSSL), `des3` and
+`truncatedhmac` (wolfSSL) leave the default ClientHello as it is: measured on `openssl340` and
+`wolfssl584` with and without them (`default_client_hello12`: the same bytes on OpenSSL, the same
+suites and extensions on wolfSSL, the random and the key share aside).
 
 The TLS 1.2 key exchanges and the extended master secret (`kx_*`, `ffdhe_tls12`,
 `extended_master_secret`, `allow_*ems*`, `allow_setting_dh_parameters`) were measured with the seeds

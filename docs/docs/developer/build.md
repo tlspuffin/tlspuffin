@@ -99,6 +99,14 @@ from 5.8.0 on; from 5.9.0 on also `--enable-tls-mlkem-standalone`, without which
 TLS group). curveSM2 comes with `sm`. `no-curve448`, `no-ffdhe`, `no-brainpool` or `no-mlkem`
 builds without them.
 
+The options of the TLS 1.2 record ciphers, on by default: wolfSSL's `des3` (`--enable-des3`, and
+`--enable-des3-tls-suites` from 5.8.4 on: the Triple DES suites), `truncatedhmac`
+(`--enable-truncatedhmac`: the truncated MAC of RFC 6066 §7), with `aesccm` and `nullcipher` their
+CCM and NULL suites; OpenSSL's `weak_ssl_ciphers` (`enable-weak-ssl-ciphers`, from 1.1.0 on: the
+Triple DES suites, which 1.1.1 and later do not compile otherwise). None of them changes the
+default ClientHello of the library (measured: `default_client_hello12` in `seeds_record12.rs`).
+`no-des3`, `no-truncatedhmac` or `no-weak_ssl_ciphers` builds without them.
+
 Its options of the signature schemes, on by default: `ed25519` (`--enable-ed25519`) and `ed448`
 (`--enable-ed448`, from 4.5.0 on: 4.4.0 has the option, but its compatibility layer does not
 compile with it). Ed448 needs SHAKE256: the builder enables SHA-3 with `ed448` or `mlkem`, and

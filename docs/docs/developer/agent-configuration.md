@@ -98,6 +98,24 @@ Two options of TLS 1.2 (tags 18 and 19, `tls.h`: `TLS_EMS_*`, `TLS_DH_*`):
   ≥ 4.0.0, wolfSSL: capability `ffdhe_tls12`) picks an FFDHE group its client offers rather than
   these parameters.
 
+Two options of the TLS 1.2 records (tags 20 and 21, `tls.h`: `TLS_ETM_*`, `TLS_TRUNCATED_HMAC_*`;
+[the record layer](./record-layer)):
+
+- `encrypt_then_mac` (a choice, both roles: `Default`, `Disabled`; RFC 7366; capability
+  `allow_disabling_etm`: OpenSSL ≥ 1.1.0 with `SSL_OP_NO_ENCRYPT_THEN_MAC`, wolfSSL with
+  `wolfSSL_AllowEncryptThenMac`) keeps the library's encrypt-then-MAC or turns it off: a client
+  then does not offer it, a server does not echo it, and their CBC records are MAC-then-encrypt.
+  BoringSSL and LibreSSL implement no encrypt-then-MAC (capability `encrypt_then_mac`: OpenSSL
+  ≥ 1.1.0, wolfSSL).
+- `truncated_hmac` (a choice, client only: `Default`, `Enabled`; RFC 6066 §7; capability
+  `truncated_hmac`: wolfSSL built with the modifier `truncatedhmac`, on by default) makes a client
+  ask for a MAC truncated to 10 bytes. A wolfSSL server accepts what a client asks for: no server
+  option. The other libraries implement no truncated MAC.
+
+The claims of the end of a handshake tell the mode the agent negotiated (`encrypt_then_mac`,
+`mac_length`), and the oracle checks it against these options: encrypt-then-MAC negotiated by an
+agent that disabled it, a truncated MAC a client did not ask for.
+
 `identities` (a list of `Identity`) names the credentials of an agent, in order of preference: a
 certificate and its private key each. The harness receives those the PUT can hold
 (`identities::effective_identities`), as `TLS_CREDENTIAL_LIST credentials`, and the library chooses
