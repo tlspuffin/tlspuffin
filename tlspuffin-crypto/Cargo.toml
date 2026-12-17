@@ -26,6 +26,8 @@ sm3 = "0.5"
 hmac = "0.13"
 aead = "0.6"
 aes = "0.9"
+# Triple DES, the block cipher of the TLS 1.2 suites *_3DES_EDE_CBC_SHA (blocks of 8 bytes)
+des = "0.9"
 aes-gcm = "0.11"
 ccm = "0.6"
 chacha20poly1305 = "0.11"

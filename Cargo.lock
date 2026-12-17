@@ -1215,6 +1215,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "des"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "916a94e407b54f9034d71dd748234cd1e516ced6284009906ae246f177eafe5a"
+dependencies = [
+ "cipher 0.5.2",
+]
+
+[[package]]
 name = "destructure_traitobject"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4008,6 +4017,7 @@ dependencies = [
  "chacha20poly1305",
  "cipher 0.5.2",
  "crypto-bigint 0.7.12",
+ "des",
  "ecdsa 0.17.1",
  "ed25519-dalek",
  "ed448-goldilocks",
