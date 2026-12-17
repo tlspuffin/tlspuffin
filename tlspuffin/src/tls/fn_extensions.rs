@@ -181,8 +181,13 @@ nyi_fn! {
 nyi_fn! {
     /// TrustedCAKeys => 0x0003,
 }
-nyi_fn! {
-    /// TruncatedHMAC => 0x0004,
+/// TruncatedHMAC => 0x0004 (RFC 6066 §7): the client asks for a MAC truncated to 80 bits.
+pub fn fn_truncated_hmac_extension() -> Result<ClientExtension, FnError> {
+    Ok(ClientExtension::TruncatedHmac)
+}
+/// The server's echo of `truncated_hmac` (RFC 6066 §7).
+pub fn fn_truncated_hmac_server_extension() -> Result<ServerExtension, FnError> {
+    Ok(ServerExtension::TruncatedHmac)
 }
 /// StatusRequest => 0x0005,
 pub fn fn_status_request_extension(
@@ -441,8 +446,13 @@ nyi_fn! {
 nyi_fn! {
     /// Padding => 0x0015,
 }
-nyi_fn! {
-    /// encrypt_then_mac => 0x0016,
+/// encrypt_then_mac => 0x0016 (RFC 7366 §2): the client asks for encrypt-then-MAC.
+pub fn fn_encrypt_then_mac_extension() -> Result<ClientExtension, FnError> {
+    Ok(ClientExtension::EncryptThenMac)
+}
+/// The server's echo of `encrypt_then_mac`: its CBC records are encrypt-then-MAC (RFC 7366 §2).
+pub fn fn_encrypt_then_mac_server_extension() -> Result<ServerExtension, FnError> {
+    Ok(ServerExtension::EncryptThenMac)
 }
 /// ExtendedMasterSecret => 0x0017,
 pub fn fn_extended_master_secret_extension() -> Result<ClientExtension, FnError> {

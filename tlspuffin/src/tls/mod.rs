@@ -254,6 +254,10 @@ define_signature!(
     fn_signed_certificate_timestamp_certificate_extension
     fn_extended_master_secret_extension
     fn_extended_master_secret_server_extension
+    fn_encrypt_then_mac_extension
+    fn_encrypt_then_mac_server_extension
+    fn_truncated_hmac_extension
+    fn_truncated_hmac_server_extension
     fn_session_ticket_request_extension
     fn_session_ticket_offer_extension
     fn_session_ticket_server_extension

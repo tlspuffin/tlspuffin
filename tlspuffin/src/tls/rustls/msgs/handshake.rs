@@ -663,6 +663,11 @@ pub enum ClientExtension {
     MaxFragmentLength(MaxFragmentLength),
     /// RFC 9846 §4.3.4: the certificate authorities a client accepts.
     CertificateAuthorities(DistinguishedNames),
+    /// RFC 7366 §2: the client asks for encrypt-then-MAC (an empty body; another body is
+    /// `Unknown`).
+    EncryptThenMac,
+    /// RFC 6066 §7: the client asks for a MAC truncated to 80 bits (an empty body).
+    TruncatedHmac,
 }
 
 impl ClientExtension {
@@ -690,6 +695,8 @@ impl ClientExtension {
             Self::Unknown(ref r) => r.typ,
             Self::MaxFragmentLength(_) => ExtensionType::MaxFragmentLength,
             Self::CertificateAuthorities(_) => ExtensionType::CertificateAuthorities,
+            Self::EncryptThenMac => ExtensionType::EncryptThenMac,
+            Self::TruncatedHmac => ExtensionType::TruncatedHMAC,
         }
     }
 }
@@ -707,7 +714,9 @@ impl codec::Codec for ClientExtension {
             Self::SessionTicket(ClientSessionTicket::Request)
             | Self::ExtendedMasterSecretRequest
             | Self::SignedCertificateTimestampRequest
-            | Self::EarlyData => {}
+            | Self::EarlyData
+            | Self::EncryptThenMac
+            | Self::TruncatedHmac => {}
             Self::SessionTicket(ClientSessionTicket::Offer(ref r)) => r.encode(&mut sub),
             Self::Protocols(ref r) => r.encode(&mut sub),
             Self::SupportedVersions(ref r) => r.encode(&mut sub),
@@ -796,6 +805,8 @@ impl codec::Codec for ClientExtension {
             ExtensionType::MaxFragmentLength if sub.left() == 1 => {
                 Self::MaxFragmentLength(MaxFragmentLength::read(&mut sub)?)
             }
+            ExtensionType::EncryptThenMac if !sub.any_left() => Self::EncryptThenMac,
+            ExtensionType::TruncatedHMAC if !sub.any_left() => Self::TruncatedHmac,
             _ => Self::Unknown(UnknownExtension::read(typ, &mut sub)),
         };
 
@@ -868,6 +879,10 @@ pub enum ServerExtension {
     /// the client must not act upon before the end of the handshake. Its preferences are its
     /// own: ignored by the comparisons, as the point formats.
     NamedGroups(#[comparable_ignore] NamedGroups),
+    /// RFC 7366 §2: the server uses encrypt-then-MAC (an empty body; another body is `Unknown`).
+    EncryptThenMac,
+    /// RFC 6066 §7: the server truncates the MAC to 80 bits (an empty body).
+    TruncatedHmac,
 }
 
 impl ServerExtension {
@@ -890,6 +905,8 @@ impl ServerExtension {
             Self::Unknown(ref r) => r.typ,
             Self::MaxFragmentLength(_) => ExtensionType::MaxFragmentLength,
             Self::NamedGroups(_) => ExtensionType::EllipticCurves,
+            Self::EncryptThenMac => ExtensionType::EncryptThenMac,
+            Self::TruncatedHmac => ExtensionType::TruncatedHMAC,
         }
     }
 }
@@ -905,7 +922,9 @@ impl codec::Codec for ServerExtension {
             | Self::SessionTicketAck
             | Self::ExtendedMasterSecretAck
             | Self::CertificateStatusAck
-            | Self::EarlyData => {}
+            | Self::EarlyData
+            | Self::EncryptThenMac
+            | Self::TruncatedHmac => {}
             Self::RenegotiationInfo(ref r) => r.encode(&mut sub),
             Self::Protocols(ref r) => r.encode(&mut sub),
             Self::KeyShare(ref r) => r.encode(&mut sub),
@@ -960,6 +979,8 @@ impl codec::Codec for ServerExtension {
                 Self::TransportParametersDraft(sub.rest().to_vec())
             }
             ExtensionType::EarlyData => Self::EarlyData,
+            ExtensionType::EncryptThenMac if !sub.any_left() => Self::EncryptThenMac,
+            ExtensionType::TruncatedHMAC if !sub.any_left() => Self::TruncatedHmac,
             _ => Self::Unknown(UnknownExtension::read(typ, &mut sub)),
         };
 
@@ -1390,11 +1411,14 @@ pub struct ServerHelloPayload {
             // implementation choice, not a protocol bug:
             //  - RenegotiationInfo: optional in TLS 1.2 renegotiation
             //  - ExtendedMasterSecretAck: optional TLS 1.2 extension (RFC 7627)
+            //  - EncryptThenMac: optional TLS 1.2 extension (RFC 7366), which BoringSSL and
+            //    LibreSSL do not implement
             ext.0 = ext.0
                     .into_iter()
                     .filter(|x|!matches!(x,
                         ServerExtension::RenegotiationInfo(_)
-                        | ServerExtension::ExtendedMasterSecretAck))
+                        | ServerExtension::ExtendedMasterSecretAck
+                        | ServerExtension::EncryptThenMac))
                     .collect();
             ext.0.sort_by(puffin::codec::compare_encoding);
             ext
