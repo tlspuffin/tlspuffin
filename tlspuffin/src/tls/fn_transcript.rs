@@ -106,6 +106,12 @@ pub fn fn_transcript_point_client_finished() -> Result<TranscriptPoint, FnError>
     Ok(TranscriptPoint::ClientFinished)
 }
 
+/// The session hash of TLS 1.2 (RFC 7627 §3), up to the ClientKeyExchange: what
+/// `fn_extended_master_secret12` hashes.
+pub fn fn_transcript_point_client_key_exchange() -> Result<TranscriptPoint, FnError> {
+    Ok(TranscriptPoint::ClientKeyExchange)
+}
+
 /// This function is meant to be used in post-execution decryption recipes but not by the attacker
 pub fn fn_finished_get_cipher(claim: &Finished) -> Result<CipherSuite, FnError> {
     Ok(CipherSuite::from(claim.chosen_cipher))

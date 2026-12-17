@@ -541,6 +541,7 @@ define_signature!(
     fn_transcript_point_certificate_verify
     fn_transcript_point_server_finished
     fn_transcript_point_client_finished
+    fn_transcript_point_client_key_exchange
     // certificate functions; deprecated: the seeds, traces and witnesses use them, the fuzzer
     // introduces fn_cert_of_id and fn_key_of_id instead (`no_mutate`)
     fn_bob_cert [no_mutate]

@@ -729,7 +729,9 @@ static void fill_done_claim(AGENT agent, struct Claim *claim)
 
     // the group of the key exchange of this handshake: none for an abbreviated TLS 1.2 handshake
     // or a key exchange without (EC)DHE (a client keeps the key share of its ClientHello); a DHE
-    // key share with explicit parameters has no group
+    // key share with explicit parameters has no group (tls_key_share_group 0: the bit is left
+    // unset, LibreSSL negotiates no group of RFC 7919). No extended master secret: LibreSSL
+    // implements none, the bit is left unset
     bool ephemeral = hs->cipher != NULL && (hs->cipher->algorithm_mkey & (SSL_kECDHE | SSL_kDHE));
     if (claim->version.data == CLAIM_TLS_VERSION_V1_2 && (resumed || !ephemeral))
     {
@@ -1020,6 +1022,9 @@ static void libressl_msg_callback(int write_p,
         case 0x0f: // CertificateVerify
             ENQUEUE_CLAIM(agent, CLAIM_CERTIFICATE_VERIFY);
             break;
+        // no ClientKeyExchange: the session hash of TLS 1.2 (CLAIM_TRANSCRIPT_CH_CKE) is claimed in
+        // a handshake of the extended master secret only (RFC 7627), which LibreSSL implements in
+        // no version
         case 0x14: // Finished (from peer)
             if (agent->descriptor.role == CLIENT)
             {

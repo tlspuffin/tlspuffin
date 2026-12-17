@@ -234,6 +234,92 @@ RESULT openssl_progress(AGENT agent)
     return result;
 }
 
+#ifdef HAS_CLAIMS
+// The code point of the group of RFC 7919 of the DH key <key> (its p and g), 0 if it is none.
+static uint16_t openssl_ffdhe_group_of(EVP_PKEY *key)
+{
+    if (key == NULL || EVP_PKEY_base_id(key) != EVP_PKEY_DH)
+    {
+        return 0;
+    }
+    uint16_t group = 0;
+    BIGNUM *p = NULL;
+    BIGNUM *g = NULL;
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    if (EVP_PKEY_get_bn_param(key, OSSL_PKEY_PARAM_FFC_P, &p) != 1 ||
+        EVP_PKEY_get_bn_param(key, OSSL_PKEY_PARAM_FFC_G, &g) != 1)
+    {
+        BN_free(p);
+        BN_free(g);
+        return 0;
+    }
+    const BIGNUM *cp = p;
+    const BIGNUM *cg = g;
+#else
+    const DH *dh = EVP_PKEY_get0_DH(key);
+    const BIGNUM *cp = NULL;
+    const BIGNUM *cg = NULL;
+    if (dh == NULL)
+    {
+        return 0;
+    }
+    DH_get0_pqg(dh, &cp, NULL, &cg);
+#endif
+    uint8_t pb[1024];
+    uint8_t gb[16];
+    if (cp != NULL && cg != NULL && BN_num_bytes(cp) <= (int)sizeof(pb) &&
+        BN_num_bytes(cg) <= (int)sizeof(gb))
+    {
+        size_t pl = (size_t)BN_bn2bin(cp, pb);
+        size_t gl = (size_t)BN_bn2bin(cg, gb);
+        group = puffin_ffdhe_group_of(pb, pl, gb, gl);
+    }
+    BN_free(p);
+    BN_free(g);
+    return group;
+}
+
+// The group of a TLS 1.2 DHE key exchange, which OpenSSL does not keep (its session holds the
+// group of ECDHE only): the group of RFC 7919 of the server's parameters, the bit unset for a
+// group of the server's own (no code point) or when they are not known. A client reads them in
+// the key of its peer; a server, whose key is freed with the ClientKeyExchange, in its
+// configuration (dh_parameters; with TLS_DH_AUTO or none, unknown).
+static void openssl_dhe_group(AGENT agent, Claim *claim)
+{
+    const SSL_CIPHER *cipher = SSL_get_current_cipher(agent->ssl);
+    if (claim->version.data != CLAIM_TLS_VERSION_V1_2 || claim->resumed || cipher == NULL ||
+        SSL_CIPHER_get_kx_nid(cipher) != NID_kx_dhe ||
+        (claim->present & CLAIM_FIELD_BIT(CLAIM_FIELD_GROUP)) == 0 || claim->tmp_skey_group_id != 0)
+    {
+        return;
+    }
+    uint16_t group = 0;
+    if (agent->descriptor.role == CLIENT)
+    {
+        // a new reference to the server's key
+        EVP_PKEY *key = NULL;
+        if (SSL_get_server_tmp_key(agent->ssl, &key) == 1)
+        {
+            group = openssl_ffdhe_group_of(key);
+            EVP_PKEY_free(key);
+        }
+    }
+    else if (agent->descriptor.dh_parameters >= TLS_DH_FFDHE2048 &&
+             agent->descriptor.dh_parameters <= TLS_DH_FFDHE8192)
+    {
+        group = (uint16_t)(0x0100 + agent->descriptor.dh_parameters - TLS_DH_FFDHE2048);
+    }
+    if (group != 0)
+    {
+        claim->tmp_skey_group_id = group;
+    }
+    else
+    {
+        claim->present &= ~CLAIM_FIELD_BIT(CLAIM_FIELD_GROUP);
+    }
+}
+#endif
+
 // Claims the end of the handshake (CLAIM_HANDSHAKE_DONE) once, when the library says it is
 // finished: a handshake is told apart from the previous one by its randoms (a renegotiation).
 static void claim_handshake_done(AGENT agent)
@@ -256,6 +342,7 @@ static void claim_handshake_done(AGENT agent)
 
     Claim claim = {-1};
     puffin_fill_done_claim(agent->ssl, &claim);
+    openssl_dhe_group(agent, &claim);
     _inner_claimer(claim, agent);
 #else
     (void)agent;
@@ -951,6 +1038,8 @@ static void keep_descriptor(AGENT agent, const TLS_AGENT_DESCRIPTOR *descriptor)
         .server_authentication = descriptor->server_authentication,
         // read by progress (the shutdown of the option close_notify)
         .close_notify = descriptor->close_notify,
+        // read by the claim of the end of the handshake (the group of a DHE server)
+        .dh_parameters = descriptor->dh_parameters,
     };
     memcpy((void *)&agent->descriptor, &kept, sizeof(kept));
 }

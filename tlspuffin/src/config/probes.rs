@@ -117,10 +117,14 @@ fn cipher_suite_tls12(done: &HandshakeDone, _role: AgentType) -> Vec<Encoded> {
     cipher_suite_of(done, ClaimTLSVersion::CLAIM_TLS_VERSION_V1_2)
 }
 
-/// The group of the key exchange.
+/// The group of the key exchange; not a group of RFC 7919 in TLS 1.2, which a server may take
+/// from its own parameters when the client offered none (RFC 7919 §4: `dh_parameters`; the rule
+/// that applies is `violation::ffdhe_offered`'s).
 fn groups(done: &HandshakeDone, _role: AgentType) -> Vec<Encoded> {
+    let tls12 = done.version == Some(ClaimTLSVersion::CLAIM_TLS_VERSION_V1_2);
     done.group
         .filter(|g| *g != 0)
+        .filter(|g| !(tls12 && crate::tls::violation::is_ffdhe(*g)))
         .map(|g| NamedGroup::from(g).get_encoding())
         .into_iter()
         .collect()

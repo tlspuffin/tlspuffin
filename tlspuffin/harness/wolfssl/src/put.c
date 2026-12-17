@@ -773,8 +773,11 @@ static void fill_done_claim(AGENT agent, struct Claim *claim)
     // the signatures of this handshake: a resumed one has none. TLS 1.2: a server signs its
     // ServerKeyExchange with the scheme wolfSSL keeps, which its client verifies (and a client
     // that signs a CertificateVerify overwrites it: the scheme it verified is then not known).
-    bool signed_kex =
-        ssl->specs.kea == ecc_diffie_hellman_kea || ssl->specs.kea == diffie_hellman_kea;
+    // A static ECDH key exchange signs nothing, nor does DH_anon (its suite has no signature
+    // algorithm).
+    bool signed_kex = ((ssl->specs.kea == ecc_diffie_hellman_kea && !ssl->specs.static_ecdh) ||
+                       ssl->specs.kea == diffie_hellman_kea) &&
+                      ssl->specs.sig_algo != anonymous_sa_algo;
     present |= CLAIM_FIELD_BIT(CLAIM_FIELD_SIGALG) | CLAIM_FIELD_BIT(CLAIM_FIELD_PEER_SIGALG);
     if (resumed)
     {
@@ -828,6 +831,20 @@ static void fill_done_claim(AGENT agent, struct Claim *claim)
         claim->tmp_skey_group_id = named_group;
         present |= CLAIM_FIELD_BIT(CLAIM_FIELD_GROUP);
     }
+    else if (ssl->specs.kea == diffie_hellman_kea)
+    {
+        // parameters set or received rather than negotiated: the group of RFC 7919 they are, if
+        // one; else the bit stays unset (a group of the server's own has no code point)
+        uint16_t group = puffin_ffdhe_group_of(ssl->buffers.serverDH_P.buffer,
+                                               ssl->buffers.serverDH_P.length,
+                                               ssl->buffers.serverDH_G.buffer,
+                                               ssl->buffers.serverDH_G.length);
+        if (group != 0)
+        {
+            claim->tmp_skey_group_id = group;
+            present |= CLAIM_FIELD_BIT(CLAIM_FIELD_GROUP);
+        }
+    }
 
     // fill_claim took the DER of the certificate of the peer, if the claim can hold it
     claim->peer_authentication = claim->peer_cert.data_length > 0;
@@ -878,6 +895,11 @@ static void fill_done_claim(AGENT agent, struct Claim *claim)
     {
         // fill_claim took it from the arrays or, once they are freed, from the session
         present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MASTER_SECRET_12);
+#ifdef HAVE_EXTENDED_MASTER
+        // the extended master secret (RFC 7627): a resumed handshake takes it from its session
+        claim->extended_master_secret = ssl->options.haveEMS ? 1 : 0;
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_EXTENDED_MASTER_SECRET);
+#endif
     }
 
     // the maximum fragment length that applies (RFC 6066 §4; wolfSSL also knows 2^8 and 2^13),
@@ -1150,6 +1172,18 @@ static int handshake_length_correct(const uint8_t *msg, size_t len)
     return len >= 4 && 4 + handshake_length(msg) == len;
 }
 
+// Whether `record` (`len` bytes) is a plaintext handshake record that holds one whole handshake
+// message of type `type`: record header (type 22, version, length), then the message.
+static bool record_holds_handshake_message(const uint8_t *record, size_t len, uint8_t type)
+{
+    if (len < 5 + 4 || record[0] != 22 || record[5] != type)
+    {
+        return false;
+    }
+    size_t record_length = ((size_t)record[3] << 8) | record[4];
+    return 5 + record_length == len && handshake_length_correct(record + 5, record_length);
+}
+
 // Claim `type` with the transcript the agent has now.
 static void claim_transcript(AGENT agent, enum ClaimType type)
 {
@@ -1209,6 +1243,18 @@ static int transcript_with_message(AGENT agent,
         break;
     }
     return ret == 0 ? hash_size : 0;
+}
+
+// Whether the TLS 1.2 handshake of `agent` uses the extended master secret, once the hellos are
+// read (`haveEMS`: what this side wants, then what the hellos negotiated).
+static bool wolfssl_uses_ems(AGENT agent)
+{
+#ifdef HAVE_EXTENDED_MASTER
+    return agent->ssl->options.haveEMS != 0;
+#else
+    (void)agent;
+    return false;
+#endif
 }
 
 // Claim `type` with the transcript up to and including `message`, the handshake message a read
@@ -1402,6 +1448,15 @@ static void wolfssl_message_callback(int write_p,
                 agent->peer_sig_wire_value = ((uint16_t)body[4] << 8) | body[5];
             }
             break;
+        case 0x10:
+            // the session hash of TLS 1.2 (RFC 7627 §3), in a handshake of the extended master
+            // secret only (as every harness: OpenSSL computes it only then): a read callback
+            // comes before the ClientKeyExchange is hashed
+            if (!tls13 && wolfssl_uses_ems(agent))
+            {
+                claim_transcript_with_message(agent, CLAIM_TRANSCRIPT_CH_CKE, buf, len);
+            }
+            break;
         case 0x14:
             if (tls13 && agent->descriptor.role == CLIENT && !agent->ch_server_fin_claimed)
             {
@@ -1436,7 +1491,19 @@ static void wolfssl_message_callback(int write_p,
                 const uint8_t *body = (const uint8_t *)buf;
                 agent->local_sig_wire_value = ((uint16_t)body[4] << 8) | body[5];
             }
+            break;
+        default:
+            break;
         }
+    }
+
+    // The session hash of TLS 1.2 (RFC 7627 §3), with the extended master secret only. A TLS 1.2
+    // client gives its ClientKeyExchange with its record header (`SendClientKeyExchange`: the
+    // record it writes), once hashed: the transcript now ends with it.
+    if (write_p == 1 && content_type == 22 && agent->ssl->version.minor != TLSv1_3_MINOR &&
+        record_holds_handshake_message((const uint8_t *)buf, len, 0x10) && wolfssl_uses_ems(agent))
+    {
+        claim_transcript(agent, CLAIM_TRANSCRIPT_CH_CKE);
     }
 
     // TLS 1.2 (TLS 1.3: claim_tls13_transcripts)
@@ -1809,6 +1876,11 @@ static AGENT make_agent(AGENT agent, TLS_AGENT_DESCRIPTOR const *descriptor)
     }
 
     agent->name = descriptor->name;
+
+    // Keep what wolfSSL frees once a handshake is done (FreeHandshakeResources): the TLS 1.2
+    // transcript hashes and the DH parameters, which the claim of the end reads. They are freed
+    // with the SSL object.
+    wolfSSL_KeepHandshakeResources(agent->ssl);
 
     if (!is_server)
     {

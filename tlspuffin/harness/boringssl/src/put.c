@@ -318,6 +318,15 @@ static void boringssl_msg_callback(int write_p,
             // - server reading client cert (client authentication)
             ENQUEUE_CLAIM(agent, CLAIM_TRANSCRIPT_CH_CERT);
             break;
+        case SSL3_MT_CLIENT_KEY_EXCHANGE:
+            // The session hash of TLS 1.2 (RFC 7627 §3): up to the client's ClientKeyExchange, in a
+            // handshake of the extended master secret only (as every harness: OpenSSL computes it
+            // only then)
+            if (SSL_get_extms_support(ssl))
+            {
+                ENQUEUE_CLAIM(agent, CLAIM_TRANSCRIPT_CH_CKE);
+            }
+            break;
         case SSL3_MT_CERTIFICATE_VERIFY:
             // CertificateVerify transcript — framework maps CLAIM_CERTIFICATE_VERIFY
             // to TranscriptServerFinished, used by fn_server_finished_transcript
@@ -353,6 +362,13 @@ static void boringssl_msg_callback(int write_p,
         case SSL3_MT_SERVER_HELLO:
             // Server sending ServerHello — use stored transcript
             ENQUEUE_CLAIM_WITH_STORED_TRANSCRIPT(agent, CLAIM_TRANSCRIPT_CH_SH);
+            break;
+        case SSL3_MT_CLIENT_KEY_EXCHANGE:
+            // The session hash of TLS 1.2 (RFC 7627 §3), with the extended master secret only
+            if (SSL_get_extms_support(ssl))
+            {
+                ENQUEUE_CLAIM(agent, CLAIM_TRANSCRIPT_CH_CKE);
+            }
             break;
         case SSL3_MT_FINISHED: // Finished outbound
             // Extract CH+SH transcript and handshake secret if not done yet.

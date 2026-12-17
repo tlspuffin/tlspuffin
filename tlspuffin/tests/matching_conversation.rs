@@ -1129,6 +1129,7 @@ fn change_transcript(data: &mut ClaimDataTranscript) {
         D::CertificateVerify(t) => &mut t.0,
         D::ServerFinished(t) => &mut t.0,
         D::ClientFinished(t) => &mut t.0,
+        D::ClientKeyExchange(t) => &mut t.0,
     };
     transcript.0[0] ^= 0xff;
 }

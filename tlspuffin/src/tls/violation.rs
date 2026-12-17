@@ -26,6 +26,8 @@ use std::any::Any;
 use log::error;
 use puffin::algebra::{DYTerm, Term};
 use puffin::claims::SecurityViolationPolicy;
+use puffin::codec::Codec;
+use puffin::options::Encoded;
 use puffin::trace::{Action, Trace};
 use security_claims::ClaimTLSVersion;
 
@@ -37,6 +39,7 @@ use crate::identities::{
 };
 use crate::protocol::{AgentType, TLSProtocolTypes};
 use crate::tls::conversation::{first_disagreement, relation, sessions, Relation, Session};
+use crate::tls::rustls::msgs::enums::{CipherSuite, NamedGroup};
 
 /// What the policy knows of the trace of an execution: the certificates of the identities whose
 /// private key a term of the trace (prior traces included) produces, the identities the attacker
@@ -154,7 +157,10 @@ pub fn check(claims: &[TlsClaim], facts: &TlsFacts) -> Option<&'static str> {
                     if let Some(violation) = disagreement(client, server) {
                         return Some(violation);
                     }
-                    if let Some(violation) = offered(client, server).or(offered(server, client)) {
+                    if let Some(violation) = offered(client, server)
+                        .or(offered(server, client))
+                        .or(ffdhe_offered(server, client))
+                    {
                         return Some(violation);
                     }
                 }
@@ -197,6 +203,47 @@ fn disagreement(client: &Session, server: &Session) -> Option<&'static str> {
     Some(violation)
 }
 
+/// RFC 7919 §4: a TLS 1.2 server that negotiates a group of RFC 7919 with a client that offered
+/// one picks one the client offered (a client that offered none leaves it free: the server may
+/// pick a group of its own, which the claims tell as the RFC 7919 group it equals,
+/// `dh_parameters`).
+fn ffdhe_offered(server: &Session, client: &Session) -> Option<&'static str> {
+    let done = server.done?;
+    let group = done.group.filter(|g| is_ffdhe(*g))?;
+    if done.version != Some(ClaimTLSVersion::CLAIM_TLS_VERSION_V1_2) {
+        return None;
+    }
+    let offered = client.expectations.negotiable("groups")?;
+    let ffdhe_offered: Vec<&Encoded> = offered
+        .iter()
+        .filter(|g| u16::read_bytes(g).is_some_and(is_ffdhe))
+        .collect();
+    let encoded = NamedGroup::from(group).get_encoding();
+    if !ffdhe_offered.is_empty() && !ffdhe_offered.contains(&&encoded) {
+        error!(
+            "matching conversation: {} negotiated the group {group:#06x} in TLS 1.2, its partner {} \
+             offered {ffdhe_offered:02x?}",
+            server.agent, client.agent
+        );
+        return Some("Negotiated FFDHE group was not offered by the peer");
+    }
+    None
+}
+
+/// Whether `suite` is an anonymous suite of TLS 1.2 (DH_anon, RFC 5246 §7.4.2 and F.1.1.1;
+/// ECDH_anon, RFC 8422 §2.5): its server sends no certificate, and its client authenticates no
+/// one.
+#[must_use]
+pub fn is_anonymous_suite(suite: u16) -> bool {
+    format!("{:?}", CipherSuite::from(suite)).contains("_anon_")
+}
+
+/// Whether `group` is a group of RFC 7919 (256 to 260; 511 for private use is not one).
+#[must_use]
+pub fn is_ffdhe(group: u16) -> bool {
+    (0x0100..=0x0104).contains(&group)
+}
+
 /// The values a completed handshake of `agent` used that its partner `peer` must have offered
 /// (session probes of scope `Peer`: the signature schemes), against the configuration of `peer`.
 fn offered(agent: &Session, peer: &Session) -> Option<&'static str> {
@@ -235,6 +282,21 @@ fn conformance(session: &Session) -> Option<&'static str> {
             return Some("Negotiated version is not allowed by the agent's configuration");
         }
     }
+    // the extended master secret its configuration decides (TLS 1.2 only: TLS 1.3 has none)
+    if let (Some(expected), Some(used), Some(ClaimTLSVersion::CLAIM_TLS_VERSION_V1_2)) = (
+        expectations.extended_master_secret,
+        done.extended_master_secret,
+        done.version,
+    ) {
+        if expected != used {
+            error!(
+                "matching conversation: {} used the extended master secret: {used}, its \
+                 configuration says {:?}",
+                session.agent, expectations.config.extended_master_secret
+            );
+            return Some("Negotiated extended master secret contradicts the configuration");
+        }
+    }
     for (option, negotiable) in &expectations.negotiable {
         let Some(probe) = session_probe(option).filter(|p| p.scope == Scope::Own) else {
             continue;
@@ -270,6 +332,18 @@ fn authentication(
         return None;
     }
     let done = session.done?;
+    let anonymous_offered = |suite: u16| {
+        is_anonymous_suite(suite)
+            && expectations
+                .negotiable("cipher_suites_tls12")
+                .is_some_and(|offered| offered.contains(&CipherSuite::from(suite).get_encoding()))
+    };
+    if session.cipher().is_some_and(anonymous_offered) {
+        // an anonymous suite its configuration lists: no certificate to authenticate by. One it
+        // does not list (the library's default list, which the oracle does not know) is not
+        // exempt.
+        return None;
+    }
     let certificate = peer_certificate(session)?;
     if certificate.is_empty() {
         // a resumed handshake authenticates its peer by the key of the session it resumes

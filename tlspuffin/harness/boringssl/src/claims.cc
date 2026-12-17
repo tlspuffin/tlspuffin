@@ -426,6 +426,9 @@ extern "C" void boringssl_fill_done_claim(void *agent_opaque, Claim *claim)
     else if (claim->version.data == CLAIM_TLS_VERSION_V1_2 && SSL_get_session(ssl) != NULL)
     {
         present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MASTER_SECRET_12);
+        // the extended master secret (RFC 7627), of the session a resumed handshake resumes
+        claim->extended_master_secret = SSL_get_extms_support(ssl) ? 1 : 0;
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_EXTENDED_MASTER_SECRET);
     }
 
     // BoringSSL implements no max_fragment_length (RFC 6066 §4): it never negotiates one

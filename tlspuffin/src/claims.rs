@@ -136,6 +136,30 @@ impl codec::Codec for TranscriptServerFinished {
 
 dummy_extract_knowledge!(TLSProtocolTypes, TranscriptServerFinished);
 
+/// The session hash of TLS 1.2 (RFC 7627 §3), from the ClientHello to the ClientKeyExchange
+/// (`CLAIM_TRANSCRIPT_CH_CKE`). A type of its own: no variable of an earlier transcript type reads
+/// it.
+#[derive(Debug, Clone, Comparable, PartialEq)]
+pub struct TranscriptClientKeyExchange(#[comparable_ignore] pub TlsTranscript);
+
+impl Transcript for TranscriptClientKeyExchange {
+    fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl codec::Codec for TranscriptClientKeyExchange {
+    fn encode(&self, b: &mut Vec<u8>) {
+        self.0.encode(b);
+    }
+
+    fn read(r: &mut codec::Reader) -> Option<Self> {
+        <TlsTranscript as codec::Codec>::read(r).map(TranscriptClientKeyExchange)
+    }
+}
+
+dummy_extract_knowledge!(TLSProtocolTypes, TranscriptClientKeyExchange);
+
 #[derive(Debug, Clone, Comparable, PartialEq)]
 pub struct TranscriptClientFinished(#[comparable_ignore] pub TlsTranscript);
 
@@ -198,6 +222,8 @@ pub enum TranscriptPoint {
     CertificateVerify,
     ServerFinished,
     ClientFinished,
+    /// The session hash of TLS 1.2 (RFC 7627 §3): up to the ClientKeyExchange.
+    ClientKeyExchange,
     Unknown(u8),
 }
 
@@ -212,6 +238,7 @@ impl TranscriptPoint {
             Self::CertificateVerify => 5,
             Self::ServerFinished => 6,
             Self::ClientFinished => 7,
+            Self::ClientKeyExchange => 8,
             Self::Unknown(x) => x,
         }
     }
@@ -228,6 +255,7 @@ impl From<u8> for TranscriptPoint {
             5 => Self::CertificateVerify,
             6 => Self::ServerFinished,
             7 => Self::ClientFinished,
+            8 => Self::ClientKeyExchange,
             x => Self::Unknown(x),
         }
     }
@@ -265,6 +293,7 @@ impl ClaimedTranscript {
             T::CertificateVerify(t) => (TranscriptPoint::CertificateVerify, &t.0),
             T::ServerFinished(t) => (TranscriptPoint::ServerFinished, &t.0),
             T::ClientFinished(t) => (TranscriptPoint::ClientFinished, &t.0),
+            T::ClientKeyExchange(t) => (TranscriptPoint::ClientKeyExchange, &t.0),
         };
         Some(Self {
             point,
@@ -484,6 +513,9 @@ pub struct HandshakeDone {
     /// The code of the maximum fragment length of the session (RFC 6066 §4), 0 if none.
     #[comparable_ignore]
     pub max_fragment_length: Option<u8>,
+    /// Whether the TLS 1.2 handshake used the extended master secret (RFC 7627).
+    #[comparable_ignore]
+    pub extended_master_secret: Option<bool>,
 }
 dummy_extract_knowledge_codec!(TLSProtocolTypes, HandshakeDone);
 
@@ -568,6 +600,8 @@ impl HandshakeDone {
             master_secret_12: secret(F::CLAIM_FIELD_MASTER_SECRET_12, &claim.master_secret_12),
             max_fragment_length: has(F::CLAIM_FIELD_MAX_FRAGMENT_LENGTH)
                 .then_some(claim.max_fragment_length),
+            extended_master_secret: has(F::CLAIM_FIELD_EXTENDED_MASTER_SECRET)
+                .then_some(claim.extended_master_secret != 0),
         }
     }
 }
@@ -585,6 +619,8 @@ pub enum ClaimDataTranscript {
     /// Finished); [`ClaimedTranscripts`] tells it apart, as
     /// [`TranscriptPoint::CertificateVerify`].
     CertificateVerify(TranscriptServerFinished),
+    /// The session hash of TLS 1.2 (`CLAIM_TRANSCRIPT_CH_CKE`).
+    ClientKeyExchange(TranscriptClientKeyExchange),
 }
 
 #[derive(Debug, Clone, Comparable, PartialEq)]
@@ -655,6 +691,7 @@ impl Claim for TlsClaim {
                 Transcript::ClientFinished(_) => Type::of::<TranscriptClientFinished>(),
                 Transcript::Certificate(_) => Type::of::<TranscriptCertificate>(),
                 Transcript::CertificateVerify(_) => Type::of::<TranscriptServerFinished>(),
+                Transcript::ClientKeyExchange(_) => Type::of::<TranscriptClientKeyExchange>(),
             },
         }
     }
@@ -680,6 +717,7 @@ impl Claim for TlsClaim {
                 Transcript::ClientFinished(claim) => claim.boxed(),
                 Transcript::Certificate(claim) => claim.boxed(),
                 Transcript::CertificateVerify(claim) => claim.boxed(),
+                Transcript::ClientKeyExchange(claim) => claim.boxed(),
             },
         }
     }
@@ -725,7 +763,8 @@ pub mod claims_helpers {
     use crate::claims::{
         ClaimData, ClaimDataMessage, ClaimDataTranscript, Finished, TlsTranscript,
         TranscriptCertificate, TranscriptClientFinished, TranscriptClientHello,
-        TranscriptPartialClientHello, TranscriptServerFinished, TranscriptServerHello,
+        TranscriptClientKeyExchange, TranscriptPartialClientHello, TranscriptServerFinished,
+        TranscriptServerHello,
     };
 
     pub fn to_claim_data(claim: security_claims::Claim) -> Option<ClaimData> {
@@ -764,6 +803,12 @@ pub mod claims_helpers {
                     )),
                 )))
             }
+            security_claims::ClaimType::CLAIM_TRANSCRIPT_CH_CKE => Some(ClaimData::Transcript(
+                ClaimDataTranscript::ClientKeyExchange(TranscriptClientKeyExchange(TlsTranscript(
+                    claim.transcript.data,
+                    claim.transcript.length,
+                ))),
+            )),
             security_claims::ClaimType::CLAIM_TRANSCRIPT_CH_CERT => Some(ClaimData::Transcript(
                 ClaimDataTranscript::Certificate(TranscriptCertificate(TlsTranscript(
                     claim.transcript.data,
@@ -964,7 +1009,7 @@ mod tests {
             assert_eq!(point.get_encoding(), [x]);
             assert_eq!(TranscriptPoint::read_bytes(&[x]), Some(point));
         }
-        assert_eq!(TranscriptPoint::from(8), TranscriptPoint::Unknown(8));
+        assert_eq!(TranscriptPoint::from(9), TranscriptPoint::Unknown(9));
     }
 
     /// `fn_claimed_transcript`: the last transcript of the point, or of all for `Latest`, with the
