@@ -5,6 +5,7 @@
 #include <wolfssl/wolfcrypt/cryptocb.h>
 #include <wolfssl/wolfcrypt/settings.h>
 
+#include <puffin/dh_groups.h>
 #include <puffin/puffin.h>
 #include <puffin/tls.h>
 #include <puffin/tls_config.h>
@@ -1901,6 +1902,15 @@ static AGENT make_agent(AGENT agent, TLS_AGENT_DESCRIPTOR const *descriptor)
     else
     {
         wolfSSL_set_connect_state(agent->ssl);
+#ifdef HAVE_EXTENDED_MASTER
+        // wolfSSL_set_connect_state enables the extended master secret of a TLS client again
+        // (InitSSL_Side), whatever its context says: a client that disables it disables it on its
+        // SSL too, after
+        if (descriptor->extended_master_secret == TLS_EMS_DISABLED)
+        {
+            wolfSSL_DisableExtendedMasterSecret(agent->ssl);
+        }
+#endif
     }
 
     keep_descriptor(agent, descriptor);
@@ -2050,8 +2060,79 @@ static bool wolfssl_set_groups(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *des
 // the security level (logged: wolfSSL refuses no suite by its strength), the credentials (several:
 // a server's certificate callback, from 5.7.2 on), the schemes of certificates (logged: no API
 // before the development branch), the certificate authorities (from 5.8.4 on), the issuer
-// matching (BoringSSL's: logged).
-PUFFIN_TLS_OPTIONS_HANDLED(16);
+// matching (BoringSSL's: logged), the extended master secret, the Diffie-Hellman group of a server.
+PUFFIN_TLS_OPTIONS_HANDLED(18);
+
+// The extended master secret of TLS 1.2 (RFC 7627, HAVE_EXTENDED_MASTER, on by default): a client
+// can disable it (wolfSSL_CTX_DisableExtendedMasterSecret); a server can disable or require it
+// from 5.9.4 on, not before (it then always accepts it).
+static void wolfssl_apply_ems(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    uint8_t setting = descriptor->extended_master_secret;
+    if (setting == TLS_EMS_DEFAULT)
+    {
+        return;
+    }
+#ifdef HAVE_EXTENDED_MASTER
+#if LIBWOLFSSL_VERSION_HEX >= 0x05009004
+    int ret = setting == TLS_EMS_DISABLED ? wolfSSL_CTX_DisableExtendedMasterSecret(ctx)
+                                          : wolfSSL_CTX_RequireExtendedMasterSecret(ctx);
+    if (ret != WOLFSSL_SUCCESS)
+    {
+        _log(PUFFIN.warn, "wolfSSL refuses the extended master secret setting %u", setting);
+    }
+#else
+    if (setting == TLS_EMS_DISABLED && descriptor->role == CLIENT)
+    {
+        wolfSSL_CTX_DisableExtendedMasterSecret(ctx);
+    }
+    else
+    {
+        _log(PUFFIN.warn,
+             "wolfSSL < 5.9.4 can only disable the extended master secret of a client: the "
+             "setting %u is ignored",
+             setting);
+    }
+#endif
+#else
+    _log(PUFFIN.warn,
+         "wolfSSL is built without the extended master secret: the setting is ignored");
+#endif
+}
+
+// The Diffie-Hellman group of a server (DHE, DH_anon): the prime of puffin/dh_groups.h and the
+// generator 2 (wolfSSL_CTX_SetTmpDH). Without one, wolfSSL takes a group of RFC 7919 that the
+// client offers (an FFDHE group in supported_groups), else no DHE. wolfSSL has no automatic choice:
+// TLS_DH_AUTO is logged and ignored. Returns false when wolfSSL refuses the group (its size limits:
+// WOLFSSL_MIN_DHKEY_BITS, WOLFSSL_MAX_DHKEY_BITS).
+static bool wolfssl_apply_dh(WOLFSSL_CTX *ctx, uint8_t code)
+{
+    if (code == TLS_DH_DEFAULT)
+    {
+        return true;
+    }
+#ifdef NO_DH
+    _log(PUFFIN.warn, "wolfSSL is built without DH: the DH parameters are ignored");
+    return true;
+#else
+    if (code == TLS_DH_AUTO)
+    {
+        _log(PUFFIN.warn, "wolfSSL cannot choose its DH group: ignored");
+        return true;
+    }
+    const char *hex = puffin_dh_prime_hex(code);
+    uint8_t p[1024];
+    size_t p_len = hex == NULL ? 0 : puffin_hex_to_bytes(hex, p, sizeof(p));
+    static const unsigned char g[] = {2};
+    if (p_len == 0 ||
+        wolfSSL_CTX_SetTmpDH(ctx, p, (int)p_len, g, (int)sizeof(g)) != WOLFSSL_SUCCESS)
+    {
+        _log(PUFFIN.error, "wolfSSL refuses the DH parameters %s", puffin_dh_name(code));
+        return false;
+    }
+    return true;
+#endif
+}
 
 // Whether a key of type <key_type> (TLS_KEY_TYPE_*) signs with the scheme <first>, <second> (its
 // TLS code point, TLS 1.2 and 1.3). wolfSSL signs with rsa_pss_rsae_* for an RSASSA-PSS key.
@@ -2190,6 +2271,12 @@ static bool wolfssl_keep_credentials(AGENT agent, const TLS_AGENT_DESCRIPTOR *de
 // cannot be applied: the agent would not have its configuration.
 static bool wolfssl_apply_config(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
 {
+    wolfssl_apply_ems(ctx, descriptor);
+    if (descriptor->role == SERVER && !wolfssl_apply_dh(ctx, descriptor->dh_parameters))
+    {
+        return false;
+    }
+
     // One list of suites, the TLS 1.3 suites by their IANA names then the TLS 1.2 suites by
     // OpenSSL's names, whatever the versions of the agent: wolfSSL takes one list for all versions
     // (and a client offers every suite of it, whatever its versions). An agent that should list the
@@ -2219,6 +2306,22 @@ static bool wolfssl_apply_config(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *d
     if (!applied)
     {
         return false;
+    }
+
+    // An anonymous suite (DH_anon, HAVE_ANON: the modifier anon) in the list: wolfSSL negotiates it
+    // only once allowed (a client offers it, a server accepts it)
+    for (size_t i = 0; i < n12; ++i)
+    {
+        uint16_t id = tls12->items[i].id;
+        if (id == 0x00a6 || id == 0x00a7 || id == 0x0034 || id == 0x003a)
+        {
+#ifdef HAVE_ANON
+            wolfSSL_CTX_allow_anon_cipher(ctx);
+#else
+            _log(PUFFIN.warn, "wolfSSL is built without anon: its anonymous suites are unknown");
+#endif
+            break;
+        }
     }
 
     if (descriptor->groups.is_set && !wolfssl_set_groups(ctx, descriptor))

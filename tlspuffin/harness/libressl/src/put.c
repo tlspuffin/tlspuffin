@@ -22,8 +22,12 @@
 #include <openssl/x509.h>
 
 #include <claim-interface.h>
+#include <puffin/dh_groups.h>
 #include <puffin/tls.h>
 #include <puffin/tls_config.h>
+
+#include <openssl/bn.h>
+#include <openssl/dh.h>
 
 // LibreSSL internal headers (installed by builder.cmake).
 // These macros are normally defined by LibreSSL's own CMakeLists.txt.
@@ -143,14 +147,66 @@ static bool libressl_set_groups_list(void *ssl_ctx, const char *names)
 // (logged: LibreSSL implements none), the largest record sent, the security level (from 3.6.0 on),
 // the credentials (one RSA and one EC: tlspuffin passes no more, identities.rs), and by ignoring
 // them (logged: LibreSSL has none of them) the schemes of certificates, the certificate
-// authorities and the issuer matching.
-PUFFIN_TLS_OPTIONS_HANDLED(16);
+// authorities and the issuer matching; the extended master secret (logged: LibreSSL implements
+// none, RFC 7627); the Diffie-Hellman group of a server.
+PUFFIN_TLS_OPTIONS_HANDLED(18);
+
+// The Diffie-Hellman group of a server (DHE, DH_anon): LibreSSL has no DHE without one. TLS_DH_AUTO
+// lets LibreSSL choose by the strength of the suite (SSL_CTX_set_dh_auto); the others set the prime
+// of puffin/dh_groups.h and the generator 2. Returns false when LibreSSL refuses them.
+static bool libressl_apply_dh(SSL_CTX *ssl_ctx, uint8_t code)
+{
+    if (code == TLS_DH_DEFAULT)
+    {
+        return true;
+    }
+    if (code == TLS_DH_AUTO)
+    {
+        SSL_CTX_set_dh_auto(ssl_ctx, 1);
+        return true;
+    }
+    const char *hex = puffin_dh_prime_hex(code);
+    if (hex == NULL)
+    {
+        _log(PUFFIN.error, "unknown DH parameters %u", code);
+        return false;
+    }
+    BIGNUM *p = NULL;
+    BIGNUM *g = BN_new();
+    DH *dh = DH_new();
+    bool ok = false;
+    if (BN_hex2bn(&p, hex) != 0 && g != NULL && BN_set_word(g, 2) == 1 && dh != NULL &&
+        DH_set0_pqg(dh, p, NULL, g) == 1)
+    {
+        p = NULL;
+        g = NULL;
+        // SSL_CTX_set_tmp_dh keeps its own reference
+        ok = SSL_CTX_set_tmp_dh(ssl_ctx, dh) == 1;
+    }
+    DH_free(dh);
+    BN_free(p);
+    BN_free(g);
+    if (!ok)
+    {
+        _log(PUFFIN.error, "LibreSSL refuses the DH parameters %s", puffin_dh_name(code));
+    }
+    return ok;
+}
 
 // Applies the version and the lists of <descriptor> to <ssl_ctx> (see TLS_CODEPOINT_LIST). Returns
 // false when a list cannot be applied: the agent would not have its configuration.
 static bool libressl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     openssl_set_protocol_version(ssl_ctx, descriptor->tls_version);
+
+    if (descriptor->extended_master_secret != TLS_EMS_DEFAULT)
+    {
+        _log(PUFFIN.warn, "LibreSSL has no extended master secret: the setting is ignored");
+    }
+    if (descriptor->role == SERVER && !libressl_apply_dh(ssl_ctx, descriptor->dh_parameters))
+    {
+        return false;
+    }
 
     // The security level, which LibreSSL has from 3.6.0 on
     if (descriptor->security_level >= 0)

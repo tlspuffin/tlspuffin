@@ -525,6 +525,12 @@ fn make_descriptor(
         signature_schemes_cert: lists.signature_schemes_cert.c(),
         certificate_authorities,
         issuer_matching: config.descriptor.protocol_config.issuer_matching.code(),
+        extended_master_secret: config
+            .descriptor
+            .protocol_config
+            .extended_master_secret
+            .code(),
+        dh_parameters: config.descriptor.protocol_config.dh_parameters.code(),
 
         store: store.as_ptr(),
         store_length: store.len() as libc::size_t,

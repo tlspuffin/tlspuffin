@@ -11,6 +11,8 @@ option(brainpool "Build with the curves brainpoolP256/384/512r1 (RFC 7027; RFC 8
 option(mlkem "Build with ML-KEM and its hybrids with ECDHE (FIPS 203, draft-ietf-tls-mlkem, RFC 10024), under their IANA code points from 5.8.0 on" ON)
 option(ed25519 "Build with Ed25519 (RFC 8032): the signature scheme ed25519 in TLS 1.2 and 1.3" ON)
 option(ed448 "Build with Ed448 (RFC 8032) and SHA-3 (SHAKE256): the signature scheme ed448 in TLS 1.2 and 1.3, from 4.5.0 on" ON)
+option(static_rsa "Build with the static RSA key exchange of TLS 1.2 (-DWOLFSSL_STATIC_RSA, no configure option): the suites AES128-GCM-SHA256 and AES256-GCM-SHA384" ON)
+option(anon "Build with the anonymous key exchange DH_anon of TLS 1.2 (--enable-anon): the suite ADH-AES256-GCM-SHA384, offered with wolfSSL_CTX_allow_anon_cipher" ON)
 
 # The commit of wolfsm (the code of SM2, SM3 and SM4, without releases) for each version that takes the
 # option sm: the last one before the release of that version. A development branch is newer than every
@@ -113,6 +115,7 @@ autotools_builder(
     # and ffdhe8192 even when they are compiled. Before 5.0.0 (no option): FP_MAX_BITS below.
     $<$<AND:$<BOOL:${ffdhe}>,${v500_or_later}>:--with-max-rsa-bits=8192>
     $<$<BOOL:${brainpool}>:--enable-ecccustcurves>
+    $<$<BOOL:${anon}>:--enable-anon>
 
   CFLAGS
     -g
@@ -131,6 +134,7 @@ autotools_builder(
     $<$<AND:$<BOOL:${ffdhe}>,$<NOT:${v500_or_later}>>:-DFP_MAX_BITS=16384>
     # --enable-ecccustcurves enables the brainpool curves by default from 5.7.2 on only
     $<$<BOOL:${brainpool}>:-DHAVE_ECC_BRAINPOOL>
+    $<$<BOOL:${static_rsa}>:-DWOLFSSL_STATIC_RSA>
     $<${require_user_ticks}:-DUSER_TICKS>         # to ensure deterministic behaviour
     $<${require_define_xtime}:-DXTIME=time_cb>    # to ensure deterministic behaviour with version >= 4.4.0 and < 5.2.0
     $<$<VERSION_GREATER_EQUAL:${VENDOR_VERSION_ORDER},4.4.0>:-DHAVE_SECRET_CALLBACK>
@@ -247,6 +251,27 @@ if(sm)
   set(group_curvesm2 yes)
 endif()
 # ML-KEM and the hybrids of RFC 10024 (wolfssl/ssl.h, src/tls.c); no curveSM2MLKEM768
+# The key exchanges of TLS 1.2 (tlspuffin fn_kx12): DHE (with the DH group the harness sets, or a
+# group of RFC 7919 the client offers: WOLFSSL_HAVE_FFDHE negotiation in TLS 1.2 in every version);
+# static RSA and DH_anon with their options; no ECDH_anon (not implemented). The extended master
+# secret (HAVE_EXTENDED_MASTER, on by default); a client disables it
+# (wolfSSL_CTX_DisableExtendedMasterSecret); a server disables or requires it from 5.9.4 on.
+set(kx_dhe yes)
+set(ffdhe_tls12 yes)
+set(allow_setting_dh_parameters yes)
+if(static_rsa)
+  set(kx_rsa yes)
+endif()
+if(anon)
+  set(kx_dh_anon yes)
+endif()
+set(extended_master_secret yes)
+set(allow_setting_ems yes)
+set(allow_disabling_ems_client yes)
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "5.9.4")
+  set(allow_disabling_ems yes)
+  set(allow_requiring_ems yes)
+endif()
 if(mlkem AND VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "5.8.0")
   set(group_mlkem512 yes)
   set(group_mlkem768 yes)
