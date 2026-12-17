@@ -140,6 +140,32 @@ extern "C" int boringssl_extract_transcript_safe(const SSL *ssl, uint8_t *out, s
     return (int)MIN(hash_len, out_max);
 }
 
+// The PRF hash of the TLS 1.2 suite of `msg`, a ServerHello (type, length, version, random,
+// session id, suite), or NULL: another message, a TLS 1.3 suite, a suite BoringSSL does not know.
+static const EVP_MD *server_hello_tls12_digest(const uint8_t *msg, size_t msg_len)
+{
+    if (msg == NULL || msg_len < 1 + 3 + 2 + 32 + 1 || msg[0] != SSL3_MT_SERVER_HELLO)
+    {
+        return NULL;
+    }
+    size_t offset = 1 + 3 + 2 + 32;
+    offset += 1 + msg[offset];
+    if (offset + 2 > msg_len)
+    {
+        return NULL;
+    }
+    uint16_t value = (uint16_t)((msg[offset] << 8) | msg[offset + 1]);
+    if ((value >> 8) == 0x13)
+    {
+        return NULL;
+    }
+    const SSL_CIPHER *cipher = SSL_get_cipher_by_value(value);
+    const EVP_MD *md = cipher != NULL ? SSL_CIPHER_get_handshake_digest(cipher) : NULL;
+    // the default PRF of a suite is MD5 and SHA-1 below TLS 1.2, SHA-256 in TLS 1.2
+    // (ssl_get_handshake_digest)
+    return md == EVP_md5_sha1() ? EVP_sha256() : md;
+}
+
 // Like boringssl_extract_transcript_safe, but INCLUDES the given message
 // in the hash.  BoringSSL fires msg_callback BEFORE updating the transcript,
 // so the live transcript at callback time is missing the current message.
@@ -159,7 +185,15 @@ extern "C" int boringssl_extract_transcript_with_msg(const SSL *ssl,
     const EVP_MD *md = hs->transcript.Digest();
     if (md == NULL)
     {
-        return 0;
+        // A TLS 1.2 client reads the ServerHello before it initialises its hash (InitHash), the
+        // transcript still in a buffer: the hash is the PRF hash of the suite of the ServerHello
+        // (RFC 5246 §5), the buffer hashed with it (CopyToHashContext). A TLS 1.3 suite (0x13xx)
+        // keeps no claim here: a HelloRetryRequest changes its transcript.
+        md = server_hello_tls12_digest(msg, msg_len);
+        if (md == NULL)
+        {
+            return 0;
+        }
     }
 
     // Copy the transcript hash context, update with the current message,
