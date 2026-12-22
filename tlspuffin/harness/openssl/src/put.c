@@ -47,6 +47,10 @@ struct AGENT_TYPE
     // whether the agent closed its side of this connection (option close_notify)
     bool close_sent;
     unsigned char done_randoms[2 * 32];
+
+    // the external PSKs of TLS 1.3 of the agent (option external_psks), which its PSK callbacks
+    // read, and the identity of the one its library chose
+    PUFFIN_PSKS psks;
 };
 
 AGENT openssl_create(const TLS_AGENT_DESCRIPTOR *descriptor);
@@ -70,6 +74,7 @@ static bool recreate_ssl_from_agent_ctx(AGENT agent);
 static void release_claimer(AGENT agent);
 static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor);
 static void claim_handshake_done(AGENT agent);
+static void openssl_psk_claim(AGENT agent, Claim *claim);
 
 #ifdef HAS_CLAIMS
 // in the instrumented library (puffin_claims.c)
@@ -123,10 +128,12 @@ const char *type_str[] = {"client", "server"};
 AGENT openssl_create(const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     _log(PUFFIN.debug,
-         "descriptor %u version: %s type: %s",
+         "descriptor %u version: %s type: %s, %zu external PSKs, PSK modes %u",
          descriptor->name,
          version_str[descriptor->tls_version],
-         type_str[descriptor->role]);
+         type_str[descriptor->role],
+         descriptor->external_psks.length,
+         descriptor->psk_modes);
 
     // `Both` means "TLS 1.2 and 1.3 when available": libraries without TLS 1.3 negotiate 1.2 only.
     // It allows for vendors that only support TLS 1.2 to be fuzzed by tls1.2 seeds that creates
@@ -178,6 +185,7 @@ AGENT openssl_create(const TLS_AGENT_DESCRIPTOR *descriptor)
 void openssl_destroy(AGENT agent)
 {
     release_claimer(agent);
+    puffin_psks_free(&agent->psks);
 
     SSL_CTX_free(agent->ctx);
     SSL_free(agent->ssl);
@@ -320,6 +328,141 @@ static void openssl_dhe_group(AGENT agent, Claim *claim)
 }
 #endif
 
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L
+// The session OpenSSL takes an external PSK as (TLS 1.3): its key as master key, a TLS 1.3 suite
+// of its hash (OpenSSL checks the hash of the suite it negotiates against it), version 1.3.
+static SSL_SESSION *openssl_psk_session(SSL *ssl, const PUFFIN_PSK *psk)
+{
+    const unsigned char sha256_suite[] = {0x13, 0x01}; // TLS_AES_128_GCM_SHA256
+    const unsigned char sha384_suite[] = {0x13, 0x02}; // TLS_AES_256_GCM_SHA384
+    const SSL_CIPHER *cipher =
+        SSL_CIPHER_find(ssl, psk->hash == TLS_PSK_HASH_SHA384 ? sha384_suite : sha256_suite);
+    SSL_SESSION *session = SSL_SESSION_new();
+    if (cipher == NULL || session == NULL || psk->key_len > SSL_MAX_MASTER_KEY_LENGTH ||
+        !SSL_SESSION_set1_master_key(session, psk->key, psk->key_len) ||
+        !SSL_SESSION_set_cipher(session, cipher) ||
+        !SSL_SESSION_set_protocol_version(session, TLS1_3_VERSION))
+    {
+        _log(PUFFIN.error, "cannot make the session of the external PSK %u", psk->id);
+        SSL_SESSION_free(session);
+        return NULL;
+    }
+    return session;
+}
+
+// The client's external PSK (SSL_set_psk_use_session_callback): OpenSSL offers one, the first of
+// the agent's whose hash is <md> after a HelloRetryRequest (NULL before: any).
+static int openssl_psk_use_session(SSL *ssl,
+                                   const EVP_MD *md,
+                                   const unsigned char **id,
+                                   size_t *idlen,
+                                   SSL_SESSION **sess)
+{
+    AGENT agent = (AGENT)SSL_get_app_data(ssl);
+    *sess = NULL;
+    if (agent == NULL)
+    {
+        return 1;
+    }
+    for (size_t i = 0; i < agent->psks.length; i++)
+    {
+        const PUFFIN_PSK *psk = &agent->psks.items[i];
+        int size = psk->hash == TLS_PSK_HASH_SHA384 ? 48 : 32;
+        if (md != NULL && EVP_MD_size(md) != size)
+        {
+            continue;
+        }
+        *sess = openssl_psk_session(ssl, psk);
+        if (*sess == NULL)
+        {
+            return 0;
+        }
+        *id = psk->identity;
+        *idlen = psk->identity_len;
+        return 1;
+    }
+    return 1;
+}
+
+// The server's external PSKs (SSL_set_psk_find_session_callback). OpenSSL calls it for each
+// identity of the ClientHello in order, and stops at the first PSK whose hash fits the suite it
+// negotiated: the identity of its last call, if it found a PSK, is the one OpenSSL chose.
+static int openssl_psk_find_session(SSL *ssl,
+                                    const unsigned char *identity,
+                                    size_t identity_len,
+                                    SSL_SESSION **sess)
+{
+    AGENT agent = (AGENT)SSL_get_app_data(ssl);
+    *sess = NULL;
+    if (agent == NULL)
+    {
+        return 1;
+    }
+    const PUFFIN_PSK *psk = puffin_psks_find(&agent->psks, identity, identity_len);
+    puffin_psks_choose(&agent->psks, psk == NULL ? NULL : identity, identity_len);
+    if (psk != NULL)
+    {
+        *sess = openssl_psk_session(ssl, psk);
+        return *sess != NULL;
+    }
+    return 1;
+}
+#endif
+
+// The external PSK the handshake used (CLAIM_FIELD_PSK_IDENTITY), and its resumption status: an
+// external PSK is no resumption (claim-interface.h), though OpenSSL counts it as one
+// (SSL_session_reused). A server knows it from its callback; a client, from its session, whose
+// master key is the PSK's key when the server chose it.
+static void openssl_psk_claim(AGENT agent, Claim *claim)
+{
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L
+    claim->psk_identity.length = 0;
+    if (SSL_version(agent->ssl) != TLS1_3_VERSION)
+    {
+        return;
+    }
+    const PUFFIN_PSK *used = NULL;
+    if (SSL_session_reused(agent->ssl) && agent->psks.length > 0)
+    {
+        if (agent->descriptor.role == SERVER)
+        {
+            if (agent->psks.chosen_set)
+            {
+                used = puffin_psks_find(&agent->psks, agent->psks.chosen, agent->psks.chosen_len);
+            }
+        }
+        else
+        {
+            unsigned char master[SSL_MAX_MASTER_KEY_LENGTH];
+            size_t length =
+                SSL_SESSION_get_master_key(SSL_get_session(agent->ssl), master, sizeof(master));
+            for (size_t i = 0; i < agent->psks.length && used == NULL; i++)
+            {
+                const PUFFIN_PSK *psk = &agent->psks.items[i];
+                if (psk->key_len == length && memcmp(psk->key, master, length) == 0)
+                {
+                    used = psk;
+                }
+            }
+        }
+    }
+    if (used != NULL)
+    {
+        if (used->identity_len > CLAIM_MAX_PSK_IDENTITY_LENGTH)
+        {
+            return;
+        }
+        memcpy(claim->psk_identity.data, used->identity, used->identity_len);
+        claim->psk_identity.length = (uint16_t)used->identity_len;
+        claim->resumed = 0;
+    }
+    claim->present |= CLAIM_FIELD_BIT(CLAIM_FIELD_PSK_IDENTITY);
+#else
+    (void)agent;
+    (void)claim;
+#endif
+}
+
 // Claims the end of the handshake (CLAIM_HANDSHAKE_DONE) once, when the library says it is
 // finished: a handshake is told apart from the previous one by its randoms (a renegotiation).
 static void claim_handshake_done(AGENT agent)
@@ -343,6 +486,7 @@ static void claim_handshake_done(AGENT agent)
     Claim claim = {-1};
     puffin_fill_done_claim(agent->ssl, &claim);
     openssl_dhe_group(agent, &claim);
+    openssl_psk_claim(agent, &claim);
     _inner_claimer(claim, agent);
 #else
     (void)agent;
@@ -374,6 +518,7 @@ static bool recreate_ssl_from_agent_ctx(AGENT agent)
         return false;
     }
     SSL_set_bio(agent->ssl, agent->in, agent->out);
+    SSL_set_app_data(agent->ssl, agent);
     openssl_register_claimer(agent, &DEFAULT_CLAIMER_CB);
 
     if (agent->descriptor.role == CLIENT)
@@ -399,6 +544,7 @@ RESULT openssl_reset(AGENT agent, uint8_t new_name, uint8_t use_clear)
     agent->done_claimed = false;
 
     agent->close_sent = false;
+    puffin_psks_choose(&agent->psks, NULL, 0);
 
     if (use_clear)
     {
@@ -643,9 +789,72 @@ static bool openssl_set_sigalgs_list(void *ssl_ctx, const char *names)
 // security level, the credentials, the schemes of certificates (no API: ignored), the certificate
 // authorities, the issuer matching (BoringSSL's: ignored), the extended master secret, the
 // Diffie-Hellman group of a server, encrypt-then-MAC, the truncated MAC (logged: OpenSSL implements
-// none).
-// The external PSKs and the PSK modes (options 23 and 24): not applied yet.
+// none), the external PSKs of TLS 1.3 (raw ones: OpenSSL has no PSK importer) and the PSK modes.
 PUFFIN_TLS_OPTIONS_HANDLED(23);
+
+// The PSK key exchange modes of TLS 1.3 (RFC 9846 §4.3.9), OpenSSL >= 1.1.1:
+// SSL_OP_ALLOW_NO_DHE_KEX lets a client offer psk_ke besides psk_dhe_ke (never alone) and a server
+// accept it; SSL_OP_PREFER_NO_DHE_KEX (>= 3.3) makes a server prefer it. The default is the
+// harness's former behaviour: a client offers psk_dhe_ke, a server accepts both.
+static void openssl_apply_psk_modes(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L
+    switch (descriptor->psk_modes)
+    {
+    case TLS_PSK_MODES_DEFAULT:
+        if (descriptor->role == SERVER)
+        {
+            SSL_CTX_set_options(ssl_ctx, SSL_OP_ALLOW_NO_DHE_KEX);
+        }
+        break;
+    case TLS_PSK_MODES_DHE_KE_ONLY:
+        SSL_CTX_clear_options(ssl_ctx, SSL_OP_ALLOW_NO_DHE_KEX);
+        break;
+    case TLS_PSK_MODES_KE_ONLY:
+        _log(PUFFIN.warn, "OpenSSL has no psk_ke alone: the PSK modes are its default");
+        if (descriptor->role == SERVER)
+        {
+            SSL_CTX_set_options(ssl_ctx, SSL_OP_ALLOW_NO_DHE_KEX);
+        }
+        break;
+    case TLS_PSK_MODES_BOTH:
+        SSL_CTX_set_options(ssl_ctx, SSL_OP_ALLOW_NO_DHE_KEX);
+        break;
+    case TLS_PSK_MODES_BOTH_PREFER_KE:
+        SSL_CTX_set_options(ssl_ctx, SSL_OP_ALLOW_NO_DHE_KEX);
+        if (descriptor->role == SERVER)
+        {
+#ifdef SSL_OP_PREFER_NO_DHE_KEX
+            SSL_CTX_set_options(ssl_ctx, SSL_OP_PREFER_NO_DHE_KEX);
+#else
+            _log(PUFFIN.warn, "OpenSSL < 3.3 cannot prefer psk_ke: both modes, psk_dhe_ke first");
+#endif
+        }
+        break;
+    default:
+        _log(PUFFIN.warn, "unknown PSK modes %u: ignored", descriptor->psk_modes);
+        break;
+    }
+
+    // the external PSKs: the callbacks find the agent through the application data of its SSL
+    if (descriptor->external_psks.length > 0)
+    {
+        if (descriptor->role == CLIENT)
+        {
+            SSL_CTX_set_psk_use_session_callback(ssl_ctx, openssl_psk_use_session);
+        }
+        else
+        {
+            SSL_CTX_set_psk_find_session_callback(ssl_ctx, openssl_psk_find_session);
+        }
+    }
+#else
+    if (descriptor->psk_modes != TLS_PSK_MODES_DEFAULT || descriptor->external_psks.length > 0)
+    {
+        _log(PUFFIN.warn, "OpenSSL < 1.1.1 has no TLS 1.3: the PSK options are ignored");
+    }
+#endif
+}
 
 // Encrypt-then-MAC of TLS 1.2 CBC records (RFC 7366): OpenSSL offers and accepts it from 1.1.0 on,
 // and disables it with SSL_OP_NO_ENCRYPT_THEN_MAC; the truncated MAC (RFC 6066 §7), OpenSSL has
@@ -779,6 +988,7 @@ static bool openssl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *d
 
     openssl_apply_ems(ssl_ctx, descriptor->extended_master_secret);
     openssl_apply_record_mode(ssl_ctx, descriptor);
+    openssl_apply_psk_modes(ssl_ctx, descriptor);
     if (descriptor->role == SERVER && !openssl_apply_dh(ssl_ctx, descriptor->dh_parameters))
     {
         return false;
@@ -1007,7 +1217,7 @@ AGENT openssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
     }
 
 #if OPENSSL_VERSION_NUMBER >= 0x10101000L
-    SSL_CTX_set_options(ssl_ctx, SSL_OP_ALLOW_NO_DHE_KEX);
+    // SSL_OP_ALLOW_NO_DHE_KEX: openssl_apply_psk_modes
     SSL_CTX_clear_options(ssl_ctx, SSL_OP_ENABLE_MIDDLEBOX_COMPAT);
 #endif
 
@@ -1126,6 +1336,16 @@ static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor
     agent->claimer = NULL;
     agent->done_claimed = false;
     agent->close_sent = false;
+    if (!puffin_psks_copy(&agent->psks, &descriptor->external_psks))
+    {
+        BIO_free(in);
+        BIO_free(out);
+        SSL_free(ssl);
+        free(agent);
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
+    }
+    SSL_set_app_data(agent->ssl, agent);
     openssl_register_claimer(agent, &DEFAULT_CLAIMER_CB);
 
     SSL_set_bio(agent->ssl, agent->in, agent->out);
