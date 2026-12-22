@@ -477,33 +477,45 @@ static void fill_claim(AGENT agent, struct Claim *claim)
     memcpy(claim->session_id.data, session->sessionID, claim->session_id.length);
 
     int buffer_size = wolfSSL_get_client_random(agent->ssl, NULL, 0);
-    if (buffer_size > 0)
+    if (buffer_size > CLAIM_SESSION_ID_LENGTH)
     {
-        if (buffer_size > CLAIM_SESSION_ID_LENGTH)
-        {
-            buffer_size = CLAIM_SESSION_ID_LENGTH;
-            _log(PUFFIN.warn, "not enough space in client random buffer in claim");
-        }
-        wolfSSL_get_client_random(agent->ssl, claim->client_random.data, buffer_size);
+        buffer_size = CLAIM_SESSION_ID_LENGTH;
+        _log(PUFFIN.warn, "not enough space in client random buffer in claim");
     }
-    else
+    if (buffer_size <= 0 ||
+        wolfSSL_get_client_random(agent->ssl, claim->client_random.data, buffer_size) == 0)
     {
-        _log(PUFFIN.warn, "unable to get client random buffer");
+        // wolfSSL gives none without wolfSSL_KeepArrays (4.x: `saveArrays`): the random of its
+        // arrays, kept by cache_randoms (the claim of the end reads the same)
+        cache_randoms(agent);
+        if (agent->has_cached_client_random)
+        {
+            memcpy(claim->client_random.data, agent->cached_client_random, RAN_LEN);
+        }
+        else
+        {
+            _log(PUFFIN.warn, "unable to get client random buffer");
+        }
     }
 
     buffer_size = wolfSSL_get_server_random(agent->ssl, NULL, 0);
-    if (buffer_size > 0)
+    if (buffer_size > CLAIM_SESSION_ID_LENGTH)
     {
-        if (buffer_size > CLAIM_SESSION_ID_LENGTH)
-        {
-            buffer_size = CLAIM_SESSION_ID_LENGTH;
-            _log(PUFFIN.warn, "not enough space in server random buffer in claim");
-        }
-        wolfSSL_get_server_random(agent->ssl, claim->server_random.data, buffer_size);
+        buffer_size = CLAIM_SESSION_ID_LENGTH;
+        _log(PUFFIN.warn, "not enough space in server random buffer in claim");
     }
-    else
+    if (buffer_size <= 0 ||
+        wolfSSL_get_server_random(agent->ssl, claim->server_random.data, buffer_size) == 0)
     {
-        _log(PUFFIN.warn, "unable to get server random buffer");
+        cache_randoms(agent);
+        if (agent->has_cached_server_random)
+        {
+            memcpy(claim->server_random.data, agent->cached_server_random, RAN_LEN);
+        }
+        else
+        {
+            _log(PUFFIN.warn, "unable to get server random buffer");
+        }
     }
 
     /* wolfSSL_get_ciphers_compat() internally filters out ciphers whose minor
