@@ -157,6 +157,11 @@ fn the_seeds_violate_nothing(put: &str) {
     traces.extend(create_extra_corpus(factory));
     let (library_name, version) = library(put);
     for (trace, name) in traces {
+        // a run first, whose outcome is not compared: the two runs below find the PUT's
+        // process-wide state as the trace leaves it (LibreSSL keeps the result of each signature
+        // it verified, `x509_issuer_cache`: the first failed verification of a certificate adds
+        // `EVP lib` to the error queue, the next ones read the cache and do not)
+        let _ = (&runner).execute_config(&trace, without_oracle(), &mut 0);
         let mut until_off = 0;
         let off = (&runner).execute_config(&trace, without_oracle(), &mut until_off);
         let mut until_on = 0;
