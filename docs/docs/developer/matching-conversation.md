@@ -78,11 +78,40 @@ master secret): the attacker could only relay their messages.
    exchange: the attacker ran one with each of them; legitimate only if each one that completed and
    required its peer to authenticate holds a certificate the attacker can authenticate as.
 3. **Authentication**, for every completed handshake whose agent requires its peer to authenticate:
-   it holds a certificate of its peer (or resumed a session), one it trusts or one that a certificate
-   it trusts issued (its signature verifies with the trusted key, `x509::issued_by`: the certificates
-   the attacker builds with [the X.509 terms](./x509); the rest of path validation, RFC 5280 §6, is
-   the PUT's), and if the attacker cannot authenticate as that identity (it holds no key of the
-   certificate's public key), a partner holding that identity talked to it. An anonymous suite
+   it holds a certificate of its peer (or resumed a session) that chains to its trust anchors (the
+   option `trust_anchors`) as far as the static identities and the keys of the trace tell, and if
+   the attacker cannot authenticate as that identity (it holds no key of the certificate's public
+   key), a partner holding that identity talked to it. The claim holds the peer's leaf, not the
+   chain it came with, so the policy judges the leaf (`violation::trusts`):
+   - **the certificate of an identity**: it is an anchor, or it is valid and its static path to an
+     anchor is valid by RFC 5280 §6 (`identities::accepts_static`: each issuer may issue — cA,
+     keyCertSign —, is valid at the time of verification and allows the intermediates below it —
+     pathLenConstraint; an intermediate of the store counts as an anchor, whether or not the PUT
+     takes partial chains: a PUT that does not only refuses). An identity of the PKI accepted on
+     an invalid path (`ServerExpired`, `ServerUnderNotCa`, …) is a bypass;
+   - **another certificate** (one the attacker built with [the X.509 terms](./x509)): (a) an
+     anchor issued it (its key signed it and it names the anchor as its issuer, RFC 5280 §6.1.3
+     (a)(2), (a)(4)), or (b) an identity whose path to the anchors is valid and that may issue
+     issued it (its key, its name), or (c) the attacker could have issued its issuer: it holds the
+     key of an anchor, or of a CA whose path allows an intermediate below it, and a key it holds
+     signed the certificate (the key of an identity of the trace, or a key of no identity when the
+     trace makes keys from bytes, `fn_private_key_of_bytes`). It could then have sent an
+     intermediate of any name for that key: a path of intermediates the attacker builds is no
+     violation, whatever their names. A certificate that is no CA (a leaf, an intermediate without
+     cA or keyCertSign) whose key signs a leaf is a bypass when the attacker holds no such key.
+     An anchor is the agent's policy: its own extensions are not checked (§6.1.1 (d)).
+
+   Whether the PUT should have accepted what the attacker built (its extensions, names, dates, an
+   unknown critical extension, nameConstraints, policies) is not judged: that needs a full path
+   validator, whose every divergence from a PUT would be a false positive; the differential mode
+   compares the PUTs on it. Nor is the chain the attacker sent, which the claims do not carry: an
+   attacker that holds the key of an anchor or of a CA below the store may present a leaf with an
+   intermediate that is no CA, and a PUT that accepts it is not reported (it could have sent a
+   valid intermediate). With keys the attacker does not hold, the case shows: a leaf of the PKI
+   below an intermediate that is no CA (`ServerUnderNotCa`, `ServerUnderNoCertSign`) presented by
+   an attacker that holds its key alone (their seeds) is judged by its static path, and a leaf the
+   attacker signs with the key of such an intermediate is a bypass, unless the attacker holds the
+   key of an anchor or of a CA below the store. An anonymous suite
    (DH_anon, ECDH_anon: no certificate, RFC 5246 §7.4.2) that the agent's list of TLS 1.2 suites holds
    needs none; one its list does not hold (the library's default, which the oracle does not know) is
    checked as any other. A server whose client certificate is optional (`client_certificate_policy`

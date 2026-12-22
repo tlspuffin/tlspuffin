@@ -197,6 +197,32 @@ Three options steer the choice of the peer's credential:
   the agent has no credential to present and the handshake fails: that failure is expected, not a
   deviation of the library.
 
+Four options of certificate chains and trust stores (tags 25 to 28, `tls.h`:
+`TLS_CREDENTIAL::chain`, `TLS_PARTIAL_CHAIN_*`; see [the PKI of the identities](./identities)):
+
+- `trust_anchors` (a list of `Identity`, both roles): the store of the agent, the certificates it
+  trusts as anchors (RFC 5280 §6.1.1 (d)). Its default is the store before the option (the
+  identity of the other role, Eve's, those of `generate-identities.sh`) and the root `RootA`. Every
+  PUT applies it.
+- `chain` (a choice: `Default`, `LeafOnly`, `WithRoot`, `Reversed`): the certificates an agent
+  holding an identity of the PKI sends after its leaf (RFC 9846 §4.5.1, RFC 5246 §7.4.2). Every PUT
+  applies it (OpenSSL 1.0.1f, which holds one credential, with `SSL_CTX_add_extra_chain_cert`).
+- `partial_chain` (a choice: `Default`, `Allowed`; capability `partial_chain`: OpenSSL ≥ 1.0.2,
+  LibreSSL, BoringSSL): `X509_V_FLAG_PARTIAL_CHAIN`, a certificate of the store that is not
+  self-signed is an anchor too. wolfSSL's TLS path does not read the flag: its harness logs and
+  ignores it.
+- `verify_depth` (a choice: `Default`, `Zero`, `One`, `Two`): the depth of the paths the agent
+  accepts (`SSL_CTX_set_verify_depth`, `wolfSSL_CTX_set_verify_depth`; `Default` leaves the
+  library's). The libraries count differently (measured): OpenSSL, BoringSSL and wolfSSL from
+  5.0.0 accept that many intermediates between the leaf and the anchor; LibreSSL counts the anchor
+  (one intermediate fewer), and from 4.2.1 takes 0 for no limit; wolfSSL before 5.0.0 accepts one
+  intermediate at a depth of 1 or 2 (not two), and no path at 0. The oracle does not judge the
+  depth.
+
+The harnesses verify certificates at the fixed time `PUFFIN_VERIFICATION_TIME` (`tls.h`), the
+clock of wolfSSL's harness. The matching-conversation oracle judges an accepted certificate against
+`trust_anchors` (see [the oracle](./matching-conversation)).
+
 ## The harness
 
 `TLS_AGENT_DESCRIPTOR` (`tlspuffin/include/puffin/tls.h`) carries the role, the version, the two
