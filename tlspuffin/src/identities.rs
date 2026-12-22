@@ -546,7 +546,7 @@ mod tests {
             match fn_key_of_id(identity) {
                 Ok(key) => {
                     assert!(attacker_may_hold(*identity));
-                    assert_eq!(key, files.private_key.1);
+                    assert_eq!(key.0, files.private_key.1);
                 }
                 Err(_) => assert_eq!(*identity, Identity::Eve),
             }

@@ -751,7 +751,7 @@ pub fn fn_sign_rsa_ecdhe_server_key_exchange12(
     let params = fn_ecdh_params12(group, &tls12_public_key(group)?)?;
     let scheme = SignatureScheme::RSA_PKCS1_SHA256;
     let content = fn_server_key_exchange_signed_content12(client_random, server_random, &params)?;
-    let signature = crate::tls::fn_impl::fn_sign(&scheme, private_key, &content)?;
+    let signature = crate::tls::fn_impl::fn_cert::sign_bytes(&scheme, private_key, &content)?;
     fn_server_key_exchange_body12(&params, &scheme, &PayloadU16::new(signature))
 }
 

@@ -262,7 +262,15 @@ linked, so a build with only one vendor yields a single-PUT binary automatically
     protocols: build a `ZooTest` with your signature and registry, then
     `term_read_encode` (codec round-trip), `term_payloads_eval` and
     `term_payloads_mutate_eval` (flags: must report no `TermBug`), and a run of
-    `ZooTest::run` checking every symbol without `[no_gen]` evaluates;
+    `ZooTest::run` checking every symbol without `[no_gen]` evaluates. `ZooTest::run`
+    generates the terms of a symbol one at a time, as the check asks for them (it stops at
+    the first success with `stop_on_success`), each symbol from its own generator seeded
+    with the run's seed and the symbol's name. Give the `ZooTest`s of a binary a shared
+    `ZooCache` (`cache`, as `tlspuffin::test_utils::tls_zoo` does): the tests of a seed then
+    take the terms the first one generated, and a seed's zoo is generated once per binary.
+    The zoo runs no PUT: tlspuffin runs `term_zoo.rs` once in CI, in the `unit-tests` job;
+    the jobs that test a PUT set `TLSPUFFIN_SKIP_TERM_ZOO`, which compiles it out
+    (`tlspuffin/build.rs`);
   - `determinism.rs` — a trace replays byte-identically on each PUT;
   - `traces.rs` — seeds executed on the PUTs reach their expected outcome.
 

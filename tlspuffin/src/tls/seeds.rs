@@ -1173,7 +1173,7 @@ pub fn _seed_server_attacker_full_transcripts(
             (fn_payload_u16(
                 (fn_sign(
                     fn_sig_scheme_rsa_pss_sha256,
-                    fn_alice_key,
+                    (fn_key_of_id(fn_identity_alice)),
                     (fn_certificate_verify_content13(
                         (@certificate_transcript),
                         fn_cipher_suite13_aes_128_gcm_sha256,
@@ -1381,7 +1381,7 @@ pub fn seed_server_attacker(client: AgentName) -> Trace<TLSProtocolTypes> {
             (fn_payload_u16(
                 (fn_sign(
                     fn_sig_scheme_rsa_pss_sha256,
-                    fn_alice_key,
+                    (fn_key_of_id(fn_identity_alice)),
                     (fn_certificate_verify_content13(
                         (fn_claimed_transcript(((client, 0)), fn_transcript_point_certificate)),
                         fn_cipher_suite13_aes_128_gcm_sha256,
@@ -1523,7 +1523,7 @@ pub fn seed_server_attacker_full_coalesced(client: AgentName) -> Trace<TLSProtoc
             (fn_payload_u16(
                 (fn_sign(
                     fn_sig_scheme_rsa_pss_sha256,
-                    fn_alice_key,
+                    (fn_key_of_id(fn_identity_alice)),
                     (fn_certificate_verify_content13(
                         (@certificate_transcript),
                         fn_cipher_suite13_aes_128_gcm_sha256,
@@ -1718,7 +1718,7 @@ pub fn seed_server_attacker_with_hello_retry_request(client: AgentName) -> Trace
             (fn_payload_u16(
                 (fn_sign(
                     fn_sig_scheme_rsa_pss_sha256,
-                    fn_alice_key,
+                    (fn_key_of_id(fn_identity_alice)),
                     (fn_certificate_verify_content13(
                         (@certificate_transcript),
                         fn_cipher_suite13_aes_128_gcm_sha256,
@@ -1933,7 +1933,7 @@ pub fn seed_client_attacker_auth(server: AgentName) -> Trace<TLSProtocolTypes> {
             (fn_payload_u16(
                 (fn_sign(
                     fn_sig_scheme_rsa_pss_sha256,
-                    fn_bob_key,
+                    (fn_key_of_id(fn_identity_bob)),
                     (fn_certificate_verify_content13(
                         (fn_claimed_transcript(((server, 0)), fn_transcript_point_certificate)),
                         fn_cipher_suite13_aes_128_gcm_sha256,
@@ -2353,7 +2353,7 @@ pub fn _seed_server_attacker12(
                 (fn_payload_u16(
                     (fn_sign(
                         fn_sig_scheme_rsa_pkcs1_sha256,
-                        fn_alice_key,
+                        (fn_key_of_id(fn_identity_alice)),
                         (fn_server_key_exchange_signed_content12(
                             ((client, 0)),
                             fn_new_random,

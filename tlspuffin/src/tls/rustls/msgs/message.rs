@@ -9,6 +9,7 @@ use puffin::protocol::{EvaluatedTerm, ProtocolMessage};
 
 use crate::claims::*;
 use crate::protocol::{MessageFlight, OpaqueMessageFlight, TLSProtocolTypes};
+use crate::tls::fn_impl::fn_cert::{PrivateKeyDer, PublicKeyDer};
 use crate::tls::fn_impl::fn_key_share::{KeyShareIndex, KeyShareVariant};
 use crate::tls::fn_impl::fn_kx12::{DhParams, MasterSecret12, PreMasterSecret12, RsaPadding};
 use crate::tls::fn_impl::fn_record::{
@@ -615,6 +616,8 @@ pub fn try_read_bytes(
         KeyShareIndex,
         PreMasterSecret12,
         MasterSecret12,
+        PrivateKeyDer,
+        PublicKeyDer,
         DhParams,
         RsaPadding,
         // PSKKeyExchangeModes,

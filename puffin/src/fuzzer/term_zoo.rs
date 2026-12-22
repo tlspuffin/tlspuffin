@@ -57,11 +57,7 @@ impl<PB: ProtocolBehavior> TermZoo<PB> {
     ) -> Self {
         let max_depth = max_depth.unwrap_or(PB::ZOO_MAX_DEPTH);
         let skip = |def: &FunctionDefinition<PB::ProtocolTypes>| {
-            let attrs = signature.attrs_by_name.get(def.0.name).unwrap();
-            // `no_mutate`: the fuzzer never introduces this symbol ANYWHERE, so it is skipped even
-            // when a single symbol is requested via `filter` (the `Some` branch below). `no_gen`
-            // (only when `filter_no_gen`): skipped at root generation, still usable as a sub-term.
-            let skip = attrs.no_mutate || (filter_no_gen && attrs.no_gen);
+            let skip = Self::skips(signature, def, filter_no_gen);
             if skip {
                 log::debug!("Skipping generation for [{:?}]", def.0.name);
             }
@@ -105,8 +101,20 @@ impl<PB: ProtocolBehavior> TermZoo<PB> {
         Self { terms: acc }
     }
 
-    /// Appends up to `how_many` terms rooted at `def` to `acc`, giving up on that symbol after
-    /// [`ProtocolBehavior::ZOO_MAX_TRIES`] consecutive failures.
+    /// Whether the zoo generates no term rooted at `def`: `no_mutate` symbols, which the fuzzer
+    /// never introduces ANYWHERE (so even when a single symbol is requested), and `no_gen` ones
+    /// when `filter_no_gen` (skipped at root generation, still usable as a sub-term).
+    pub fn skips(
+        signature: &Signature<PB::ProtocolTypes>,
+        def: &FunctionDefinition<PB::ProtocolTypes>,
+        filter_no_gen: bool,
+    ) -> bool {
+        let attrs = signature.attrs_by_name.get(def.0.name).unwrap();
+        attrs.no_mutate || (filter_no_gen && attrs.no_gen)
+    }
+
+    /// Appends up to `how_many` terms rooted at `def` to `acc` (see [`Self::generate_one`]),
+    /// giving up on that symbol at the first one that cannot be built.
     #[allow(clippy::too_many_arguments)]
     fn generate_for<R: Rand>(
         acc: &mut Vec<Term<PB::ProtocolTypes>>,
@@ -118,23 +126,38 @@ impl<PB: ProtocolBehavior> TermZoo<PB> {
         max_depth: u16,
         filter_evaluated: bool,
     ) {
-        let mut counter = PB::ZOO_MAX_TRIES;
-        let mut many = 0;
+        for _ in 0..how_many {
+            match Self::generate_one(ctx, signature, rand, def, max_depth, filter_evaluated) {
+                Some(term) => acc.push(term),
+                None => break,
+            }
+        }
+    }
 
-        while counter > 0 && many < how_many {
-            counter -= 1;
-
+    /// One random term rooted at `def`, at most `max_depth` deep and
+    /// [`ProtocolBehavior::ZOO_MAX_SIZE`] nodes large, that evaluates if `filter_evaluated`;
+    /// `None` after [`ProtocolBehavior::ZOO_MAX_TRIES`] consecutive failures. Each attempt
+    /// draws once from `rand`, so asking for terms one at a time draws exactly what asking for
+    /// them together does.
+    pub fn generate_one<R: Rand>(
+        ctx: &TraceContext<PB>,
+        signature: &Signature<PB::ProtocolTypes>,
+        rand: &mut R,
+        def: &FunctionDefinition<PB::ProtocolTypes>,
+        max_depth: u16,
+        filter_evaluated: bool,
+    ) -> Option<Term<PB::ProtocolTypes>> {
+        for _ in 0..PB::ZOO_MAX_TRIES {
             if let Some(term) =
                 Self::generate_term(signature, def, max_depth, PB::ZOO_MAX_SIZE, rand)
             {
                 // If filter_evaluated, we must check the term can be evaluated before including it
                 if !filter_evaluated || term.evaluate(ctx).is_ok() {
-                    many += 1;
-                    counter = PB::ZOO_MAX_TRIES;
-                    acc.push(term);
+                    return Some(term);
                 }
             }
         }
+        None
     }
 
     /// Builds a random closed term rooted at the given symbol, using at most `depth` levels and

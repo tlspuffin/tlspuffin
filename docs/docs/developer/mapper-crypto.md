@@ -331,8 +331,13 @@ Changing a suite, a group or a scheme in a term keeps the messages valid when it
 One symbol signs, for every scheme and every role:
 
 ```
-fn_sign(scheme, key, data)        // key: a DER private key (PKCS#8, PKCS#1, SEC1)
+fn_sign(scheme, key, data)        // key: a DER private key (PKCS#8, PKCS#1, SEC1), PrivateKeyDer
 ```
+
+The key is a `PrivateKeyDer` (`fn_key_of_id`, or `fn_private_key_of_bytes` for any bytes), and
+the RSA key exchange encrypts for a `PublicKeyDer` (`fn_pk_of_id`, `fn_cert_public_key`,
+`fn_public_key_of_bytes`): see [identities](./identities). The deprecated symbols below keep their
+`Vec<u8>` keys, so that the traces that use them still read.
 
 What is signed belongs to the message:
 

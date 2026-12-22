@@ -9,6 +9,15 @@ fn main() {
     // previous run's link directives — silently linking the vendor tree from the last build.
     println!("cargo:rerun-if-env-changed=VENDOR_DIR");
 
+    // `tests/term_zoo.rs` checks the mapper alone: it runs no PUT, so the jobs of the CI that
+    // test one PUT each would all run the same zoo. They set `TLSPUFFIN_SKIP_TERM_ZOO`, which
+    // compiles the binary empty; the `unit-tests` job, without a PUT, runs it.
+    println!("cargo:rustc-check-cfg=cfg(skip_term_zoo)");
+    println!("cargo:rerun-if-env-changed=TLSPUFFIN_SKIP_TERM_ZOO");
+    if std::env::var_os("TLSPUFFIN_SKIP_TERM_ZOO").is_some_and(|v| !v.is_empty()) {
+        println!("cargo:rustc-cfg=skip_term_zoo");
+    }
+
     let out_dir = std::env::var("OUT_DIR").unwrap();
 
     let bindings_path = PathBuf::from(&out_dir).join("bindings.rs");

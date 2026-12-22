@@ -11,7 +11,6 @@
 use std::collections::BTreeSet;
 
 use puffin::agent::AgentName;
-use puffin::algebra::atoms::Function;
 use puffin::algebra::{DYTerm, Term};
 use puffin::error::Error;
 use puffin::term;
@@ -30,7 +29,7 @@ use tlspuffin::static_certs::{ALICE_CERT, EVE_CERT, RANDOM_EC_CERT, SM2_CERT};
 use tlspuffin::test_utils::prelude::*;
 use tlspuffin::tls::conversation::{AGREEMENT, MISMATCHING_TRANSCRIPTS};
 use tlspuffin::tls::fn_impl::{
-    fn_bob_key, fn_identity_alice, fn_identity_eve, fn_identity_sm2, fn_key_of_id,
+    fn_identity_alice, fn_identity_bob, fn_identity_eve, fn_identity_sm2, fn_key_of_id,
 };
 use tlspuffin::tls::rustls::msgs::enums::{CipherSuite, NamedGroup, SignatureScheme};
 use tlspuffin::tls::seeds::*;
@@ -1323,15 +1322,13 @@ fn a_peer_the_attacker_cannot_be_needs_a_partner(put: &str) {
 #[apply(test_puts, filter = all(tls13))]
 fn a_server_attacker_without_the_key_is_refused(put: &str) {
     let mut trace = seed_server_attacker_full.build_trace();
-    let bob = term! { fn_bob_key };
-    let DYTerm::Application(bob, _) = bob.term else {
-        unreachable!()
-    };
+    // the signing key only: the seed's certificate stays Alice's
+    let bob = term! { fn_key_of_id(fn_identity_bob) };
     for step in trace.steps.iter_mut() {
         if let Action::Input(input) = &mut step.action {
-            replace_symbol(&mut input.recipe, "fn_alice_key", &bob);
+            replace_application(&mut input.recipe, "fn_key_of_id", &bob);
             for precomputation in input.precomputations.iter_mut() {
-                replace_symbol(&mut precomputation.recipe, "fn_alice_key", &bob);
+                replace_application(&mut precomputation.recipe, "fn_key_of_id", &bob);
             }
         }
     }
@@ -1344,17 +1341,6 @@ fn a_server_attacker_without_the_key_is_refused(put: &str) {
     match run_checked(put, &trace, "signed with Bob's key") {
         Ok(ctx) => assert!(!ctx.agents_successful(), "{put}: the client accepted"),
         Err(e) => log::info!("{put}: the client refuses ({})", short(&e)),
-    }
-}
-
-fn replace_symbol(term: &mut Term<TLSProtocolTypes>, name: &str, by: &Function<TLSProtocolTypes>) {
-    if let DYTerm::Application(function, arguments) = &mut term.term {
-        if short_name(function.name()) == name {
-            *function = by.clone();
-        }
-        for argument in arguments.iter_mut() {
-            replace_symbol(argument, name, by);
-        }
     }
 }
 
@@ -1379,9 +1365,9 @@ fn the_key_of_an_identity_gives_that_identity() {
         let mut trace = seed_server_attacker_full.build_trace();
         for step in trace.steps.iter_mut() {
             if let Action::Input(input) = &mut step.action {
-                replace_application(&mut input.recipe, "fn_alice_key", &key);
+                replace_application(&mut input.recipe, "fn_key_of_id", &key);
                 for precomputation in input.precomputations.iter_mut() {
-                    replace_application(&mut precomputation.recipe, "fn_alice_key", &key);
+                    replace_application(&mut precomputation.recipe, "fn_key_of_id", &key);
                 }
             }
         }

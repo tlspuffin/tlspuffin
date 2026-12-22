@@ -326,7 +326,10 @@ pub fn seed_server_attacker_signing(
             &term! { fn_sig_scheme_rsa_pss_sha256 },
             &scheme_term(scheme),
         ),
-        (&term! { fn_alice_key }, &key_of(identity)),
+        (
+            &term! { fn_key_of_id(fn_identity_alice) },
+            &key_of(identity),
+        ),
         (&term! { fn_alice_cert }, &cert_of(identity)),
     );
     set_schemes(&mut trace, client, client_schemes);
@@ -378,7 +381,10 @@ pub fn seed_server_attacker12_signing(
             &term! { fn_sig_scheme_rsa_pkcs1_sha256 },
             &scheme_term(scheme),
         ),
-        (&term! { fn_alice_key }, &key_of(identity)),
+        (
+            &term! { fn_key_of_id(fn_identity_alice) },
+            &key_of(identity),
+        ),
         (&term! { fn_alice_cert }, &cert_of(identity)),
     );
     replace_everywhere(&mut trace, &term! { fn_cipher_suite12 }, &suite_term(suite));
@@ -446,7 +452,7 @@ pub fn seed_client_attacker_auth_signing(
             &term! { fn_sig_scheme_rsa_pss_sha256 },
             &scheme_term(scheme),
         ),
-        (&term! { fn_bob_key }, &key_of(identity)),
+        (&term! { fn_key_of_id(fn_identity_bob) }, &key_of(identity)),
         (&term! { fn_bob_cert }, &cert_of(identity)),
     );
     set_schemes(&mut trace, server, server_schemes);

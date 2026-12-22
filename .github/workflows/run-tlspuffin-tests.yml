@@ -34,5 +34,8 @@ jobs:
           vendor: "${{ inputs.vendor }}"
           preset: "${{ inputs.preset }}"
 
+      # term_zoo runs no PUT: the unit-tests job runs it once (tlspuffin/build.rs)
       - name: test
+        env:
+          TLSPUFFIN_SKIP_TERM_ZOO: "1"
         run: just test tlspuffin x86_64-unknown-linux-gnu "cputs" ""

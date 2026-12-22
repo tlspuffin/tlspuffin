@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use puffin::algebra::dynamic_function::DescribableFunction;
@@ -16,7 +17,9 @@ use puffin::libafl_bolts::tuples::NamedTuple;
 use puffin::protocol::ProtocolTypes;
 use puffin::put::PutDescriptor;
 use puffin::put_registry::PutRegistry;
-pub use puffin::test_utils::{add_one_payload_randomly, add_payloads_randomly, test_pay, ZooTest};
+pub use puffin::test_utils::{
+    add_one_payload_randomly, add_payloads_randomly, test_pay, ZooCache, ZooTest,
+};
 use puffin::trace::{Spawner, Trace, TraceContext};
 use puffin::trace_helper::TraceHelper;
 
@@ -411,8 +414,16 @@ where
 pub fn tls_zoo() -> ZooTest<'static, TLSProtocolBehavior> {
     ZooTest {
         unstable_functions: unstable_functions(),
+        cache: Some(tls_zoo_cache()),
         ..ZooTest::new(&TLS_SIGNATURE, tls_registry())
     }
+}
+
+/// The terms the zoo tests of a test binary generated, shared by all of them (see
+/// [`ZooCache`]): the zoo of a seed is generated once per binary, not once per test.
+pub fn tls_zoo_cache() -> &'static ZooCache<TLSProtocolBehavior> {
+    static CACHE: OnceLock<ZooCache<TLSProtocolBehavior>> = OnceLock::new();
+    CACHE.get_or_init(ZooCache::new)
 }
 
 pub type TLSState = StdState<
