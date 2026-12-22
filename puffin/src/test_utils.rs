@@ -1,6 +1,8 @@
 use std::any::TypeId;
-use std::cmp::{max, min};
-use std::collections::HashSet;
+use std::cmp::max;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use itertools::Itertools;
 use libafl::corpus::InMemoryCorpus;
@@ -76,6 +78,116 @@ impl<PT: ProtocolTypes> Term<PT> {
 // payloads (the MakeMessage path) that bit-level mutations then change. Each protocol calls them
 // from its `tests/term_zoo.rs` with its signature, registry and the symbols it expects to fail.
 
+/// The terms a [`ZooTest`] generated, kept for the next runs of the same seed: the zoo tests of a
+/// binary share their seeds, and generating a term that evaluates costs up to
+/// [`ProtocolBehavior::ZOO_MAX_TRIES`] evaluations, far more than checking it.
+///
+/// Each symbol has its own stream (see [`ZooTest::run`]), keyed by the run's seed, the symbol and
+/// the generation filters, so a run takes the terms an earlier run of that seed generated, and
+/// generates only those it needs beyond them. Runs in parallel threads share it: a stream is
+/// locked while it generates, and a second run of the seed waits for the term instead of
+/// generating it again.
+pub struct ZooCache<PB: ProtocolBehavior> {
+    streams: Mutex<Streams<PB::ProtocolTypes>>,
+    generated: AtomicUsize,
+}
+
+type Streams<PT> = HashMap<StreamKey, Arc<Mutex<SymbolStream<PT>>>>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct StreamKey {
+    /// Drawn from the run's generator, so a function of its seed.
+    base: u64,
+    symbol: &'static str,
+    filter_executable: bool,
+}
+
+/// The terms rooted at one symbol, in the order its generator yields them.
+struct SymbolStream<PT: ProtocolTypes> {
+    rand: RomuDuoJrRand,
+    terms: Vec<Term<PT>>,
+    /// The generator gave up ([`ProtocolBehavior::ZOO_MAX_TRIES`] failures in a row): no further
+    /// term.
+    exhausted: bool,
+}
+
+impl<PB: ProtocolBehavior> Default for ZooCache<PB> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<PB: ProtocolBehavior> ZooCache<PB> {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            streams: Mutex::new(HashMap::new()),
+            generated: AtomicUsize::new(0),
+        }
+    }
+
+    /// How many terms this cache generated, over all its streams.
+    pub fn generated(&self) -> usize {
+        self.generated.load(Ordering::Relaxed)
+    }
+
+    fn stream(&self, key: StreamKey) -> Arc<Mutex<SymbolStream<PB::ProtocolTypes>>> {
+        let mut streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+        streams
+            .entry(key)
+            .or_insert_with(|| {
+                Arc::new(Mutex::new(SymbolStream {
+                    rand: RomuDuoJrRand::with_seed(key.base ^ fnv1a(key.symbol)),
+                    terms: vec![],
+                    exhausted: false,
+                }))
+            })
+            .clone()
+    }
+
+    /// The `i`-th term of the stream of `def`, generated now if no run generated it yet; `None`
+    /// if the stream ends before it.
+    fn term(
+        &self,
+        key: StreamKey,
+        i: usize,
+        ctx: &TraceContext<PB>,
+        signature: &Signature<PB::ProtocolTypes>,
+        def: &FunctionDefinition<PB::ProtocolTypes>,
+    ) -> Option<Term<PB::ProtocolTypes>> {
+        let stream = self.stream(key);
+        let mut stream = stream.lock().unwrap_or_else(PoisonError::into_inner);
+        while stream.terms.len() <= i && !stream.exhausted {
+            let stream = &mut *stream;
+            match TermZoo::<PB>::generate_one(
+                ctx,
+                signature,
+                &mut stream.rand,
+                def,
+                TermConstraints::default()
+                    .zoo_max_depth
+                    .unwrap_or(PB::ZOO_MAX_DEPTH),
+                key.filter_executable,
+            ) {
+                Some(term) => {
+                    self.generated.fetch_add(1, Ordering::Relaxed);
+                    stream.terms.push(term);
+                }
+                None => stream.exhausted = true,
+            }
+        }
+        stream.terms.get(i).cloned()
+    }
+}
+
+/// FNV-1a, a hash that does not change with the Rust release (unlike `DefaultHasher`), for the
+/// seed of a symbol's stream.
+fn fnv1a(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
 /// A term-zoo run: for each symbol of `signature`, generate terms rooted at it and apply a check
 /// to them (see [`ZooTest::run`]).
 pub struct ZooTest<'a, PB: ProtocolBehavior> {
@@ -97,6 +209,9 @@ pub struct ZooTest<'a, PB: ProtocolBehavior> {
     pub ignored_functions: HashSet<String>,
     /// Symbols whose outcome is not checked either way.
     pub unstable_functions: HashSet<String>,
+    /// Where to keep the generated terms for later runs of the same seed (see [`ZooCache`]);
+    /// `None` generates them for this run only.
+    pub cache: Option<&'a ZooCache<PB>>,
 }
 
 impl<'a, PB: ProtocolBehavior> ZooTest<'a, PB> {
@@ -113,11 +228,20 @@ impl<'a, PB: ProtocolBehavior> ZooTest<'a, PB> {
             filter: None,
             ignored_functions: HashSet::new(),
             unstable_functions: HashSet::new(),
+            cache: None,
         }
     }
 
-    /// Generates the zoo and applies `test_map` to every term. Returns whether every symbol that
-    /// is neither ignored nor unstable passed the check at least once, and no ignored one did.
+    /// Applies `test_map` to terms of the zoo, symbol by symbol: for each symbol, up to
+    /// `how_many` terms rooted at it, generated one at a time as the check asks for them, stopping
+    /// at the first success (`stop_on_success`) or failure (`stop_on_error`). Returns whether
+    /// every symbol that is neither ignored nor unstable passed the check at least once, and no
+    /// ignored one did.
+    ///
+    /// Each symbol draws its terms from its own generator, seeded from `rand` and the symbol's
+    /// name: how many terms the check asked of the other symbols (which depends on the check)
+    /// does not change its terms, so the runs of a seed can share them ([`ZooCache`]), and adding
+    /// a symbol to the signature leaves the zoo of the others as it was.
     pub fn run<Ft>(&self, mut rand: RomuDuoJrRand, mut test_map: Ft) -> bool
     where
         Ft: FnMut(
@@ -129,12 +253,22 @@ impl<'a, PB: ProtocolBehavior> ZooTest<'a, PB> {
         let spawner = Spawner::new(self.registry.clone());
         let ctx = TraceContext::new(spawner);
 
-        // `test_map` draws from its own RNG, so that whatever it consumes cannot shift the stream
-        // `generate_many` draws from. Sharing one RNG makes the generated zoo depend on the
+        // `test_map` draws from its own RNG, so that whatever it consumes cannot shift the streams
+        // the terms are generated from. Sharing one RNG makes the generated zoo depend on the
         // closure's internals: a change to the sub-term sampling it uses (`reservoir_sample`, say)
         // then silently regenerates the whole zoo, and coverage assertions over rare symbols flip
         // on seeds unrelated to the change.
         let mut test_map_rand = RomuDuoJrRand::with_seed(rand.next());
+        // The base of the symbols' streams (see `ZooCache::stream`).
+        let base = rand.next();
+        let local_cache;
+        let cache = match self.cache {
+            Some(cache) => cache,
+            None => {
+                local_cache = ZooCache::new();
+                &local_cache
+            }
+        };
 
         // Iterate the GENERATABLE symbols only: `no_mutate` symbols are never introduced by the
         // fuzzer, so the zoo test must neither generate nor expect them (otherwise a `no_mutate`
@@ -148,60 +282,46 @@ impl<'a, PB: ProtocolBehavior> ZooTest<'a, PB> {
         let mut successful_functions = vec![];
 
         let how_many = self.how_many;
-        let bucket_size = 200;
         for f in &all_functions_shape {
-            if self.filter.is_none() || self.filter.is_some_and(|g| g.0.name == f.0.name) {
-                'outer: for i in 0..max(1, how_many / bucket_size) {
-                    let bucket_size_step =
-                        if how_many < bucket_size || i < how_many / bucket_size - 1 {
-                            min(how_many, bucket_size)
-                        } else {
-                            min(
-                                how_many,
-                                how_many - bucket_size * (how_many / bucket_size - 1),
-                            )
-                        };
-                    log::error!("Call generate_many with bucket_size_step={bucket_size_step} and function {} and filter_executable: {}", f.0.name, self.filter_executable);
-                    let zoo_f = TermZoo::<PB>::generate_many(
-                        &ctx,
-                        self.signature,
-                        &mut rand,
-                        bucket_size_step,
-                        TermConstraints::default().zoo_max_depth,
-                        Some(f),
-                        self.filter_executable,
-                        self.filter_no_gen,
+            if self.filter.is_some_and(|g| g.0.name != f.0.name)
+                || TermZoo::<PB>::skips(self.signature, f, self.filter_no_gen)
+            {
+                continue;
+            }
+            let key = StreamKey {
+                base,
+                symbol: f.0.name,
+                filter_executable: self.filter_executable,
+            };
+            for i in 0..how_many {
+                let Some(term) = cache.term(key, i, &ctx, self.signature, f) else {
+                    log::warn!(
+                        "Failed to generate {how_many} terms (only {i}) for function {}.",
+                        f.0.name
                     );
-                    let terms_f = zoo_f.terms();
-                    if terms_f.len() != how_many {
-                        log::warn!(
-                            "Failed to generate {bucket_size_step} terms (only {}) for function {}.",
-                            terms_f.len(),
-                            f.0.name
-                        );
-                    }
-                    number_terms += terms_f.len();
+                    break;
+                };
+                number_terms += 1;
 
-                    for term in terms_f {
-                        match test_map(term, &ctx, &mut test_map_rand) {
-                            Ok(()) => {
-                                successful_functions.push(term.name().to_string());
-                                number_success += 1;
-                                if self.stop_on_success {
-                                    break 'outer;
-                                }
-                            }
-                            Err(e) => {
-                                if self.ignored_functions.contains(term.name()) {
-                                    log::debug!("[Ignored function] Failed to test_map term {term} with error {e}. ");
-                                    number_failure_on_ignored += 1;
-                                } else {
-                                    log::error!("[Not ignored function] Failed to test_map term {term} with error {e}. ");
-                                    number_failure += 1;
-                                    if self.stop_on_error {
-                                        break 'outer;
-                                    }
-                                }
+                match test_map(&term, &ctx, &mut test_map_rand) {
+                    Ok(()) => {
+                        successful_functions.push(term.name().to_string());
+                        number_success += 1;
+                        if self.stop_on_success {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        if self.ignored_functions.contains(term.name()) {
+                            log::debug!(
+                                "[Ignored function] Failed to test_map term {term} with error {e}. "
+                            );
+                            number_failure_on_ignored += 1;
+                        } else {
+                            log::error!("[Not ignored function] Failed to test_map term {term} with error {e}. ");
+                            number_failure += 1;
+                            if self.stop_on_error {
+                                break;
                             }
                         }
                     }
