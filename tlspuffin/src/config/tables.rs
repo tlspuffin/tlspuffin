@@ -9,7 +9,7 @@
 use std::ffi::CStr;
 
 use crate::tls::rustls::msgs::enums::{
-    CipherSuite, Identity, MaxFragmentLength, NamedGroup, SignatureScheme,
+    CipherSuite, Identity, MaxFragmentLength, NamedGroup, PskId, SignatureScheme,
 };
 
 /// One value a configuration can name.
@@ -314,6 +314,17 @@ pub static MAX_FRAGMENT_LENGTHS: &[NameRow<MaxFragmentLength>] = rows! { MaxFrag
     Size1024, c"2^10", Some(c"1024");
     Size2048, c"2^11", Some(c"2048");
     Size4096, c"2^12", Some(c"4096");
+};
+
+/// The external PSKs of tlspuffin ([`crate::psks`]: not a registry of the IANA, no alias).
+pub static PSK_NAMES: &[NameRow<PskId>] = rows! { PskId:
+    Psk1, c"psk1", None;
+    Psk2, c"psk2", None;
+    Psk3Sha384, c"psk3_sha384", None;
+    PskShort, c"psk_short", None;
+    Psk1OtherKey, c"psk1_other_key", None;
+    Imported1, c"imported1", None;
+    Imported2Sha384, c"imported2_sha384", None;
 };
 
 /// The identities of tlspuffin ([`crate::identities`]: not a registry of the IANA, no alias).

@@ -105,6 +105,13 @@ in the seed corpora). A builder sets them (`set(<capability> yes)` in
 | `tls12_session_resumption` | resumes a TLS 1.2 session with a ticket | all | all | all | ≥ 5.0 |
 | `tls13_session_resumption` | resumes a TLS 1.3 session with a PSK | ≥ 1.1.1 | all | no | ≥ 5.0 |
 | `psk_ke_support` | resumes in TLS 1.3 without (EC)DHE (`psk_ke`) | ≥ 1.1.1 | no (`psk_dhe_ke` only) | no | ≥ 5.0 |
+| `external_psks` | holds the external PSKs of TLS 1.3 of its descriptor (option `external_psks`) and claims the one a handshake used | ≥ 1.1.1 | ≥ 0.20260508.0 (imported ones) | no (no PSK of TLS 1.3, `openbsd/src` included) | ≥ 5.0 |
+| `tls13_external_psk` | … raw external PSKs (RFC 9846 §4.3.11, binder `ext binder`) | ≥ 1.1.1 (a client offers one) | no (the importer only, `main` included) | no | ≥ 5.0 |
+| `tls13_psk_importer` | … imported PSKs (RFC 9258, binder `imp binder`), a client offering each for SHA-256 and SHA-384 | no (none, `master` included) | ≥ 0.20260508.0 (`SSL_CREDENTIAL_new_pre_shared_key`; API 39 builds have it from 0.20260327.0 but are not told apart from those without it) | no | no (none, `master` included) |
+| `multiple_client_psks` | as a client, offers several external PSKs | no (one external PSK) | ≥ 0.20260508.0 | no | ≥ 5.3.0 with the option `psk_multi_id` (on by default, `WOLFSSL_PSK_MULTI_ID_PER_CS`) |
+| `allow_setting_psk_modes` | applies the PSK modes of its descriptor (option `psk_modes`: `DheKeOnly`, `Both`) | ≥ 1.1.1 | no (`psk_dhe_ke` only) | no | ≥ 5.7.2 (`wolfSSL_only_dhe_psk`: absent from 5.5.2, no preset between) |
+| `psk_modes_ke_only` | … `KeOnly` (`psk_ke` alone) | no (a client that allows `psk_ke` offers both modes) | no | no | ≥ 5.7.2 (with `allow_setting_psk_modes`) |
+| `psk_modes_prefer_ke` | … `BothPreferKe` (a server that prefers `psk_ke`) | ≥ 3.3.0 (`SSL_OP_PREFER_NO_DHE_KEX`) | no | no | no |
 | `allow_setting_tls12_ciphers` | uses the TLS 1.2 suites of its descriptor | ≥ 3.4.0 | all | all | all |
 | `allow_setting_tls13_ciphers` | uses the TLS 1.3 suites of its descriptor | ≥ 3.0.0 | ≥ 0.20260903.0 (and `main`) | all | all |
 | `allow_setting_sigalgs` | uses the signature algorithms of its descriptor | ≥ 1.0.2 | all | no | ≥ 5.1.0 |

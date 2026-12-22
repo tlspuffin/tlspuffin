@@ -149,8 +149,9 @@ static bool libressl_set_groups_list(void *ssl_ctx, const char *names)
 // them (logged: LibreSSL has none of them) the schemes of certificates, the certificate
 // authorities and the issuer matching; the extended master secret (logged: LibreSSL implements
 // none, RFC 7627); the Diffie-Hellman group of a server; encrypt-then-MAC and the truncated MAC
-// (logged: LibreSSL implements neither).
-PUFFIN_TLS_OPTIONS_HANDLED(21);
+// (logged: LibreSSL implements neither); the external PSKs and the PSK modes (logged: LibreSSL
+// implements no PSK of TLS 1.3, its pre_shared_key handlers are stubs).
+PUFFIN_TLS_OPTIONS_HANDLED(23);
 
 // The Diffie-Hellman group of a server (DHE, DH_anon): LibreSSL has no DHE without one. TLS_DH_AUTO
 // lets LibreSSL choose by the strength of the suite (SSL_CTX_set_dh_auto); the others set the prime
@@ -234,6 +235,11 @@ static bool libressl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *
     if (descriptor->truncated_hmac != TLS_TRUNCATED_HMAC_DEFAULT)
     {
         _log(PUFFIN.warn, "LibreSSL has no truncated MAC: the setting is ignored");
+    }
+    if (descriptor->external_psks.length > 0 || descriptor->psk_modes != TLS_PSK_MODES_DEFAULT)
+    {
+        _log(PUFFIN.warn,
+             "LibreSSL has no TLS 1.3 PSK: the external PSKs and PSK modes are ignored");
     }
     if (descriptor->role == SERVER && !libressl_apply_dh(ssl_ctx, descriptor->dh_parameters))
     {

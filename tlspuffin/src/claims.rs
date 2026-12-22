@@ -523,6 +523,10 @@ pub struct HandshakeDone {
     /// a truncated MAC (RFC 6066 §7).
     #[comparable_ignore]
     pub mac_length: Option<u8>,
+    /// The identity of the external PSK of TLS 1.3 the handshake used, as on the wire; empty if
+    /// none (RFC 9846 §4.3.11).
+    #[comparable_ignore]
+    pub psk_identity: Option<Vec<u8>>,
 }
 dummy_extract_knowledge_codec!(TLSProtocolTypes, HandshakeDone);
 
@@ -612,6 +616,10 @@ impl HandshakeDone {
             encrypt_then_mac: has(F::CLAIM_FIELD_ENCRYPT_THEN_MAC)
                 .then_some(claim.encrypt_then_mac != 0),
             mac_length: has(F::CLAIM_FIELD_MAC_LENGTH).then_some(claim.mac_length),
+            psk_identity: has(F::CLAIM_FIELD_PSK_IDENTITY).then(|| {
+                let identity = &claim.psk_identity;
+                identity.data[..usize::from(identity.length).min(identity.data.len())].to_vec()
+            }),
         }
     }
 }

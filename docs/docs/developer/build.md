@@ -107,6 +107,10 @@ Triple DES suites, which 1.1.1 and later do not compile otherwise). None of them
 default ClientHello of the library (measured: `default_client_hello12` in `seeds_record12.rs`).
 `no-des3`, `no-truncatedhmac` or `no-weak_ssl_ciphers` builds without them.
 
+wolfSSL's option `psk_multi_id`, on by default (`-DWOLFSSL_PSK_MULTI_ID_PER_CS`): from 5.3.0 on,
+a TLS 1.3 client offers several external PSKs per suite (capability `multiple_client_psks`, option
+`external_psks`); `no-psk_multi_id` builds a client that offers one per suite.
+
 Its options of the signature schemes, on by default: `ed25519` (`--enable-ed25519`) and `ed448`
 (`--enable-ed448`, from 4.5.0 on: 4.4.0 has the option, but its compatibility layer does not
 compile with it). Ed448 needs SHAKE256: the builder enables SHA-3 with `ed448` or `mlkem`, and

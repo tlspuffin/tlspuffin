@@ -599,3 +599,52 @@ fn a_single_value_option() {
     };
     assert!(!client.options_reusable_with(&other_client));
 }
+
+/// The options of the external PSKs need their capabilities (`options_not_applicable`): a PUT
+/// without `external_psks` applies no PSK of its configuration, one without
+/// `allow_setting_psk_modes` no PSK mode; and each value of `psk_modes` names the capability of
+/// the PUTs that apply it, by role.
+#[test_log::test]
+fn the_psk_options_need_their_capabilities() {
+    let not_applied = |supports: &dyn Fn(&str) -> bool| {
+        TLSDescriptorConfig::options_not_applicable(supports)
+            .iter()
+            .map(|o| o.name)
+            .filter(|n| ["external_psks", "psk_modes"].contains(n))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(not_applied(&|_| false), ["external_psks", "psk_modes"]);
+    assert_eq!(not_applied(&|c| c == "external_psks"), ["psk_modes"]);
+    assert_eq!(
+        not_applied(&|c| c == "external_psks" || c == "allow_setting_psk_modes"),
+        Vec::<&str>::new()
+    );
+
+    use AgentType::{Client, Server};
+    for (modes, client, server) in [
+        (PskModes::Default, None, None),
+        (
+            PskModes::DheKeOnly,
+            Some("allow_setting_psk_modes"),
+            Some("allow_setting_psk_modes"),
+        ),
+        (
+            PskModes::KeOnly,
+            Some("psk_modes_ke_only"),
+            Some("psk_modes_ke_only"),
+        ),
+        (
+            PskModes::Both,
+            Some("allow_setting_psk_modes"),
+            Some("allow_setting_psk_modes"),
+        ),
+        (
+            PskModes::BothPreferKe,
+            Some("allow_setting_psk_modes"),
+            Some("psk_modes_prefer_ke"),
+        ),
+    ] {
+        assert_eq!(modes.capability(Client), client, "{modes:?}");
+        assert_eq!(modes.capability(Server), server, "{modes:?}");
+    }
+}

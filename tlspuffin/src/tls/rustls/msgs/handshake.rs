@@ -14,7 +14,7 @@ use crate::tls::rustls::key;
 use crate::tls::rustls::msgs::base::{Payload, PayloadU16, PayloadU24, PayloadU8};
 use crate::tls::rustls::msgs::enums::{
     CertificateStatusType, CipherSuite, ClientCertificateType, Compression, ECCurveType,
-    ECPointFormat, ExtensionType, HandshakeType, HashAlgorithm, KeyUpdateRequest,
+    ECPointFormat, ExtensionType, HandshakeType, HashAlgorithm, KdfId, KeyUpdateRequest,
     MaxFragmentLength, NamedGroup, PSKKeyExchangeMode, ProtocolVersion, ServerNameType,
     SignatureAlgorithm, SignatureScheme,
 };
@@ -551,6 +551,36 @@ impl codec::Codec for PresharedKeyOffer {
         Some(Self {
             identities: PresharedKeyIdentities::read(r)?,
             binders: PresharedKeyBinders::read(r)?,
+        })
+    }
+}
+
+/// The identity of an imported PSK (RFC 9258 §5.1): its encoding is the `identity` of the
+/// `PskIdentity` a client offers.
+#[derive(Clone, Debug, Comparable, PartialEq)]
+pub struct ImportedIdentity {
+    #[comparable_ignore]
+    pub external_identity: PayloadU16,
+    #[comparable_ignore]
+    pub context: PayloadU16,
+    pub target_protocol: ProtocolVersion,
+    pub target_kdf: KdfId,
+}
+
+impl codec::Codec for ImportedIdentity {
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        self.external_identity.encode(bytes);
+        self.context.encode(bytes);
+        self.target_protocol.encode(bytes);
+        self.target_kdf.encode(bytes);
+    }
+
+    fn read(r: &mut codec::Reader) -> Option<Self> {
+        Some(Self {
+            external_identity: PayloadU16::read(r)?,
+            context: PayloadU16::read(r)?,
+            target_protocol: ProtocolVersion::read(r)?,
+            target_kdf: KdfId::read(r)?,
         })
     }
 }
@@ -1215,6 +1245,13 @@ impl ClientHelloPayload {
             if !offer.binders.0.is_empty() {
                 offer.binders.0[0] = PresharedKeyBinder::new(binder.into());
             }
+        }
+    }
+
+    /// Replaces the binders of the `pre_shared_key` extension, if it is the last extension.
+    pub fn set_psk_binders(&mut self, binders: Vec<PresharedKeyBinder>) {
+        if let Some(ClientExtension::PresharedKey(ref mut offer)) = self.extensions.0.last_mut() {
+            offer.binders = VecU16OfPayloadU8(binders);
         }
     }
 

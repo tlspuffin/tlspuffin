@@ -559,6 +559,7 @@ fn fields(done: &HandshakeDone) -> BTreeSet<&'static str> {
     add(done.extended_master_secret.is_some(), "ems");
     add(done.encrypt_then_mac.is_some(), "etm");
     add(done.mac_length.is_some(), "mac_length");
+    add(done.psk_identity.is_some(), "psk");
     fields
 }
 
@@ -610,6 +611,11 @@ fn expected_fields(put: &str, tls13: bool, role: AgentType) -> BTreeSet<&'static
     // whether a TLS 1.2 handshake used the extended master secret: where the PUT has it
     if !tls13 && supports(put, "extended_master_secret") {
         fields.insert("ems");
+    }
+    // the external PSK of a TLS 1.3 handshake (empty if none): where the PUT has TLS 1.3 PSKs
+    // (OpenSSL, wolfSSL >= 5.0, BoringSSL; not LibreSSL)
+    if tls13 && supports(put, "external_psks") {
+        fields.insert("psk");
     }
     let mut remove = |gone: &[&'static str]| {
         for field in gone {
@@ -822,7 +828,34 @@ fn other_max_fragment_length(d: &mut HandshakeDone) -> bool {
     }
 }
 
+/// TLS 1.3, no client authentication.
+const PLAIN13: &[&str] = &["seed_successful"];
+
+/// Another PSK identity than the one told: one of the table for none, none for one.
+fn other_psk_identity(d: &mut HandshakeDone) -> bool {
+    match &mut d.psk_identity {
+        Some(identity) => {
+            *identity = if identity.is_empty() {
+                b"tlspuffin-psk-1".to_vec()
+            } else {
+                vec![]
+            };
+            true
+        }
+        None => false,
+    }
+}
+
 const CHANGES: &[Change] = &[
+    Change {
+        name: "PSK identity of the server",
+        agent: 1,
+        seeds: PLAIN13,
+        change: other_psk_identity,
+        violation: "Mismatching PSK identities",
+        unless: None,
+        other_tells: Some(|d| d.psk_identity.is_some()),
+    },
     Change {
         name: "encrypt-then-MAC of the server",
         agent: 1,

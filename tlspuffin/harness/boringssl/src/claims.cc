@@ -69,6 +69,11 @@ static void *get_agent_for_ssl(const SSL *ssl)
     return SSL_get_ex_data(ssl, g_agent_ex_data_index);
 }
 
+extern "C" void *boringssl_get_agent_for_ssl(const SSL *ssl)
+{
+    return get_agent_for_ssl(ssl);
+}
+
 // ---------------------------------------------------------------------------
 // PUFFIN_store_ch_sh_transcript — called from BoringSSL patch
 //

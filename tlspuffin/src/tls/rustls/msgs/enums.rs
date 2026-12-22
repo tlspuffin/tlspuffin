@@ -849,6 +849,46 @@ enum_builder! {
 }
 
 enum_builder! {
+    /// An external pre-shared key of tlspuffin ([`crate::psks`]): an identity, a key and its hash
+    /// (RFC 9846 §4.3.11), imported or not (RFC 9258). Not a TLS value: the code points are
+    /// tlspuffin's, a type of terms and of the configuration (`external_psks`).
+    @U16
+    EnumName: PskId;
+    EnumVal{
+        Psk1 => 0x0001,
+        Psk2 => 0x0002,
+        Psk3Sha384 => 0x0003,
+        PskShort => 0x0004,
+        Psk1OtherKey => 0x0005,
+        Imported1 => 0x0006,
+        Imported2Sha384 => 0x0007
+    }
+}
+
+enum_builder! {
+    /// The label of the key of a PSK binder (RFC 9846 §7.1, RFC 9258 §5.2): `res binder`,
+    /// `ext binder` or `imp binder`. Not a TLS value: the code points are tlspuffin's.
+    @U8
+    EnumName: PskBinderLabel;
+    EnumVal{
+        Resumption => 0x00,
+        External => 0x01,
+        Imported => 0x02
+    }
+}
+
+enum_builder! {
+    /// The `TLS KDF Identifiers` registry of the IANA (RFC 9258 §10): the `target_kdf` of an
+    /// `ImportedIdentity`.
+    @U16
+    EnumName: KdfId;
+    EnumVal{
+        HKDF_SHA256 => 0x0001,
+        HKDF_SHA384 => 0x0002
+    }
+}
+
+enum_builder! {
     /// The `PSKKeyExchangeMode` TLS protocol enum.
     ///
     /// Values in this enum are taken from the various RFCs covering TLS, and are listed by IANA. The `Unknown` item is used when processing unrecognised ordinals.

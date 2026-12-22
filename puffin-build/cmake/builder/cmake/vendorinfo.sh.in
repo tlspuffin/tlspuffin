@@ -39,6 +39,13 @@ declare -a CAPABILITIES=(
     $<$<BOOL:@client_authentication_transcript_extraction@>:client_authentication_transcript_extraction>
     $<$<BOOL:@disable_postauth@>:disable_postauth>
     $<$<BOOL:@psk_ke_support@>:psk_ke_support>
+    $<$<BOOL:@external_psks@>:external_psks>
+    $<$<BOOL:@tls13_external_psk@>:tls13_external_psk>
+    $<$<BOOL:@tls13_psk_importer@>:tls13_psk_importer>
+    $<$<BOOL:@multiple_client_psks@>:multiple_client_psks>
+    $<$<BOOL:@allow_setting_psk_modes@>:allow_setting_psk_modes>
+    $<$<BOOL:@psk_modes_ke_only@>:psk_modes_ke_only>
+    $<$<BOOL:@psk_modes_prefer_ke@>:psk_modes_prefer_ke>
     $<$<BOOL:@clear_reuse_other_version@>:clear_reuse_other_version>
     $<$<BOOL:@allow_setting_sigalgs@>:allow_setting_sigalgs>
     $<$<BOOL:@max_fragment_length@>:max_fragment_length>

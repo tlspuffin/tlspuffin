@@ -55,6 +55,8 @@ static thread_local TYPETIME clock_value = 0;
 
 static AGENT make_agent(AGENT agent, TLS_AGENT_DESCRIPTOR const *descriptor);
 static void wolfssl_apply_record_mode(WOLFSSL *ssl, const TLS_AGENT_DESCRIPTOR *descriptor);
+static bool wolfssl_apply_psks(AGENT agent, WOLFSSL *ssl, const TLS_AGENT_DESCRIPTOR *descriptor);
+static void wolfssl_apply_after_clear(AGENT agent);
 
 // A credential of a server with several, kept by the agent for its certificate callback (the
 // descriptor's buffers do not outlive the call to create).
@@ -131,7 +133,17 @@ struct AGENT_TYPE
     // (wolfSSL_clear, OPENSSL_EXTRA), its handshake state with it
     bool done_before_clear;
     uint8_t done_randoms[2 * RAN_LEN];
+
+    // the external PSKs of TLS 1.3 of the agent (option external_psks), which its PSK callbacks
+    // read
+    PUFFIN_PSKS psks;
 };
+
+// The external PSKs (TLS 1.3, wolfSSL >= 5.0: the client callback per suite): a client gives
+// those of the hash of the suite, a server the one of the identity with a suite of its hash.
+#if LIBWOLFSSL_VERSION_HEX >= 0x05000000 && !defined(NO_PSK) && defined(WOLFSSL_TLS13)
+#define PUFFIN_WOLFSSL_PSK13 1
+#endif
 
 /* Keeps the randoms of the handshake while wolfSSL holds them in its arrays, which it frees once
  * the handshake is done: for the claim of its end. After a HelloRetryRequest, the second
@@ -988,6 +1000,67 @@ static void fill_done_claim(AGENT agent, struct Claim *claim)
 #endif
     present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MAX_FRAGMENT_LENGTH);
 
+#ifdef PUFFIN_WOLFSSL_PSK13
+    // the external PSK the handshake used: the one the server chose in the pre_shared_key extension
+    // of the agent (kept with the handshake resources), unless it is a ticket: for a client, one
+    // not marked as a resumption; for a server, which marks every identity it reads so, one of the
+    // agent's PSKs. An external PSK is no resumption (claim-interface.h), though wolfSSL counts it
+    // as one.
+    if (tls13)
+    {
+        claim->psk_identity.length = 0;
+        const PreSharedKey *chosen = NULL;
+        for (TLSX *ext = ssl->extensions; ext != NULL; ext = ext->next)
+        {
+            if (ext->type != TLSX_PRE_SHARED_KEY)
+            {
+                continue;
+            }
+            for (PreSharedKey *psk = (PreSharedKey *)ext->data; psk != NULL; psk = psk->next)
+            {
+                if (psk->chosen)
+                {
+                    chosen = psk;
+                }
+            }
+        }
+        bool known = true;
+        bool external =
+            chosen != NULL &&
+            (agent->descriptor.role == CLIENT
+                 ? !chosen->resumption
+                 : puffin_psks_find(&agent->psks, chosen->identity, chosen->identityLen) != NULL);
+        // whether the handshake used a PSK: pskNegotiated from 5.2.0 on; before, a chosen one
+#if LIBWOLFSSL_VERSION_HEX >= 0x05002000
+        bool negotiated = ssl->options.pskNegotiated;
+#else
+        bool negotiated = chosen != NULL;
+#endif
+        if (negotiated && external)
+        {
+            if (chosen->identityLen <= CLAIM_MAX_PSK_IDENTITY_LENGTH)
+            {
+                memcpy(claim->psk_identity.data, chosen->identity, chosen->identityLen);
+                claim->psk_identity.length = chosen->identityLen;
+                claim->resumed = 0;
+            }
+            else
+            {
+                known = false;
+            }
+        }
+        else if (negotiated && chosen == NULL)
+        {
+            // a PSK whose extension is gone: not known
+            known = false;
+        }
+        if (known)
+        {
+            present |= CLAIM_FIELD_BIT(CLAIM_FIELD_PSK_IDENTITY);
+        }
+    }
+#endif
+
     claim->present = present;
 }
 
@@ -1741,6 +1814,7 @@ static RESULT wolfssl_reset(AGENT agent, uint8_t new_name, uint8_t use_clear)
         // keep those of the next handshake.
         wolfSSL_FreeHandshakeResources(agent->ssl);
         int ret = wolfSSL_clear(agent->ssl);
+        wolfssl_apply_after_clear(agent);
         wolfSSL_KeepHandshakeResources(agent->ssl);
         memset((void *)&agent->claimer, 0, sizeof(CLAIMER_CB));
         agent->name = new_name;
@@ -1967,6 +2041,7 @@ static void wolfssl_destroy(AGENT agent)
         free(agent->credentials[i].key);
     }
     free(agent->credentials);
+    puffin_psks_free(&agent->psks);
     free(agent);
     agent = NULL;
 }
@@ -1985,6 +2060,9 @@ static void keep_descriptor(AGENT agent, const TLS_AGENT_DESCRIPTOR *descriptor)
         .server_authentication = descriptor->server_authentication,
         // read by progress (the shutdown of the option close_notify)
         .close_notify = descriptor->close_notify,
+        // read by make_agent again on a reset (the PSKs themselves are the agent's copy)
+        .psk_modes = descriptor->psk_modes,
+        .external_psks = {.items = NULL, .length = agent->psks.length},
     };
     memcpy((void *)&agent->descriptor, &kept, sizeof(kept));
 }
@@ -2113,6 +2191,11 @@ static AGENT make_agent(AGENT agent, TLS_AGENT_DESCRIPTOR const *descriptor)
 #endif
     }
     wolfssl_apply_record_mode(agent->ssl, descriptor);
+    if (!wolfssl_apply_psks(agent, agent->ssl, descriptor))
+    {
+        strncpy(error_msg, "the external PSKs cannot be set", 128);
+        goto ERROR__make_agent;
+    }
 
     keep_descriptor(agent, descriptor);
 
@@ -2262,8 +2345,257 @@ static bool wolfssl_set_groups(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *des
 // a server's certificate callback, from 5.7.2 on), the schemes of certificates (logged: no API
 // before the development branch), the certificate authorities (from 5.8.4 on), the issuer
 // matching (BoringSSL's: logged), the extended master secret, the Diffie-Hellman group of a server,
-// encrypt-then-MAC and the truncated MAC (wolfssl_apply_record_mode, on the agent's WOLFSSL).
-PUFFIN_TLS_OPTIONS_HANDLED(21);
+// encrypt-then-MAC and the truncated MAC (wolfssl_apply_record_mode, on the agent's WOLFSSL), the
+// external PSKs of TLS 1.3 (raw ones: wolfSSL has no PSK importer) and the PSK modes (from 5.0 on).
+PUFFIN_TLS_OPTIONS_HANDLED(23);
+
+#ifdef PUFFIN_WOLFSSL_PSK13
+// The size of the hash of the TLS 1.3 suite <name> (wolfSSL's names: TLS13-...-SHA256, -SHA384).
+static size_t wolfssl_suite_hash_size(const char *name)
+{
+    return name != NULL && strstr(name, "SHA384") != NULL ? 48 : 32;
+}
+
+// Whether the external PSK <psk> is of the hash of the TLS 1.3 suite <suite>.
+static bool wolfssl_psk_of_suite(const PUFFIN_PSK *psk, const char *suite)
+{
+    return (psk->hash == TLS_PSK_HASH_SHA384 ? 48 : 32) == wolfssl_suite_hash_size(suite);
+}
+
+#if defined(WOLFSSL_PSK_MULTI_ID_PER_CS) && LIBWOLFSSL_VERSION_HEX >= 0x05003000
+#define PUFFIN_WOLFSSL_PSK_MULTI_ID 1
+#endif
+
+// The client's external PSKs (wolfSSL_set_psk_client_cs_callback): the PSKs of the hash of a TLS
+// 1.3 suite. wolfSSL calls it in two ways, both with the buffer ssl->arrays->client_identity as
+// <identity>:
+// - to list the PSKs to offer, once for each TLS 1.3 suite of the agent (TLSX_PopulateExtensions):
+//   it offers the identity the callback writes. With WOLFSSL_PSK_MULTI_ID_PER_CS (the modifier
+//   psk_multi_id, from 5.3.0 on), it calls it again for the same suite until it gives none, with
+//   the number of PSKs given so far in <identity>[0], the rest of the buffer being what the
+//   previous call left; without it, once, and the callback gives the first one;
+// - for the key of an identity it offered (SetupPskKey: each binder, then the PSK the server
+//   selects): the buffer zeroed, the identity copied, then, with WOLFSSL_PSK_MULTI_ID_PER_CS,
+//   <identity>[0] set to 0. Without it, the identity is whole; with it, its first byte is lost.
+// With WOLFSSL_PSK_MULTI_ID_PER_CS, a call with <identity>[0] == 0 is then either the first of a
+// listing or a key lookup. The callback tells them apart by keeping the buffer zeroed after every
+// call but those of a listing that give a PSK (a listing goes on, with <identity>[0] > 0, until
+// one gives none): a call with <identity>[0] == 0 and the rest empty starts a listing, one with the
+// rest not empty looks up the PSK whose identity ends so. wolfssl_apply_psks keeps out the PSKs
+// this cannot tell apart (an identity of one byte, two identities that differ only in their first
+// byte, of the same hash).
+static unsigned int wolfssl_psk_client_cs(WOLFSSL *ssl,
+                                          const char *hint,
+                                          char *identity,
+                                          unsigned int identity_max,
+                                          unsigned char *key,
+                                          unsigned int key_max,
+                                          const char *suite)
+{
+    (void)hint;
+    AGENT agent = (AGENT)wolfSSL_get_psk_callback_ctx(ssl);
+    if (agent == NULL || identity_max == 0)
+    {
+        return 0;
+    }
+    const PUFFIN_PSK *found = NULL;
+    bool listing = true;
+#ifdef PUFFIN_WOLFSSL_PSK_MULTI_ID
+    unsigned int wanted = (unsigned char)identity[0];
+    size_t rest = strnlen(identity + 1, identity_max - 1);
+    if (wanted == 0 && rest > 0)
+    {
+        // a key lookup: the PSK of the suite's hash whose identity is <identity> but its first byte
+        listing = false;
+        for (size_t i = 0; i < agent->psks.length && found == NULL; i++)
+        {
+            const PUFFIN_PSK *psk = &agent->psks.items[i];
+            if (wolfssl_psk_of_suite(psk, suite) && psk->identity_len == rest + 1 &&
+                memcmp(psk->identity + 1, identity + 1, rest) == 0)
+            {
+                found = psk;
+            }
+        }
+        if (found == NULL)
+        {
+            _log(PUFFIN.warn, "wolfSSL looks up the key of an identity the agent does not hold");
+        }
+    }
+#else
+    unsigned int wanted = 0;
+#endif
+    if (listing)
+    {
+        // the <wanted>-th PSK of the suite's hash
+        unsigned int seen = 0;
+        for (size_t i = 0; i < agent->psks.length && found == NULL; i++)
+        {
+            const PUFFIN_PSK *psk = &agent->psks.items[i];
+            if (wolfssl_psk_of_suite(psk, suite) && seen++ == wanted)
+            {
+                found = psk;
+            }
+        }
+    }
+    if (found == NULL || found->identity_len + 1 > identity_max || found->key_len > key_max)
+    {
+        // no PSK: the end of a listing, or a failed lookup
+        memset(identity, 0, identity_max);
+        return 0;
+    }
+    memcpy(key, found->key, found->key_len);
+    if (listing)
+    {
+        memcpy(identity, found->identity, found->identity_len);
+        identity[found->identity_len] = '\0';
+    }
+    else
+    {
+        // wolfSSL reads no identity back from a key lookup
+        memset(identity, 0, identity_max);
+    }
+    return (unsigned int)found->key_len;
+}
+
+// The server's external PSKs (wolfSSL_set_psk_server_tls13_callback): the key of <identity>, and a
+// suite of its hash.
+static unsigned int wolfssl_psk_server_tls13(WOLFSSL *ssl,
+                                             const char *identity,
+                                             unsigned char *key,
+                                             unsigned int key_max,
+                                             const char **suite)
+{
+    AGENT agent = (AGENT)wolfSSL_get_psk_callback_ctx(ssl);
+    if (agent == NULL || identity == NULL)
+    {
+        return 0;
+    }
+    const PUFFIN_PSK *psk =
+        puffin_psks_find(&agent->psks, (const uint8_t *)identity, strlen(identity));
+    if (psk == NULL || psk->key_len > key_max)
+    {
+        return 0;
+    }
+    memcpy(key, psk->key, psk->key_len);
+    *suite =
+        psk->hash == TLS_PSK_HASH_SHA384 ? "TLS13-AES256-GCM-SHA384" : "TLS13-AES128-GCM-SHA256";
+    return (unsigned int)psk->key_len;
+}
+#endif
+
+// The PSK key exchange modes of TLS 1.3 (RFC 9846 §4.3.9) and the external PSKs, on the agent's
+// WOLFSSL. wolfSSL offers and accepts both modes by default (psk_dhe_ke preferred);
+// wolfSSL_no_dhe_psk leaves psk_ke alone, wolfSSL_only_dhe_psk psk_dhe_ke alone; a server
+// cannot prefer psk_ke to psk_dhe_ke.
+#ifdef PUFFIN_WOLFSSL_PSK_MULTI_ID
+// Keeps out of a client's PSKs those wolfssl_psk_client_cs cannot tell apart in a key lookup: an
+// identity of one byte (or none), and an identity that differs from an earlier one of the same
+// hash only in its first byte (logged).
+static void wolfssl_keep_distinct_psks(AGENT agent)
+{
+    size_t kept = 0;
+    for (size_t i = 0; i < agent->psks.length; i++)
+    {
+        const PUFFIN_PSK *psk = &agent->psks.items[i];
+        bool distinct = psk->identity_len >= 2;
+        for (size_t j = 0; j < kept && distinct; j++)
+        {
+            const PUFFIN_PSK *other = &agent->psks.items[j];
+            distinct = other->hash != psk->hash || other->identity_len != psk->identity_len ||
+                       memcmp(other->identity + 1, psk->identity + 1, psk->identity_len - 1) != 0;
+        }
+        if (distinct)
+        {
+            agent->psks.items[kept++] = *psk;
+        }
+        else
+        {
+            _log(PUFFIN.warn,
+                 "wolfSSL client: PSK %zu left out, its identity not told apart from another one",
+                 i);
+        }
+    }
+    agent->psks.length = kept;
+}
+#endif
+
+// The PSK modes of the descriptor, on the WOLFSSL: wolfSSL_clear resets them (5.5.2 to 5.8.x: to
+// both modes; 5.9 on: to those of the context), the reuse keeps them (wolfssl_apply_after_clear).
+static void wolfssl_apply_psk_modes(WOLFSSL *ssl, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+#ifdef PUFFIN_WOLFSSL_PSK13
+    switch (descriptor->psk_modes)
+    {
+    case TLS_PSK_MODES_DEFAULT:
+    case TLS_PSK_MODES_BOTH:
+        break;
+    case TLS_PSK_MODES_DHE_KE_ONLY:
+#if LIBWOLFSSL_VERSION_HEX >= 0x05007002
+        wolfSSL_only_dhe_psk(ssl);
+#else
+        _log(PUFFIN.warn, "wolfSSL < 5.7.2 cannot leave psk_dhe_ke alone: both modes");
+#endif
+        break;
+    case TLS_PSK_MODES_KE_ONLY:
+        wolfSSL_no_dhe_psk(ssl);
+        break;
+    case TLS_PSK_MODES_BOTH_PREFER_KE:
+        _log(PUFFIN.warn, "wolfSSL cannot prefer psk_ke: both modes, psk_dhe_ke first");
+        break;
+    default:
+        _log(PUFFIN.warn, "unknown PSK modes %u: ignored", descriptor->psk_modes);
+        break;
+    }
+#else
+    (void)ssl;
+    (void)descriptor;
+#endif
+}
+
+// The settings of the descriptor that wolfSSL_clear resets on the WOLFSSL of a reused agent (the
+// option use_clear), set again from the descriptor it keeps (keep_descriptor): the reuse compares
+// them, so the descriptor it now serves has the same. wolfSSL_clear keeps the PSK callbacks and
+// their context (no version from 4.3.0 to 5.9.4 touches them).
+static void wolfssl_apply_after_clear(AGENT agent)
+{
+    wolfssl_apply_psk_modes(agent->ssl, &agent->descriptor);
+}
+
+static bool wolfssl_apply_psks(AGENT agent, WOLFSSL *ssl, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+#ifdef PUFFIN_WOLFSSL_PSK13
+    wolfssl_apply_psk_modes(ssl, descriptor);
+#ifdef PUFFIN_WOLFSSL_PSK_MULTI_ID
+    if (descriptor->role == CLIENT)
+    {
+        wolfssl_keep_distinct_psks(agent);
+    }
+#endif
+    if (agent->psks.length > 0)
+    {
+        if (wolfSSL_set_psk_callback_ctx(ssl, agent) != WOLFSSL_SUCCESS)
+        {
+            return false;
+        }
+        if (descriptor->role == CLIENT)
+        {
+            wolfSSL_set_psk_client_cs_callback(ssl, wolfssl_psk_client_cs);
+        }
+        else
+        {
+            wolfSSL_set_psk_server_tls13_callback(ssl, wolfssl_psk_server_tls13);
+        }
+    }
+#else
+    (void)agent;
+    (void)ssl;
+    if (descriptor->psk_modes != TLS_PSK_MODES_DEFAULT || descriptor->external_psks.length > 0)
+    {
+        _log(PUFFIN.warn, "wolfSSL < 5.0: the PSK options are ignored");
+    }
+#endif
+    return true;
+}
 
 // Encrypt-then-MAC (RFC 7366, HAVE_ENCRYPT_THEN_MAC, on by default) and the truncated MAC of a
 // client (RFC 6066 §7, HAVE_TRUNCATED_HMAC: the modifier truncatedhmac), set on the WOLFSSL once
@@ -2800,6 +3132,12 @@ static AGENT wolfssl_create_agent(TLS_AGENT_DESCRIPTOR const *descriptor,
         }
     }
 #endif
+
+    if (!puffin_psks_copy(&agent->psks, &descriptor->external_psks))
+    {
+        strncpy(error_msg, "copying the external PSKs failed", 128);
+        goto ERROR__wolfssl_create_agent;
+    }
 
     if (make_agent(agent, descriptor) == NULL)
     {

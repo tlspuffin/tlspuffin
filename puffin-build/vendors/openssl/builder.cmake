@@ -143,6 +143,12 @@ if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "1.1.1")
   set(tls13 yes)
   set(tls13_session_resumption yes)
   set(psk_ke_support yes)
+  # external PSKs of TLS 1.3 (SSL_set_psk_use_session_callback, SSL_set_psk_find_session_callback):
+  # a client offers one; the modes with SSL_OP_ALLOW_NO_DHE_KEX (a client that allows psk_ke offers
+  # both: no psk_ke alone)
+  set(external_psks yes)
+  set(tls13_external_psk yes)
+  set(allow_setting_psk_modes yes)
   # TLS_AES_128_CCM_SHA256 and TLS_AES_128_CCM_8_SHA256 (ssl/s3_lib.c), out of the default list;
   # CCM_8 (64 bits) at security level 0 only
   set(tls13_aes_ccm yes)
@@ -151,6 +157,10 @@ endif()
 # from level 1 on
 if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "1.1.0")
   set(allow_setting_security_level yes)
+endif()
+# a server that prefers psk_ke to psk_dhe_ke (SSL_OP_PREFER_NO_DHE_KEX), from 3.3.0 on
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "3.3.0")
+  set(psk_modes_prefer_ke yes)
 endif()
 # TLS_SHA256_SHA256 and TLS_SHA384_SHA384 (RFC 9150), from 3.4.0 on, at security level 0 only (no
 # SM4 suite in any version, master included)

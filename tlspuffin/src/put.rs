@@ -19,18 +19,19 @@ use crate::config::options::{effective_list, CodePoint};
 use crate::config::{
     CipherSuites12, CipherSuites13, Groups, ListSetting, ListSpec, SignatureSchemes,
 };
-use crate::identities;
 use crate::protocol::{
     AgentType, OpaqueMessageFlight, TLSDescriptorConfig, TLSProtocolBehavior, TLSProtocolTypes,
     TLSVersion,
 };
 use crate::put_registry::bindings::{
     AGENT, CLAIMER_CB, PEM, TLS_AGENT_DESCRIPTOR, TLS_AGENT_ROLE, TLS_CODEPOINT,
-    TLS_CODEPOINT_LIST, TLS_CREDENTIAL, TLS_CREDENTIAL_LIST, TLS_DN_LIST, TLS_PUT_INTERFACE,
-    TLS_VERSION,
+    TLS_CODEPOINT_LIST, TLS_CREDENTIAL, TLS_CREDENTIAL_LIST, TLS_DN_LIST, TLS_PSK, TLS_PSK_LIST,
+    TLS_PUT_INTERFACE, TLS_VERSION,
 };
 use crate::tls::conversation::Expectations;
+use crate::tls::crypto::hash::HashAlg;
 use crate::tls::rustls::msgs::deframer::MessageDeframer;
+use crate::{identities, psks};
 
 /// Static configuration for creating a new agent state for the PUT
 #[derive(Clone, Debug)]
@@ -250,10 +251,34 @@ impl CAgent {
             .map(|c| pem!(c))
             .collect();
         let store: Vec<*const PEM> = trusted.iter().map(|c| c as *const _).collect();
+        let psks: Vec<TLS_PSK> = psks::effective_psks(protocol_config, |c| put.supports(c))
+            .into_iter()
+            .map(|p| TLS_PSK {
+                id: p.id.code(),
+                identity: p.identity.as_ptr(),
+                identity_len: p.identity.len(),
+                key: p.key.as_ptr(),
+                key_len: p.key.len(),
+                hash: match p.hash {
+                    HashAlg::Sha384 => 1,
+                    _ => 0,
+                },
+                imported: p.imported,
+            })
+            .collect();
+        let configured_psks = psks::configured_psks(protocol_config).len();
+        if psks.len() < configured_psks {
+            log::warn!(
+                "agent {}: the PUT holds {} of the {configured_psks} external PSKs of its \
+                 configuration",
+                config.descriptor.name,
+                psks.len()
+            );
+        }
         let lists = CodePointLists::of(protocol_config);
         let expectations = Rc::new(Expectations::of(protocol_config, |c| put.supports(c)));
 
-        let descriptor = make_descriptor(&config, &credentials, &store, &lists, authorities);
+        let descriptor = make_descriptor(&config, &credentials, &store, &lists, authorities, &psks);
 
         let c_agent = unsafe { (put.interface.create.unwrap())(&descriptor as *const _) };
         if c_agent.is_null() {
@@ -492,6 +517,7 @@ fn make_descriptor(
     store: &[*const PEM],
     lists: &CodePointLists,
     certificate_authorities: TLS_DN_LIST,
+    psks: &[TLS_PSK],
 ) -> TLS_AGENT_DESCRIPTOR {
     TLS_AGENT_DESCRIPTOR {
         name: config.descriptor.name.into(),
@@ -538,6 +564,11 @@ fn make_descriptor(
             .protocol_config
             .client_certificate_policy
             .code(),
+        external_psks: TLS_PSK_LIST {
+            items: psks.as_ptr(),
+            length: psks.len(),
+        },
+        psk_modes: config.descriptor.protocol_config.psk_modes.code(),
 
         store: store.as_ptr(),
         store_length: store.len() as libc::size_t,

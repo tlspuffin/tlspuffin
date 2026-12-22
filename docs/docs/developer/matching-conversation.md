@@ -20,8 +20,10 @@ exchange of this handshake (0 if none), signature schemes made and verified in t
 none), the certificate of the peer (DER, empty if none), whether the handshake resumed a session, the
 TLS 1.3 secrets (early, handshake, master, client and server application traffic before any
 KeyUpdate, exporter, resumption), the TLS 1.2 master secret, the maximum fragment length of the
-session (RFC 6066 §4, its code, 0 if none), and whether a TLS 1.2 handshake used the extended master
-secret (RFC 7627; bit `CLAIM_FIELD_EXTENDED_MASTER_SECRET`).
+session (RFC 6066 §4, its code, 0 if none), whether a TLS 1.2 handshake used the extended master
+secret (RFC 7627; bit `CLAIM_FIELD_EXTENDED_MASTER_SECRET`), and the identity of the external PSK
+a TLS 1.3 handshake used, as on the wire (RFC 9846 §4.3.11; empty if none; bit
+`CLAIM_FIELD_PSK_IDENTITY`). An external PSK is no resumption: `resumed` is 0.
 
 **The transcripts.** The TLS 1.3 transcript hashes each agent claims at each point (see
 [how to read an agent's claims](./howto)), and in TLS 1.2 the session hash of RFC 7627 §3, the
@@ -41,7 +43,9 @@ cannot disagree).
 **The facts of the trace.** Once per execution, the policy reads the trace it executes, prior traces
 included (`SecurityViolationPolicy::facts`, `TlsFacts`): the identities whose private key a term of
 the trace produces (`KEY_SYMBOLS`: `fn_alice_key`, `fn_bob_key`, `fn_random_ec_key`; Eve's key has no
-symbol on purpose). The attacker can authenticate as those identities, and as no other.
+symbol on purpose). The attacker can authenticate as those identities, and as no other. Likewise
+the external PSKs whose key a term produces (`fn_psk_key_of_id`, `TlsFacts::known_psks`): the
+attacker can authenticate by those PSKs, and by no other.
 
 ## What it checks
 
@@ -80,7 +84,10 @@ master secret): the attacker could only relay their messages.
    needs none; one its list does not hold (the library's default, which the oracle does not know) is
    checked as any other. A server whose client certificate is optional (`client_certificate_policy`
    `Optional`, RFC 5246 §7.4.6) may hold none: its client is then unauthenticated; a certificate it
-   holds is checked as any other. This is what makes an
+   holds is checked as any other. A handshake with an external PSK (a non-empty PSK identity)
+   authenticates its peer by the PSK: one the agent holds (`Expectations::psk_of_identity`, from
+   `psks::effective_psks`), that the attacker knows or that a partner which used it holds. This is
+   what makes an
    accepted signature that the attacker could not produce visible, between two PUTs or with one.
 
 What it does not do: compare handshakes nobody completed; check a server's choice among values both
@@ -96,6 +103,7 @@ preference and is gone); compare the outcome of the extensions that no option ma
 | `Mismatching groups`, `Mismatching resumption status`, `Mismatching early secrets`, `Mismatching handshake secrets`, `Mismatching traffic secrets`, `Mismatching exporter secrets`, `Mismatching resumption secrets`, `Mismatching peer identity`, `Mismatching transcripts` | idem, new fields |
 | `Version undefined after handshake`, `Negotiated version is not allowed by the agent's configuration` | conformance |
 | `Mismatching max fragment lengths` | partners disagree on the maximum fragment length |
+| `Mismatching PSK identities` | partners disagree on the external PSK of a TLS 1.3 handshake (RFC 9846 §4.3.11) |
 | `Mismatching extended master secret` | partners disagree on the extended master secret |
 | `Negotiated extended master secret contradicts the configuration` | conformance: `extended_master_secret` `Disabled` and used, or `Required` and not |
 | `Negotiated FFDHE group was not offered by the peer` | a TLS 1.2 server negotiated an FFDHE group its partner did not offer |
@@ -129,6 +137,7 @@ harness that stops filling a field fails it). "yes": both roles, TLS 1.2 and 1.3
 | extended master secret (TLS 1.2) | yes from 1.1.0 | yes | no (no implementation) | yes |
 | encrypt-then-MAC (TLS 1.2) | yes | 0 (no implementation) | 0 (no implementation) | yes |
 | MAC length (TLS 1.2: the suite's, 10 if truncated, 0 for an AEAD) | yes | yes | yes | yes (10 when truncated) |
+| identity of the external PSK (TLS 1.3, empty if none) | yes | yes from 0.20260508.0 (the importer: imported PSKs) | no (no PSK of TLS 1.3) | yes from 5.0.0 |
 | group of a TLS 1.2 DHE handshake | its FFDHE code point, from the server's parameters (1.1.1: not told); a group of its own: not told | — (no DHE) | not told | its FFDHE code point; a group of its own: not told |
 
 OpenSSL 1.0.1 and 1.0.2 are not instrumented: no claim, the oracle checks nothing there. The two

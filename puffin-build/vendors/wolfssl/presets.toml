@@ -44,6 +44,7 @@ static_rsa = { default = true, doc = "-DWOLFSSL_STATIC_RSA: the static RSA key e
 anon = { default = true, doc = "--enable-anon: the key exchange DH_anon of TLS 1.2 (ADH-AES256-GCM-SHA384), offered with wolfSSL_CTX_allow_anon_cipher" }
 des3 = { default = true, doc = "--enable-des3 and --enable-des3-tls-suites (5.8.4): the TLS 1.2 suites of Triple DES" }
 truncatedhmac = { default = true, doc = "--enable-truncatedhmac: the truncated MAC of TLS 1.2 (RFC 6066 §7)" }
+psk_multi_id = { default = true, doc = "-DWOLFSSL_PSK_MULTI_ID_PER_CS: a TLS 1.3 client offers several external PSKs per suite" }
 
 # The builds of the Vuln benchmarks (group A and B) and of Perf, by the names their history has.
 [aliases]

@@ -55,6 +55,8 @@ extern "C"
 
     /** Associate an AGENT pointer with an SSL object via ex_data. */
     void boringssl_set_agent_for_ssl(SSL *ssl, void *agent);
+    /** The AGENT pointer of an SSL object (boringssl_set_agent_for_ssl), NULL if none. */
+    void *boringssl_get_agent_for_ssl(const SSL *ssl);
 
     /** Store CH+SH transcript and handshake secret on the agent.
      *  Called from PUFFIN_store_ch_sh_transcript (BoringSSL patch). */

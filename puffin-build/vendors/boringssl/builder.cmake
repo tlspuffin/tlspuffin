@@ -120,6 +120,17 @@ if((VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "0.20240913.0" AND VENDOR_VERSION
   set(allow_setting_certificate_authorities yes)
   set(credential_issuer_matching yes)
 endif()
+# External PSKs of TLS 1.3 through the PSK importer of RFC 9258 only (SSL_CREDENTIAL_new_pre_shared_key,
+# from 0.20260327.0 on: not in 0.20260211.0; main has it): no raw external PSK, no psk_ke (a client
+# refuses a ServerHello without key_share). A client offers every PSK credential, each for SHA-256
+# and SHA-384. The harness tells the releases that have it by BORINGSSL_API_VERSION >= 40, from
+# 0.20260508.0 on (0.20260327.0 and 0.20260413.0 have it under API 39, as 0.20260211.0 without it).
+if((VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "0.20260508.0" AND VENDOR_VERSION_ORDER VERSION_LESS "1")
+   OR VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "999999")
+  set(external_psks yes)
+  set(tls13_psk_importer yes)
+  set(multiple_client_psks yes)
+endif()
 # ML-KEM groups (include/openssl/ssl.h of the tags): X25519MLKEM768 in every dated release from
 # 0.20240913.0 on (the first one checked), MLKEM1024 from 0.20250818.0 on (not in 0.20250807.0);
 # the 1.1.1g+git.… commits have the draft Kyber only, which the model does not compute

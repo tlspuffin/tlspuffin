@@ -95,12 +95,43 @@ extern "C"
         size_t length;
     } TLS_DN_LIST;
 
+#define TLS_PSK_HASH_SHA256 0
+#define TLS_PSK_HASH_SHA384 1
+
+    /*
+     * An external pre-shared key of TLS 1.3 (RFC 9846 §4.3.11): its identity (ASCII, no NUL; not
+     * NUL-terminated: `identity_len` bytes), its key, the hash associated with it
+     * (TLS_PSK_HASH_*) and the tlspuffin code of the PSK (for the logs). `imported`: the PSK is an
+     * external PSK given to the PSK importer of RFC 9258 (empty context): `identity` is its
+     * external identity and `key` its base key (EPSK).
+     */
+    typedef struct
+    {
+        uint16_t id;
+        const uint8_t *identity;
+        size_t identity_len;
+        const uint8_t *key;
+        size_t key_len;
+        uint8_t hash;
+        bool imported;
+    } TLS_PSK;
+
+    /*
+     * The external PSKs of the agent, in order of preference; none: `length` 0. tlspuffin passes
+     * only those the PUT holds (its capabilities): a client offers them, a server accepts them.
+     */
+    typedef struct
+    {
+        const TLS_PSK *items;
+        size_t length;
+    } TLS_PSK_LIST;
+
 /*
  * The number of options of TLS_AGENT_DESCRIPTOR (the role and the fields after it, up to the
  * certificates). Adding an option adds one: every harness declares the number it handles with
  * PUFFIN_TLS_OPTIONS_HANDLED, so that a harness that was not revisited does not compile.
  */
-#define PUFFIN_TLS_DESCRIPTOR_OPTIONS 21
+#define PUFFIN_TLS_DESCRIPTOR_OPTIONS 23
 
 #ifdef __cplusplus
 #define PUFFIN_TLS_OPTIONS_HANDLED(n)                                                              \
@@ -138,6 +169,12 @@ extern "C"
 
 #define TLS_CLIENT_CERTIFICATE_REQUIRED 0
 #define TLS_CLIENT_CERTIFICATE_OPTIONAL 1
+
+#define TLS_PSK_MODES_DEFAULT 0
+#define TLS_PSK_MODES_DHE_KE_ONLY 1
+#define TLS_PSK_MODES_KE_ONLY 2
+#define TLS_PSK_MODES_BOTH 3
+#define TLS_PSK_MODES_BOTH_PREFER_KE 4
 
 #define CLOSE_NOTIFY_NEVER 0
 #define CLOSE_NOTIFY_REPLY 1
@@ -224,6 +261,17 @@ extern "C"
          * authentication (OPTIONAL: SSL_VERIFY_PEER). Clients ignore it.
          */
         uint8_t client_certificate_policy;
+        /*
+         * The external PSKs of TLS 1.3 of the agent (the option `external_psks`).
+         */
+        TLS_PSK_LIST external_psks;
+        /*
+         * TLS_PSK_MODES_*: the PSK key exchange modes of TLS 1.3 a client offers or a server
+         * accepts (RFC 9846 §4.3.9): the harness's default (its behaviour before the option),
+         * psk_dhe_ke alone, psk_ke alone, both (a server preferring psk_dhe_ke), both with a
+         * server preferring psk_ke. A harness applies what its library can and logs the rest.
+         */
+        uint8_t psk_modes;
 
         const PEM *const *const store;
         const size_t store_length;

@@ -34,8 +34,10 @@ jobs:
           vendor: "${{ inputs.vendor }}"
           preset: "${{ inputs.preset }}"
 
-      # term_zoo runs no PUT: the unit-tests job runs it once (tlspuffin/build.rs)
+      # term_zoo and the tests that mutate fixed seeds (mutations_reach_the_*,
+      # dy_mutators_reach_a_prior_trace_of_a_seed) run no PUT: the unit-tests job runs them once
+      # (term_zoo: tlspuffin/build.rs)
       - name: test
         env:
           TLSPUFFIN_SKIP_TERM_ZOO: "1"
-        run: just test tlspuffin x86_64-unknown-linux-gnu "cputs" ""
+        run: just test tlspuffin x86_64-unknown-linux-gnu "cputs" "-- --skip mutations_reach_the_ --skip dy_mutators_reach_a_prior_trace_of_a_seed"

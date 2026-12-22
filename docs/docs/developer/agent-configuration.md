@@ -126,6 +126,42 @@ The claims of the end of a handshake tell the mode the agent negotiated (`encryp
 `mac_length`), and the oracle checks it against these options: encrypt-then-MAC negotiated by an
 agent that disabled it, a truncated MAC a client did not ask for.
 
+Two options of the external PSKs of TLS 1.3 (tags 23 and 24, `tls.h`: `TLS_PSK_LIST`,
+`TLS_PSK_MODES_*`; RFC 9846 §4.3.9, §4.3.11, RFC 9257, RFC 9258):
+
+- `external_psks` (a list of `PskId`, both roles, capability `external_psks`) names the PSKs an
+  agent holds, in order. Its domain is the table `PSK_NAMES`, whose rows are those of `PSKS`
+  (`tlspuffin/src/psks.rs`): an identity, a key (32 bytes, 48 for SHA-384, 16 for the short one,
+  RFC 9257 §6), a hash, and whether it is a raw external PSK or one given to the importer of
+  RFC 9258 (empty context). `Psk1OtherKey` shares the identity of `Psk1` with another key: two
+  agents so configured disagree. The harness receives those the PUT can hold
+  (`psks::effective_psks`, which the oracle reads too): raw ones where the PUT has
+  `tls13_external_psk` (OpenSSL ≥ 1.1.1, wolfSSL ≥ 5.0), imported ones where it has
+  `tls13_psk_importer` (BoringSSL ≥ 0.20260508.0), one key per identity, and a client without
+  `multiple_client_psks` the first one only (OpenSSL offers one external PSK; wolfSSL several
+  from 5.3.0 on with the modifier `psk_multi_id`; BoringSSL each imported PSK for SHA-256 and
+  SHA-384). The others are logged and left out. A wolfSSL client with `psk_multi_id` looks up the
+  key of an offered PSK by its identity but the first byte, which wolfSSL zeroes
+  (`wolfssl_psk_client_cs`): it leaves out an identity of one byte, and one that differs from an
+  earlier one of the same hash only in its first byte (none in the table). LibreSSL has no PSK of
+  TLS 1.3. The default, none, changes
+  nothing. The values are the constants `fn_psk_id_*` of the terms: `fn_psk_key_of_id` gives the
+  key, `fn_psk_identity_of_id` the identity, and a trace that uses one tells the oracle the attacker
+  knows the PSK.
+- `psk_modes` (a choice, both roles: `Default`, `DheKeOnly`, `KeOnly`, `Both`, `BothPreferKe`;
+  capability `allow_setting_psk_modes`, and for a value `PskModes::capability`) sets the modes of
+  `psk_key_exchange_modes` a client offers and a server accepts: OpenSSL `DheKeOnly`, `Both`
+  (`SSL_OP_ALLOW_NO_DHE_KEX`: a client that allows `psk_ke` offers both modes) and, for a server
+  from 3.3.0 on, `BothPreferKe` (`SSL_OP_PREFER_NO_DHE_KEX`); wolfSSL from 5.7.2 on `DheKeOnly`
+  (`wolfSSL_only_dhe_psk`), `KeOnly` (`wolfSSL_no_dhe_psk`), `Both`. `Default` keeps what the
+  harness did before the option: an OpenSSL server allows `psk_ke`, a client does not. BoringSSL
+  has `psk_dhe_ke` alone and logs the option.
+
+The claims of the end of a TLS 1.3 handshake tell the identity of the external PSK it used, as on
+the wire (empty if none: a resumption is no external PSK), and an external PSK is no resumption
+(`resumed` 0): the oracle compares the identities of partners and authenticates a peer by the PSK
+(see [the matching-conversation oracle](./matching-conversation)).
+
 `identities` (a list of `Identity`) names the credentials of an agent, in order of preference: a
 certificate and its private key each. The harness receives those the PUT can hold
 (`identities::effective_identities`), as `TLS_CREDENTIAL_LIST credentials`, and the library chooses
@@ -172,6 +208,9 @@ The credentials come as `TLS_CREDENTIAL_LIST` (each a certificate, its key, the 
 `TLS_KEY_TYPE_*` and the code of its identity), the certificate authorities as `TLS_DN_LIST` (DER
 names), the issuer matching as `TLS_ISSUER_MATCHING_*`. A credential the library cannot load is
 logged and left out; an agent with none is not created.
+The external PSKs come as `TLS_PSK_LIST` (each its code `PskId`, identity, key, hash
+`TLS_PSK_HASH_*`, and whether it is imported); `puffin/tls_config.h` copies them into the agent
+(`PUFFIN_PSKS`) and records the identity the handshake used (`puffin_psks_choose`).
 
 The rule every harness follows: **the values the library knows are applied, the others are logged; a
 list of which the library knows no value makes the creation of the agent fail** (the agent would not
