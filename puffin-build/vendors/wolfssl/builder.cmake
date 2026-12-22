@@ -15,6 +15,7 @@ option(static_rsa "Build with the static RSA key exchange of TLS 1.2 (-DWOLFSSL_
 option(anon "Build with the anonymous key exchange DH_anon of TLS 1.2 (--enable-anon): the suite ADH-AES256-GCM-SHA384, offered with wolfSSL_CTX_allow_anon_cipher" ON)
 option(des3 "Build with Triple DES (--enable-des3, and --enable-des3-tls-suites which 5.8.4 has): the TLS 1.2 suites *_3DES_EDE_CBC_SHA" ON)
 option(truncatedhmac "Build with the truncated MAC of TLS 1.2 (--enable-truncatedhmac, RFC 6066 §7)" ON)
+option(psk_multi_id "Build with WOLFSSL_PSK_MULTI_ID_PER_CS: a TLS 1.3 client offers several external PSKs per suite" ON)
 
 # The commit of wolfsm (the code of SM2, SM3 and SM4, without releases) for each version that takes the
 # option sm: the last one before the release of that version. A development branch is newer than every
@@ -131,6 +132,9 @@ autotools_builder(
     -I${CMAKE_SOURCE_DIR}/../../tlspuffin-claims
 
     -DHAVE_EX_DATA                # FIXME only 4.3.0
+    # a client offers several external PSKs per TLS 1.3 suite (its PSK callback is called until
+    # it gives none): every PSK of the agent's configuration
+    $<$<BOOL:${psk_multi_id}>:-DWOLFSSL_PSK_MULTI_ID_PER_CS>
     -DWOLFSSL_CALLBACKS           # FIXME else some msg callbacks are not called
     -DHAVE_CURVE25519
     # ffdhe2048 is in every build that has TLS 1.3 (configure.ac); the others are not
@@ -180,6 +184,20 @@ if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "5.0")
   set(tls12_session_resumption yes)
   set(tls13_session_resumption yes)
   set(psk_ke_support yes)
+  # external PSKs of TLS 1.3: wolfSSL_set_psk_client_cs_callback (one PSK per suite, several with
+  # psk_multi_id from 5.3.0 on: WOLFSSL_PSK_MULTI_ID_PER_CS) and
+  # wolfSSL_set_psk_server_tls13_callback
+  set(external_psks yes)
+  set(tls13_external_psk yes)
+  if(psk_multi_id AND VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "5.3.0")
+    set(multiple_client_psks yes)
+  endif()
+endif()
+# the PSK modes: wolfSSL_only_dhe_psk (psk_dhe_ke alone) from 5.7.2 on (absent from 5.5.2, no
+# preset between), with wolfSSL_no_dhe_psk (psk_ke alone)
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "5.7.2")
+  set(allow_setting_psk_modes yes)
+  set(psk_modes_ke_only yes)
 endif()
 set(allow_setting_tls12_ciphers yes)
 set(allow_setting_tls13_ciphers yes)
