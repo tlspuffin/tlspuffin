@@ -194,6 +194,29 @@ static bool libressl_apply_dh(SSL_CTX *ssl_ctx, uint8_t code)
     return ok;
 }
 
+// The names of <names> (DER Names) as a stack of X509_NAME, or NULL if one cannot be read (logged).
+static STACK_OF(X509_NAME) * make_ca_names(const TLS_DN_LIST *names)
+{
+    STACK_OF(X509_NAME) *stack = sk_X509_NAME_new_null();
+    if (stack == NULL)
+    {
+        return NULL;
+    }
+    for (size_t i = 0; i < names->length; ++i)
+    {
+        const unsigned char *der = names->items[i].bytes;
+        X509_NAME *name = d2i_X509_NAME(NULL, &der, (long)names->items[i].length);
+        if (name == NULL || sk_X509_NAME_push(stack, name) == 0)
+        {
+            _log(PUFFIN.error, "certificate authorities: the library cannot read name %zu", i);
+            X509_NAME_free(name);
+            sk_X509_NAME_pop_free(stack, X509_NAME_free);
+            return NULL;
+        }
+    }
+    return stack;
+}
+
 // Applies the version and the lists of <descriptor> to <ssl_ctx> (see TLS_CODEPOINT_LIST). Returns
 // false when a list cannot be applied: the agent would not have its configuration.
 static bool libressl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
@@ -292,15 +315,26 @@ static bool libressl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *
         return false;
     }
 
-    // Neither signature_algorithms_cert nor certificate_authorities (the CA list of a TLS 1.2
-    // CertificateRequest only), nor an issuer matching
+    // Neither signature_algorithms_cert nor an issuer matching
     if (descriptor->signature_schemes_cert.is_set)
     {
         _log(PUFFIN.warn, "LibreSSL cannot send signature_algorithms_cert: the list is ignored");
     }
-    if (descriptor->certificate_authorities.is_set)
+    // The CertificateRequest of TLS 1.2 names the authorities of the server's client CA list (RFC
+    // 5246 §7.4.4); LibreSSL sends no certificate_authorities extension (a TLS 1.3
+    // CertificateRequest, a ClientHello)
+    if (descriptor->certificate_authorities.is_set && descriptor->role == SERVER)
     {
-        _log(PUFFIN.warn, "LibreSSL has no certificate_authorities: the list is ignored");
+        STACK_OF(X509_NAME) *names = make_ca_names(&descriptor->certificate_authorities);
+        if (names == NULL)
+        {
+            return false;
+        }
+        SSL_CTX_set_client_CA_list(ssl_ctx, names);
+    }
+    else if (descriptor->certificate_authorities.is_set)
+    {
+        _log(PUFFIN.warn, "LibreSSL has no certificate_authorities in a ClientHello: ignored");
     }
     if (descriptor->issuer_matching != TLS_ISSUER_MATCHING_OFF)
     {
@@ -1583,7 +1617,27 @@ AGENT openssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
 
     if (descriptor->client_authentication)
     {
-        SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+        // the client certificate policy: a server that continues without a certificate of its
+        // client (RFC 5246 §7.4.6) requests one without SSL_VERIFY_FAIL_IF_NO_PEER_CERT
+        int mode = SSL_VERIFY_PEER;
+        if (descriptor->client_certificate_policy != TLS_CLIENT_CERTIFICATE_OPTIONAL)
+        {
+            mode |= SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+        }
+        SSL_CTX_set_verify(ssl_ctx, mode, NULL);
+
+        // the context of its sessions, which a server that verifies its client must set: without
+        // it the library refuses to resume one of its sessions (ssl_get_prev_session), and
+        // OpenSSL 4 promises no ticket (tls_construct_stoc_session_ticket)
+        static const unsigned char session_id_context[] = "tlspuffin";
+        if (SSL_CTX_set_session_id_context(ssl_ctx,
+                                           session_id_context,
+                                           sizeof(session_id_context) - 1) != 1)
+        {
+            _log(PUFFIN.error, "could not set the session id context");
+            SSL_CTX_free(ssl_ctx);
+            return NULL;
+        }
 
         ssl_ctx = set_store(ssl_ctx, descriptor->store, descriptor->store_length);
         if (ssl_ctx == NULL)
