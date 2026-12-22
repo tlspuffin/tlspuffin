@@ -1,7 +1,9 @@
 use puffin::algebra::{DYTerm, TermType};
 use puffin::error::Error;
 use puffin::libafl_bolts::rands::StdRand;
-use puffin::test_utils::{term_payloads_eval, term_payloads_mutate_eval, term_read_encode};
+use puffin::test_utils::{
+    term_payloads_eval, term_payloads_mutate_eval, term_read_encode, ZooCache,
+};
 use tlspuffin::test_utils::*;
 use tlspuffin::tls::TLS_SIGNATURE;
 
@@ -221,6 +223,40 @@ fn coalesced_flight_evaluates_with_payloads_in_its_flight() {
         );
         assert_eq!(coalesced_ok, flight_ok, "seed {seed}");
     }
+}
+
+#[test_log::test]
+/// A run of a seed takes the terms an earlier run of that seed generated, and they are the terms
+/// a run without cache generates: the stream of a symbol depends on the seed and the symbol only.
+fn zoo_cache_reuses_the_terms_of_a_seed() {
+    let sign = TLS_SIGNATURE
+        .functions_by_name
+        .iter()
+        .find(|(name, _)| name.ends_with("::fn_sign"))
+        .map(|(_, definition)| definition)
+        .expect("fn_sign is in the signature");
+    let cache = ZooCache::new();
+    let terms_of = |cache: Option<&ZooCache<_>>| {
+        let zoo = ZooTest {
+            how_many: 3,
+            stop_on_success: false,
+            filter: Some(sign),
+            cache,
+            ..tls_zoo()
+        };
+        let mut terms = vec![];
+        zoo.run(StdRand::with_seed(7), |term, _, _| {
+            terms.push(term.to_string());
+            Ok(())
+        });
+        terms
+    };
+    let first = terms_of(Some(&cache));
+    assert_eq!(first.len(), 3);
+    assert_eq!(cache.generated(), 3);
+    assert_eq!(terms_of(Some(&cache)), first);
+    assert_eq!(cache.generated(), 3, "the second run generated terms again");
+    assert_eq!(terms_of(None), first);
 }
 
 #[test_log::test]
