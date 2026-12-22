@@ -102,7 +102,18 @@ struct AGENT_TYPE
     // the names of the certificate_authorities extension of a client (option
     // certificate_authorities), set on each of its connections (SSL_set0_CA_names); NULL if none
     STACK_OF(CRYPTO_BUFFER) * ca_names;
+    // the external PSKs of TLS 1.3 of the agent (option external_psks: imported ones), the
+    // credential BoringSSL holds for each (a reference of the agent's, in the same order), and the
+    // identity on the wire of the one the last handshake used (boringssl_info_callback)
+    PUFFIN_PSKS psks;
+    void **psk_credentials;
 };
+
+// The PSK importer of RFC 9258 (SSL_CREDENTIAL_new_pre_shared_key): API 40 on (0.20260508.0;
+// 0.20260327.0 and 0.20260413.0 have it under API 39, as 0.20260211.0 without it).
+#if BORINGSSL_API_VERSION >= 40
+#define PUFFIN_BORINGSSL_PSK_IMPORTER 1
+#endif
 
 // ---------------------------------------------------------------------------
 // Forward declarations
@@ -408,7 +419,8 @@ static void boringssl_msg_callback(int write_p,
 // ignoring them (logged) the extended master secret (always offered and accepted, no setting) and
 // the Diffie-Hellman group (BoringSSL has no DHE), encrypt-then-MAC and the truncated MAC
 // (BoringSSL implements neither).
-// The external PSKs and the PSK modes (options 23 and 24): not applied yet.
+// The external PSKs: imported ones only (BoringSSL implements no raw external PSK), from API 40
+// on; the PSK modes: logged (BoringSSL offers and accepts psk_dhe_ke alone, with no setting).
 PUFFIN_TLS_OPTIONS_HANDLED(23);
 
 #if BORINGSSL_API_VERSION >= 40
@@ -847,6 +859,152 @@ static SSL_CTX *boringssl_set_credentials(SSL_CTX *ssl_ctx, const TLS_AGENT_DESC
 #endif
 }
 
+#ifdef PUFFIN_BORINGSSL_PSK_IMPORTER
+// The identity on the wire of the imported PSK <psk> for a suite of the hash of <md>: the encoding
+// of its ImportedIdentity (RFC 9258 §5.1: empty context, TLS 1.3, target KDF HKDF_SHA256 or
+// HKDF_SHA384). Returns its length, 0 if <out> is too small.
+static size_t
+boringssl_imported_identity(const PUFFIN_PSK *psk, const EVP_MD *md, uint8_t *out, size_t out_max)
+{
+    size_t length = 2 + psk->identity_len + 2 + 2 + 2;
+    if (length > out_max)
+    {
+        return 0;
+    }
+    uint16_t kdf = md != NULL && EVP_MD_size(md) == 48 ? 0x0002 : 0x0001;
+    out[0] = (uint8_t)(psk->identity_len >> 8);
+    out[1] = (uint8_t)psk->identity_len;
+    memcpy(out + 2, psk->identity, psk->identity_len);
+    uint8_t *tail = out + 2 + psk->identity_len;
+    tail[0] = 0; // empty context
+    tail[1] = 0;
+    tail[2] = 0x03; // TLS 1.3
+    tail[3] = 0x04;
+    tail[4] = (uint8_t)(kdf >> 8);
+    tail[5] = (uint8_t)kdf;
+    return length;
+}
+
+// At the end of a handshake, while BoringSSL still holds its state (CONNECT_EXIT, ACCEPT_EXIT:
+// SSL_do_handshake frees it after them), the external PSK it used: the credential it selected,
+// if it is one of the agent's PSKs.
+static void boringssl_info_callback(const SSL *ssl, int type, int value)
+{
+    if ((type != SSL_CB_CONNECT_EXIT && type != SSL_CB_ACCEPT_EXIT) || value != 1 ||
+        SSL_in_init(ssl))
+    {
+        return;
+    }
+    AGENT agent = (AGENT)boringssl_get_agent_for_ssl(ssl);
+    if (agent == NULL)
+    {
+        return;
+    }
+    const SSL_CREDENTIAL *selected = SSL_get0_selected_credential(ssl);
+    for (size_t i = 0; selected != NULL && i < agent->psks.length; i++)
+    {
+        if (agent->psk_credentials[i] == selected)
+        {
+            const SSL_CIPHER *cipher = SSL_get_current_cipher(ssl);
+            const EVP_MD *md = cipher != NULL ? SSL_CIPHER_get_handshake_digest(cipher) : NULL;
+            uint8_t identity[PUFFIN_PSK_IDENTITY_MAX];
+            size_t length =
+                boringssl_imported_identity(&agent->psks.items[i], md, identity, sizeof(identity));
+            puffin_psks_choose(&agent->psks, length > 0 ? identity : NULL, length);
+            return;
+        }
+    }
+    puffin_psks_choose(&agent->psks, NULL, 0);
+}
+#endif
+
+// The imported PSKs of <descriptor> into <psks>, one SSL_CREDENTIAL each in <credentials> (a
+// reference of the agent's), added to <ssl_ctx> before its certificates: a server takes the first
+// credential of its list that suits the handshake, and so an offered PSK it holds before its
+// certificate, as OpenSSL and wolfSSL do. The info callback tells which one a handshake used. A
+// client that holds one accepts a server authenticated by its certificate only with
+// SSL_VERIFY_PEER (option server_authentication).
+static bool boringssl_add_psks(SSL_CTX *ssl_ctx,
+                               const TLS_AGENT_DESCRIPTOR *descriptor,
+                               PUFFIN_PSKS *psks,
+                               void ***credentials)
+{
+    if (!puffin_psks_copy(psks, &descriptor->external_psks))
+    {
+        return false;
+    }
+    if (descriptor->psk_modes != TLS_PSK_MODES_DEFAULT &&
+        descriptor->psk_modes != TLS_PSK_MODES_DHE_KE_ONLY)
+    {
+        _log(PUFFIN.warn, "BoringSSL has psk_dhe_ke alone: the PSK modes are ignored");
+    }
+    if (psks->length == 0)
+    {
+        return true;
+    }
+#ifdef PUFFIN_BORINGSSL_PSK_IMPORTER
+    *credentials = calloc(psks->length, sizeof(void *));
+    if (*credentials == NULL)
+    {
+        return false;
+    }
+    for (size_t i = 0; i < psks->length; i++)
+    {
+        const PUFFIN_PSK *psk = &psks->items[i];
+        if (!psk->imported)
+        {
+            _log(PUFFIN.warn, "external PSK %u: BoringSSL imports its PSKs, left out", psk->id);
+            continue;
+        }
+        const EVP_MD *md = psk->hash == TLS_PSK_HASH_SHA384 ? EVP_sha384() : EVP_sha256();
+        SSL_CREDENTIAL *cred = SSL_CREDENTIAL_new_pre_shared_key(psk->key,
+                                                                 psk->key_len,
+                                                                 psk->identity,
+                                                                 psk->identity_len,
+                                                                 md,
+                                                                 NULL,
+                                                                 0);
+        if (cred == NULL || !SSL_CTX_add1_credential(ssl_ctx, cred))
+        {
+            char *reason = get_error_reason(); // empties the error queue
+            _log(PUFFIN.error,
+                 "external PSK %u: BoringSSL refuses it (%s)",
+                 psk->id,
+                 reason != NULL ? reason : "");
+            free(reason);
+            SSL_CREDENTIAL_free(cred);
+            return false;
+        }
+        (*credentials)[i] = cred;
+    }
+    SSL_CTX_set_info_callback(ssl_ctx, boringssl_info_callback);
+    return true;
+#else
+    (void)ssl_ctx;
+    (void)credentials;
+    _log(PUFFIN.warn, "BoringSSL < API 40: no PSK importer, the external PSKs are ignored");
+    return true;
+#endif
+}
+
+static void boringssl_release_psks(PUFFIN_PSKS *psks, void **credentials)
+{
+#ifdef PUFFIN_BORINGSSL_PSK_IMPORTER
+    for (size_t i = 0; credentials != NULL && i < psks->length; i++)
+    {
+        SSL_CREDENTIAL_free((SSL_CREDENTIAL *)credentials[i]);
+    }
+#endif
+    free(credentials);
+    puffin_psks_free(psks);
+}
+
+static void boringssl_free_psks(AGENT agent)
+{
+    boringssl_release_psks(&agent->psks, agent->psk_credentials);
+    agent->psk_credentials = NULL;
+}
+
 static AGENT boringssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     SSL_CTX *ssl_ctx = configure_common(descriptor);
@@ -857,11 +1015,21 @@ static AGENT boringssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
 
     SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL);
 
+    PUFFIN_PSKS psks = {0};
+    void **psk_credentials = NULL;
+    if (!boringssl_add_psks(ssl_ctx, descriptor, &psks, &psk_credentials))
+    {
+        boringssl_release_psks(&psks, psk_credentials);
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
+    }
+
     if (descriptor->client_authentication)
     {
         ssl_ctx = boringssl_set_credentials(ssl_ctx, descriptor);
         if (ssl_ctx == NULL)
         {
+            boringssl_release_psks(&psks, psk_credentials);
             return NULL;
         }
     }
@@ -872,6 +1040,7 @@ static AGENT boringssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
         ssl_ctx = set_store(ssl_ctx, descriptor->store, descriptor->store_length);
         if (ssl_ctx == NULL)
         {
+            boringssl_release_psks(&psks, psk_credentials);
             return NULL;
         }
     }
@@ -879,9 +1048,12 @@ static AGENT boringssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
     AGENT agent = make_agent(ssl_ctx, descriptor);
     if (agent == NULL)
     {
+        boringssl_release_psks(&psks, psk_credentials);
         SSL_CTX_free(ssl_ctx);
         return NULL;
     }
+    agent->psks = psks;
+    agent->psk_credentials = psk_credentials;
 
     SSL_set_connect_state(agent->ssl);
     return agent;
@@ -897,9 +1069,19 @@ static AGENT boringssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
 
     SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL);
 
+    PUFFIN_PSKS psks = {0};
+    void **psk_credentials = NULL;
+    if (!boringssl_add_psks(ssl_ctx, descriptor, &psks, &psk_credentials))
+    {
+        boringssl_release_psks(&psks, psk_credentials);
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
+    }
+
     ssl_ctx = boringssl_set_credentials(ssl_ctx, descriptor);
     if (ssl_ctx == NULL)
     {
+        boringssl_release_psks(&psks, psk_credentials);
         return NULL;
     }
 
@@ -916,6 +1098,7 @@ static AGENT boringssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
         ssl_ctx = set_store(ssl_ctx, descriptor->store, descriptor->store_length);
         if (ssl_ctx == NULL)
         {
+            boringssl_release_psks(&psks, psk_credentials);
             return NULL;
         }
     }
@@ -923,9 +1106,12 @@ static AGENT boringssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
     AGENT agent = make_agent(ssl_ctx, descriptor);
     if (agent == NULL)
     {
+        boringssl_release_psks(&psks, psk_credentials);
         SSL_CTX_free(ssl_ctx);
         return NULL;
     }
+    agent->psks = psks;
+    agent->psk_credentials = psk_credentials;
 
     SSL_set_accept_state(agent->ssl);
     return agent;
@@ -1036,6 +1222,7 @@ void boringssl_destroy(AGENT agent)
         sk_CRYPTO_BUFFER_pop_free(agent->ca_names, CRYPTO_BUFFER_free);
     }
 #endif
+    boringssl_free_psks(agent);
     free(agent);
     // the errors of the agent's calls stay in the thread's error queue until it is cleared: it is
     // emptied with the agent, so that they reach neither the messages of the next trace nor the
@@ -1183,6 +1370,21 @@ static void claim_handshake_done(AGENT agent)
 
     struct Claim claim = {};
     boringssl_fill_done_claim(agent, &claim);
+#ifdef PUFFIN_BORINGSSL_PSK_IMPORTER
+    // the external PSK the handshake used (its info callback), where BoringSSL has the importer
+    // (capability external_psks); an external PSK is no resumption (claim-interface.h): BoringSSL
+    // does not count it as one
+    if (claim.version.data == CLAIM_TLS_VERSION_V1_3)
+    {
+        claim.psk_identity.length = 0;
+        if (agent->psks.chosen_set && agent->psks.chosen_len <= CLAIM_MAX_PSK_IDENTITY_LENGTH)
+        {
+            memcpy(claim.psk_identity.data, agent->psks.chosen, agent->psks.chosen_len);
+            claim.psk_identity.length = (uint16_t)agent->psks.chosen_len;
+        }
+        claim.present |= CLAIM_FIELD_BIT(CLAIM_FIELD_PSK_IDENTITY);
+    }
+#endif
     agent->claimer->notify(agent->claimer->context, &claim);
 }
 
@@ -1202,6 +1404,7 @@ RESULT boringssl_reset(AGENT agent, uint8_t new_name, uint8_t use_clear)
     agent->secrets_snapped = false;
     agent->done_claimed = false;
     agent->close_sent = false;
+    puffin_psks_choose(&agent->psks, NULL, 0);
 
     if (use_clear)
     {
