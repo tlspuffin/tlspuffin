@@ -20,7 +20,7 @@ use tlspuffin::claims::{
     ClaimData, ClaimDataMessage, ClaimDataTranscript, ClaimedTranscript, HandshakeDone, TlsClaim,
     TranscriptPoint,
 };
-use tlspuffin::config::ListSetting;
+use tlspuffin::config::{ClientCertificatePolicy, ListSetting};
 use tlspuffin::identities::short_name;
 use tlspuffin::protocol::{
     AgentType, MessageFlight, TLSProtocolBehavior, TLSProtocolTypes, TLSVersion,
@@ -33,7 +33,12 @@ use tlspuffin::tls::fn_impl::{
 };
 use tlspuffin::tls::rustls::msgs::enums::{CipherSuite, NamedGroup, SignatureScheme};
 use tlspuffin::tls::seeds::*;
+use tlspuffin::tls::seeds_auth12::{
+    seed_client_attacker12_auth, seed_successful12_client_auth,
+    survives_an_rsa_signature_above_the_modulus,
+};
 use tlspuffin::tls::seeds_kx12::seed_successful12_ems_disabled;
+use tlspuffin::tls::seeds_record12::claims_the_end;
 use tlspuffin::tls::violation::{check, TlsFacts};
 
 type T = Trace<TLSProtocolTypes>;
@@ -252,7 +257,11 @@ struct Deviation {
 ///   whatever its own list, and the server refuses it: 5.1.0 to 5.8.4 (not 5.9.4); with disjoint
 ///   lists 5.1.0 to 5.5.2 only (from 5.7.2 the client refuses the server's scheme first);
 /// - TLS 1.2: a server takes a group outside its list: 5.1.0 to 5.5.2 (not 4.4.0 nor 5.7.2: the
-///   curves the harness disables restrict it).
+///   curves the harness disables restrict it), with or without client authentication;
+/// - TLS 1.2, with client authentication: the client signs its CertificateVerify with
+///   rsa_pss_rsae_sha256 whatever the server's CertificateRequest offers (RFC 5246 §7.4.8, a MUST
+///   on the signer), and the server accepts it: reported on 5.9.4 only (5.8.4 refuses it,
+///   `SupportedHashSigAlgo`; before, the handshakes of these patterns report nothing).
 ///
 /// Not deviations: a server that signs with a scheme the client offered but its own list does not
 /// hold (wolfSSL before 5.7.2: its list is a preference), a client that accepts a scheme it did not
@@ -301,6 +310,42 @@ const KNOWN_DEVIATIONS: &[Deviation] = &[
         seed: "seed_successful_client_auth",
         option: "signature_schemes",
         pattern: "disjoint",
+        violation: "Signature scheme not offered by the peer",
+    },
+    Deviation {
+        library: "wolfssl",
+        from: [5, 1, 0],
+        until: [5, 7, 2],
+        seed: "seed_successful12_client_auth",
+        option: "groups",
+        pattern: "disjoint",
+        violation: "Negotiated group is not in agent's configured groups list",
+    },
+    Deviation {
+        library: "wolfssl",
+        from: [5, 9, 4],
+        until: [5, 9, 5],
+        seed: "seed_successful12_client_auth",
+        option: "signature_schemes",
+        pattern: "aligned Y",
+        violation: "Signature scheme not offered by the peer",
+    },
+    Deviation {
+        library: "wolfssl",
+        from: [5, 9, 4],
+        until: [5, 9, 5],
+        seed: "seed_successful12_client_auth",
+        option: "signature_schemes",
+        pattern: "aligned Z",
+        violation: "Signature scheme not offered by the peer",
+    },
+    Deviation {
+        library: "wolfssl",
+        from: [5, 9, 4],
+        until: [5, 9, 5],
+        seed: "seed_successful12_client_auth",
+        option: "signature_schemes",
+        pattern: "overlapping",
         violation: "Signature scheme not offered by the peer",
     },
 ];
@@ -352,6 +397,12 @@ fn configuration_patterns_violate_nothing(put: &str) {
             "groups",
             (0x0017, 0x0018, 0x001d),
         ),
+        (
+            "seed_successful12_client_auth",
+            seed_successful12_client_auth.build_trace(),
+            "groups",
+            (0x0017, 0x0018, 0x001d),
+        ),
     ];
     if supports(put, "allow_setting_tls13_ciphers") {
         cases.push((
@@ -379,6 +430,10 @@ fn configuration_patterns_violate_nothing(put: &str) {
             (
                 "seed_successful12_forward",
                 seed_successful12_forward.build_trace(),
+            ),
+            (
+                "seed_successful12_client_auth",
+                seed_successful12_client_auth.build_trace(),
             ),
         ] {
             cases.push((name, trace, "signature_schemes", (0x0804, 0x0805, 0x0806)));
@@ -613,6 +668,11 @@ fn every_completed_handshake_is_claimed_with_its_fields(put: &str) {
         (
             "seed_successful12_forward",
             seed_successful12_forward.build_trace(),
+            false,
+        ),
+        (
+            "seed_successful12_client_auth",
+            seed_successful12_client_auth.build_trace(),
             false,
         ),
     ] {
@@ -1315,6 +1375,69 @@ fn a_peer_the_attacker_cannot_be_needs_a_partner(put: &str) {
             "{put}: the client holds {what}"
         );
     }
+}
+
+/// The positive control of the optional client certificate (RFC 5246 §7.4.6): the exemption is for
+/// a client that presents no certificate, not for one that does not prove its certificate.
+/// - An attacker client presents Bob's certificate and signs its CertificateVerify with Alice's key
+///   (the plan's Eve: the mapper gives no term of Eve's key, `fn_key_of_id` of Eve is an error), to
+///   a server whose client certificate is optional: the server refuses the signature (a PUT error);
+///   a server that completed would be reported by the oracle.
+/// - The same seed signed with Bob's key completes, the oracle silent (the trace holds Bob's key);
+///   its claims checked as if the trace held Alice's key only: an authentication bypass.
+#[apply(test_puts, filter = tls12)]
+fn an_optional_server_checks_the_certificate_it_holds(put: &str) {
+    let registry = tls_registry();
+    let factory = registry.find_by_id(put).expect("PUT not found");
+    // A wolfSSL 4.3.0 server ends with SIGFPE on a signature above the modulus of the key, which
+    // Alice's signature under Bob's certificate can be: the process ends with it.
+    if !survives_an_rsa_signature_above_the_modulus(factory) {
+        return;
+    }
+    let server = AgentName::first();
+    let mut honest = seed_client_attacker12_auth(server);
+    honest.descriptors[0]
+        .protocol_config
+        .client_certificate_policy = ClientCertificatePolicy::Optional;
+    let mut alice = honest.clone();
+    let alice_key = term! { fn_key_of_id(fn_identity_alice) };
+    for step in alice.steps.iter_mut() {
+        if let Action::Input(input) = &mut step.action {
+            replace_application(&mut input.recipe, "fn_key_of_id", &alice_key);
+            for precomputation in input.precomputations.iter_mut() {
+                replace_application(&mut precomputation.recipe, "fn_key_of_id", &alice_key);
+            }
+        }
+    }
+    let alice_facts = TlsFacts::of(&alice);
+    assert_eq!(alice_facts.corrupted, vec![ALICE_CERT.1], "{put}");
+
+    match default_runner_for(put).execute(&alice, &mut 0) {
+        Err(Error::Put(_)) => {}
+        Err(Error::SecurityClaim(violation)) => assert_eq!(
+            violation, "Authentication bypass",
+            "{put}: the server completed with Alice's signature"
+        ),
+        Err(e) => panic!("{put}: another failure: {e}"),
+        Ok(ctx) => assert!(
+            !ctx.agents_successful(),
+            "{put}: completed with Alice's signature, the oracle silent"
+        ),
+    }
+
+    let ctx = run_checked(put, &honest, "signed with Bob's key").unwrap();
+    assert!(ctx.agents_successful(), "{put}");
+    // Without claims (OpenSSL < 1.1.1) the oracle has nothing to check.
+    if !claims_the_end(factory) {
+        return;
+    }
+    let claims: Vec<TlsClaim> = ctx.claims().deref_borrow().iter().cloned().collect();
+    assert_eq!(check(&claims, &TlsFacts::of(&honest)), None, "{put}");
+    assert_eq!(
+        check(&claims, &alice_facts),
+        Some("Authentication bypass"),
+        "{put}: Bob's certificate held, Alice's key only"
+    );
 }
 
 /// `seed_server_attacker_full` with Bob's key in place of Alice's: the client refuses the
