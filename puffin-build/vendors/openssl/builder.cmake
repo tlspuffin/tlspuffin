@@ -1,5 +1,7 @@
 use_languages(C)
 
+option(weak_ssl_ciphers "Build with enable-weak-ssl-ciphers (OpenSSL >= 1.1.0): the Triple DES suites of TLS 1.2, which OpenSSL >= 1.1.1 does not compile otherwise" ON)
+
 # tlspuffin claims instrumentation (OpenSSL >= 1.1.1), shared by all versions:
 #  - puffin_claims.h is copied next to ssl_local.h, which includes it
 #  - puffin_claims.c is appended to ssl/ssl_lib.c (claim registration and extraction)
@@ -70,6 +72,8 @@ set(CONFIGURE_FLAGS
   no-shared
   no-tests
   $<$<BOOL:${asan}>:enable-asan>
+  # Triple DES (and RC4, which no table names) from 1.1.0 on; before, always there
+  $<$<AND:$<BOOL:${weak_ssl_ciphers}>,$<VERSION_GREATER_EQUAL:${VENDOR_VERSION_ORDER},1.1.0>>:enable-weak-ssl-ciphers>
 
   --prefix=<INSTALL_DIR>
   --openssldir=<INSTALL_DIR>
@@ -259,6 +263,26 @@ if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "3.0.0")
   set(allow_setting_ems yes)
   set(allow_disabling_ems yes)
   set(allow_disabling_ems_client yes)
+endif()
+# The record protections of TLS 1.2 (tlspuffin crypto_tables, fn_record): AES-CBC with HMAC-SHA1,
+# -SHA256 and -SHA384; the NULL cipher (eNULL, never in a default list; at security level 0 from
+# 1.1.0 on; 3.x: integrity-only-ciphers, on by default); AES-CCM and CCM_8 from 1.1.1 on (CCM_8 at
+# security level 0 in 3.x); ChaCha20-Poly1305 from 1.1.0 on; Triple DES before 1.1.1, and from 1.1.1
+# on with enable-weak-ssl-ciphers (the option weak_ssl_ciphers). Encrypt-then-MAC (RFC 7366) from
+# 1.1.0 on, offered and accepted, disabled with SSL_OP_NO_ENCRYPT_THEN_MAC; no truncated MAC.
+set(cipher_cbc yes)
+set(cipher_cbc_sha384 yes)
+set(cipher_null yes)
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "1.1.1")
+  set(cipher_ccm12 yes)
+endif()
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "1.1.0")
+  set(cipher_chacha12 yes)
+  set(encrypt_then_mac yes)
+  set(allow_disabling_etm yes)
+endif()
+if(VENDOR_VERSION_ORDER VERSION_LESS "1.1.1" OR weak_ssl_ciphers)
+  set(cipher_3des yes)
 endif()
 
 list(APPEND INSTALL_COMMANDS COMMAND make -C "<SOURCE_DIR>" install_sw "prefix=${CMAKE_INSTALL_PREFIX}")

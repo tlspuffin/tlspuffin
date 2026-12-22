@@ -429,6 +429,8 @@ fn get_sample_clienthellopayload() -> ClientHelloPayload {
             }),
             ClientExtension::Cookie(PayloadU16(vec![1, 2, 3])),
             ClientExtension::ExtendedMasterSecretRequest,
+            ClientExtension::EncryptThenMac,
+            ClientExtension::TruncatedHmac,
             ClientExtension::CertificateStatusRequest(CertificateStatusRequest::build_ocsp()),
             ClientExtension::SignedCertificateTimestampRequest,
             ClientExtension::TransportParameters(vec![1, 2, 3]),
@@ -810,6 +812,8 @@ fn get_sample_serverhellopayload() -> ServerHelloPayload {
             ServerExtension::KeyShare(KeyShareEntry::new(NamedGroup::X25519, &[1, 2, 3])),
             ServerExtension::PresharedKey(3),
             ServerExtension::ExtendedMasterSecretAck,
+            ServerExtension::EncryptThenMac,
+            ServerExtension::TruncatedHmac,
             ServerExtension::CertificateStatusAck,
             ServerExtension::SignedCertificateTimestamp(VecU16OfPayloadU16(vec![PayloadU16(
                 vec![0],
@@ -1286,4 +1290,29 @@ fn cannot_decode_huge_certificate() {
     buf[5] = 0x00;
     buf[6] = 0x01;
     assert!(HandshakeMessagePayload::read_bytes(&buf).is_none());
+}
+
+/// `encrypt_then_mac` (RFC 7366 §2) and `truncated_hmac` (RFC 6066 §7) have an empty body: their
+/// code points and encoding; another body keeps its bytes as an unknown extension.
+#[test]
+fn encrypt_then_mac_and_truncated_hmac_have_an_empty_body() {
+    assert_eq!(
+        ClientExtension::EncryptThenMac.get_encoding(),
+        vec![0x00, 0x16, 0x00, 0x00]
+    );
+    assert_eq!(
+        ServerExtension::TruncatedHmac.get_encoding(),
+        vec![0x00, 0x04, 0x00, 0x00]
+    );
+    for bytes in [
+        [0x00, 0x16, 0x00, 0x01, 0x07],
+        [0x00, 0x04, 0x00, 0x01, 0x07],
+    ] {
+        let client = ClientExtension::read_bytes(&bytes).unwrap();
+        assert!(matches!(client, ClientExtension::Unknown(_)), "{client:?}");
+        assert_eq!(client.get_encoding(), bytes);
+        let server = ServerExtension::read_bytes(&bytes).unwrap();
+        assert!(matches!(server, ServerExtension::Unknown(_)), "{server:?}");
+        assert_eq!(server.get_encoding(), bytes);
+    }
 }

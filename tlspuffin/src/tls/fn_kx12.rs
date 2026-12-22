@@ -40,7 +40,7 @@ use crate::tls::fn_impl::fn_record::RecordKeys;
 use crate::tls::key_exchange::{
     tls12_extended_master_secret, tls12_master_secret, tls12_premaster,
 };
-use crate::tls::rustls::conn::{ConnectionRandoms, Side};
+use crate::tls::rustls::conn::ConnectionRandoms;
 use crate::tls::rustls::hash_hs::HandshakeHash;
 use crate::tls::rustls::key::Certificate;
 use crate::tls::rustls::msgs::base::PayloadU16;
@@ -569,6 +569,8 @@ pub fn fn_record_keys12_of(
         client_random: *client_random,
         server_random: *server_random,
         client: *client,
+        encrypt_then_mac: false,
+        truncated_hmac: false,
     })
 }
 
@@ -579,29 +581,12 @@ pub fn fn_open_record12(
     keys: &RecordKeys,
     sequence: &u64,
 ) -> Result<Message, FnError> {
-    let RecordKeys::Tls12 {
-        suite,
-        master_secret,
-        client_random,
-        server_random,
-        client,
-    } = keys
-    else {
-        return Err(FnError::Crypto("No TLS 1.2 keys".to_string()));
-    };
-    let params = SuiteParams::tls12(suite)?;
-    let secrets = ConnectionSecrets::new_resume(
-        ConnectionRandoms::new(*client_random, *server_random),
-        params,
-        master_secret,
-    );
-    // the reader's decrypter: the server's reads what the client writes
-    let reader = if *client { Side::Server } else { Side::Client };
-    let (decrypter, _) = secrets.make_cipher_pair(reader);
+    // the writer's keys: the server reads what the client writes with the client's write keys
+    let reader = keys.tls12_write_keys()?;
     let opaque = PlainMessage::from(record.clone()).into_unencrypted_opaque();
-    let plain = decrypter
-        .decrypt(opaque, *sequence)
-        .map_err(|_| FnError::Crypto("Failed to open a TLS 1.2 record".to_string()))?;
+    let plain = reader
+        .open(opaque, *sequence)
+        .map_err(|e| FnError::Crypto(format!("Failed to open a TLS 1.2 record: {e:?}")))?;
     Message::try_from(plain)
         .map_err(|_| FnError::Codec("Failed to parse an opened TLS 1.2 record".to_string()))
 }

@@ -642,8 +642,28 @@ static bool openssl_set_sigalgs_list(void *ssl_ctx, const char *names)
 // authentications, the four lists, the maximum fragment length, the largest record sent, the
 // security level, the credentials, the schemes of certificates (no API: ignored), the certificate
 // authorities, the issuer matching (BoringSSL's: ignored), the extended master secret, the
-// Diffie-Hellman group of a server.
-PUFFIN_TLS_OPTIONS_HANDLED(18);
+// Diffie-Hellman group of a server, encrypt-then-MAC, the truncated MAC (logged: OpenSSL implements
+// none).
+PUFFIN_TLS_OPTIONS_HANDLED(20);
+
+// Encrypt-then-MAC of TLS 1.2 CBC records (RFC 7366): OpenSSL offers and accepts it from 1.1.0 on,
+// and disables it with SSL_OP_NO_ENCRYPT_THEN_MAC; the truncated MAC (RFC 6066 §7), OpenSSL has
+// not.
+static void openssl_apply_record_mode(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    if (descriptor->encrypt_then_mac == TLS_ETM_DISABLED)
+    {
+#ifdef SSL_OP_NO_ENCRYPT_THEN_MAC
+        SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_ENCRYPT_THEN_MAC);
+#else
+        _log(PUFFIN.debug, "OpenSSL < 1.1.0 has no encrypt-then-MAC: nothing to disable");
+#endif
+    }
+    if (descriptor->truncated_hmac != TLS_TRUNCATED_HMAC_DEFAULT)
+    {
+        _log(PUFFIN.warn, "OpenSSL has no truncated MAC: the setting is ignored");
+    }
+}
 
 // The extended master secret of TLS 1.2 (RFC 7627): OpenSSL offers and accepts it from 1.1.0 on,
 // can disable it from 3.0 on (SSL_OP_NO_EXTENDED_MASTER_SECRET), and has no setting to require it.
@@ -757,6 +777,7 @@ static bool openssl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *d
     openssl_set_protocol_version(ssl_ctx, descriptor->tls_version);
 
     openssl_apply_ems(ssl_ctx, descriptor->extended_master_secret);
+    openssl_apply_record_mode(ssl_ctx, descriptor);
     if (descriptor->role == SERVER && !openssl_apply_dh(ssl_ctx, descriptor->dh_parameters))
     {
         return false;

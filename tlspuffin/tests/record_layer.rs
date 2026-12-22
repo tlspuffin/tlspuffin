@@ -13,6 +13,10 @@ use tlspuffin::test_utils::{create_state, test_mutations};
 use tlspuffin::tls::seeds_record::{
     seed_client_attacker12_records, seed_client_attacker_records, seed_server_attacker_records,
 };
+use tlspuffin::tls::seeds_record12::{
+    seed_client_attacker12_cbc, seed_client_attacker12_cbc_etm_flaw_mac,
+    seed_server_attacker12_cbc_etm_truncated,
+};
 
 type T = Term<TLSProtocolTypes>;
 
@@ -116,6 +120,67 @@ fn mutations_reach_the_record_terms() {
         "fn_content_type_",
         "fn_max_fragment_length",
     ] {
+        assert!(
+            reached.iter().any(|s| s.starts_with(prefix)),
+            "no {prefix}* reached: {reached:?}"
+        );
+    }
+}
+
+/// From the seeds of the TLS 1.2 record ciphers, the DY mutations replace the mode of the records
+/// (MAC-then-encrypt and encrypt-then-MAC, the full and the truncated MAC) and the flaw of a record
+/// by others of their shape (ReplaceMatch), and generate the protection of a flawed record and the
+/// mode of the keys where the seeds did not have them (Generate).
+#[test_log::test]
+fn mutations_reach_the_tls12_record_modes() {
+    let registry = tls_registry();
+    let mut state = create_state();
+    let mut mutations = test_mutations(&registry, false, true);
+    let names: Vec<String> = mutations.names().iter().map(|n| n.to_string()).collect();
+    let index = |name: &str| {
+        names
+            .iter()
+            .position(|n| n.contains(name))
+            .unwrap_or_else(|| panic!("no mutator {name} in {names:?}"))
+    };
+
+    let seeds = [
+        seed_client_attacker12_cbc.build_trace(),
+        seed_client_attacker12_cbc_etm_flaw_mac.build_trace(),
+        seed_server_attacker12_cbc_etm_truncated.build_trace(),
+    ];
+    let mut reached = BTreeSet::new();
+    for mutator in ["ReplaceMatch", "Generate"] {
+        let idx = index(mutator);
+        for seed in &seeds {
+            let before = occurrences(seed);
+            for _ in 0..3000 {
+                let mut mutant = seed.clone();
+                if let MutationResult::Mutated = mutations
+                    .get_and_mutate(idx.into(), &mut state, &mut mutant)
+                    .unwrap()
+                {
+                    reached.extend(new_symbols(&before, &occurrences(&mutant)));
+                }
+            }
+        }
+    }
+    log::info!("reached: {reached:?}");
+
+    for expected in [
+        "fn_mac_then_encrypt",
+        "fn_encrypt_then_mac",
+        "fn_mac_length_full",
+        "fn_mac_length_truncated",
+        "fn_protect_record_flawed",
+        "fn_record_mode12",
+    ] {
+        assert!(
+            reached.contains(expected),
+            "{expected} never reached: {reached:?}"
+        );
+    }
+    for prefix in ["fn_record_flaw_", "fn_cipher_suite12_"] {
         assert!(
             reached.iter().any(|s| s.starts_with(prefix)),
             "no {prefix}* reached: {reached:?}"

@@ -20,10 +20,11 @@ pub fn derive_encrypter(
     params: &SuiteParams,
     secret: &[u8],
 ) -> CryptoResult<Box<dyn MessageEncrypter>> {
+    let aead = params.aead()?;
     Ok(Box::new(Tls13MessageEncrypter {
-        aead: params.aead,
-        key: derive_traffic_key(params.hash, secret, params.aead)?,
-        iv: derive_traffic_iv(params.hash, secret, params.aead)?,
+        aead,
+        key: derive_traffic_key(params.hash, secret, aead)?,
+        iv: derive_traffic_iv(params.hash, secret, aead)?,
     }))
 }
 
@@ -32,10 +33,11 @@ pub fn derive_decrypter(
     params: &SuiteParams,
     secret: &[u8],
 ) -> CryptoResult<Box<dyn MessageDecrypter>> {
+    let aead = params.aead()?;
     Ok(Box::new(Tls13MessageDecrypter {
-        aead: params.aead,
-        key: derive_traffic_key(params.hash, secret, params.aead)?,
-        iv: derive_traffic_iv(params.hash, secret, params.aead)?,
+        aead,
+        key: derive_traffic_key(params.hash, secret, aead)?,
+        iv: derive_traffic_iv(params.hash, secret, aead)?,
     }))
 }
 
@@ -89,7 +91,7 @@ pub fn seal_record(
     padding: usize,
     outer: ContentType,
 ) -> CryptoResult<OpaqueMessage> {
-    let aead = params.aead;
+    let aead = params.aead()?;
     let key = derive_traffic_key(params.hash, secret, aead)?;
     let iv = derive_traffic_iv(params.hash, secret, aead)?;
 

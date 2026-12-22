@@ -31,6 +31,7 @@ pub mod seeds_groups;
 pub mod seeds_kx12;
 pub mod seeds_pq;
 pub mod seeds_record;
+pub mod seeds_record12;
 pub mod seeds_sigalgs;
 pub mod seeds_suites;
 pub mod violation;
@@ -254,6 +255,10 @@ define_signature!(
     fn_signed_certificate_timestamp_certificate_extension
     fn_extended_master_secret_extension
     fn_extended_master_secret_server_extension
+    fn_encrypt_then_mac_extension
+    fn_encrypt_then_mac_server_extension
+    fn_truncated_hmac_extension
+    fn_truncated_hmac_server_extension
     fn_session_ticket_request_extension
     fn_session_ticket_offer_extension
     fn_session_ticket_server_extension
@@ -344,6 +349,22 @@ define_signature!(
     fn_cipher_suite12_dh_anon_aes_128_gcm_sha256
     fn_cipher_suite12_dh_anon_aes_256_gcm_sha384
     fn_cipher_suite12_ecdh_anon_aes_128_cbc_sha
+    fn_cipher_suite12_ecdhe_rsa_aes_128_cbc_sha
+    fn_cipher_suite12_ecdhe_rsa_aes_256_cbc_sha
+    fn_cipher_suite12_ecdhe_rsa_aes_128_cbc_sha256
+    fn_cipher_suite12_ecdhe_rsa_aes_256_cbc_sha384
+    fn_cipher_suite12_ecdhe_rsa_3des_ede_cbc_sha
+    fn_cipher_suite12_ecdhe_rsa_null_sha
+    fn_cipher_suite12_dhe_rsa_aes_256_cbc_sha256
+    fn_cipher_suite12_ecdhe_ecdsa_aes_128_ccm
+    fn_cipher_suite12_ecdhe_ecdsa_aes_256_ccm
+    fn_cipher_suite12_ecdhe_ecdsa_aes_128_ccm_8
+    fn_cipher_suite12_ecdhe_ecdsa_aes_256_ccm_8
+    fn_cipher_suite12_rsa_aes_128_ccm_8
+    fn_cipher_suite12_rsa_aes_128_cbc_sha
+    fn_cipher_suite12_rsa_3des_ede_cbc_sha
+    fn_cipher_suite12_rsa_null_sha256
+    fn_cipher_suite12_rsa_aes_256_ccm
     fn_cipher_suite13_aes_128_gcm_sha256
     fn_cipher_suite13_aes_256_gcm_sha384
     fn_cipher_suite13_aes_128_ccm_sha256
@@ -378,6 +399,14 @@ define_signature!(
     fn_application_keys13 [opaque]
     fn_record_keys12 [opaque]
     fn_protect_record [opaque]
+    fn_protect_record_flawed [opaque]
+    fn_record_flaw_none
+    fn_record_flaw_padding_byte
+    fn_record_flaw_padding_length
+    fn_record_flaw_mac
+    fn_record_flaw_not_block_aligned
+    fn_record_flaw_too_short
+    fn_record_flaw_empty
     fn_max_fragment_length_bytes [opaque]
     fn_content_type_invalid
     fn_content_type_change_cipher_spec
@@ -398,6 +427,8 @@ define_signature!(
     fn_fragment_length_4096
     fn_fragment_length_16384
     fn_fragment_length_16385
+    fn_fragment_length_18432
+    fn_filler_bytes [opaque]
     fn_record_padding_0
     fn_record_padding_1
     fn_record_padding_16
@@ -473,6 +504,11 @@ define_signature!(
     fn_master_secret12 [opaque]
     fn_extended_master_secret12 [opaque]
     fn_record_keys12_of [opaque]
+    fn_record_mode12 [opaque]
+    fn_mac_then_encrypt
+    fn_encrypt_then_mac
+    fn_mac_length_full
+    fn_mac_length_truncated
     fn_open_record12 [opaque] [no_gen]
     fn_client_verify_data12 [opaque]
     fn_server_verify_data12 [opaque]

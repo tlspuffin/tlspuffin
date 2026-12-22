@@ -57,7 +57,10 @@ master secret): the attacker could only relay their messages.
    §4.2.1). In TLS 1.2, the extended master secret is the one its option asks (`Disabled`: not
    used, `Required`: used), where the PUT applies that value (`Expectations::extended_master_secret`);
    a TLS 1.2 server that negotiates an FFDHE group with a client that offered FFDHE groups picked
-   one of them (RFC 7919 §4), checked between partners. An option of scope `Peer`, the signature
+   one of them (RFC 7919 §4), checked between partners. The record mode of TLS 1.2: no
+   encrypt-then-MAC where the agent's option `encrypt_then_mac` disables it and the PUT applies it
+   (`Expectations::encrypt_then_mac`), no truncated MAC for an agent that did not ask for it
+   (`Expectations::truncated_hmac`). An option of scope `Peer`, the signature
    schemes, is checked between partners: the
    scheme an agent signed with is one its partner offered (RFC 9846 §4.5.2: a MUST on the signer).
    Its own list is a preference of its library (wolfSSL before 5.7.2 signs with a scheme of the
@@ -94,6 +97,8 @@ preference and is gone); compare the outcome of the extensions that no option ma
 | `Mismatching extended master secret` | partners disagree on the extended master secret |
 | `Negotiated extended master secret contradicts the configuration` | conformance: `extended_master_secret` `Disabled` and used, or `Required` and not |
 | `Negotiated FFDHE group was not offered by the peer` | a TLS 1.2 server negotiated an FFDHE group its partner did not offer |
+| `Mismatching encrypt-then-MAC`, `Mismatching MAC lengths` | partners disagree on the record mode of TLS 1.2 (RFC 7366, RFC 6066 §7) |
+| `Negotiated encrypt-then-MAC contradicts the configuration`, `Truncated MAC not asked for` | conformance: `encrypt_then_mac` `Disabled` and used; a MAC of 10 bytes without `truncated_hmac` `Enabled` |
 | `Negotiated cipher is not in agent's configured ciphers list`, `Negotiated group is not in agent's configured groups list`, `Signature scheme not offered by the peer`, `Negotiated max fragment length was not requested by the agent` | conformance, from the session probes |
 | `Authentication bypass` | authentication |
 
@@ -120,9 +125,19 @@ harness that stops filling a field fails it). "yes": both roles, TLS 1.2 and 1.3
 | exporter secret | yes | yes | yes | no (the builds derive none: `HAVE_KEYING_MATERIAL`) |
 | TLS 1.2 master secret | yes | yes | yes | yes |
 | extended master secret (TLS 1.2) | yes from 1.1.0 | yes | no (no implementation) | yes |
+| encrypt-then-MAC (TLS 1.2) | yes | 0 (no implementation) | 0 (no implementation) | yes |
+| MAC length (TLS 1.2: the suite's, 10 if truncated, 0 for an AEAD) | yes | yes | yes | yes (10 when truncated) |
 | group of a TLS 1.2 DHE handshake | its FFDHE code point, from the server's parameters (1.1.1: not told); a group of its own: not told | — (no DHE) | not told | its FFDHE code point; a group of its own: not told |
 
-OpenSSL 1.0.1 and 1.0.2 are not instrumented: no claim, the oracle checks nothing there.
+OpenSSL 1.0.1 and 1.0.2 are not instrumented: no claim, the oracle checks nothing there. The two
+rows of the TLS 1.2 record mode are measured on OpenSSL 1.1.1k, 3.1.2, 3.4.0, 3.4.1, 4.1.1, BoringSSL
+20260508, 20261208, LibreSSL 3.3.3, 4.2.1, 4.4.1 and wolfSSL 4.3.0, 4.4.0, 5.0.0, 5.1.0, 5.3.0, 5.4.0,
+5.5.2, 5.7.2, 5.8.0, 5.8.4, 5.9.4 (`seeds_record12`), not on the other builds of the columns.
+
+The transcripts of TLS 1.2 (up to the ServerHello, the Certificate, the ClientKeyExchange, each
+Finished included) have the meaning of `TranscriptPoint` in every harness: measured on pairs of PUTs
+of different libraries (`mixed_pairs_transcripts12`), the transcripts both partners claim at a point
+are equal. The oracle compares the transcripts of TLS 1.3 only.
 
 **Deviations of the PUTs** the oracle reports with the configuration patterns, asserted one by one in
 `configuration_patterns_violate_nothing` (`KNOWN_DEVIATIONS`, by library version), behaviours the RFC

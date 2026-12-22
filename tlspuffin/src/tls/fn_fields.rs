@@ -334,6 +334,75 @@ pub fn fn_cipher_suite12_ecdh_anon_aes_128_cbc_sha() -> Result<CipherSuite, FnEr
     Ok(CipherSuite::TLS_ECDH_anon_WITH_AES_128_CBC_SHA)
 }
 
+// One suite of each record protection of TLS 1.2 (the other rows of the suite table are reached by
+// the mutations and the configuration): CBC with HMAC-SHA1, -SHA256 and -SHA384 (RFC 5246 §A.5,
+// RFC 5289 §3.1), Triple DES, the NULL cipher (RFC 8422 §6), AES-CCM and AES-CCM_8 (RFC 6655,
+// RFC 7251).
+
+pub fn fn_cipher_suite12_ecdhe_rsa_aes_128_cbc_sha() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA)
+}
+
+pub fn fn_cipher_suite12_ecdhe_rsa_aes_256_cbc_sha() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA)
+}
+
+pub fn fn_cipher_suite12_ecdhe_rsa_aes_128_cbc_sha256() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256)
+}
+
+pub fn fn_cipher_suite12_ecdhe_rsa_aes_256_cbc_sha384() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384)
+}
+
+pub fn fn_cipher_suite12_ecdhe_rsa_3des_ede_cbc_sha() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA)
+}
+
+pub fn fn_cipher_suite12_ecdhe_rsa_null_sha() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_ECDHE_RSA_WITH_NULL_SHA)
+}
+
+pub fn fn_cipher_suite12_dhe_rsa_aes_256_cbc_sha256() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_DHE_RSA_WITH_AES_256_CBC_SHA256)
+}
+
+pub fn fn_cipher_suite12_ecdhe_ecdsa_aes_128_ccm() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CCM)
+}
+
+pub fn fn_cipher_suite12_ecdhe_ecdsa_aes_256_ccm() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CCM)
+}
+
+pub fn fn_cipher_suite12_ecdhe_ecdsa_aes_128_ccm_8() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8)
+}
+
+pub fn fn_cipher_suite12_ecdhe_ecdsa_aes_256_ccm_8() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CCM_8)
+}
+
+pub fn fn_cipher_suite12_rsa_aes_128_ccm_8() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_RSA_WITH_AES_128_CCM_8)
+}
+
+pub fn fn_cipher_suite12_rsa_aes_128_cbc_sha() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_RSA_WITH_AES_128_CBC_SHA)
+}
+
+pub fn fn_cipher_suite12_rsa_3des_ede_cbc_sha() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_RSA_WITH_3DES_EDE_CBC_SHA)
+}
+
+pub fn fn_cipher_suite12_rsa_null_sha256() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_RSA_WITH_NULL_SHA256)
+}
+
+pub fn fn_cipher_suite12_rsa_aes_256_ccm() -> Result<CipherSuite, FnError> {
+    Ok(CipherSuite::TLS_RSA_WITH_AES_256_CCM)
+}
+
 pub fn fn_cipher_suite13_aes_128_gcm_sha256() -> Result<CipherSuite, FnError> {
     Ok(CipherSuite::TLS13_AES_128_GCM_SHA256)
 }

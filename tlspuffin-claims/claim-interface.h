@@ -91,6 +91,12 @@ typedef enum ClaimType
  * - EXTENDED_MASTER_SECRET: `extended_master_secret`, 1 if the TLS 1.2 handshake used the extended
  *   master secret (RFC 7627; a resumed one: if the session it resumes did), 0 if not. A library
  *   that implements none (LibreSSL) leaves the bit unset.
+ * - ENCRYPT_THEN_MAC: `encrypt_then_mac`, 1 if the CBC records of the TLS 1.2 connection are
+ *   encrypt-then-MAC (RFC 7366), 0 if not (MAC-then-encrypt, or a suite that is no CBC one). A
+ *   library that implements none (BoringSSL, LibreSSL) tells 0: it never negotiates it.
+ * - MAC_LENGTH: `mac_length`, the length in bytes of the MAC of the TLS 1.2 records the agent
+ *   sends: 0 for an AEAD suite, 10 for a truncated MAC (RFC 6066 §7), the length of the hash of the
+ *   suite's HMAC otherwise.
  */
 typedef enum ClaimField
 {
@@ -112,6 +118,8 @@ typedef enum ClaimField
     CLAIM_FIELD_MASTER_SECRET_12 = 15,
     CLAIM_FIELD_MAX_FRAGMENT_LENGTH = 16,
     CLAIM_FIELD_EXTENDED_MASTER_SECRET = 17,
+    CLAIM_FIELD_ENCRYPT_THEN_MAC = 18,
+    CLAIM_FIELD_MAC_LENGTH = 19,
 } ClaimField;
 
 #define CLAIM_FIELD_BIT(field) (((uint64_t)1) << (field))
@@ -251,6 +259,10 @@ typedef struct Claim
 
     // CLAIM_FIELD_EXTENDED_MASTER_SECRET
     uint8_t extended_master_secret;
+
+    // CLAIM_FIELD_ENCRYPT_THEN_MAC, CLAIM_FIELD_MAC_LENGTH
+    uint8_t encrypt_then_mac;
+    uint8_t mac_length;
 } Claim;
 
 typedef void (*claim_t)(Claim claim, void *ctx);

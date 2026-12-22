@@ -13,6 +13,8 @@ option(ed25519 "Build with Ed25519 (RFC 8032): the signature scheme ed25519 in T
 option(ed448 "Build with Ed448 (RFC 8032) and SHA-3 (SHAKE256): the signature scheme ed448 in TLS 1.2 and 1.3, from 4.5.0 on" ON)
 option(static_rsa "Build with the static RSA key exchange of TLS 1.2 (-DWOLFSSL_STATIC_RSA, no configure option): the suites AES128-GCM-SHA256 and AES256-GCM-SHA384" ON)
 option(anon "Build with the anonymous key exchange DH_anon of TLS 1.2 (--enable-anon): the suite ADH-AES256-GCM-SHA384, offered with wolfSSL_CTX_allow_anon_cipher" ON)
+option(des3 "Build with Triple DES (--enable-des3, and --enable-des3-tls-suites which 5.8.4 has): the TLS 1.2 suites *_3DES_EDE_CBC_SHA" ON)
+option(truncatedhmac "Build with the truncated MAC of TLS 1.2 (--enable-truncatedhmac, RFC 6066 §7)" ON)
 
 # The commit of wolfsm (the code of SM2, SM3 and SM4, without releases) for each version that takes the
 # option sm: the last one before the release of that version. A development branch is newer than every
@@ -116,6 +118,11 @@ autotools_builder(
     $<$<AND:$<BOOL:${ffdhe}>,${v500_or_later}>:--with-max-rsa-bits=8192>
     $<$<BOOL:${brainpool}>:--enable-ecccustcurves>
     $<$<BOOL:${anon}>:--enable-anon>
+    # --enable-des3-tls-suites is a gate of 5.8.4 (NO_DES3_TLS_SUITES); an older configure warns
+    # of an unknown option and goes on
+    $<$<BOOL:${des3}>:--enable-des3>
+    $<$<BOOL:${des3}>:--enable-des3-tls-suites>
+    $<$<BOOL:${truncatedhmac}>:--enable-truncatedhmac>
 
   CFLAGS
     -g
@@ -264,6 +271,30 @@ if(static_rsa)
 endif()
 if(anon)
   set(kx_dh_anon yes)
+endif()
+# The record protections of TLS 1.2 (tlspuffin crypto_tables, fn_record; wolfssl/internal.h,
+# BUILD_TLS_*): AES-CBC with HMAC-SHA1, -SHA256 and -SHA384 (ECDHE, DHE_RSA; RSA with static_rsa);
+# ChaCha20-Poly1305; AES-CCM with aesccm (ECDHE_ECDSA AES-128-CCM, AES-128 and AES-256-CCM_8; RSA
+# CCM_8 with static_rsa); the NULL cipher with nullcipher (ECDHE_ECDSA_WITH_NULL_SHA; RSA with
+# static_rsa); Triple DES with des3. Encrypt-then-MAC (HAVE_ENCRYPT_THEN_MAC, on by default),
+# disabled with wolfSSL_AllowEncryptThenMac; the truncated MAC with truncatedhmac (a client asks
+# for it, a server accepts it).
+set(cipher_cbc yes)
+set(cipher_cbc_sha384 yes)
+set(cipher_chacha12 yes)
+set(encrypt_then_mac yes)
+set(allow_disabling_etm yes)
+if(aesccm)
+  set(cipher_ccm12 yes)
+endif()
+if(nullcipher)
+  set(cipher_null yes)
+endif()
+if(des3)
+  set(cipher_3des yes)
+endif()
+if(truncatedhmac)
+  set(truncated_hmac yes)
 endif()
 set(extended_master_secret yes)
 set(allow_setting_ems yes)

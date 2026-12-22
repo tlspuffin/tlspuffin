@@ -40,6 +40,7 @@ use crate::identities::{
 use crate::protocol::{AgentType, TLSProtocolTypes};
 use crate::tls::conversation::{first_disagreement, relation, sessions, Relation, Session};
 use crate::tls::rustls::msgs::enums::{CipherSuite, NamedGroup};
+use crate::tls::rustls::tls12::record::TRUNCATED_MAC_LEN;
 
 /// What the policy knows of the trace of an execution: the certificates of the identities whose
 /// private key a term of the trace (prior traces included) produces, the identities the attacker
@@ -295,6 +296,26 @@ fn conformance(session: &Session) -> Option<&'static str> {
                 session.agent, expectations.config.extended_master_secret
             );
             return Some("Negotiated extended master secret contradicts the configuration");
+        }
+    }
+    // the record protection its configuration decides (TLS 1.2 only)
+    if done.version == Some(ClaimTLSVersion::CLAIM_TLS_VERSION_V1_2) {
+        if let (Some(false), Some(true)) = (expectations.encrypt_then_mac, done.encrypt_then_mac) {
+            error!(
+                "matching conversation: {} uses encrypt-then-MAC, its configuration disables it",
+                session.agent
+            );
+            return Some("Negotiated encrypt-then-MAC contradicts the configuration");
+        }
+        if let (Some(false), Some(TRUNCATED_MAC_LEN)) = (
+            expectations.truncated_hmac,
+            done.mac_length.map(usize::from),
+        ) {
+            error!(
+                "matching conversation: {} truncates its MAC, it did not ask for it",
+                session.agent
+            );
+            return Some("Truncated MAC not asked for");
         }
     }
     for (option, negotiable) in &expectations.negotiable {

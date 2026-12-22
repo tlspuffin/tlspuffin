@@ -148,8 +148,9 @@ static bool libressl_set_groups_list(void *ssl_ctx, const char *names)
 // the credentials (one RSA and one EC: tlspuffin passes no more, identities.rs), and by ignoring
 // them (logged: LibreSSL has none of them) the schemes of certificates, the certificate
 // authorities and the issuer matching; the extended master secret (logged: LibreSSL implements
-// none, RFC 7627); the Diffie-Hellman group of a server.
-PUFFIN_TLS_OPTIONS_HANDLED(18);
+// none, RFC 7627); the Diffie-Hellman group of a server; encrypt-then-MAC and the truncated MAC
+// (logged: LibreSSL implements neither).
+PUFFIN_TLS_OPTIONS_HANDLED(20);
 
 // The Diffie-Hellman group of a server (DHE, DH_anon): LibreSSL has no DHE without one. TLS_DH_AUTO
 // lets LibreSSL choose by the strength of the suite (SSL_CTX_set_dh_auto); the others set the prime
@@ -202,6 +203,14 @@ static bool libressl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *
     if (descriptor->extended_master_secret != TLS_EMS_DEFAULT)
     {
         _log(PUFFIN.warn, "LibreSSL has no extended master secret: the setting is ignored");
+    }
+    if (descriptor->encrypt_then_mac != TLS_ETM_DEFAULT)
+    {
+        _log(PUFFIN.debug, "LibreSSL has no encrypt-then-MAC: nothing to disable");
+    }
+    if (descriptor->truncated_hmac != TLS_TRUNCATED_HMAC_DEFAULT)
+    {
+        _log(PUFFIN.warn, "LibreSSL has no truncated MAC: the setting is ignored");
     }
     if (descriptor->role == SERVER && !libressl_apply_dh(ssl_ctx, descriptor->dh_parameters))
     {
@@ -312,12 +321,14 @@ static bool is_hello_retry_request(const uint8_t *msg, size_t msg_len)
     return memcmp(msg + 6, tls13_hello_retry_request_hash, SSL3_RANDOM_SIZE) == 0;
 }
 
-// Determine the hash algorithm for a TLS 1.3 cipher suite from a raw
-// ServerHello message.  The message format is:
+// Determine the hash of the transcript of the cipher suite of a raw ServerHello message.  The
+// message format is:
 //   type(1) + length(3) + version(2) + random(32) + session_id_len(1)
 //   + session_id(session_id_len) + cipher_suite(2) + compression(1) + ...
-// Returns the EVP_MD for the cipher's hash, or NULL on failure.
-static const EVP_MD *evp_md_from_server_hello(const uint8_t *msg, size_t msg_len)
+// A TLS 1.3 suite has its hash; a TLS 1.2 suite (one `ssl` offers) has the hash of its PRF
+// (RFC 5246 §5): SHA-384 for the suites whose name ends with SHA384 (RFC 5288, RFC 5289), SHA-256
+// for the others, SHA-1 MACs included. Returns the EVP_MD, or NULL on failure.
+static const EVP_MD *evp_md_from_server_hello(SSL *ssl, const uint8_t *msg, size_t msg_len)
 {
     // Minimum: type(1)+len(3)+ver(2)+random(32)+sid_len(1)+sid(0)+cipher(2)+comp(1) = 42
     if (msg == NULL || msg_len < 42)
@@ -343,8 +354,24 @@ static const EVP_MD *evp_md_from_server_hello(const uint8_t *msg, size_t msg_len
     case 0x1304: // TLS_AES_128_CCM_SHA256
         return EVP_sha256();
     default:
-        return NULL;
+        break;
     }
+
+    // a TLS 1.2 suite: found among the suites the client offers (SSL_CIPHER_find and
+    // SSL_CIPHER_get_handshake_digest are missing before LibreSSL 3.4)
+    STACK_OF(SSL_CIPHER) *ciphers = ssl != NULL ? SSL_get_ciphers(ssl) : NULL;
+    for (int i = 0; ciphers != NULL && i < sk_SSL_CIPHER_num(ciphers); i++)
+    {
+        const SSL_CIPHER *c = sk_SSL_CIPHER_value(ciphers, i);
+        if ((SSL_CIPHER_get_id(c) & 0xffff) == cipher)
+        {
+            const char *name = SSL_CIPHER_get_name(c);
+            size_t length = name != NULL ? strlen(name) : 0;
+            bool sha384 = length >= 6 && strcmp(name + length - 6, "SHA384") == 0;
+            return sha384 ? EVP_sha384() : EVP_sha256();
+        }
+    }
+    return NULL;
 }
 
 // Extract the current transcript hash from the SSL handshake state.
@@ -402,7 +429,7 @@ static int extract_transcript_hash_ex(AGENT agent,
             // ServerHello cipher suite when available.
             if (sh_msg != NULL && sh_msg_len > 0)
             {
-                md = evp_md_from_server_hello(sh_msg, sh_msg_len);
+                md = evp_md_from_server_hello(agent->ssl, sh_msg, sh_msg_len);
             }
             if (md == NULL)
             {
@@ -785,6 +812,18 @@ static void fill_done_claim(AGENT agent, struct Claim *claim)
     else if (claim->version.data == CLAIM_TLS_VERSION_V1_2 && SSL_get_session(ssl) != NULL)
     {
         present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MASTER_SECRET_12);
+        // LibreSSL implements no encrypt-then-MAC (RFC 7366) and no truncated MAC: the MAC of the
+        // suite's HMAC, none for an AEAD
+        claim->encrypt_then_mac = 0;
+        present |= CLAIM_FIELD_BIT(CLAIM_FIELD_ENCRYPT_THEN_MAC);
+        const SSL_CIPHER *cipher = SSL_get_current_cipher(ssl);
+        if (cipher != NULL)
+        {
+            int nid = SSL_CIPHER_get_digest_nid(cipher);
+            const EVP_MD *md = nid == NID_undef ? NULL : EVP_get_digestbynid(nid);
+            claim->mac_length = md == NULL ? 0 : (uint8_t)EVP_MD_size(md);
+            present |= CLAIM_FIELD_BIT(CLAIM_FIELD_MAC_LENGTH);
+        }
     }
 
     // LibreSSL implements no max_fragment_length (RFC 6066 §4): it never negotiates one
@@ -1045,7 +1084,18 @@ static void libressl_msg_callback(int write_p,
         {
         case 0x02: // Server sending ServerHello
             // Skip Hello Retry Request — same reason as on the client side.
-            if (!is_hello_retry_request((const uint8_t *)buf, len))
+            if (is_hello_retry_request((const uint8_t *)buf, len))
+            {
+                break;
+            }
+            // TLS 1.2: no HelloRetryRequest, and the raw transcript is freed once the suite is
+            // chosen unless the server asks for a certificate (it then reads garbage or nothing):
+            // the hash context of the suite holds CH and SH (recorded before this callback)
+            if (SSL_version(agent->ssl) == TLS1_2_VERSION)
+            {
+                ENQUEUE_CLAIM(agent, CLAIM_TRANSCRIPT_CH_SH);
+            }
+            else
             {
                 ENQUEUE_CLAIM_SERVER_SH(agent, CLAIM_TRANSCRIPT_CH_SH, (const uint8_t *)buf, len);
             }

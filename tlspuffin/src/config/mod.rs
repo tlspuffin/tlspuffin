@@ -286,6 +286,57 @@ impl DhParameters {
     }
 }
 
+/// Encrypt-then-MAC (RFC 7366) of an agent. `Default`: the library's (OpenSSL >= 1.1.0 and
+/// wolfSSL offer and accept it; BoringSSL and LibreSSL do not implement it). `Disabled`: the agent
+/// neither offers nor accepts it (OpenSSL `SSL_OP_NO_ENCRYPT_THEN_MAC`, wolfSSL
+/// `wolfSSL_AllowEncryptThenMac(ssl, 0)`; capability `allow_disabling_etm`). No library can require
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EtmSetting {
+    Default,
+    Disabled,
+}
+
+impl EtmSetting {
+    /// The value of the harness (`TLS_ETM_*`).
+    #[must_use]
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Default => 0,
+            Self::Disabled => 1,
+        }
+    }
+}
+
+impl Choice for EtmSetting {
+    const ALL: &'static [Self] = &[Self::Default, Self::Disabled];
+}
+
+/// The truncated MAC of a client (RFC 6066 §7). `Default`: none asked for. `Enabled`: the client
+/// asks for a MAC of 80 bits (wolfSSL `wolfSSL_UseTruncatedHMAC`, built with
+/// `--enable-truncatedhmac`: capability `truncated_hmac`). A wolfSSL server so built accepts it
+/// whatever its configuration: there is no option of a server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TruncatedHmacSetting {
+    Default,
+    Enabled,
+}
+
+impl TruncatedHmacSetting {
+    /// The value of the harness (`TLS_TRUNCATED_HMAC_*`).
+    #[must_use]
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Default => 0,
+            Self::Enabled => 1,
+        }
+    }
+}
+
+impl Choice for TruncatedHmacSetting {
+    const ALL: &'static [Self] = &[Self::Default, Self::Enabled];
+}
+
 impl Choice for DhParameters {
     const ALL: &'static [Self] = &[
         Self::Default,
@@ -644,6 +695,14 @@ tls_config! {
         19 => dh_parameters: DhParameters = DhParameters::Default,
             kind = choice, roles = Server, reuse = true, c = true,
             capability = Some("allow_setting_dh_parameters");
+        /// Encrypt-then-MAC of TLS 1.2 CBC records (RFC 7366): the library's or disabled.
+        20 => encrypt_then_mac: EtmSetting = EtmSetting::Default,
+            kind = choice, roles = Both, reuse = true, c = true,
+            capability = Some("allow_disabling_etm");
+        /// The truncated MAC a client asks for (RFC 6066 §7).
+        21 => truncated_hmac: TruncatedHmacSetting = TruncatedHmacSetting::Default,
+            kind = choice, roles = Client, reuse = true, c = true,
+            capability = Some("truncated_hmac");
     }
 }
 

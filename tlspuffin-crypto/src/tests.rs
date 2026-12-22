@@ -241,16 +241,42 @@ fn aead_round_trips_and_failures() {
 fn cbc_round_trips_and_failures() {
     for alg in BlockCipherAlg::ALL {
         let key = vec![3; alg.key_len()];
-        let iv = [4u8; 16];
+        let iv = vec![4u8; alg.block_len()];
         let ct = alg.cbc_encrypt(&key, &iv, &[5; 48]).unwrap();
         assert_eq!(ct.len(), 48);
         assert_eq!(alg.cbc_decrypt(&key, &iv, &ct).unwrap(), vec![5; 48]);
         assert!(alg.cbc_decrypt(&key, &iv, &ct[..5]).is_err());
-        assert!(alg.cbc_encrypt(&key, &iv[..8], &[5; 16]).is_err());
+        assert!(alg.cbc_encrypt(&key, &iv[..4], &[5; 16]).is_err());
         assert!(alg.cbc_encrypt(&key[1..], &iv, &[5; 16]).is_err());
     }
     // the HMAC of a CBC record: the primitives the TLS 1.2 CBC suites are built on
     assert_eq!(HashAlg::Sha1.hmac(&[1; 20], &[b"record"]).len(), 20);
+}
+
+/// Known answers: AES-128-CBC of NIST SP 800-38A §F.2.1 (first block), Triple DES of NIST SP 800-67
+/// (Rev. 2, the example of its appendix: three keys; its first block is the ECB block of the
+/// example, the next two are CBC, checked against `openssl enc -des-ede3-cbc -nopad`).
+#[test]
+fn cbc_known_answers() {
+    let ct = BlockCipherAlg::Aes128
+        .cbc_encrypt(
+            &h("2b7e151628aed2a6abf7158809cf4f3c"),
+            &h("000102030405060708090a0b0c0d0e0f"),
+            &h("6bc1bee22e409f96e93d7e117393172a"),
+        )
+        .unwrap();
+    assert_eq!(ct, h("7649abac8119b246cee98e9b12e9197d"));
+    let key = h("0123456789abcdef23456789abcdef01456789abcdef0123");
+    let ct = BlockCipherAlg::Des3
+        .cbc_encrypt(&key, &[0; 8], b"The qufck brown fox jump")
+        .unwrap();
+    assert_eq!(ct, h("a826fd8ce53b855f854b649a0a3903c970d563820afe8b35"));
+    assert_eq!(
+        BlockCipherAlg::Des3
+            .cbc_decrypt(&key, &[0; 8], &ct)
+            .unwrap(),
+        b"The qufck brown fox jump"
+    );
 }
 
 // ---------------------------------------------------------------- key exchanges
@@ -911,7 +937,11 @@ fn no_panic_on_adversarial_input() {
         }
         for alg in BlockCipherAlg::ALL {
             let _ = alg.cbc_decrypt(&input, &input, &input);
-            let _ = alg.cbc_decrypt(&[1; 32][..alg.key_len()], &[1; 16], &input);
+            let _ = alg.cbc_decrypt(
+                &[1; 32][..alg.key_len()],
+                &[1; 16][..alg.block_len()],
+                &input,
+            );
         }
     }
     // signatures: malformed keys of every family (data is anything: it is hashed)

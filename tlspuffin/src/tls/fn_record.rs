@@ -7,10 +7,11 @@
 //!   [`fn_record_with_type`] and [`fn_record_with_version`] change its header, and
 //!   [`fn_reframe_handshake_records`] coalesces and re-cuts the handshake records of a flight.
 //! - Protection: [`RecordKeys`] are the write keys of one direction ([`fn_handshake_keys13`],
-//!   [`fn_application_keys13`], [`fn_record_keys12`]); [`fn_protect_record`] protects a record with
-//!   them. The type of the record it protects is the inner type (TLS 1.3: the type hidden in
-//!   `TLSInnerPlaintext`; TLS 1.2: the type the MAC authenticates), the outer type is the type of
-//!   the header.
+//!   [`fn_application_keys13`], [`fn_record_keys12`]), in the TLS 1.2 record mode
+//!   [`fn_record_mode12`] sets (encrypt-then-MAC, truncated MAC); [`fn_protect_record`] protects a
+//!   record with them. The type of the record it protects is the inner type (TLS 1.3: the type
+//!   hidden in `TLSInnerPlaintext`; TLS 1.2: the type the MAC authenticates), the outer type is the
+//!   type of the header.
 //!
 //! See `docs/docs/developer/record-layer.md`.
 
@@ -21,7 +22,7 @@ use puffin::algebra::error::FnError;
 use puffin::codec::{Codec, Reader};
 
 use crate::protocol::{records_of, MessageFlight, OpaqueMessageFlight};
-use crate::tls::crypto_tables::{SuiteParams, SuiteVersion};
+use crate::tls::crypto_tables::SuiteParams;
 use crate::tls::fn_impl::fn_kx12::{ecdhe_master_secret12, fn_record_keys12_of};
 use crate::tls::key_schedule::{tls13_application_traffic_secret, tls13_handshake_traffic_secret};
 use crate::tls::rustls::conn::{ConnectionRandoms, Side};
@@ -34,7 +35,9 @@ use crate::tls::rustls::msgs::enums::{
 };
 use crate::tls::rustls::msgs::handshake::{HandshakeMessagePayload, Random};
 use crate::tls::rustls::msgs::message::{Message, MessagePayload, OpaqueMessage, PlainMessage};
-use crate::tls::rustls::tls12::ConnectionSecrets;
+use crate::tls::rustls::tls12::record::TRUNCATED_MAC_LEN;
+pub use crate::tls::rustls::tls12::RecordFlaw;
+use crate::tls::rustls::tls12::{ConnectionSecrets, DirectionKeys, RecordMode};
 use crate::tls::rustls::tls13;
 
 // ----
@@ -71,6 +74,58 @@ impl Codec for RecordPadding {
     }
 }
 
+/// The order of MAC and encryption of the TLS 1.2 CBC records (RFC 7366): what the
+/// `encrypt_then_mac` extension negotiated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Comparable)]
+pub enum MacOrder {
+    /// RFC 5246 §6.2.3.2
+    MacThenEncrypt,
+    /// RFC 7366 §3
+    EncryptThenMac,
+}
+
+impl Codec for MacOrder {
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        u8::from(*self == MacOrder::EncryptThenMac).encode(bytes);
+    }
+
+    fn read(r: &mut Reader) -> Option<Self> {
+        match u8::read(r)? {
+            0 => Some(MacOrder::MacThenEncrypt),
+            1 => Some(MacOrder::EncryptThenMac),
+            _ => None,
+        }
+    }
+}
+
+/// The length of the MAC of the TLS 1.2 CBC and NULL records: what the `truncated_hmac` extension
+/// negotiated (RFC 6066 §7). Encoded as the number of bytes of the truncated MAC, 0 for the full
+/// one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Comparable)]
+pub enum MacLength {
+    Full,
+    /// The first 10 bytes
+    Truncated,
+}
+
+impl Codec for MacLength {
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        match self {
+            MacLength::Full => 0u8,
+            MacLength::Truncated => TRUNCATED_MAC_LEN as u8,
+        }
+        .encode(bytes);
+    }
+
+    fn read(r: &mut Reader) -> Option<Self> {
+        match u8::read(r)? as usize {
+            0 => Some(MacLength::Full),
+            TRUNCATED_MAC_LEN => Some(MacLength::Truncated),
+            _ => None,
+        }
+    }
+}
+
 /// The write keys of one direction of a connection.
 #[derive(Clone, Debug, PartialEq, Comparable)]
 pub enum RecordKeys {
@@ -81,7 +136,8 @@ pub enum RecordKeys {
         secret: Vec<u8>,
     },
     /// A TLS 1.2 master secret, the randoms and the side whose write keys the key block gives
-    /// (RFC 5246 §6.3).
+    /// (RFC 5246 §6.3), and the record mode the hello messages negotiated: encrypt-then-MAC
+    /// (RFC 7366) and the truncated MAC (RFC 6066 §7).
     Tls12 {
         suite: CipherSuite,
         #[comparable_ignore]
@@ -91,7 +147,42 @@ pub enum RecordKeys {
         #[comparable_ignore]
         server_random: Random,
         client: bool,
+        encrypt_then_mac: bool,
+        truncated_hmac: bool,
     },
+}
+
+impl RecordKeys {
+    /// The TLS 1.2 write keys these keys name: what their side protects its records with, and
+    /// what its peer opens them with.
+    pub(crate) fn tls12_write_keys(&self) -> Result<DirectionKeys, FnError> {
+        let RecordKeys::Tls12 {
+            suite,
+            master_secret,
+            client_random,
+            server_random,
+            client,
+            encrypt_then_mac,
+            truncated_hmac,
+        } = self
+        else {
+            return Err(FnError::Crypto("No TLS 1.2 keys".to_string()));
+        };
+        let params = SuiteParams::tls12(suite)?;
+        let secrets = ConnectionSecrets::new_resume(
+            ConnectionRandoms::new(*client_random, *server_random),
+            params,
+            master_secret,
+        );
+        let side = if *client { Side::Client } else { Side::Server };
+        Ok(secrets.direction_keys(
+            side,
+            RecordMode {
+                encrypt_then_mac: *encrypt_then_mac,
+                truncated_hmac: *truncated_hmac,
+            },
+        ))
+    }
 }
 
 impl Codec for RecordKeys {
@@ -109,6 +200,8 @@ impl Codec for RecordKeys {
                 client_random,
                 server_random,
                 client,
+                encrypt_then_mac,
+                truncated_hmac,
             } => {
                 0x12u8.encode(bytes);
                 suite.encode(bytes);
@@ -117,6 +210,8 @@ impl Codec for RecordKeys {
                 client_random.encode(bytes);
                 server_random.encode(bytes);
                 u8::from(*client).encode(bytes);
+                u8::from(*encrypt_then_mac).encode(bytes);
+                u8::from(*truncated_hmac).encode(bytes);
             }
         }
     }
@@ -137,6 +232,8 @@ impl Codec for RecordKeys {
                 client_random: Random::read(r)?,
                 server_random: Random::read(r)?,
                 client: u8::read(r)? != 0,
+                encrypt_then_mac: u8::read(r)? != 0,
+                truncated_hmac: u8::read(r)? != 0,
             }),
             _ => None,
         }
@@ -180,6 +277,9 @@ constants! { FragmentLength:
     fn_fragment_length_4096 => FragmentLength(4096),
     fn_fragment_length_16384 => FragmentLength(16384),
     fn_fragment_length_16385 => FragmentLength(16385),
+    // 2^14 + 2048: the ciphertext of a record of this plaintext exceeds the bound of RFC 5246
+    // §6.2.3
+    fn_fragment_length_18432 => FragmentLength(18432),
 }
 
 constants! { RecordPadding:
@@ -190,6 +290,27 @@ constants! { RecordPadding:
     fn_record_padding_256 => RecordPadding(256),
     fn_record_padding_16384 => RecordPadding(16384),
     fn_record_padding_16640 => RecordPadding(16640),
+}
+
+constants! { MacOrder:
+    fn_mac_then_encrypt => MacOrder::MacThenEncrypt,
+    fn_encrypt_then_mac => MacOrder::EncryptThenMac,
+}
+
+constants! { MacLength:
+    fn_mac_length_full => MacLength::Full,
+    fn_mac_length_truncated => MacLength::Truncated,
+}
+
+// The flaws of a protected record (RecordFlaw): see fn_protect_record_flawed
+constants! { RecordFlaw:
+    fn_record_flaw_none => RecordFlaw::None,
+    fn_record_flaw_padding_byte => RecordFlaw::PaddingByte,
+    fn_record_flaw_padding_length => RecordFlaw::PaddingLength,
+    fn_record_flaw_mac => RecordFlaw::Mac,
+    fn_record_flaw_not_block_aligned => RecordFlaw::NotBlockAligned,
+    fn_record_flaw_too_short => RecordFlaw::TooShort,
+    fn_record_flaw_empty => RecordFlaw::Empty,
 }
 
 constants! { MaxFragmentLength:
@@ -290,6 +411,12 @@ pub fn fn_alert(level: &AlertLevel, description: &AlertDescription) -> Result<Me
 // ----
 
 /// The plaintext record of a message: its type, its version and its encoding.
+/// `length` bytes of filler (0x2a): the plaintext of an application data record of a given length,
+/// up to the largest of a record (RFC 5246 §6.2.1: 2^14) and beyond it.
+pub fn fn_filler_bytes(length: &FragmentLength) -> Result<Vec<u8>, FnError> {
+    Ok(vec![0x2a; usize::from(length.0)])
+}
+
 pub fn fn_opaque_message(message: &Message) -> Result<OpaqueMessage, FnError> {
     Ok(PlainMessage::from(message.clone()).into_unencrypted_opaque())
 }
@@ -573,14 +700,39 @@ pub fn fn_record_keys12(
     fn_record_keys12_of(&master, client_random, server_random, client, suite)
 }
 
+/// TLS 1.2 `keys` in the record mode the hello messages negotiated: the order of MAC and encryption
+/// of a CBC suite (RFC 7366) and the length of the MAC (RFC 6066 §7). It changes neither TLS 1.3
+/// keys nor the records of an AEAD suite (RFC 7366 §3, RFC 6655 §3), and encrypt-then-MAC does not
+/// apply to the NULL cipher.
+pub fn fn_record_mode12(
+    keys: &RecordKeys,
+    order: &MacOrder,
+    length: &MacLength,
+) -> Result<RecordKeys, FnError> {
+    let mut keys = keys.clone();
+    if let RecordKeys::Tls12 {
+        encrypt_then_mac,
+        truncated_hmac,
+        ..
+    } = &mut keys
+    {
+        *encrypt_then_mac = *order == MacOrder::EncryptThenMac;
+        *truncated_hmac = *length == MacLength::Truncated;
+    }
+    Ok(keys)
+}
+
 /// `inner` protected with `keys` and the sequence number `sequence`, in a record of type `outer`.
 ///
 /// - TLS 1.3 (RFC 9846 §5.2, §5.4): `TLSInnerPlaintext` = fragment of `inner` ‖ type of `inner` ‖
 ///   `padding` zeros; the header is `outer` and the version of `inner`, and the additional data is
 ///   that header.
-/// - TLS 1.2 (RFC 5246 §6.2.3.3): the additional data authenticates the type and version of
-///   `inner`; the header is `outer` and the version of `inner`. `padding` does not apply to AEAD
-///   records.
+/// - TLS 1.2 (RFC 5246 §6.2.3): the MAC or the additional data authenticates the type and version
+///   of `inner`; the header is `outer` and the version of `inner`. The protection is the one of the
+///   suite and of the record mode of `keys` ([`fn_record_mode12`]): AEAD, CBC MAC-then-encrypt or
+///   encrypt-then-MAC, NULL. `padding` is the length of the CBC padding, rounded to the nearest
+///   valid one (at most 255 bytes, a whole number of blocks; at least `padding` if there is one):
+///   any value gives a well-formed record. It does not apply to AEAD and NULL records.
 pub fn fn_protect_record(
     inner: &OpaqueMessage,
     outer: &ContentType,
@@ -591,6 +743,24 @@ pub fn fn_protect_record(
     protect_record(inner, *outer, padding.0, keys, *sequence)
 }
 
+/// [`fn_protect_record`] with the flaw `flaw` (RFC 5246 §6.2.3, RFC 7366 §3): a padding byte that
+/// is not the padding length, a padding length longer than the record, a flipped bit in the MAC or
+/// the AEAD tag, a ciphertext that is not a whole number of blocks, a fragment too short for the
+/// protection, an empty fragment ([`RecordFlaw`]). Every flaw but the MAC's keeps a MAC computed
+/// over what it protects: a receiver finds it at the step the flaw names. A flaw that does not
+/// apply to the protection (a padding in an AEAD or NULL record) leaves the record well formed;
+/// TLS 1.3 records are AEAD records.
+pub fn fn_protect_record_flawed(
+    inner: &OpaqueMessage,
+    outer: &ContentType,
+    padding: &RecordPadding,
+    keys: &RecordKeys,
+    sequence: &u64,
+    flaw: &RecordFlaw,
+) -> Result<OpaqueMessage, FnError> {
+    protect_record_flawed(inner, *outer, padding.0, keys, *sequence, *flaw)
+}
+
 pub(crate) fn protect_record(
     inner: &OpaqueMessage,
     outer: ContentType,
@@ -598,39 +768,48 @@ pub(crate) fn protect_record(
     keys: &RecordKeys,
     sequence: u64,
 ) -> Result<OpaqueMessage, FnError> {
-    let error = |_| FnError::Crypto("Failed to protect a record".to_string());
+    protect_record_flawed(inner, outer, padding, keys, sequence, RecordFlaw::None)
+}
+
+/// [`protect_record`] with the flaw `flaw`. TLS 1.3 records are AEAD records: only
+/// [`RecordFlaw::Mac`], [`RecordFlaw::TooShort`] and [`RecordFlaw::Empty`] apply to them.
+pub(crate) fn protect_record_flawed(
+    inner: &OpaqueMessage,
+    outer: ContentType,
+    padding: u16,
+    keys: &RecordKeys,
+    sequence: u64,
+    flaw: RecordFlaw,
+) -> Result<OpaqueMessage, FnError> {
     match keys {
         RecordKeys::Tls13 { suite, secret } => {
             let params = SuiteParams::tls13(suite)?;
-            Ok(tls13::seal_record(
+            let mut record = tls13::seal_record(
                 &params,
                 secret,
                 sequence,
                 inner,
                 usize::from(padding),
                 outer,
-            )?)
-        }
-        RecordKeys::Tls12 {
-            suite,
-            master_secret,
-            client_random,
-            server_random,
-            client,
-        } => {
-            let params = SuiteParams::tls12(suite)?;
-            if params.version != SuiteVersion::Tls12 {
-                return Err(FnError::Crypto("Not a TLS 1.2 suite".to_string()));
+            )?;
+            let tag_len = params.aead()?.tag_len();
+            let payload = &mut record.payload.0;
+            match flaw {
+                RecordFlaw::Mac => {
+                    let tag = payload.len() - tag_len;
+                    payload[tag] ^= 0x80;
+                }
+                RecordFlaw::TooShort => payload.truncate(tag_len - 1),
+                RecordFlaw::Empty => payload.clear(),
+                _ => {}
             }
-            let secrets = ConnectionSecrets::new_resume(
-                ConnectionRandoms::new(*client_random, *server_random),
-                params,
-                master_secret,
-            );
-            let side = if *client { Side::Client } else { Side::Server };
-            let (_, encrypter) = secrets.make_cipher_pair(side);
+            Ok(record)
+        }
+        RecordKeys::Tls12 { .. } => {
             let plain = inner.clone().into_plain_message();
-            let mut record = encrypter.encrypt(plain.borrow(), sequence).map_err(error)?;
+            let mut record =
+                keys.tls12_write_keys()?
+                    .seal(plain.borrow(), sequence, padding, flaw)?;
             record.typ = outer;
             Ok(record)
         }
@@ -642,6 +821,7 @@ mod tests {
     use puffin::protocol::ProtocolMessageFlight;
 
     use super::*;
+    use crate::tls::crypto_tables::RecordCipher;
 
     fn record(typ: ContentType, payload: &[u8]) -> OpaqueMessage {
         OpaqueMessage {
@@ -670,11 +850,21 @@ mod tests {
                 client_random: Random([1; 32]),
                 server_random: Random([2; 32]),
                 client: true,
+                encrypt_then_mac: true,
+                truncated_hmac: false,
             },
         ];
         for k in keys {
             assert_eq!(RecordKeys::read_bytes(&k.get_encoding()), Some(k));
         }
+        for order in [MacOrder::MacThenEncrypt, MacOrder::EncryptThenMac] {
+            assert_eq!(MacOrder::read_bytes(&order.get_encoding()), Some(order));
+        }
+        assert_eq!(MacOrder::read_bytes(&[2]), None);
+        assert_eq!(MacLength::Truncated.get_encoding(), vec![10]);
+        assert_eq!(MacLength::read_bytes(&[0]), Some(MacLength::Full));
+        assert_eq!(MacLength::read_bytes(&[10]), Some(MacLength::Truncated));
+        assert_eq!(MacLength::read_bytes(&[1]), None);
         for code in 0..=255u8 {
             let mfl = MaxFragmentLength::from(code);
             assert_eq!(
@@ -956,7 +1146,7 @@ mod tests {
                 assert_eq!(protected.typ, ContentType::ApplicationData);
                 assert_eq!(
                     protected.payload.0.len(),
-                    4 + 1 + usize::from(padding) + params.aead.tag_len()
+                    4 + 1 + usize::from(padding) + params.aead().unwrap().tag_len()
                 );
                 let opened = decrypter.decrypt(protected.clone(), 5).unwrap();
                 assert_eq!((opened.typ, opened.payload.0), (inner, vec![1, 2, 3, 4]));
@@ -1021,9 +1211,9 @@ mod tests {
             let n = params.hash.output_len();
             assert_eq!(
                 (
-                    params.aead.key_len(),
-                    params.aead.nonce_len(),
-                    params.aead.tag_len(),
+                    params.aead().unwrap().key_len(),
+                    params.aead().unwrap().nonce_len(),
+                    params.aead().unwrap().tag_len(),
                     params.fixed_iv_len
                 ),
                 (n, n, n, n),
@@ -1046,11 +1236,11 @@ mod tests {
             };
             let key = params
                 .hash
-                .hkdf_expand_label(secret, b"key", &[], params.aead.key_len())
+                .hkdf_expand_label(secret, b"key", &[], params.aead().unwrap().key_len())
                 .unwrap();
             let iv = params
                 .hash
-                .hkdf_expand_label(secret, b"iv", &[], params.aead.nonce_len())
+                .hkdf_expand_label(secret, b"iv", &[], params.aead().unwrap().nonce_len())
                 .unwrap();
             let mut nonce = iv.clone();
             nonce[n - 1] ^= 3;
@@ -1071,6 +1261,8 @@ mod tests {
             client_random: Random([1; 32]),
             server_random: Random([2; 32]),
             client,
+            encrypt_then_mac: false,
+            truncated_hmac: false,
         };
         let params =
             SuiteParams::tls12(&CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256).unwrap();
@@ -1080,7 +1272,7 @@ mod tests {
             &[5; 48],
         );
         // the server decrypts what the client protects
-        let (decrypter, _) = secrets.make_cipher_pair(Side::Server);
+        let (decrypter, _) = secrets.make_cipher_pair(Side::Server, RecordMode::default());
         for typ in [
             ContentType::Alert,
             ContentType::ChangeCipherSpec,
@@ -1105,9 +1297,9 @@ mod tests {
         assert!(decrypter.decrypt(protected, 1).is_err());
     }
 
-    /// The former symbols (`fn_encrypt_handshake`, `_opaque`, `fn_encrypt_application`,
-    /// `fn_encrypt12`) now protect through `protect_record`: it gives the bytes of the former
-    /// encrypters.
+    /// The former symbols (`fn_encrypt_handshake`, `_opaque`, `fn_encrypt_application`) now
+    /// protect through `protect_record`: it gives the bytes of the former encrypters. TLS 1.2:
+    /// `tls12_records_have_the_bytes_of_an_independent_implementation`.
     #[test]
     fn protection_gives_the_bytes_of_the_former_encrypters() {
         let message = fn_opaque_message(&handshake_messages()[1]).unwrap();
@@ -1128,34 +1320,350 @@ mod tests {
             let now = protect_record(&message, ContentType::ApplicationData, 0, &keys, 3).unwrap();
             assert_eq!(now, former);
         }
-        for suite in [
-            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-            CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-            CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-        ] {
-            let params = SuiteParams::tls12(&suite).unwrap();
-            let secrets = ConnectionSecrets::new_resume(
-                ConnectionRandoms::new(Random([1; 32]), Random([2; 32])),
-                params,
-                &[5; 48],
+    }
+
+    fn keys12(suite: CipherSuite, client: bool, etm: bool, truncated: bool) -> RecordKeys {
+        RecordKeys::Tls12 {
+            suite,
+            master_secret: vec![5; 48],
+            client_random: Random([1; 32]),
+            server_random: Random([2; 32]),
+            client,
+            encrypt_then_mac: etm,
+            truncated_hmac: truncated,
+        }
+    }
+
+    /// TLS 1.2 records of every record protection, compared with the records an independent
+    /// implementation computes (Python's `hmac` and `cryptography`, written from RFC 5246 §5,
+    /// §6.2.3 and §6.3, RFC 5288 §3, RFC 6655 §3, RFC 7905 §2, RFC 7366 §3 and RFC 6066 §7, with
+    /// the deterministic CBC IV of the mapper): master secret 05…, randoms 01… and 02…, a
+    /// handshake record of the bytes 0 to 36, sequence number 2. The AEAD records are the bytes
+    /// of the base.
+    #[test]
+    fn tls12_records_have_the_bytes_of_an_independent_implementation() {
+        let content: Vec<u8> = (0..37).collect();
+        // suite, client, encrypt-then-MAC, truncated MAC, padding asked for, record
+        let cases = [
+            (
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                true,
+                false,
+                false,
+                0,
+                "1a014a94106a2d7df3c8461277d86fb0e731fb79c4d7e59955d25f9244c341b6edee361177d7678d73d7c74401f4517c2cd9e0d102ff3592ecd6b90df3",
+            ),
+            (
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                false,
+                false,
+                false,
+                0,
+                "1a014a94106a2d7d353ca92c80d2caa96335d215d7f7c3bcc5ecd4c962baba53148a3a07b9b1a6f20e0d4c020cd5f4af2f1e497e4262cc4d7641a7b866",
+            ),
+            (
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                true,
+                false,
+                false,
+                0,
+                "f343feca25a73845ad48d15b2b094b783351f051ecc194b42791e9b3c06f3725b3e61ae3a36e449329aa7fe34bf028a667c7b9261a06e28ca5e41fa98f",
+            ),
+            (
+                CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+                true,
+                false,
+                false,
+                0,
+                "d3756c8d68aca82f63a318c565c1c2689b205e39bc194e4b8f2ee3c4dc2b5d23bc9313edfd1c26b6530d76645ff7169e2366cf1774",
+            ),
+            (
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CCM,
+                true,
+                false,
+                false,
+                0,
+                "1a014a94106a2d7de47fec32c3ec520c173855d668e68609ba9f12d45a46278b189dd02c841f273ac80623be4586825f1030368fcc95d54b5fb54c774b",
+            ),
+            (
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8,
+                false,
+                false,
+                false,
+                0,
+                "1a014a94106a2d7d973e4916f5ffd52464d56409325e620fbb251381a31051233779b72769f89d286c8518940df9110b2cabe507d0",
+            ),
+            (
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+                true,
+                false,
+                false,
+                0,
+                "2cc98b09c5ba798545bde27eab132f4cebe8aadc1a5d988e67d90ea0b596456a098c9672f58aa776dd3ceb6c0a620bcffe9b3a7994b71af7724efb227a9d181d92a33a9ea9b5b5c4799e9f8f2444a04a",
+            ),
+            (
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+                false,
+                true,
+                false,
+                0,
+                "996fb588c0dce6d56ba10b6b811b8e0322557f38b72b1323d0178dd41e9c3aa83ef39dc0407d94fa1981818deac4072590811ea8245f7886025a1fb3c6ada3493533e5bd696b16b7166445b6afdabb8b66ea44ce",
+            ),
+            (
+                CipherSuite::TLS_RSA_WITH_AES_256_CBC_SHA256,
+                true,
+                false,
+                true,
+                40,
+                "a23669202386d228f8fa84cd4c5d634d6db2b77c50a1cd3348a23b9c2cf94824337a41d636da5b3da69cd9cecea1669f9f7965d4fdc580571fff6a022a087fabff8ef5d54b85105c8f23bb2796d5f7a5ccaf11ce918c88d8b7d58407bc3b829cded8dd71d9e4650a905503950d75bc9e",
+            ),
+            (
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384,
+                true,
+                true,
+                false,
+                0,
+                "b60dc40c492f964ded447a0eb718769f93d51022feba0e9e96a3c665cd1d11db7ecb1cc7b7cb1288f0f394f6025bdb617950343f75d1c6047c609c7b6ecae23b5411c8cc1f2d2ed501b8970eb68c80dede9af6830ea0930763b31122ed0df89082175f87e30ca71cf75b329268925c23",
+            ),
+            (
+                CipherSuite::TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA,
+                true,
+                false,
+                false,
+                17,
+                "2cc98b09c5ba79859d8a5b0ad6b4018413f93518bc0923ac0da0f81991bb238a42932d466e9a2bdf460ffb4adf0e6befb1b4b848ac1da564165ec1f01d67feda1f5cb7e9d4b5d3b851d1387010a70267df1cbea3c231d805",
+            ),
+            (
+                CipherSuite::TLS_ECDHE_RSA_WITH_NULL_SHA,
+                true,
+                false,
+                false,
+                0,
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223248214ffce4883d70d1e70b755b1d14b89ba089dba",
+            ),
+            (
+                CipherSuite::TLS_RSA_WITH_NULL_SHA256,
+                false,
+                false,
+                true,
+                0,
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223247b8d24922f6515d73999",
+            ),
+        ];
+        for (suite, client, etm, truncated, padding, expected) in cases {
+            let keys = keys12(suite, client, etm, truncated);
+            let protected = protect_record(
+                &record(ContentType::Handshake, &content),
+                ContentType::Handshake,
+                padding,
+                &keys,
+                2,
+            )
+            .unwrap();
+            assert_eq!(
+                hex::encode(&protected.payload.0),
+                expected,
+                "{suite:?} {client} {etm} {truncated}"
             );
-            for (side, client) in [(Side::Client, true), (Side::Server, false)] {
-                let former = secrets
-                    .make_cipher_pair(side)
-                    .1
-                    .encrypt(message.clone().into_plain_message().borrow(), 2)
+        }
+    }
+
+    /// Each record protection, mode and padding: the peer opens what a side protects, with its
+    /// type and content, and only with its sequence number.
+    #[test]
+    fn tls12_records_open_in_every_mode() {
+        let suites = [
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CCM_8,
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384,
+            CipherSuite::TLS_DHE_RSA_WITH_AES_256_CBC_SHA256,
+            CipherSuite::TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA,
+            CipherSuite::TLS_ECDHE_RSA_WITH_NULL_SHA,
+            CipherSuite::TLS_RSA_WITH_NULL_SHA256,
+        ];
+        for suite in suites {
+            let params = SuiteParams::tls12(&suite).unwrap();
+            for (client, etm, truncated) in [
+                (true, false, false),
+                (false, true, false),
+                (true, false, true),
+                (false, true, true),
+            ] {
+                let keys = keys12(suite, client, etm, truncated);
+                let reader = keys.tls12_write_keys().unwrap();
+                for (len, padding) in [(0, 0), (1, 255), (37, 16), (300, 256), (16384, 1)] {
+                    let content = vec![7; len];
+                    let protected = protect_record(
+                        &record(ContentType::ApplicationData, &content),
+                        ContentType::ApplicationData,
+                        padding,
+                        &keys,
+                        9,
+                    )
                     .unwrap();
-                let keys = RecordKeys::Tls12 {
-                    suite,
-                    master_secret: vec![5; 48],
-                    client_random: Random([1; 32]),
-                    server_random: Random([2; 32]),
-                    client,
-                };
-                let now = protect_record(&message, message.typ, 0, &keys, 2).unwrap();
-                assert_eq!(now, former);
+                    let what = format!("{suite:?} {client} {etm} {truncated} {len} {padding}");
+                    // the length of the record: the MAC, a whole number of blocks
+                    let body = protected.payload.0.len();
+                    match params.cipher {
+                        RecordCipher::Aead(aead) => assert_eq!(
+                            body,
+                            params.explicit_nonce_len + len + aead.tag_len(),
+                            "{what}"
+                        ),
+                        RecordCipher::Null { mac } => assert_eq!(
+                            body,
+                            len + if truncated { 10 } else { mac.output_len() },
+                            "{what}"
+                        ),
+                        RecordCipher::Block { cipher, mac } => {
+                            let mac = if truncated { 10 } else { mac.output_len() };
+                            let block = cipher.block_len();
+                            let encrypted = body - block - if etm { mac } else { 0 };
+                            assert_eq!(encrypted % block, 0, "{what}");
+                            let pad = encrypted - len - 1 - if etm { 0 } else { mac };
+                            assert!(pad <= 255, "{what}");
+                            if usize::from(padding) <= 255 - block {
+                                assert!(pad >= usize::from(padding), "{what}");
+                                assert!(pad < usize::from(padding) + block, "{what}");
+                            }
+                        }
+                    }
+                    let opened = reader.open(protected.clone(), 9).unwrap();
+                    assert_eq!(opened.typ, ContentType::ApplicationData, "{what}");
+                    assert_eq!(opened.payload.0, content, "{what}");
+                    assert!(reader.open(protected, 10).is_err(), "{what}");
+                }
             }
         }
+    }
+
+    /// `fn_record_mode12` sets the mode of TLS 1.2 keys and leaves TLS 1.3 keys as they are.
+    #[test]
+    fn the_record_mode_applies_to_tls12_keys() {
+        let keys = keys12(
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(
+            fn_record_mode12(&keys, &MacOrder::EncryptThenMac, &MacLength::Truncated).unwrap(),
+            keys12(
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+                true,
+                true,
+                true
+            )
+        );
+        let keys13 = tls13_keys(CipherSuite::TLS13_AES_128_GCM_SHA256);
+        assert_eq!(
+            fn_record_mode12(&keys13, &MacOrder::EncryptThenMac, &MacLength::Truncated).unwrap(),
+            keys13
+        );
+    }
+
+    /// Each flaw makes the peer refuse the record at the step it names, in every record protection
+    /// and mode; a flaw that does not apply leaves the record well formed.
+    #[test]
+    fn each_flaw_fails_at_its_step() {
+        use crate::tls::rustls::tls12::OpenError;
+        let suites = [
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8,
+            CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384,
+            CipherSuite::TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA,
+            CipherSuite::TLS_ECDHE_RSA_WITH_NULL_SHA,
+        ];
+        for suite in suites {
+            let cbc = matches!(
+                SuiteParams::tls12(&suite).unwrap().cipher,
+                RecordCipher::Block { .. }
+            );
+            for (etm, truncated) in [(false, false), (true, false), (false, true), (true, true)] {
+                let keys = keys12(suite, true, etm, truncated);
+                let reader = keys.tls12_write_keys().unwrap();
+                for len in [0, 5, 300] {
+                    for flaw in RecordFlaw::ALL {
+                        let protected = fn_protect_record_flawed(
+                            &record(ContentType::Handshake, &vec![3; len]),
+                            &ContentType::Handshake,
+                            &RecordPadding(0),
+                            &keys,
+                            &4,
+                            &flaw,
+                        )
+                        .unwrap();
+                        let expected = match flaw {
+                            RecordFlaw::None => None,
+                            RecordFlaw::PaddingByte | RecordFlaw::PaddingLength if cbc => {
+                                Some(OpenError::Padding)
+                            }
+                            RecordFlaw::NotBlockAligned if cbc => Some(OpenError::Alignment),
+                            RecordFlaw::PaddingByte
+                            | RecordFlaw::PaddingLength
+                            | RecordFlaw::NotBlockAligned => None,
+                            RecordFlaw::Mac => Some(OpenError::Mac),
+                            RecordFlaw::TooShort | RecordFlaw::Empty => Some(OpenError::Length),
+                        };
+                        assert_eq!(
+                            reader.open(protected.clone(), 4).err(),
+                            expected,
+                            "{suite:?} {etm} {truncated} {len} {flaw:?}"
+                        );
+                        if flaw == RecordFlaw::Empty {
+                            assert!(protected.payload.0.is_empty());
+                        }
+                        // MAC-then-encrypt: the MAC of a bad padding holds
+                        if cbc && !etm && flaw == RecordFlaw::PaddingByte {
+                            let RecordCipher::Block { cipher, mac } = reader.cipher else {
+                                unreachable!()
+                            };
+                            let body = &protected.payload.0;
+                            let block = cipher.block_len();
+                            let plain = cipher
+                                .cbc_decrypt(&reader.key, &body[..block], &body[block..])
+                                .unwrap();
+                            let mac_len = if truncated { 10 } else { mac.output_len() };
+                            let mut header = 4u64.to_be_bytes().to_vec();
+                            header.extend_from_slice(&[22, 3, 3, (len >> 8) as u8, len as u8]);
+                            let tag = mac.hmac(&reader.mac_key, &[&header, &plain[..len]]);
+                            assert_eq!(&plain[len..len + mac_len], &tag[..mac_len]);
+                        }
+                    }
+                }
+            }
+        }
+        // TLS 1.3: the flaws of an AEAD record
+        let keys = tls13_keys(CipherSuite::TLS13_AES_128_GCM_SHA256);
+        let RecordKeys::Tls13 { secret, .. } = &keys else {
+            unreachable!()
+        };
+        let params = SuiteParams::tls13(&CipherSuite::TLS13_AES_128_GCM_SHA256).unwrap();
+        let decrypter = tls13::derive_decrypter(&params, secret).unwrap();
+        for flaw in RecordFlaw::ALL {
+            let protected = fn_protect_record_flawed(
+                &record(ContentType::Handshake, &[1, 2, 3]),
+                &ContentType::ApplicationData,
+                &RecordPadding(0),
+                &keys,
+                &0,
+                &flaw,
+            )
+            .unwrap();
+            let fails = matches!(
+                flaw,
+                RecordFlaw::Mac | RecordFlaw::TooShort | RecordFlaw::Empty
+            );
+            assert_eq!(decrypter.decrypt(protected, 0).is_err(), fails, "{flaw:?}");
+        }
+        for flaw in RecordFlaw::ALL {
+            assert_eq!(RecordFlaw::read_bytes(&flaw.get_encoding()), Some(flaw));
+        }
+        assert_eq!(RecordFlaw::read_bytes(&[7]), None);
     }
 
     /// A decrypted record of type application_data or of an unknown type: the former reading of

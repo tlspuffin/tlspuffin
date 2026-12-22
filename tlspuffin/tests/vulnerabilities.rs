@@ -17,6 +17,10 @@ use tlspuffin::test_utils::{create_state, test_mutations};
 #[allow(unused_imports)]
 use tlspuffin::{test_utils::prelude::*, tls::seeds::*, tls::vulnerabilities::*};
 
+/// Serialises the tests of this binary: a fork() while the other test allocates can leave the
+/// child holding a lock of the ASan allocator (LLVM 14), until its timeout.
+static FORKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 // The witness of each known vulnerability is checked by the catalogue test (tests/catalogue.rs), on
 // every PUT, with and without the vulnerability's patch. The tests below check that the fuzzer's
 // mutations can find them again.
@@ -35,7 +39,8 @@ use tlspuffin::{test_utils::prelude::*, tls::seeds::*, tls::vulnerabilities::*};
 )]
 #[ignore]
 fn test_seed_bitmut_cve_2022_38153(put: &str) {
-    let timeout_secs = 60 * 10 as u64;
+    let _serial = FORKS.lock().unwrap_or_else(|e| e.into_inner());
+    let timeout_secs = 10u64; // one execution takes milliseconds: a child that hangs costs 10 s, not 10 min
     let max_muts = 10; // 10 (*10 buckets)
     let max_all_tries = 1_000_000; // 1M
     let mut all_tries = 0;
@@ -262,7 +267,8 @@ term_to_mutate[...]
     )
 )]
 fn test_seed_only_mut_bitmut_cve_2022_38153(put: &str) {
-    let timeout_secs = 60 * 10 as u64;
+    let _serial = FORKS.lock().unwrap_or_else(|e| e.into_inner());
+    let timeout_secs = 10u64; // one execution takes milliseconds: a child that hangs costs 10 s, not 10 min
     let max_muts = 10; // 10 (*10 buckets)
     let max_all_tries = 1_000_000; // 1M
     let mut all_tries = 0;

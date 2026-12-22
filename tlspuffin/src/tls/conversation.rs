@@ -17,7 +17,7 @@ use crate::claims::{
     TranscriptPoint,
 };
 use crate::config::probes::session_probe;
-use crate::config::{Declared, EmsSetting};
+use crate::config::{Declared, EmsSetting, EtmSetting, TruncatedHmacSetting};
 use crate::identities;
 use crate::protocol::{AgentType, TLSDescriptorConfig, TLSVersion};
 
@@ -41,6 +41,14 @@ pub struct Expectations {
     /// configuration decides it and the PUT applies it (option `extended_master_secret`,
     /// [`EmsSetting::capability`]): `Disabled` false, `Required` true.
     pub extended_master_secret: Option<bool>,
+    /// Whether the CBC records of a TLS 1.2 connection of the agent are encrypt-then-MAC, if its
+    /// configuration decides it and the PUT applies it (option `encrypt_then_mac`, capability
+    /// `allow_disabling_etm`): `Disabled` false.
+    pub encrypt_then_mac: Option<bool>,
+    /// Whether the agent may truncate its MAC (RFC 6066 §7), if its configuration decides it: a
+    /// client that does not ask for it (option `truncated_hmac` `Default`, or a PUT that cannot
+    /// apply `Enabled`) never does.
+    pub truncated_hmac: Option<bool>,
 }
 
 impl Expectations {
@@ -90,6 +98,13 @@ impl Expectations {
                     _ => None,
                 }
             },
+            encrypt_then_mac: (config.encrypt_then_mac == EtmSetting::Disabled
+                && supports("allow_disabling_etm"))
+            .then_some(false),
+            truncated_hmac: (config.typ == AgentType::Client
+                && (config.truncated_hmac == TruncatedHmacSetting::Default
+                    || !supports("truncated_hmac")))
+            .then_some(false),
         }
     }
 
@@ -460,6 +475,16 @@ pub const AGREEMENT: &[Agreement] = &[
         values: |c, s| done_field(c, s, |d| d.extended_master_secret.map(|e| [u8::from(e)])),
     },
     Agreement {
+        name: "encrypt-then-MAC",
+        violation: "Mismatching encrypt-then-MAC",
+        values: |c, s| done_field(c, s, |d| d.encrypt_then_mac.map(|e| [u8::from(e)])),
+    },
+    Agreement {
+        name: "MAC length",
+        violation: "Mismatching MAC lengths",
+        values: |c, s| done_field(c, s, |d| d.mac_length.map(|m| [m])),
+    },
+    Agreement {
         name: "max fragment length",
         violation: "Mismatching max fragment lengths",
         values: |c, s| done_field(c, s, |d| d.max_fragment_length.map(|m| [m])),
@@ -672,6 +697,8 @@ mod tests {
             master_secret_12: None,
             max_fragment_length: Some(0),
             extended_master_secret: None,
+            encrypt_then_mac: None,
+            mac_length: None,
         }
     }
 

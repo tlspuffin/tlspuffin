@@ -1,18 +1,15 @@
-//! TLS 1.2 keys (RFC 5246 §6.3, §8.1) and AEAD record protection (RFC 5246 §6.2.3.3), with the
-//! PRF hash and AEAD of the cipher suite.
+//! TLS 1.2 keys (RFC 5246 §6.3, §8.1) and record protection
+//! ([`record`](crate::tls::rustls::tls12::record)), with the PRF hash and record cipher of the
+//! cipher suite.
 
-use puffin::codec;
-
-use crate::tls::crypto::aead::AeadAlg;
 use crate::tls::crypto::CryptoResult;
 use crate::tls::crypto_tables::SuiteParams;
-use crate::tls::rustls::cipher::{make_nonce, Iv, MessageDecrypter, MessageEncrypter, NONCE_LEN};
+use crate::tls::rustls::cipher::{Iv, MessageDecrypter, MessageEncrypter};
 use crate::tls::rustls::conn::{ConnectionRandoms, Side};
-use crate::tls::rustls::error::Error;
-use crate::tls::rustls::msgs::base::Payload;
-use crate::tls::rustls::msgs::enums::{ContentType, ProtocolVersion};
-use crate::tls::rustls::msgs::fragmenter::MAX_FRAGMENT_LEN;
-use crate::tls::rustls::msgs::message::{BorrowedPlainMessage, OpaqueMessage, PlainMessage};
+
+pub mod record;
+pub use record::{DirectionKeys, OpenError, RecordFlaw, RecordMode};
+use record::{Tls12MessageDecrypter, Tls12MessageEncrypter};
 
 /// TLS1.2 per-connection keying material
 pub struct ConnectionSecrets {
@@ -55,61 +52,60 @@ impl ConnectionSecrets {
         }
     }
 
-    /// The decrypter and encrypter of `side`, from the key block (RFC 5246 §6.3).
-    pub fn make_cipher_pair(&self, side: Side) -> MessageCipherPair {
+    /// The write keys of `writer` in the record mode `mode`, from the key block (RFC 5246 §6.3):
+    /// `client_write_MAC_key`, `server_write_MAC_key`, `client_write_key`, `server_write_key`,
+    /// `client_write_IV`, `server_write_IV` (AEAD only), and for AES-GCM and AES-CCM the first
+    /// explicit nonce, which the extra bytes of the key block give, as rustls does (any value is
+    /// valid).
+    pub fn direction_keys(&self, writer: Side, mode: RecordMode) -> DirectionKeys {
         let params = &self.params;
-        let key_len = params.aead.key_len();
+        let cipher = params.cipher;
         let key_block = self.make_key_block();
 
-        let (client_write_key, rest) = key_block.split_at(key_len);
-        let (server_write_key, rest) = rest.split_at(key_len);
-        let (client_write_iv, rest) = rest.split_at(params.fixed_iv_len);
-        let (server_write_iv, extra) = rest.split_at(params.fixed_iv_len);
+        let (client_mac_key, rest) = key_block.split_at(cipher.mac_len());
+        let (server_mac_key, rest) = rest.split_at(cipher.mac_len());
+        let (client_key, rest) = rest.split_at(cipher.key_len());
+        let (server_key, rest) = rest.split_at(cipher.key_len());
+        let (client_iv, rest) = rest.split_at(params.fixed_iv_len);
+        let (server_iv, extra) = rest.split_at(params.fixed_iv_len);
 
-        let (write_key, write_iv, read_key, read_iv) = match side {
-            Side::Client => (
-                client_write_key,
-                client_write_iv,
-                server_write_key,
-                server_write_iv,
-            ),
-            Side::Server => (
-                server_write_key,
-                server_write_iv,
-                client_write_key,
-                client_write_iv,
-            ),
+        let (mac_key, key, write_iv) = match writer {
+            Side::Client => (client_mac_key, client_key, client_iv),
+            Side::Server => (server_mac_key, server_key, server_iv),
         };
+        let explicit_nonce = params.explicit_nonce_len > 0;
+        DirectionKeys {
+            cipher,
+            mode,
+            mac_key: mac_key.to_vec(),
+            key: key.to_vec(),
+            iv: if explicit_nonce {
+                let mut iv = write_iv.to_vec();
+                iv.extend_from_slice(extra);
+                Iv::copy(&iv)
+            } else {
+                Iv::copy(write_iv)
+            },
+            explicit_nonce,
+        }
+    }
 
-        let explicit = params.explicit_nonce_len > 0;
+    /// The decrypter and encrypter of `side` in the record mode `mode`.
+    pub fn make_cipher_pair(&self, side: Side, mode: RecordMode) -> MessageCipherPair {
+        let peer = match side {
+            Side::Client => Side::Server,
+            Side::Server => Side::Client,
+        };
         (
-            Box::new(Tls12MessageDecrypter {
-                aead: params.aead,
-                key: read_key.to_vec(),
-                iv: Iv::copy(read_iv),
-                explicit_nonce: explicit,
-            }),
-            Box::new(Tls12MessageEncrypter {
-                aead: params.aead,
-                key: write_key.to_vec(),
-                // GCM: the 4-byte salt followed by the first explicit nonce, which the extra
-                // bytes of the key block give, as rustls does (any value is valid)
-                iv: if explicit {
-                    let mut iv = Iv::default();
-                    iv.0[..4].copy_from_slice(&write_iv[..4]);
-                    iv.0[4..].copy_from_slice(&extra[..8]);
-                    iv
-                } else {
-                    Iv::copy(write_iv)
-                },
-                explicit_nonce: explicit,
-            }),
+            Box::new(Tls12MessageDecrypter(self.direction_keys(peer, mode))),
+            Box::new(Tls12MessageEncrypter(self.direction_keys(side, mode))),
         )
     }
 
     fn make_key_block(&self) -> Vec<u8> {
         let params = &self.params;
-        let len = (params.aead.key_len() + params.fixed_iv_len) * 2 + params.explicit_nonce_len;
+        let len = (params.cipher.mac_len() + params.cipher.key_len() + params.fixed_iv_len) * 2
+            + params.explicit_nonce_len;
         // NOTE: opposite order to the master secret's
         let randoms = join_randoms(&self.randoms.server, &self.randoms.client);
         params
@@ -176,108 +172,6 @@ fn join_randoms(first: &[u8; 32], second: &[u8; 32]) -> [u8; 64] {
 pub type MessageCipherPair = (Box<dyn MessageDecrypter>, Box<dyn MessageEncrypter>);
 
 pub const DOWNGRADE_SENTINEL: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01];
-
-const TLS12_AAD_SIZE: usize = 8 + 1 + 2 + 2;
-const EXPLICIT_NONCE_LEN: usize = 8;
-
-/// The additional data of a TLS 1.2 AEAD record (RFC 5246 §6.2.3.3).
-fn make_tls12_aad(
-    seq: u64,
-    typ: ContentType,
-    vers: ProtocolVersion,
-    len: usize,
-) -> [u8; TLS12_AAD_SIZE] {
-    let mut out = [0; TLS12_AAD_SIZE];
-    codec::put_u64(seq, &mut out[0..]);
-    out[8] = typ.get_u8();
-    codec::put_u16(vers.get_u16(), &mut out[9..]);
-    codec::put_u16(len as u16, &mut out[11..]);
-    out
-}
-
-/// AES-GCM records carry an explicit nonce (RFC 5288 §3); ChaCha20-Poly1305 records do not, their
-/// nonce is the IV XORed with the sequence number (RFC 7905 §2).
-struct Tls12MessageEncrypter {
-    aead: AeadAlg,
-    key: Vec<u8>,
-    iv: Iv,
-    explicit_nonce: bool,
-}
-
-struct Tls12MessageDecrypter {
-    aead: AeadAlg,
-    key: Vec<u8>,
-    iv: Iv,
-    explicit_nonce: bool,
-}
-
-impl MessageEncrypter for Tls12MessageEncrypter {
-    fn encrypt(&self, msg: BorrowedPlainMessage, seq: u64) -> Result<OpaqueMessage, Error> {
-        let nonce = make_nonce(&self.iv, seq);
-        let aad = make_tls12_aad(seq, msg.typ, msg.version, msg.payload.len());
-
-        let sealed = self
-            .aead
-            .seal(&self.key, &nonce, &aad, msg.payload)
-            .map_err(|_| Error::General("encrypt failed".to_string()))?;
-        let payload = if self.explicit_nonce {
-            let mut payload = nonce[NONCE_LEN - EXPLICIT_NONCE_LEN..].to_vec();
-            payload.extend_from_slice(&sealed);
-            payload
-        } else {
-            sealed
-        };
-
-        Ok(OpaqueMessage {
-            typ: msg.typ,
-            version: msg.version,
-            payload: Payload::new(payload),
-        })
-    }
-}
-
-impl MessageDecrypter for Tls12MessageDecrypter {
-    fn decrypt(&self, mut msg: OpaqueMessage, seq: u64) -> Result<PlainMessage, Error> {
-        let payload = &msg.payload.0;
-        let explicit_len = if self.explicit_nonce {
-            EXPLICIT_NONCE_LEN
-        } else {
-            0
-        };
-        if payload.len() < explicit_len + self.aead.tag_len() {
-            return Err(Error::DecryptError);
-        }
-
-        let nonce = if self.explicit_nonce {
-            let mut nonce = vec![0u8; NONCE_LEN];
-            nonce[..4].copy_from_slice(&self.iv.0[..4]);
-            nonce[4..].copy_from_slice(&payload[..EXPLICIT_NONCE_LEN]);
-            nonce
-        } else {
-            make_nonce(&self.iv, seq)
-        };
-
-        let ciphertext = &payload[explicit_len..];
-        let aad = make_tls12_aad(
-            seq,
-            msg.typ,
-            msg.version,
-            ciphertext.len() - self.aead.tag_len(),
-        );
-
-        let plain = self
-            .aead
-            .open(&self.key, &nonce, &aad, ciphertext)
-            .map_err(|_| Error::DecryptError)?;
-
-        if plain.len() > MAX_FRAGMENT_LEN {
-            return Err(Error::PeerSentOversizedRecord);
-        }
-
-        msg.payload = Payload::new(plain);
-        Ok(msg.into_plain_message())
-    }
-}
 
 #[cfg(test)]
 mod tests {

@@ -406,8 +406,9 @@ static void boringssl_msg_callback(int write_p,
 // API 32 on), the schemes of certificates (logged: no API sends signature_algorithms_cert), the
 // certificate authorities and the issuer matching (from API 40 on: absent in API 32), and by
 // ignoring them (logged) the extended master secret (always offered and accepted, no setting) and
-// the Diffie-Hellman group (BoringSSL has no DHE).
-PUFFIN_TLS_OPTIONS_HANDLED(18);
+// the Diffie-Hellman group (BoringSSL has no DHE), encrypt-then-MAC and the truncated MAC
+// (BoringSSL implements neither).
+PUFFIN_TLS_OPTIONS_HANDLED(20);
 
 #if BORINGSSL_API_VERSION >= 40
 // The names of <names> (DER Names) as CRYPTO_BUFFERs, or NULL if one cannot be made (logged).
@@ -650,6 +651,14 @@ static bool boringssl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR 
     if (descriptor->dh_parameters != TLS_DH_DEFAULT)
     {
         _log(PUFFIN.warn, "BoringSSL has no DHE: the DH parameters are ignored");
+    }
+    if (descriptor->encrypt_then_mac != TLS_ETM_DEFAULT)
+    {
+        _log(PUFFIN.debug, "BoringSSL has no encrypt-then-MAC: nothing to disable");
+    }
+    if (descriptor->truncated_hmac != TLS_TRUNCATED_HMAC_DEFAULT)
+    {
+        _log(PUFFIN.warn, "BoringSSL has no truncated MAC: the setting is ignored");
     }
 
     // No API sends signature_algorithms_cert

@@ -136,6 +136,13 @@ endif()
 # and accepted, with no setting.
 set(kx_rsa yes)
 set(extended_master_secret yes)
+# The record protections of TLS 1.2 (tlspuffin crypto_tables, fn_record): AES-CBC with HMAC-SHA1
+# (and ECDHE_RSA_WITH_AES_128_CBC_SHA256), Triple DES (deprecated: by its exact name only),
+# ChaCha20-Poly1305. No HMAC-SHA384, no NULL cipher, no AES-CCM, no encrypt-then-MAC (RFC 7366),
+# no truncated MAC.
+set(cipher_cbc yes)
+set(cipher_3des yes)
+set(cipher_chacha12 yes)
 
 list(APPEND INSTALL_COMMANDS COMMAND ${CMAKE_COMMAND} -E make_directory "<INSTALL_DIR>/${CMAKE_INSTALL_LIBDIR}/")
 list(APPEND INSTALL_COMMANDS COMMAND ${CMAKE_COMMAND} -E make_directory "<INSTALL_DIR>/${CMAKE_INSTALL_INCLUDEDIR}/")

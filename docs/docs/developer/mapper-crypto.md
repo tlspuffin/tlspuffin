@@ -64,18 +64,49 @@ tests need no PUT: `cargo test -p tlspuffin-crypto`.
 names:
 
 - `SuiteParams::of(suite)`: protocol version, the hash of the transcript and of HKDF (TLS 1.3) or
-  of the PRF (TLS 1.2), the AEAD, and the TLS 1.2 nonce layout;
+  of the PRF (TLS 1.2), the record cipher (`RecordCipher`), and the TLS 1.2 nonce layout;
 - `kx_alg(group)`: the key exchange of a `NamedGroup`;
 - `sig_alg(scheme)`: the signature of a `SignatureScheme`.
 
 They list the algorithms the mapper exposes: the TLS 1.3 suites AES-128-GCM, AES-256-GCM,
 ChaCha20-Poly1305, AES-128-CCM and AES-128-CCM_8 (RFC 9846 §B.4), the integrity-only
 `TLS_SHA256_SHA256` and `TLS_SHA384_SHA384` (RFC 9150) and SM4-GCM and SM4-CCM with SM3 (RFC 8998),
-the TLS 1.2 ECDHE_RSA suites with AES-GCM and ChaCha20; the groups X25519, X448, secp256r1,
+the TLS 1.2 suites of the record ciphers of the PUTs (next section); the groups X25519, X448, secp256r1,
 secp384r1, secp521r1, ffdhe2048 to ffdhe8192 (RFC 7919), brainpoolP256/384/512r1 (TLS 1.2, RFC
 7027) and their TLS 1.3 code points brainpoolP256/384/512r1tls13 (RFC 8734), and curveSM2 (RFC
 8998); RSA PKCS#1 and PSS with SHA-256/384/512, ecdsa_secp256r1_sha256. A term that names
 anything else fails with an `FnError`. The provider computes more than the tables expose.
+
+### The TLS 1.2 record ciphers
+
+`RecordCipher` is the protection of the records of a suite:
+
+| Variant | Records | Suites (key exchanges: RSA, DHE_RSA, ECDHE_RSA, ECDHE_ECDSA, DH_anon, ECDH_anon) |
+|---------|---------|--------|
+| `Aead(AeadAlg)` | explicit nonce of 8 bytes and implicit part of 4 (`fixed_iv_len`, `explicit_nonce_len`, RFC 5288 §3, RFC 6655 §3); ChaCha20-Poly1305 a nonce of 12 from the key block (RFC 7905 §2) | AES-128/256-GCM, AES-128/256-CCM, AES-128/256-CCM_8, ChaCha20-Poly1305 |
+| `Block { cipher, mac }` | CBC (`BlockCipherAlg`: AES-128, AES-256, Triple DES) with an HMAC (SHA-1, SHA-256, SHA-384), MAC-then-encrypt or encrypt-then-MAC (RFC 5246 §6.2.3.2, RFC 7366) | `*_AES_{128,256}_CBC_SHA`, `_SHA256`, `_SHA384`, `*_3DES_EDE_CBC_SHA` |
+| `Null { mac }` | the plaintext and an HMAC (RFC 5246 §6.2.3.1) | `*_NULL_SHA`, `*_NULL_SHA256` |
+
+The key block gives the MAC keys first (`mac_len`, 0 for an AEAD), then the encryption keys
+(`key_len`), then the fixed IVs (RFC 5246 §6.3). The PRF hash of a suite is SHA-384 for a suite whose
+name ends with `SHA384`, SHA-256 for the others (SHA-1 MACs included, RFC 5246 §5). Triple DES comes
+from the provider (`tlspuffin-crypto`, `des` crate, tested on the vectors of NIST SP 800-67). The
+record mode (encrypt-then-MAC, the truncated MAC) is not in the table: it is in the keys
+([record layer](./record-layer)).
+
+### Adding a TLS 1.2 suite
+
+1. The code point in `CipherSuite` (`rustls/msgs/enums.rs`) if it is missing.
+2. A row of `crypto_tables.rs`: `tls12_gcm`, `tls12_ccm`, `tls12_chacha`, `tls12_cbc(suite, cipher,
+   mac)` or `tls12_null(suite, mac)`; a new block cipher is a `BlockCipherAlg` of the provider.
+3. The constant `fn_cipher_suite12_*` in `fn_fields.rs` and `define_signature!`.
+4. Seeds: `suite_term12` and `kx_of` in `seeds_record12.rs` know the constant and the key exchange;
+   the builders `client`, `server` and `successful12_record` make the seeds of the three roles, and
+   the corpus entry of each needs the capability of the suite (`cipher_cbc`, `cipher_cbc_sha384`,
+   `cipher_3des`, `cipher_null`, `cipher_ccm12`, `cipher_chacha12`: the
+   [support matrix](../references/support-matrix)).
+5. For a new record cipher, a reference record in the tests of `fn_record.rs` (records computed by
+   an independent implementation, from the RFCs).
 
 ### Adding an algorithm
 
