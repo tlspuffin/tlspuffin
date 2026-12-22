@@ -860,9 +860,9 @@ fn get_sample_helloretryrequest() -> HelloRetryRequest {
 fn get_sample_certificatepayloadtls13() -> CertificatePayloadTLS13 {
     CertificatePayloadTLS13 {
         context: PayloadU8(vec![1, 2, 3]),
-        entries: CertificateEntries(vec![CertificateEntry {
-            cert: Certificate(vec![3, 4, 5]),
-            exts: CertificateExtensions(vec![
+        entries: CertificateEntries(vec![CertificateEntry::with_extensions(
+            Certificate(vec![3, 4, 5]),
+            CertificateExtensions(vec![
                 CertificateExtension::CertificateStatus(CertificateStatus {
                     ocsp_response: PayloadU24(vec![1, 2, 3]),
                 }),
@@ -874,7 +874,7 @@ fn get_sample_certificatepayloadtls13() -> CertificatePayloadTLS13 {
                     payload: Payload(vec![1, 2, 3]),
                 }),
             ]),
-        }]),
+        )]),
     }
 }
 

@@ -18,6 +18,7 @@ use crate::tls::rustls::msgs::enums::{
     MaxFragmentLength, NamedGroup, PSKKeyExchangeMode, ProtocolVersion, ServerNameType,
     SignatureAlgorithm, SignatureScheme,
 };
+use crate::tls::rustls::x509::X509Certificate;
 
 macro_rules! declare_u8_vec (
   ($name:ident, $itemtype:ty) => {
@@ -1665,6 +1666,10 @@ declare_u16_vec!(CertificateExtensions, CertificateExtension);
 pub struct CertificateEntry {
     pub cert: key::Certificate,
     pub exts: CertificateExtensions,
+    /// The certificate as the X.509 terms read it, `None` if they do not: not encoded (a function
+    /// of `cert`), a knowledge of the attacker ([`crate::protocol`]). Build an entry with
+    /// [`CertificateEntry::with_extensions`], which fills it.
+    pub x509: Option<X509Certificate>,
 }
 
 impl codec::Codec for CertificateEntry {
@@ -1674,19 +1679,22 @@ impl codec::Codec for CertificateEntry {
     }
 
     fn read(r: &mut codec::Reader) -> Option<Self> {
-        Some(Self {
-            cert: key::Certificate::read(r)?,
-            exts: CertificateExtensions::read(r)?,
-        })
+        Some(Self::with_extensions(
+            key::Certificate::read(r)?,
+            CertificateExtensions::read(r)?,
+        ))
     }
 }
 
 impl CertificateEntry {
     pub fn new(cert: key::Certificate) -> Self {
-        Self {
-            cert,
-            exts: CertificateExtensions(Vec::new()),
-        }
+        Self::with_extensions(cert, CertificateExtensions(Vec::new()))
+    }
+
+    /// The entry of `cert` with the extensions `exts`.
+    pub fn with_extensions(cert: key::Certificate, exts: CertificateExtensions) -> Self {
+        let x509 = X509Certificate::parse(&cert.0);
+        Self { cert, exts, x509 }
     }
 
     pub fn has_duplicate_extension(&self) -> bool {

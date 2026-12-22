@@ -37,6 +37,7 @@ use crate::tls::rustls::msgs::handshake::{
     SessionID, SupportedSignatureSchemes, VecU16OfPayloadU16, VecU16OfPayloadU8,
 };
 use crate::tls::rustls::msgs::heartbeat::HeartbeatPayload;
+use crate::tls::rustls::x509::*;
 
 #[derive(Debug, Clone, Extractable, Comparable)]
 #[extractable(TLSProtocolTypes)]
@@ -622,6 +623,31 @@ pub fn try_read_bytes(
         MasterSecret12,
         PrivateKeyDer,
         PublicKeyDer,
+        // X.509 (crate::tls::rustls::x509)
+        X509Certificate,
+        X509Tbs,
+        X509Version,
+        X509Integer,
+        X509AlgorithmId,
+        X509Params,
+        X509Oid,
+        X509Name,
+        X509Rdn,
+        X509Attribute,
+        X509String,
+        X509Tag,
+        X509Time,
+        X509Validity,
+        X509Extension,
+        X509Criticality,
+        X509ExtValue,
+        X509GeneralName,
+        X509KeyUsage,
+        Vec<X509Rdn>,
+        Vec<X509Attribute>,
+        Vec<X509Extension>,
+        Vec<X509GeneralName>,
+        Vec<X509Oid>,
         DhParams,
         RsaPadding,
         Vec<PSKKeyExchangeMode>,

@@ -132,6 +132,9 @@
 //! };
 //! ```
 
+// `try_read_bytes` (`msgs/message.rs`) expands one macro level per type it reads
+#![recursion_limit = "256"]
+
 pub mod claims;
 pub mod config;
 pub mod debug;
