@@ -1396,11 +1396,34 @@ static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor
     return agent;
 }
 
+// `reason` (freed), followed by the result of the verification of the peer's certificates when it
+// failed: the library's error queue says only "certificate verify failed", this says which rule of
+// RFC 5280 §6 the path broke. Not when the agent does not verify its peer (SSL_VERIFY_NONE: the
+// failure it tolerated is not the cause of the error).
+static char *with_verify_result(SSL *ssl, char *reason)
+{
+    long verify = SSL_get_verify_result(ssl);
+    if (verify == X509_V_OK || SSL_get_verify_mode(ssl) == SSL_VERIFY_NONE)
+    {
+        return reason;
+    }
+    const char *what = X509_verify_cert_error_string(verify);
+    size_t length = strlen(reason) + strlen(what) + 64;
+    char *message = malloc(length);
+    if (message == NULL)
+    {
+        return reason;
+    }
+    snprintf(message, length, "%scertificate verification: %s (%ld)\n", reason, what, verify);
+    free(reason);
+    return message;
+}
+
 static RESULT get_result(AGENT agent, int retcode, bool allow_would_block)
 {
     int ssl_ecode = SSL_get_error(agent->ssl, retcode);
 
-    char *reason = get_error_reason();
+    char *reason = with_verify_result(agent->ssl, get_error_reason());
     char *error_type;
     RESULT_CODE res = RESULT_OK;
 

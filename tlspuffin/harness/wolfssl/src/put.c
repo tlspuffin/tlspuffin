@@ -1136,6 +1136,30 @@ static char *get_result_information(WOLFSSL *ssl, int retval, RESULT_CODE *resul
     }
     char *error_msg = (char *)calloc(1, WOLFSSL_MAX_ERROR_SZ);
     wolfSSL_ERR_error_string_n(error_code, error_msg, WOLFSSL_MAX_ERROR_SZ);
+#ifdef OPENSSL_EXTRA
+    // the result of the verification of the peer's certificates when it failed, as OpenSSL
+    // names it: which rule of RFC 5280 §6 the path broke. Not when the agent does not verify its
+    // peer (verifyNone: the failure it tolerated is not the cause of the error;
+    // wolfSSL_get_verify_mode is absent before 5.0)
+    long verify = ssl != NULL ? wolfSSL_get_verify_result(ssl) : 0;
+    if (verify != 0 && !ssl->options.verifyNone) // 0: X509_V_OK (WOLFSSL_X509_V_OK, from 5.0)
+    {
+        const char *what = wolfSSL_X509_verify_cert_error_string(verify);
+        size_t length = strlen(error_msg) + strlen(what) + 64;
+        char *message = malloc(length);
+        if (message != NULL)
+        {
+            snprintf(message,
+                     length,
+                     "%s; certificate verification: %s (%ld)",
+                     error_msg,
+                     what,
+                     verify);
+            free(error_msg);
+            error_msg = message;
+        }
+    }
+#endif
     return error_msg;
 }
 
