@@ -533,6 +533,11 @@ fn make_descriptor(
         dh_parameters: config.descriptor.protocol_config.dh_parameters.code(),
         encrypt_then_mac: config.descriptor.protocol_config.encrypt_then_mac.code(),
         truncated_hmac: config.descriptor.protocol_config.truncated_hmac.code(),
+        client_certificate_policy: config
+            .descriptor
+            .protocol_config
+            .client_certificate_policy
+            .code(),
 
         store: store.as_ptr(),
         store_length: store.len() as libc::size_t,

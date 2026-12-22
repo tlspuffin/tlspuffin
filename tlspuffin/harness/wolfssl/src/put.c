@@ -2236,7 +2236,7 @@ static bool wolfssl_set_groups(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *des
 // before the development branch), the certificate authorities (from 5.8.4 on), the issuer
 // matching (BoringSSL's: logged), the extended master secret, the Diffie-Hellman group of a server,
 // encrypt-then-MAC and the truncated MAC (wolfssl_apply_record_mode, on the agent's WOLFSSL).
-PUFFIN_TLS_OPTIONS_HANDLED(20);
+PUFFIN_TLS_OPTIONS_HANDLED(21);
 
 // Encrypt-then-MAC (RFC 7366, HAVE_ENCRYPT_THEN_MAC, on by default) and the truncated MAC of a
 // client (RFC 6066 §7, HAVE_TRUNCATED_HMAC: the modifier truncatedhmac), set on the WOLFSSL once

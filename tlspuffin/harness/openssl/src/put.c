@@ -644,7 +644,7 @@ static bool openssl_set_sigalgs_list(void *ssl_ctx, const char *names)
 // authorities, the issuer matching (BoringSSL's: ignored), the extended master secret, the
 // Diffie-Hellman group of a server, encrypt-then-MAC, the truncated MAC (logged: OpenSSL implements
 // none).
-PUFFIN_TLS_OPTIONS_HANDLED(20);
+PUFFIN_TLS_OPTIONS_HANDLED(21);
 
 // Encrypt-then-MAC of TLS 1.2 CBC records (RFC 7366): OpenSSL offers and accepts it from 1.1.0 on,
 // and disables it with SSL_OP_NO_ENCRYPT_THEN_MAC; the truncated MAC (RFC 6066 §7), OpenSSL has

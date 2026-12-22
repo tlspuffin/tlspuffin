@@ -150,7 +150,7 @@ static bool libressl_set_groups_list(void *ssl_ctx, const char *names)
 // authorities and the issuer matching; the extended master secret (logged: LibreSSL implements
 // none, RFC 7627); the Diffie-Hellman group of a server; encrypt-then-MAC and the truncated MAC
 // (logged: LibreSSL implements neither).
-PUFFIN_TLS_OPTIONS_HANDLED(20);
+PUFFIN_TLS_OPTIONS_HANDLED(21);
 
 // The Diffie-Hellman group of a server (DHE, DH_anon): LibreSSL has no DHE without one. TLS_DH_AUTO
 // lets LibreSSL choose by the strength of the suite (SSL_CTX_set_dh_auto); the others set the prime

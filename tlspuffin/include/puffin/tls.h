@@ -100,7 +100,7 @@ extern "C"
  * certificates). Adding an option adds one: every harness declares the number it handles with
  * PUFFIN_TLS_OPTIONS_HANDLED, so that a harness that was not revisited does not compile.
  */
-#define PUFFIN_TLS_DESCRIPTOR_OPTIONS 20
+#define PUFFIN_TLS_DESCRIPTOR_OPTIONS 21
 
 #ifdef __cplusplus
 #define PUFFIN_TLS_OPTIONS_HANDLED(n)                                                              \
@@ -135,6 +135,9 @@ extern "C"
 
 #define TLS_TRUNCATED_HMAC_DEFAULT 0
 #define TLS_TRUNCATED_HMAC_ENABLED 1
+
+#define TLS_CLIENT_CERTIFICATE_REQUIRED 0
+#define TLS_CLIENT_CERTIFICATE_OPTIONAL 1
 
 #define CLOSE_NOTIFY_NEVER 0
 #define CLOSE_NOTIFY_REPLY 1
@@ -214,6 +217,13 @@ extern "C"
          * (the default). Servers ignore it.
          */
         uint8_t truncated_hmac;
+        /*
+         * TLS_CLIENT_CERTIFICATE_*: what a server that authenticates its client
+         * (client_authentication) does with a client that sends no certificate: it aborts
+         * (REQUIRED: SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT) or continues without client
+         * authentication (OPTIONAL: SSL_VERIFY_PEER). Clients ignore it.
+         */
+        uint8_t client_certificate_policy;
 
         const PEM *const *const store;
         const size_t store_length;

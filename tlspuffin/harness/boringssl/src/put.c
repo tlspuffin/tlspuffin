@@ -408,7 +408,7 @@ static void boringssl_msg_callback(int write_p,
 // ignoring them (logged) the extended master secret (always offered and accepted, no setting) and
 // the Diffie-Hellman group (BoringSSL has no DHE), encrypt-then-MAC and the truncated MAC
 // (BoringSSL implements neither).
-PUFFIN_TLS_OPTIONS_HANDLED(20);
+PUFFIN_TLS_OPTIONS_HANDLED(21);
 
 #if BORINGSSL_API_VERSION >= 40
 // The names of <names> (DER Names) as CRYPTO_BUFFERs, or NULL if one cannot be made (logged).

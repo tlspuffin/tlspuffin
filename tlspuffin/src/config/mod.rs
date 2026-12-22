@@ -337,6 +337,34 @@ impl Choice for TruncatedHmacSetting {
     const ALL: &'static [Self] = &[Self::Default, Self::Enabled];
 }
 
+/// What a server that authenticates its client (`client_authentication`) does with a client that
+/// sends no certificate (RFC 5246 §7.4.6, RFC 9846 §4.5.2.4: the server MAY continue the handshake
+/// without client authentication or abort). `Required`: it aborts (`SSL_VERIFY_PEER |
+/// SSL_VERIFY_FAIL_IF_NO_PEER_CERT`), the value of the traces before the option. `Optional`: it
+/// requests a certificate and continues without one (`SSL_VERIFY_PEER` alone), the client then
+/// unauthenticated; a certificate it receives is verified all the same. Every library of the
+/// presets applies both, in TLS 1.2 and 1.3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ClientCertificatePolicy {
+    Required,
+    Optional,
+}
+
+impl ClientCertificatePolicy {
+    /// The value of the harness (`TLS_CLIENT_CERTIFICATE_*`).
+    #[must_use]
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Required => 0,
+            Self::Optional => 1,
+        }
+    }
+}
+
+impl Choice for ClientCertificatePolicy {
+    const ALL: &'static [Self] = &[Self::Required, Self::Optional];
+}
+
 impl Choice for DhParameters {
     const ALL: &'static [Self] = &[
         Self::Default,
@@ -703,6 +731,10 @@ tls_config! {
         21 => truncated_hmac: TruncatedHmacSetting = TruncatedHmacSetting::Default,
             kind = choice, roles = Client, reuse = true, c = true,
             capability = Some("truncated_hmac");
+        /// Whether a server that authenticates its client (`client_authentication`) requires a
+        /// certificate or continues without one ([`ClientCertificatePolicy`]).
+        22 => client_certificate_policy: ClientCertificatePolicy = ClientCertificatePolicy::Required,
+            kind = choice, roles = Server, reuse = true, c = true, capability = None;
     }
 }
 
