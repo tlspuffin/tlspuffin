@@ -45,6 +45,7 @@ const sidebars: SidebarsConfig = {
                 'developer/mutations',
                 'developer/mapper-crypto',
                 'developer/identities',
+                'developer/x509',
             ],
         }
     ],
