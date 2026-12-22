@@ -35,6 +35,7 @@ use crate::identities;
 use crate::tls::crypto::kx::{self, KxAlg};
 use crate::tls::crypto::sign;
 use crate::tls::crypto_tables::{kx_alg, SuiteParams, ATTACKER_KX_SEED};
+use crate::tls::fn_impl::fn_cert::{PrivateKeyDer, PublicKeyDer};
 use crate::tls::fn_impl::fn_key_share::KeyShareVariant;
 use crate::tls::fn_impl::fn_record::RecordKeys;
 use crate::tls::key_exchange::{
@@ -419,9 +420,9 @@ pub fn fn_premaster_rsa12(version: &ProtocolVersion) -> Result<PreMasterSecret12
 /// `EncryptedPreMasterSecret` (RFC 5246 §7.4.7.1).
 pub fn fn_rsa_encrypt_premaster12(
     premaster: &PreMasterSecret12,
-    public_key: &Vec<u8>,
+    public_key: &PublicKeyDer,
 ) -> Result<Vec<u8>, FnError> {
-    let encrypted = sign::rsa_pkcs1_encrypt(public_key, &premaster.0, b"premaster")?;
+    let encrypted = sign::rsa_pkcs1_encrypt(&public_key.0, &premaster.0, b"premaster")?;
     Ok(encrypted_premaster(encrypted))
 }
 
@@ -429,10 +430,10 @@ pub fn fn_rsa_encrypt_premaster12(
 /// encrypted with raw RSA (RFC 8017 §5.1.1).
 pub fn fn_rsa_encrypt_premaster_variant12(
     premaster: &PreMasterSecret12,
-    public_key: &Vec<u8>,
+    public_key: &PublicKeyDer,
     padding: &RsaPadding,
 ) -> Result<Vec<u8>, FnError> {
-    let k = sign::rsa_modulus_len(public_key)?;
+    let k = sign::rsa_modulus_len(&public_key.0)?;
     let message: Vec<u8> = match padding {
         RsaPadding::Premaster47 => premaster.0[..premaster.0.len().saturating_sub(1)].to_vec(),
         RsaPadding::Premaster49 => {
@@ -476,7 +477,8 @@ pub fn fn_rsa_encrypt_premaster_variant12(
         block
     };
     Ok(encrypted_premaster(sign::rsa_raw_encrypt(
-        public_key, &block,
+        &public_key.0,
+        &block,
     )?))
 }
 
@@ -491,11 +493,11 @@ fn encrypted_premaster(encrypted: Vec<u8>) -> Vec<u8> {
 /// that is not 48 bytes, or a ciphertext the key cannot decrypt.
 pub fn fn_rsa_decrypt_premaster12(
     data: &Vec<u8>,
-    key: &Vec<u8>,
+    key: &PrivateKeyDer,
 ) -> Result<PreMasterSecret12, FnError> {
     let encrypted = EncryptedPreMasterSecret::read(&mut Reader::init(data))
         .ok_or_else(|| FnError::Codec("Failed to parse an EncryptedPreMasterSecret".to_string()))?;
-    let premaster = sign::rsa_pkcs1_decrypt(key, &encrypted.0 .0)?;
+    let premaster = sign::rsa_pkcs1_decrypt(&key.0, &encrypted.0 .0)?;
     if premaster.len() != 48 {
         return Err(FnError::Crypto(format!(
             "RSA: a premaster secret of {} bytes",
@@ -508,12 +510,12 @@ pub fn fn_rsa_decrypt_premaster12(
 /// The public key (SubjectPublicKeyInfo, DER) of the first certificate of `chain`, the sender's
 /// own (RFC 5246 §7.4.2): the key the client of an RSA key exchange encrypts for, whichever
 /// certificate the server chose.
-pub fn fn_cert_public_key(chain: &Vec<Certificate>) -> Result<Vec<u8>, FnError> {
+pub fn fn_cert_public_key(chain: &Vec<Certificate>) -> Result<PublicKeyDer, FnError> {
     let first = chain
         .first()
         .ok_or_else(|| FnError::Codec("No certificate in the chain".to_string()))?;
     identities::public_key_of(&first.0)
-        .map(<[u8]>::to_vec)
+        .map(|key| PublicKeyDer(key.to_vec()))
         .ok_or_else(|| FnError::Codec("No public key in the certificate".to_string()))
 }
 

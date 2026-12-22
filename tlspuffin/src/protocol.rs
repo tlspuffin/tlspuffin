@@ -23,6 +23,7 @@ use crate::claims::{
 };
 use crate::debug::{debug_message_with_info, debug_opaque_message_with_info};
 use crate::query::TlsQueryMatcher;
+use crate::tls::fn_impl::fn_cert::{PrivateKeyDer, PublicKeyDer};
 use crate::tls::fn_impl::fn_key_share::{KeyShareIndex, KeyShareVariant};
 use crate::tls::fn_impl::fn_kx12::{DhParams, MasterSecret12, PreMasterSecret12, RsaPadding};
 use crate::tls::fn_impl::fn_record::{
@@ -347,6 +348,8 @@ atom_extract_knowledge!(TLSProtocolTypes, RecordFlaw);
 atom_extract_knowledge!(TLSProtocolTypes, KeyShareVariant);
 atom_extract_knowledge!(TLSProtocolTypes, KeyShareIndex);
 atom_extract_knowledge!(TLSProtocolTypes, PreMasterSecret12);
+atom_extract_knowledge!(TLSProtocolTypes, PrivateKeyDer);
+atom_extract_knowledge!(TLSProtocolTypes, PublicKeyDer);
 atom_extract_knowledge!(TLSProtocolTypes, MasterSecret12);
 atom_extract_knowledge!(TLSProtocolTypes, DhParams);
 atom_extract_knowledge!(TLSProtocolTypes, RsaPadding);

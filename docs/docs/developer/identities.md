@@ -45,6 +45,13 @@ leaves it out of the store and logs it.
   `certificate_authorities` (`fn_distinguished_names_new`, `fn_distinguished_names_append`,
   `fn_certificate_authorities_client_extension`, `fn_certificate_authorities_cert_req_extension`).
   `fn_pk_of_id(identity)`: its `SubjectPublicKeyInfo` (DER).
+- The keys have their own types, `PrivateKeyDer` (`fn_key_of_id`) and `PublicKeyDer`
+  (`fn_pk_of_id`, `fn_cert_public_key`), not `Vec<u8>`: the key argument of `fn_sign` and of the
+  RSA key exchange is drawn among the symbols that give a key, not among every symbol that gives
+  bytes (38 before keys had their types, `tlspuffin mapper signature`).
+  `fn_private_key_of_bytes`, `fn_public_key_of_bytes` (any bytes, a certificate, as a key) and
+  `fn_bytes_of_private_key`, `fn_bytes_of_public_key` (a key as bytes, in a Certificate message
+  say) keep the substitutions between them; bit-level mutations on a key ignore its type.
 - `fn_sign(scheme, key, data)` signs with every scheme of `crypto_tables::SCHEMES` (see
   [the cryptography of the mapper](./mapper-crypto)); an ECDSA signature takes the curve of its
   key and the hash of its scheme, so that a term can sign over P-384 under `ecdsa_secp256r1_sha256`

@@ -398,7 +398,7 @@ fn signatures_are_deterministic_in_a_trace(put: &str) {
         term! {
             fn_sign(
                 fn_sig_scheme_rsa_pss_sha256,
-                fn_alice_key,
+                (fn_key_of_id(fn_identity_alice)),
                 (fn_certificate_verify_content13(
                     (fn_append_transcript(fn_new_transcript, fn_server_hello_done)),
                     fn_cipher_suite13_aes_256_gcm_sha384,
@@ -409,7 +409,7 @@ fn signatures_are_deterministic_in_a_trace(put: &str) {
         term! {
             fn_sign(
                 fn_sig_scheme_ecdsa_secp256r1_sha256,
-                fn_random_ec_key,
+                (fn_key_of_id(fn_identity_random_ec)),
                 (fn_certificate_verify_content13(
                     (fn_append_transcript(fn_new_transcript, fn_server_hello_done)),
                     fn_cipher_suite13_aes_128_gcm_sha256,
@@ -420,7 +420,7 @@ fn signatures_are_deterministic_in_a_trace(put: &str) {
         term! {
             fn_sign(
                 fn_sig_scheme_rsa_pkcs1_sha384,
-                fn_bob_key,
+                (fn_key_of_id(fn_identity_bob)),
                 (fn_server_key_exchange_signed_content12(
                     fn_new_random,
                     fn_new_random,

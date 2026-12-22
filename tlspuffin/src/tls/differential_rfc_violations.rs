@@ -119,7 +119,7 @@ pub fn rfc_violation_alert_unsupported_cipher_suite(
             (fn_payload_u16(
                 (fn_sign(
                     fn_sig_scheme_rsa_pss_sha256,
-                    fn_alice_key,
+                    (fn_key_of_id(fn_identity_alice)),
                     (fn_certificate_verify_content13(
                         (@certificate_transcript),
                         fn_cipher_suite13_aes_128_gcm_sha256,
@@ -502,7 +502,7 @@ pub fn rfc_violation_missing_alert_out_of_order_encrypted(
             (fn_payload_u16(
                 (fn_sign(
                     fn_sig_scheme_rsa_pss_sha256,
-                    fn_alice_key,
+                    (fn_key_of_id(fn_identity_alice)),
                     (fn_certificate_verify_content13(
                         (@certificate_transcript),
                         fn_cipher_suite13_aes_128_gcm_sha256,

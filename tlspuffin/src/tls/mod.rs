@@ -606,6 +606,13 @@ define_signature!(
     fn_key_of_id [opaque]
     fn_subject_of_id [opaque]
     fn_pk_of_id [opaque]
+    // keys have their own types (fn_sign takes a key, not any bytes); these give any bytes as a
+    // key, and a key as bytes, so that a key, a certificate or arbitrary bytes may stand for
+    // one another
+    fn_private_key_of_bytes
+    fn_public_key_of_bytes
+    fn_bytes_of_private_key
+    fn_bytes_of_public_key
     fn_certificate_from_vec_u8
     fn_certificate_entry_extensions
     fn_empty_certificate_chain

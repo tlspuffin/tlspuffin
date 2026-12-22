@@ -122,14 +122,19 @@ fn ecdsa_signs_over_the_curve_of_its_key() {
     let data = b"signed content".to_vec();
     let p384 = key_of_scheme(SignatureScheme::ECDSA_NISTP384_SHA384);
     assert_eq!(
-        fn_sign(&SignatureScheme::ECDSA_NISTP256_SHA256, &p384, &data).unwrap(),
+        fn_sign(
+            &SignatureScheme::ECDSA_NISTP256_SHA256,
+            &PrivateKeyDer(p384.clone()),
+            &data
+        )
+        .unwrap(),
         sign(SigAlg::Ecdsa(Curve::P384, HashAlg::Sha256), &p384, &data).unwrap()
     );
     let p256 = key_of_scheme(SignatureScheme::ECDSA_NISTP256_SHA256);
     assert_eq!(
         fn_sign(
             &SignatureScheme::ECDSA_BRAINPOOLP512R1TLS13_SHA512,
-            &p256,
+            &PrivateKeyDer(p256.clone()),
             &data
         )
         .unwrap(),
@@ -138,7 +143,12 @@ fn ecdsa_signs_over_the_curve_of_its_key() {
     // a raw scalar names no curve: the scheme's
     let scalar = vec![0x2a; 48];
     assert_eq!(
-        fn_sign(&SignatureScheme::ECDSA_NISTP384_SHA384, &scalar, &data).unwrap(),
+        fn_sign(
+            &SignatureScheme::ECDSA_NISTP384_SHA384,
+            &PrivateKeyDer(scalar.clone()),
+            &data
+        )
+        .unwrap(),
         sign(SigAlg::Ecdsa(Curve::P384, HashAlg::Sha384), &scalar, &data).unwrap()
     );
 }
@@ -152,8 +162,13 @@ fn sign_every_scheme_deterministically() {
     let data = b"signed content".to_vec();
     for (scheme, _) in SCHEMES {
         let key = key_of_scheme(*scheme);
-        let sig = fn_sign(scheme, &key, &data).unwrap_or_else(|e| panic!("{scheme:?}: {e}"));
-        assert_eq!(sig, fn_sign(scheme, &key, &data).unwrap(), "{scheme:?}");
+        let sig = fn_sign(scheme, &PrivateKeyDer(key.clone()), &data)
+            .unwrap_or_else(|e| panic!("{scheme:?}: {e}"));
+        assert_eq!(
+            sig,
+            fn_sign(scheme, &PrivateKeyDer(key.clone()), &data).unwrap(),
+            "{scheme:?}"
+        );
         // a key of another algorithm is an error, not a panic (not of the length of a raw
         // scalar: a 48-byte Ed25519 PKCS#8 key is one of P-384)
         let other = if key == rsa || key == key_of_scheme(SignatureScheme::RSA_PSS_PSS_SHA256) {
@@ -161,9 +176,17 @@ fn sign_every_scheme_deterministically() {
         } else {
             &rsa
         };
-        assert!(fn_sign(scheme, other, &data).is_err(), "{scheme:?}");
+        assert!(
+            fn_sign(scheme, &PrivateKeyDer(other.clone()), &data).is_err(),
+            "{scheme:?}"
+        );
     }
-    assert!(fn_sign(&SignatureScheme::Unknown(0x0100), &rsa, &data).is_err());
+    assert!(fn_sign(
+        &SignatureScheme::Unknown(0x0100),
+        &PrivateKeyDer(rsa.clone()),
+        &data
+    )
+    .is_err());
 
     let t = transcript(&[b"client hello", b"server hello"]);
     let suite = CipherSuite::TLS13_AES_128_GCM_SHA256;
@@ -171,13 +194,13 @@ fn sign_every_scheme_deterministically() {
     let pss = SignatureScheme::RSA_PSS_SHA256;
     assert_eq!(
         fn_rsa_sign_server(&t, &rsa, &pss).unwrap(),
-        fn_sign(&pss, &rsa, &content).unwrap()
+        fn_sign(&pss, &PrivateKeyDer(rsa.clone()), &content).unwrap()
     );
     let content = fn_certificate_verify_content13(&t, &suite, &true).unwrap();
     let ecdsa = SignatureScheme::ECDSA_NISTP256_SHA256;
     assert_eq!(
         fn_ecdsa_sign_client(&t, &ec).unwrap(),
-        fn_sign(&ecdsa, &ec, &content).unwrap()
+        fn_sign(&ecdsa, &PrivateKeyDer(ec.clone()), &content).unwrap()
     );
     // deterministic, though it was marked [no_det]
     assert_eq!(
@@ -204,7 +227,7 @@ fn server_key_exchange12_pieces() {
             SignatureScheme::RSA_PKCS1_SHA384,
             SignatureScheme::RSA_PSS_SHA256,
         ] {
-            let signature = fn_sign(&scheme, &key, &content).unwrap();
+            let signature = fn_sign(&scheme, &PrivateKeyDer(key.clone()), &content).unwrap();
             let body = fn_server_key_exchange_body12(
                 &params,
                 &scheme,
@@ -284,4 +307,89 @@ fn binder_follows_the_suite() {
             .unwrap();
         assert_eq!(binder, expected, "{suite:?}");
     }
+}
+
+/// Keys have their own types: the key argument of `fn_sign` and of the RSA key exchange is drawn
+/// among the symbols that produce a key, not among every producer of bytes; and the conversions
+/// keep a certificate, a key or any bytes able to stand for one another.
+#[test_log::test]
+fn keys_have_their_own_types() {
+    use puffin::algebra::TermType;
+    use puffin::term;
+    use puffin::trace::{Spawner, TraceContext};
+
+    use crate::protocol::TLSProtocolBehavior;
+    use crate::put_registry::tls_registry;
+    use crate::tls::rustls::key::Certificate;
+    use crate::tls::rustls::msgs::enums::Identity;
+    use crate::tls::TLS_SIGNATURE;
+
+    let producers = |type_name: &str| {
+        let mut names: Vec<&str> = TLS_SIGNATURE
+            .generatable()
+            .iter()
+            .filter(|(shape, _)| shape.return_type.name == type_name)
+            .map(|(shape, _)| shape.name.rsplit("::").next().unwrap())
+            .collect();
+        names.sort_unstable();
+        names
+    };
+    assert_eq!(
+        producers(std::any::type_name::<PrivateKeyDer>()),
+        ["fn_key_of_id", "fn_private_key_of_bytes"]
+    );
+    assert_eq!(
+        producers(std::any::type_name::<PublicKeyDer>()),
+        [
+            "fn_cert_public_key",
+            "fn_pk_of_id",
+            "fn_public_key_of_bytes"
+        ]
+    );
+
+    // they encode as their bytes alone and read every byte left, as Vec<u8> does
+    let key = fn_key_of_id(&Identity::Alice).unwrap();
+    assert_eq!(key.get_encoding(), key.0);
+    assert_eq!(
+        PrivateKeyDer::read_bytes(&key.get_encoding()),
+        Some(key.clone())
+    );
+    let public = fn_pk_of_id(&Identity::Alice).unwrap();
+    assert_eq!(
+        PublicKeyDer::read_bytes(&public.get_encoding()),
+        Some(public)
+    );
+
+    let ctx: TraceContext<TLSProtocolBehavior> = TraceContext::new(Spawner::new(tls_registry()));
+    // a key where bytes are expected: in a Certificate message
+    let certificate = term! {
+        fn_certificate_from_vec_u8((fn_bytes_of_private_key((fn_key_of_id(fn_identity_alice)))))
+    };
+    let certificate = certificate.evaluate_dy(&ctx).unwrap();
+    assert_eq!(
+        certificate
+            .as_any()
+            .downcast_ref::<Certificate>()
+            .unwrap()
+            .0,
+        key.0
+    );
+    // a certificate, or any bytes, where a key is expected: well typed, refused by the signer
+    let content = term! { fn_empty_bytes_vec };
+    let signed_by_cert = term! {
+        fn_sign(
+            fn_sig_scheme_rsa_pss_sha256,
+            (fn_private_key_of_bytes((fn_cert_of_id(fn_identity_alice)))),
+            (@content)
+        )
+    };
+    assert!(signed_by_cert.evaluate_symbolic(&ctx).is_err());
+    let signed = term! {
+        fn_sign(
+            fn_sig_scheme_rsa_pss_sha256,
+            (fn_private_key_of_bytes((fn_bytes_of_private_key((fn_key_of_id(fn_identity_alice)))))),
+            (@content)
+        )
+    };
+    assert!(signed.evaluate_symbolic(&ctx).is_ok());
 }

@@ -1,6 +1,8 @@
 #![allow(clippy::ptr_arg)]
 
+use comparable::Comparable;
 use puffin::algebra::error::FnError;
+use puffin::codec::{Codec, Reader};
 
 use crate::identities::{self, IdentityFiles};
 use crate::static_certs::{
@@ -20,6 +22,73 @@ use crate::tls::rustls::msgs::message::{Message, MessagePayload};
 use crate::tls::rustls::verify::{
     construct_tls13_client_verify_message_raw, construct_tls13_server_verify_message_raw,
 };
+
+// ----
+// Types
+// ----
+
+/// A private key, DER (PKCS#8; PKCS#1 for RSA, SEC1 for EC): what [`fn_sign`] signs with and
+/// [`fn_rsa_decrypt_premaster12`](super::fn_rsa_decrypt_premaster12) decrypts with.
+///
+/// Its own type, not `Vec<u8>`, so that the key argument of these symbols is drawn among the
+/// symbols that produce a key ([`fn_key_of_id`], [`fn_private_key_of_bytes`]) rather than among
+/// every producer of bytes. Like `Vec<u8>`, it encodes as its bytes alone and reads every byte
+/// left, so that a payload on it (`MakeMessage`, then bit mutations) reads back as another key.
+#[derive(Clone, Debug, PartialEq, Eq, Comparable)]
+pub struct PrivateKeyDer(pub Vec<u8>);
+
+impl Codec for PrivateKeyDer {
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        bytes.extend_from_slice(&self.0);
+    }
+
+    fn read(r: &mut Reader) -> Option<Self> {
+        Some(Self(r.rest().to_vec()))
+    }
+}
+
+/// A public key, DER (SubjectPublicKeyInfo): what
+/// [`fn_rsa_encrypt_premaster12`](super::fn_rsa_encrypt_premaster12) encrypts for. Its own type
+/// for the reason [`PrivateKeyDer`] gives, and encoded as it is.
+#[derive(Clone, Debug, PartialEq, Eq, Comparable)]
+pub struct PublicKeyDer(pub Vec<u8>);
+
+impl Codec for PublicKeyDer {
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        bytes.extend_from_slice(&self.0);
+    }
+
+    fn read(r: &mut Reader) -> Option<Self> {
+        Some(Self(r.rest().to_vec()))
+    }
+}
+
+/// Any bytes as a private key: a certificate, a public key or arbitrary bytes where a key is
+/// expected, which the symbols producing a key (of type [`PrivateKeyDer`]) cannot give.
+pub fn fn_private_key_of_bytes(bytes: &Vec<u8>) -> Result<PrivateKeyDer, FnError> {
+    Ok(PrivateKeyDer(bytes.clone()))
+}
+
+/// Any bytes as a public key (see [`fn_private_key_of_bytes`]).
+pub fn fn_public_key_of_bytes(bytes: &Vec<u8>) -> Result<PublicKeyDer, FnError> {
+    Ok(PublicKeyDer(bytes.clone()))
+}
+
+/// The bytes of a private key, to put a key where bytes are expected: in a Certificate message
+/// (`fn_certificate_from_vec_u8`), a ticket, an extension...
+pub fn fn_bytes_of_private_key(key: &PrivateKeyDer) -> Result<Vec<u8>, FnError> {
+    Ok(key.0.clone())
+}
+
+/// The bytes of a public key (see [`fn_bytes_of_private_key`]).
+pub fn fn_bytes_of_public_key(key: &PublicKeyDer) -> Result<Vec<u8>, FnError> {
+    Ok(key.0.clone())
+}
+
+// ----
+// Deprecated: the certificates and the keys by name, kept to read the traces and the witnesses
+// that use them (`[no_mutate]`); fn_cert_of_id and fn_key_of_id replace them
+// ----
 
 pub fn fn_bob_cert() -> Result<Vec<u8>, FnError> {
     Ok(BOB_CERT.1.into())
@@ -125,20 +194,24 @@ pub fn fn_subject_of_id(identity: &Identity) -> Result<DistinguishedName, FnErro
 }
 
 /// The public key of `identity` (SubjectPublicKeyInfo, DER).
-pub fn fn_pk_of_id(identity: &Identity) -> Result<Vec<u8>, FnError> {
-    Ok(files_of_identity(identity)?.public_key.to_vec())
+pub fn fn_pk_of_id(identity: &Identity) -> Result<PublicKeyDer, FnError> {
+    Ok(PublicKeyDer(
+        files_of_identity(identity)?.public_key.to_vec(),
+    ))
 }
 
 /// The private key of `identity` (DER: PKCS#8, PKCS#1 for Alice, Bob and Eve). Not Eve's: the
 /// attacker may hold the key of any other identity ([`identities::attacker_may_hold`]), and a
 /// trace that uses this symbol holds it ([`crate::tls::violation::TlsFacts`]).
-pub fn fn_key_of_id(identity: &Identity) -> Result<Vec<u8>, FnError> {
+pub fn fn_key_of_id(identity: &Identity) -> Result<PrivateKeyDer, FnError> {
     if !identities::attacker_may_hold(*identity) {
         return Err(FnError::Malformed(format!(
             "The attacker does not hold the key of {identity:?}"
         )));
     }
-    Ok(files_of_identity(identity)?.private_key.1.to_vec())
+    Ok(PrivateKeyDer(
+        files_of_identity(identity)?.private_key.1.to_vec(),
+    ))
 }
 
 pub fn fn_certificate_entry_extensions(
@@ -197,8 +270,18 @@ pub fn fn_eve_pkcs1_signature() -> Result<Vec<u8>, FnError> {
 /// not on this function.
 pub fn fn_sign(
     scheme: &SignatureScheme,
-    key: &Vec<u8>,
+    key: &PrivateKeyDer,
     data: &Vec<u8>,
+) -> Result<Vec<u8>, FnError> {
+    sign_bytes(scheme, &key.0, data)
+}
+
+/// [`fn_sign`] with a key of any bytes, for the deprecated signing symbols, which take a
+/// `Vec<u8>`.
+pub(crate) fn sign_bytes(
+    scheme: &SignatureScheme,
+    key: &[u8],
+    data: &[u8],
 ) -> Result<Vec<u8>, FnError> {
     let alg = match sig_alg(scheme)? {
         SigAlg::Ecdsa(curve, hash) => {
@@ -243,7 +326,7 @@ pub fn fn_rsa_sign_client(
     private_key: &Vec<u8>,
     scheme: &SignatureScheme,
 ) -> Result<Vec<u8>, FnError> {
-    fn_sign(
+    sign_bytes(
         scheme,
         private_key,
         &certificate_verify_content13(&transcript.current_hash(), true),
@@ -256,7 +339,7 @@ pub fn fn_rsa_sign_server(
     private_key: &Vec<u8>,
     scheme: &SignatureScheme,
 ) -> Result<Vec<u8>, FnError> {
-    fn_sign(
+    sign_bytes(
         scheme,
         private_key,
         &certificate_verify_content13(&transcript.current_hash(), false),
