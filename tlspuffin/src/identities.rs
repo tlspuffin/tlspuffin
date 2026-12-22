@@ -10,7 +10,7 @@
 //! a PUT holds those [`effective_identities`] keeps (its capabilities say how many it can hold),
 //! and its library chooses the one it presents from what the peer offers (RFC 9846 §4.5.1.2).
 
-use crate::config::ListSetting;
+use crate::config::{ChainSetting, ListSetting};
 use crate::protocol::{AgentType, TLSDescriptorConfig};
 use crate::static_certs::*;
 use crate::tls::rustls::msgs::enums::Identity;
@@ -502,23 +502,69 @@ pub fn own_files(
         .collect()
 }
 
-/// The certificates the agent trusts: a peer that presents another one fails its authentication.
-/// The identity of the other role, Eve's, and those of the signature schemes.
+/// The trust anchors of an agent (the option `trust_anchors`), in order, without repetition: the
+/// identities of its trust store. By default the identity of the other role, Eve's, those of the
+/// signature schemes ([`SCHEME_IDENTITIES`]) and the root `RootA` of the PKI.
+#[must_use]
+pub fn trust_anchors(config: &TLSDescriptorConfig) -> Vec<Identity> {
+    match &config.trust_anchors {
+        ListSetting::Explicit(list) => {
+            let mut anchors: Vec<Identity> = vec![];
+            for identity in list {
+                if files_of(*identity).is_some() && !anchors.contains(identity) {
+                    anchors.push(*identity);
+                }
+            }
+            anchors
+        }
+        ListSetting::Default => {
+            let other_role = match config.typ {
+                AgentType::Server => Identity::Bob,
+                AgentType::Client => Identity::Alice,
+            };
+            [other_role, Identity::Eve]
+                .into_iter()
+                .chain(SCHEME_IDENTITIES.iter().copied())
+                .chain([Identity::RootA])
+                .collect()
+        }
+    }
+}
+
+/// The certificates the agent trusts ([`trust_anchors`]): a peer's certificate must chain to one of
+/// them (RFC 5280 §6).
 #[must_use]
 pub fn trusted_certificates(config: &TLSDescriptorConfig) -> Vec<&'static PEMDER> {
-    let other_role = match config.typ {
-        AgentType::Server => &BOB_CERT,
-        AgentType::Client => &ALICE_CERT,
-    };
-    [other_role, &EVE_CERT]
+    trust_anchors(config)
         .into_iter()
-        .chain(
-            SCHEME_IDENTITIES
-                .iter()
-                .filter_map(|id| files_of(*id))
-                .map(|f| f.certificate),
-        )
+        .filter_map(files_of)
+        .map(|f| f.certificate)
         .collect()
+}
+
+/// The certificates an agent sends after the certificate of `identity` (the option `chain`): the
+/// path of its issuers up to its self-signed root ([`Profile::issuer`]), issuer after issuee.
+/// `Default` the intermediates, `LeafOnly` none, `WithRoot` the intermediates and the root,
+/// `Reversed` the intermediates in reverse order. An identity that is self-signed sends none.
+#[must_use]
+pub fn chain_of(identity: Identity, setting: ChainSetting) -> Vec<Identity> {
+    let mut path = vec![];
+    let mut current = identity;
+    // a path of the table is short: the bound only guards against a cycle
+    while let Some(issuer) = files_of(current).and_then(|f| f.profile.issuer) {
+        if path.len() > IDENTITIES.len() {
+            break;
+        }
+        path.push(issuer);
+        current = issuer;
+    }
+    let root = path.pop();
+    match setting {
+        ChainSetting::Default => path,
+        ChainSetting::LeafOnly => vec![],
+        ChainSetting::WithRoot => path.into_iter().chain(root).collect(),
+        ChainSetting::Reversed => path.into_iter().rev().collect(),
+    }
 }
 
 /// Whether the agent requires its peer to authenticate: a client that requires the server to, a
@@ -807,6 +853,59 @@ mod tests {
             };
             assert_eq!(key_slot(files.identity), expected, "{:?}", files.identity);
         }
+    }
+
+    /// The chains of the PKI: what an agent sends after the certificate of each identity, as the
+    /// option `chain` says.
+    #[test]
+    fn the_chains_of_the_pki() {
+        use Identity as I;
+        assert_eq!(
+            chain_of(I::ServerA, ChainSetting::Default),
+            [I::IntermediateA]
+        );
+        assert_eq!(
+            chain_of(I::ServerDeep, ChainSetting::Default),
+            [I::IntermediateC, I::IntermediateB]
+        );
+        assert_eq!(
+            chain_of(I::ServerDeep, ChainSetting::WithRoot),
+            [I::IntermediateC, I::IntermediateB, I::RootA]
+        );
+        assert_eq!(
+            chain_of(I::ServerDeep, ChainSetting::Reversed),
+            [I::IntermediateB, I::IntermediateC]
+        );
+        assert!(chain_of(I::ServerDeep, ChainSetting::LeafOnly).is_empty());
+        assert_eq!(chain_of(I::ServerB, ChainSetting::Default), []);
+        assert_eq!(chain_of(I::ServerB, ChainSetting::WithRoot), [I::RootB]);
+        assert!(chain_of(I::Alice, ChainSetting::WithRoot).is_empty());
+        assert!(chain_of(I::RootA, ChainSetting::WithRoot).is_empty());
+    }
+
+    /// The default trust anchors: those of the identities before the PKI, and `RootA`; an explicit
+    /// list is the store as it is (unknown codes and repetitions left out).
+    #[test]
+    fn the_trust_anchors_of_an_agent() {
+        let mut client = TLSDescriptorConfig::default();
+        client.typ = AgentType::Client;
+        let anchors = trust_anchors(&client);
+        assert!(anchors.contains(&Identity::Alice));
+        assert!(anchors.contains(&Identity::Eve));
+        assert!(anchors.contains(&Identity::RootA));
+        assert!(!anchors.contains(&Identity::RootB));
+        assert!(!anchors.contains(&Identity::Bob));
+        client.trust_anchors = ListSetting::of(&[
+            Identity::RootB,
+            Identity::Unknown(0x7777),
+            Identity::RootB,
+            Identity::IntermediateA,
+        ]);
+        assert_eq!(
+            trust_anchors(&client),
+            [Identity::RootB, Identity::IntermediateA]
+        );
+        assert_eq!(trusted_certificates(&client).len(), 2);
     }
 
     /// Every symbol of the signature without argument that produces a private key of the static

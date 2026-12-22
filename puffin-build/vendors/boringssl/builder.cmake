@@ -102,6 +102,9 @@ else()
   set(allow_setting_tls13_ciphers no)
 endif()
 set(allow_setting_sigalgs yes)
+# A certificate of the trust store that is not self-signed ends a path (X509_V_FLAG_PARTIAL_CHAIN,
+# include/openssl/x509.h), in every commit (from OpenSSL 1.0.2)
+set(partial_chain yes)
 # Signature schemes (include/openssl/ssl.h, ssl/ssl_privkey.cc): ed25519 in every commit; neither
 # ed448, nor an RSASSA-PSS key, nor a brainpool scheme, nor SM2 (main included);
 # rsa_pkcs1_sha256_legacy (RFC 9963, a client's CertificateVerify in TLS 1.3) in every dated

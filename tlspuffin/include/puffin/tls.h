@@ -64,7 +64,9 @@ extern "C"
 
     /*
      * A credential of the agent: a certificate and its private key, the type of the key
-     * (TLS_KEY_TYPE_*) and the tlspuffin code of its identity (for the logs).
+     * (TLS_KEY_TYPE_*), the tlspuffin code of its identity (for the logs), and the certificates the
+     * agent sends after it (the option `chain`: its intermediates, issuer after issuee, by default;
+     * none for a self-signed certificate), in the order to send them.
      */
     typedef struct
     {
@@ -72,6 +74,8 @@ extern "C"
         uint8_t key_type;
         const PEM *cert;
         const PEM *key;
+        const PEM *chain;
+        size_t chain_length;
     } TLS_CREDENTIAL;
 
     /*
@@ -131,7 +135,7 @@ extern "C"
  * certificates). Adding an option adds one: every harness declares the number it handles with
  * PUFFIN_TLS_OPTIONS_HANDLED, so that a harness that was not revisited does not compile.
  */
-#define PUFFIN_TLS_DESCRIPTOR_OPTIONS 23
+#define PUFFIN_TLS_DESCRIPTOR_OPTIONS 27
 
 #ifdef __cplusplus
 #define PUFFIN_TLS_OPTIONS_HANDLED(n)                                                              \
@@ -175,6 +179,16 @@ extern "C"
 #define TLS_PSK_MODES_KE_ONLY 2
 #define TLS_PSK_MODES_BOTH 3
 #define TLS_PSK_MODES_BOTH_PREFER_KE 4
+#define TLS_PARTIAL_CHAIN_DEFAULT 0
+#define TLS_PARTIAL_CHAIN_ALLOWED 1
+
+/*
+ * The time at which every harness verifies certificates (RFC 5280 §6.1.1 (b)), in seconds since
+ * the epoch: 2025-03-18 14:46:13 UTC, the fixed clock of wolfSSL's harness. OpenSSL, LibreSSL and
+ * BoringSSL take it with X509_VERIFY_PARAM_set_time, so that whether a certificate has expired
+ * does not depend on the day of the execution (`assets/pki/server-expired` has, at this time).
+ */
+#define PUFFIN_VERIFICATION_TIME 1742309173
 
 #define CLOSE_NOTIFY_NEVER 0
 #define CLOSE_NOTIFY_REPLY 1
@@ -272,7 +286,20 @@ extern "C"
          * server preferring psk_ke. A harness applies what its library can and logs the rest.
          */
         uint8_t psk_modes;
+        /*
+         * TLS_PARTIAL_CHAIN_*: whether a certificate of the store that is not self-signed ends a
+         * path (X509_V_FLAG_PARTIAL_CHAIN), or the library's default.
+         */
+        uint8_t partial_chain;
+        /*
+         * The verification depth (SSL_CTX_set_verify_depth); -1: the library's default.
+         */
+        int8_t verify_depth;
 
+        /*
+         * The trust store (the option `trust_anchors`): the certificates a peer's certificate must
+         * chain to. The chains the credentials send are in `credentials`.
+         */
         const PEM *const *const store;
         const size_t store_length;
     } TLS_AGENT_DESCRIPTOR;
