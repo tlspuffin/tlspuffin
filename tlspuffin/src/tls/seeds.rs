@@ -29,6 +29,7 @@ use crate::tls::seeds_record::*;
 use crate::tls::seeds_record12::*;
 use crate::tls::seeds_sigalgs::*;
 use crate::tls::seeds_suites::*;
+use crate::tls::seeds_x509::*;
 
 pub fn create_corpus(
     put: &dyn puffin::put_registry::Factory<TLSProtocolBehavior>,
@@ -316,6 +317,19 @@ pub fn create_corpus(
         seed_client_attacker_psk_prefer_ke: put.supports("tls13_external_psk") && put.supports("psk_modes_prefer_ke"),
         seed_server_attacker_psk_second: put.supports("tls13_external_psk") && put.supports("multiple_client_psks") && put.supports("allow_setting_tls13_ciphers"),
         seed_successful_psk_second: put.supports("tls13_external_psk") && put.supports("multiple_client_psks") && put.supports("allow_setting_tls13_ciphers"),
+        // X.509 terms (seeds_x509.rs): certificates built field by field and signed by the
+        // attacker with the key of a trusted identity, as a server and as a client, in TLS 1.3
+        // and 1.2; a certificate of a PUT relayed through the terms
+        seed_server_attacker_x509: put.supports("tls13"),
+        seed_server_attacker_x509_rebuilt: put.supports("tls13"),
+        seed_client_attacker_auth_x509: put.supports("tls13") && put.supports("client_authentication_transcript_extraction"),
+        seed_client_attacker_auth_x509_reused: put.supports("tls13") && put.supports("client_authentication_transcript_extraction"),
+        seed_server_attacker_x509_alice_issued: put.supports("tls13"),
+        seed_server_attacker12_x509: put.supports("tls12"),
+        seed_server_attacker12_rsa_x509: put.supports("kx_rsa") && !put.supports("extended_master_secret"),
+        seed_server_attacker12_rsa_ems_x509: put.supports("kx_rsa") && put.supports("extended_master_secret"),
+        seed_successful12_x509: put.supports("tls12") && !put.supports("tls12_session_resumption"),
+        seed_successful12_with_tickets_x509: put.supports("tls12") && put.supports("tls12_session_resumption"),
     )
 }
 
@@ -537,6 +551,22 @@ pub fn create_extra_corpus(
         seed_client_attacker12_mte_negotiated_etm_sent: put.supports("cipher_cbc"),
         seed_client_attacker12_truncated_not_negotiated: put.supports("cipher_cbc"),
         seed_client_attacker12_truncated_negotiated_full_sent: put.supports("cipher_cbc") && put.supports("truncated_hmac"),
+        // X.509 terms (seeds_x509.rs): a certificate the PUT refuses (a signature by another
+        // key, expired, an unknown critical extension, a keyUsage without the bit the key
+        // exchange needs, MD5), a certificate of the server the attacker issued anew
+        seed_server_attacker_x509_bad_signature: put.supports("tls13"),
+        seed_server_attacker_x509_expired: put.supports("tls13"),
+        seed_server_attacker_x509_unknown_critical: put.supports("tls13"),
+        seed_server_attacker_x509_no_digital_signature: put.supports("tls13"),
+        seed_server_attacker_x509_key_cert_sign_not_ca: put.supports("tls13"),
+        seed_server_attacker_x509_md5: put.supports("tls13"),
+        seed_client_attacker_auth_x509_bad_signature: put.supports("tls13") && put.supports("client_authentication_transcript_extraction"),
+        seed_server_attacker12_x509_no_digital_signature: put.supports("tls12"),
+        seed_server_attacker12_x509_key_cert_sign_not_ca: put.supports("tls12"),
+        seed_server_attacker12_rsa_x509_no_key_encipherment: put.supports("kx_rsa") && !put.supports("extended_master_secret"),
+        seed_server_attacker12_rsa_ems_x509_no_key_encipherment: put.supports("kx_rsa") && put.supports("extended_master_secret"),
+        seed_successful12_x509_reissued: put.supports("tls12") && !put.supports("tls12_session_resumption"),
+        seed_successful12_with_tickets_x509_reissued: put.supports("tls12") && put.supports("tls12_session_resumption"),
         seed_client_attacker12_plaintext_overflow: put.supports("cipher_cbc_sha384"),
         seed_client_attacker12_ciphertext_overflow: put.supports("cipher_cbc_sha384"),
         seed_client_attacker12_resume_etm_dropped: put.supports("encrypt_then_mac") && resumes_by_session_id(put),

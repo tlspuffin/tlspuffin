@@ -38,6 +38,7 @@ pub mod seeds_record;
 pub mod seeds_record12;
 pub mod seeds_sigalgs;
 pub mod seeds_suites;
+pub mod seeds_x509;
 pub mod violation;
 pub mod vulnerabilities;
 
