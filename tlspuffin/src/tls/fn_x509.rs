@@ -1159,6 +1159,26 @@ mod tests {
             Identity::BrainpoolP384r1 => S::ECDSA_BRAINPOOLP384R1TLS13_SHA384,
             Identity::BrainpoolP512r1 => S::ECDSA_BRAINPOOLP512R1TLS13_SHA512,
             Identity::Sm2 => S::SM2SIG_SM3,
+            // the PKI (`assets/pki/generate.sh`): RSA-2048 or P-256, SHA-256
+            Identity::RootA
+            | Identity::ServerA
+            | Identity::ClientA
+            | Identity::ServerCnOnly
+            | Identity::ServerExpired
+            | Identity::ServerUnderPathLen
+            | Identity::ServerDeep
+            | Identity::ServerUnderNotCa
+            | Identity::ServerUnderNoCertSign
+            | Identity::ServerB => S::RSA_PKCS1_SHA256,
+            Identity::IntermediateA
+            | Identity::IntermediateUnderA
+            | Identity::IntermediateSelfIssued
+            | Identity::IntermediateB
+            | Identity::IntermediateC
+            | Identity::IntermediateNotCa
+            | Identity::IntermediateNoCertSign
+            | Identity::RootB
+            | Identity::ServerEc => S::ECDSA_NISTP256_SHA256,
             Identity::Unknown(_) => unreachable!(),
         }
     }
@@ -1168,18 +1188,21 @@ mod tests {
     /// OpenSSL writes), and a signature that verifies; RSASSA-PKCS1-v1_5 being deterministic, the
     /// certificates of Alice and Bob are the same bytes. The signature OpenSSL made verifies too
     /// (but SM2's: OpenSSL 3.0 signs a self-signed SM2 certificate with an empty identifier,
-    /// `assets/generate-identities.sh`).
+    /// `assets/generate-identities.sh`). A certificate of the PKI names its issuer and is signed
+    /// with its issuer's key.
     #[test]
     fn the_identities_rebuilt_field_by_field() {
         for files in IDENTITIES {
             let id = files.identity;
-            let scheme = scheme_of(id);
+            let signer = files.profile.issuer.unwrap_or(id);
+            let signer_files = crate::identities::files_of(signer).unwrap();
+            let scheme = scheme_of(signer);
             let name = fn_x509_name_of_id(&id).unwrap();
             let tbs = fn_x509_tbs(
                 &fn_x509_version_v3().unwrap(),
                 &fn_x509_serial_of_id(&id).unwrap(),
                 &fn_x509_alg_of_scheme(&scheme).unwrap(),
-                &name,
+                &fn_x509_name_of_id(&signer).unwrap(),
                 &fn_x509_validity_of_id(&id).unwrap(),
                 &name,
                 &fn_pk_of_id(&id).unwrap(),
@@ -1192,16 +1215,21 @@ mod tests {
             let alg = sig_alg_of(&scheme).unwrap().3;
             if id != Identity::Sm2 {
                 assert!(
-                    crypto::sign::verify(alg, files.public_key, &tbs_bytes, &original.signature)
-                        .unwrap(),
+                    crypto::sign::verify(
+                        alg,
+                        signer_files.public_key,
+                        &tbs_bytes,
+                        &original.signature
+                    )
+                    .unwrap(),
                     "{id:?}: the signature of OpenSSL"
                 );
             }
-            let key =
-                fn_key_of_id(&id).unwrap_or_else(|_| PrivateKeyDer(files.private_key.1.to_vec()));
+            let key = fn_key_of_id(&signer)
+                .unwrap_or_else(|_| PrivateKeyDer(signer_files.private_key.1.to_vec()));
             let signature = fn_sign_certificate(&scheme, &key, &tbs_bytes).unwrap();
             assert!(
-                crypto::sign::verify(alg, files.public_key, &tbs_bytes, &signature).unwrap(),
+                crypto::sign::verify(alg, signer_files.public_key, &tbs_bytes, &signature).unwrap(),
                 "{id:?}"
             );
             let cert =
@@ -1215,14 +1243,15 @@ mod tests {
         }
     }
 
-    /// The key identifier of each identity is the one its authorityKeyIdentifier names (they are
-    /// self-signed), and the value of fn_x509_aki_key_id with it is that extension's value.
+    /// The key identifier of each identity's issuer (itself when it is self-signed) is the one its
+    /// authorityKeyIdentifier names, and the value of fn_x509_aki_key_id with it is that
+    /// extension's value.
     #[test]
     fn the_key_identifiers_of_the_identities() {
         let aki = der::oid(&[2, 5, 29, 35]);
         for files in IDENTITIES {
             let id = files.identity;
-            let ski = fn_x509_ski_of_id(&id).unwrap();
+            let ski = fn_x509_ski_of_id(&files.profile.issuer.unwrap_or(id)).unwrap();
             let extensions = fn_x509_extensions_of_id(&id).unwrap();
             let own = extensions.iter().find(|e| e.oid.0 == aki).unwrap();
             assert_eq!(fn_x509_aki_key_id(&ski).unwrap(), own.value, "{id:?}");

@@ -19,12 +19,61 @@ use crate::tls::rustls::msgs::enums::Identity;
 #[derive(Debug)]
 pub struct IdentityFiles {
     pub identity: Identity,
-    /// The certificate (self-signed).
+    /// Its certificate (self-signed, or issued by `profile.issuer`).
     pub certificate: &'static PEMDER,
     /// Its private key.
     pub private_key: &'static PEMDER,
     /// Its public key (SubjectPublicKeyInfo, DER).
     pub public_key: &'static [u8],
+    /// What RFC 5280 §6 makes of the certificate in a chain.
+    pub profile: Profile,
+}
+
+/// The time at which the harnesses verify certificates (RFC 5280 §6.1.1 (b)), the fixed clock of
+/// wolfSSL's harness: 2025-03-18 14:46:13 UTC, in seconds since the epoch (`tls.h`).
+pub const VERIFICATION_TIME: u64 = 1_742_309_173;
+
+/// What RFC 5280 §6 makes of the certificate of an identity in a chain, as `assets/pki/generate.sh`
+/// made it (`tests::the_profiles_are_those_of_the_certificates` reads them back).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Profile {
+    /// The identity whose key signed the certificate; `None`: self-signed.
+    pub issuer: Option<Identity>,
+    /// Whether it may issue certificates in a path: basicConstraints `cA` TRUE and, its keyUsage
+    /// present, `keyCertSign` (§6.1.4 (k), (n)).
+    pub issues: bool,
+    /// Its `pathLenConstraint`: how many intermediate certificates may follow it (§6.1.4 (l),
+    /// (m)).
+    pub path_len: Option<u8>,
+    /// Whether it is valid at [`VERIFICATION_TIME`] (§6.1.3 (a)(2)).
+    pub valid: bool,
+}
+
+/// The profile of a self-signed CA certificate valid at the time of verification (the identities
+/// of `assets/generate.sh` and `assets/generate-identities.sh`, the roots of the PKI).
+pub const SELF_SIGNED_CA: Profile = Profile {
+    issuer: None,
+    issues: true,
+    path_len: None,
+    valid: true,
+};
+
+const fn ca(issuer: Identity, path_len: Option<u8>) -> Profile {
+    Profile {
+        issuer: Some(issuer),
+        issues: true,
+        path_len,
+        valid: true,
+    }
+}
+
+const fn leaf(issuer: Identity) -> Profile {
+    Profile {
+        issuer: Some(issuer),
+        issues: false,
+        path_len: None,
+        valid: true,
+    }
 }
 
 const EVE_KEY: PEMDER = (
@@ -36,86 +85,242 @@ const EVE_KEY: PEMDER = (
 );
 
 /// Every identity: those of `assets/generate.sh` (Alice, Bob, Eve, RandomEc: RSA-2048 and P-256,
-/// one subject for all) and those of `assets/generate-identities.sh` (one per signature algorithm,
-/// each its own subject).
+/// one subject for all), those of `assets/generate-identities.sh` (one per signature algorithm,
+/// each its own subject) and those of the PKI of `assets/pki/generate.sh` (two roots,
+/// intermediates and leaves, each issued by another but the roots: see the script for the chains).
 pub static IDENTITIES: &[IdentityFiles] = &[
     IdentityFiles {
         identity: Identity::Alice,
         certificate: &ALICE_CERT,
         private_key: &ALICE_PRIVATE_KEY,
         public_key: ALICE_SPKI,
+        profile: SELF_SIGNED_CA,
     },
     IdentityFiles {
         identity: Identity::Bob,
         certificate: &BOB_CERT,
         private_key: &BOB_PRIVATE_KEY,
         public_key: BOB_SPKI,
+        profile: SELF_SIGNED_CA,
     },
     IdentityFiles {
         identity: Identity::Eve,
         certificate: &EVE_CERT,
         private_key: &EVE_KEY,
         public_key: EVE_SPKI,
+        profile: SELF_SIGNED_CA,
     },
     IdentityFiles {
         identity: Identity::RandomEc,
         certificate: &RANDOM_EC_CERT,
         private_key: &RANDOM_EC_PRIVATE_KEY_PKCS8,
         public_key: RANDOM_EC_SPKI,
+        profile: SELF_SIGNED_CA,
     },
     IdentityFiles {
         identity: Identity::RsaPss,
         certificate: &RSA_PSS_CERT,
         private_key: &RSA_PSS_PRIVATE_KEY,
         public_key: RSA_PSS_SPKI,
+        profile: SELF_SIGNED_CA,
     },
     IdentityFiles {
         identity: Identity::EcdsaP384,
         certificate: &ECDSA_P384_CERT,
         private_key: &ECDSA_P384_PRIVATE_KEY,
         public_key: ECDSA_P384_SPKI,
+        profile: SELF_SIGNED_CA,
     },
     IdentityFiles {
         identity: Identity::EcdsaP521,
         certificate: &ECDSA_P521_CERT,
         private_key: &ECDSA_P521_PRIVATE_KEY,
         public_key: ECDSA_P521_SPKI,
+        profile: SELF_SIGNED_CA,
     },
     IdentityFiles {
         identity: Identity::Ed25519,
         certificate: &ED25519_CERT,
         private_key: &ED25519_PRIVATE_KEY,
         public_key: ED25519_SPKI,
+        profile: SELF_SIGNED_CA,
     },
     IdentityFiles {
         identity: Identity::Ed448,
         certificate: &ED448_CERT,
         private_key: &ED448_PRIVATE_KEY,
         public_key: ED448_SPKI,
+        profile: SELF_SIGNED_CA,
     },
     IdentityFiles {
         identity: Identity::BrainpoolP256r1,
         certificate: &BRAINPOOL_P256_CERT,
         private_key: &BRAINPOOL_P256_PRIVATE_KEY,
         public_key: BRAINPOOL_P256_SPKI,
+        profile: SELF_SIGNED_CA,
     },
     IdentityFiles {
         identity: Identity::BrainpoolP384r1,
         certificate: &BRAINPOOL_P384_CERT,
         private_key: &BRAINPOOL_P384_PRIVATE_KEY,
         public_key: BRAINPOOL_P384_SPKI,
+        profile: SELF_SIGNED_CA,
     },
     IdentityFiles {
         identity: Identity::BrainpoolP512r1,
         certificate: &BRAINPOOL_P512_CERT,
         private_key: &BRAINPOOL_P512_PRIVATE_KEY,
         public_key: BRAINPOOL_P512_SPKI,
+        profile: SELF_SIGNED_CA,
     },
     IdentityFiles {
         identity: Identity::Sm2,
         certificate: &SM2_CERT,
         private_key: &SM2_PRIVATE_KEY,
         public_key: SM2_SPKI,
+        profile: SELF_SIGNED_CA,
+    },
+    IdentityFiles {
+        identity: Identity::RootA,
+        certificate: &ROOT_A_CERT,
+        private_key: &ROOT_A_PRIVATE_KEY,
+        public_key: ROOT_A_SPKI,
+        profile: SELF_SIGNED_CA,
+    },
+    IdentityFiles {
+        identity: Identity::IntermediateA,
+        certificate: &INTERMEDIATE_A_CERT,
+        private_key: &INTERMEDIATE_A_PRIVATE_KEY,
+        public_key: INTERMEDIATE_A_SPKI,
+        profile: ca(Identity::RootA, Some(0)),
+    },
+    IdentityFiles {
+        identity: Identity::ServerA,
+        certificate: &SERVER_A_CERT,
+        private_key: &SERVER_A_PRIVATE_KEY,
+        public_key: SERVER_A_SPKI,
+        profile: leaf(Identity::IntermediateA),
+    },
+    IdentityFiles {
+        identity: Identity::ClientA,
+        certificate: &CLIENT_A_CERT,
+        private_key: &CLIENT_A_PRIVATE_KEY,
+        public_key: CLIENT_A_SPKI,
+        profile: leaf(Identity::IntermediateA),
+    },
+    IdentityFiles {
+        identity: Identity::ServerCnOnly,
+        certificate: &SERVER_CN_ONLY_CERT,
+        private_key: &SERVER_CN_ONLY_PRIVATE_KEY,
+        public_key: SERVER_CN_ONLY_SPKI,
+        profile: leaf(Identity::IntermediateA),
+    },
+    IdentityFiles {
+        identity: Identity::ServerExpired,
+        certificate: &SERVER_EXPIRED_CERT,
+        private_key: &SERVER_EXPIRED_PRIVATE_KEY,
+        public_key: SERVER_EXPIRED_SPKI,
+        profile: Profile {
+            valid: false,
+            ..leaf(Identity::IntermediateA)
+        },
+    },
+    IdentityFiles {
+        identity: Identity::IntermediateUnderA,
+        certificate: &INTERMEDIATE_UNDER_A_CERT,
+        private_key: &INTERMEDIATE_UNDER_A_PRIVATE_KEY,
+        public_key: INTERMEDIATE_UNDER_A_SPKI,
+        profile: ca(Identity::IntermediateA, None),
+    },
+    IdentityFiles {
+        identity: Identity::ServerUnderPathLen,
+        certificate: &SERVER_UNDER_PATH_LEN_CERT,
+        private_key: &SERVER_UNDER_PATH_LEN_PRIVATE_KEY,
+        public_key: SERVER_UNDER_PATH_LEN_SPKI,
+        profile: leaf(Identity::IntermediateUnderA),
+    },
+    IdentityFiles {
+        identity: Identity::IntermediateB,
+        certificate: &INTERMEDIATE_B_CERT,
+        private_key: &INTERMEDIATE_B_PRIVATE_KEY,
+        public_key: INTERMEDIATE_B_SPKI,
+        profile: ca(Identity::RootA, None),
+    },
+    IdentityFiles {
+        identity: Identity::IntermediateC,
+        certificate: &INTERMEDIATE_C_CERT,
+        private_key: &INTERMEDIATE_C_PRIVATE_KEY,
+        public_key: INTERMEDIATE_C_SPKI,
+        profile: ca(Identity::IntermediateB, None),
+    },
+    IdentityFiles {
+        identity: Identity::ServerDeep,
+        certificate: &SERVER_DEEP_CERT,
+        private_key: &SERVER_DEEP_PRIVATE_KEY,
+        public_key: SERVER_DEEP_SPKI,
+        profile: leaf(Identity::IntermediateC),
+    },
+    IdentityFiles {
+        identity: Identity::IntermediateNotCa,
+        certificate: &INTERMEDIATE_NOT_CA_CERT,
+        private_key: &INTERMEDIATE_NOT_CA_PRIVATE_KEY,
+        public_key: INTERMEDIATE_NOT_CA_SPKI,
+        profile: Profile {
+            issues: false,
+            ..ca(Identity::RootA, None)
+        },
+    },
+    IdentityFiles {
+        identity: Identity::ServerUnderNotCa,
+        certificate: &SERVER_UNDER_NOT_CA_CERT,
+        private_key: &SERVER_UNDER_NOT_CA_PRIVATE_KEY,
+        public_key: SERVER_UNDER_NOT_CA_SPKI,
+        profile: leaf(Identity::IntermediateNotCa),
+    },
+    IdentityFiles {
+        identity: Identity::IntermediateNoCertSign,
+        certificate: &INTERMEDIATE_NO_CERT_SIGN_CERT,
+        private_key: &INTERMEDIATE_NO_CERT_SIGN_PRIVATE_KEY,
+        public_key: INTERMEDIATE_NO_CERT_SIGN_SPKI,
+        profile: Profile {
+            issues: false,
+            ..ca(Identity::RootA, None)
+        },
+    },
+    IdentityFiles {
+        identity: Identity::ServerUnderNoCertSign,
+        certificate: &SERVER_UNDER_NO_CERT_SIGN_CERT,
+        private_key: &SERVER_UNDER_NO_CERT_SIGN_PRIVATE_KEY,
+        public_key: SERVER_UNDER_NO_CERT_SIGN_SPKI,
+        profile: leaf(Identity::IntermediateNoCertSign),
+    },
+    IdentityFiles {
+        identity: Identity::RootB,
+        certificate: &ROOT_B_CERT,
+        private_key: &ROOT_B_PRIVATE_KEY,
+        public_key: ROOT_B_SPKI,
+        profile: SELF_SIGNED_CA,
+    },
+    IdentityFiles {
+        identity: Identity::ServerB,
+        certificate: &SERVER_B_CERT,
+        private_key: &SERVER_B_PRIVATE_KEY,
+        public_key: SERVER_B_SPKI,
+        profile: leaf(Identity::RootB),
+    },
+    IdentityFiles {
+        identity: Identity::ServerEc,
+        certificate: &SERVER_EC_CERT,
+        private_key: &SERVER_EC_PRIVATE_KEY,
+        public_key: SERVER_EC_SPKI,
+        profile: leaf(Identity::IntermediateC),
+    },
+    IdentityFiles {
+        identity: Identity::IntermediateSelfIssued,
+        certificate: &INTERMEDIATE_SELF_ISSUED_CERT,
+        private_key: &INTERMEDIATE_SELF_ISSUED_PRIVATE_KEY,
+        public_key: INTERMEDIATE_SELF_ISSUED_SPKI,
+        profile: ca(Identity::IntermediateA, None),
     },
 ];
 
@@ -215,6 +420,17 @@ impl KeySlot {
 pub fn key_slot(identity: Identity) -> KeySlot {
     match identity {
         Identity::Alice | Identity::Bob | Identity::Eve => KeySlot::Rsa,
+        // the RSA-2048 keys of the PKI (`assets/pki/generate.sh`), the others are P-256
+        Identity::RootA
+        | Identity::ServerA
+        | Identity::ClientA
+        | Identity::ServerCnOnly
+        | Identity::ServerExpired
+        | Identity::ServerUnderPathLen
+        | Identity::ServerDeep
+        | Identity::ServerUnderNotCa
+        | Identity::ServerUnderNoCertSign
+        | Identity::ServerB => KeySlot::Rsa,
         Identity::RsaPss => KeySlot::RsaPss,
         Identity::Ed25519 => KeySlot::Ed25519,
         Identity::Ed448 => KeySlot::Ed448,
@@ -349,6 +565,46 @@ pub const IDENTITY_SYMBOLS: &[(&str, Identity)] = &[
     ("fn_identity_brainpool_p384", Identity::BrainpoolP384r1),
     ("fn_identity_brainpool_p512", Identity::BrainpoolP512r1),
     ("fn_identity_sm2", Identity::Sm2),
+    ("fn_identity_root_a", Identity::RootA),
+    ("fn_identity_intermediate_a", Identity::IntermediateA),
+    ("fn_identity_server_a", Identity::ServerA),
+    ("fn_identity_client_a", Identity::ClientA),
+    ("fn_identity_server_cn_only", Identity::ServerCnOnly),
+    ("fn_identity_server_expired", Identity::ServerExpired),
+    (
+        "fn_identity_intermediate_under_a",
+        Identity::IntermediateUnderA,
+    ),
+    (
+        "fn_identity_server_under_path_len",
+        Identity::ServerUnderPathLen,
+    ),
+    ("fn_identity_intermediate_b", Identity::IntermediateB),
+    ("fn_identity_intermediate_c", Identity::IntermediateC),
+    ("fn_identity_server_deep", Identity::ServerDeep),
+    (
+        "fn_identity_intermediate_not_ca",
+        Identity::IntermediateNotCa,
+    ),
+    (
+        "fn_identity_server_under_not_ca",
+        Identity::ServerUnderNotCa,
+    ),
+    (
+        "fn_identity_intermediate_no_cert_sign",
+        Identity::IntermediateNoCertSign,
+    ),
+    (
+        "fn_identity_server_under_no_cert_sign",
+        Identity::ServerUnderNoCertSign,
+    ),
+    ("fn_identity_root_b", Identity::RootB),
+    ("fn_identity_server_b", Identity::ServerB),
+    ("fn_identity_server_ec", Identity::ServerEc),
+    (
+        "fn_identity_intermediate_self_issued",
+        Identity::IntermediateSelfIssued,
+    ),
 ];
 
 /// The identity the constant `name` (its short name) gives, if it is one of [`IDENTITY_SYMBOLS`].
@@ -455,6 +711,103 @@ mod tests {
     use super::*;
     use crate::protocol::TLSProtocolTypes;
     use crate::tls::TLS_SIGNATURE;
+
+    /// Seconds since the epoch of a UTCTime or GeneralizedTime (RFC 5280 §4.1.2.5) in Z.
+    fn seconds_of(time: &crate::tls::rustls::x509::X509Time) -> u64 {
+        let text = std::str::from_utf8(&time.content).unwrap();
+        let (year, rest) = if time.tag == 0x17 {
+            let yy: i64 = text[..2].parse().unwrap();
+            (if yy < 50 { 2000 + yy } else { 1900 + yy }, &text[2..])
+        } else {
+            (text[..4].parse().unwrap(), &text[4..])
+        };
+        let field = |i: usize| -> i64 { rest[i..i + 2].parse().unwrap() };
+        let (month, day) = (field(0), field(2));
+        // days from 1970-01-01 of a civil date (H. Hinnant's algorithm)
+        let y = if month <= 2 { year - 1 } else { year };
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        u64::try_from(days * 86_400 + field(4) * 3600 + field(6) * 60 + field(8)).unwrap()
+    }
+
+    /// The profile of each identity is its certificate's (RFC 5280 §6): its issuer's subject is its
+    /// issuer name and its issuer's key signed it (itself for a self-signed one), it may issue
+    /// certificates when its basicConstraints say `cA` and its keyUsage (if any) `keyCertSign`, its
+    /// `pathLenConstraint`, and whether it is valid at [`VERIFICATION_TIME`].
+    #[test]
+    fn the_profiles_are_those_of_the_certificates() {
+        use crate::tls::rustls::x509::{self, der, X509Certificate};
+        let basic_constraints = der::oid(&[2, 5, 29, 19]);
+        let key_usage = der::oid(&[2, 5, 29, 15]);
+        for files in IDENTITIES {
+            let id = files.identity;
+            let profile = files.profile;
+            let cert = X509Certificate::parse(files.certificate.1).unwrap();
+            let issuer = files_of(profile.issuer.unwrap_or(id)).unwrap();
+            let issuer_cert = X509Certificate::parse(issuer.certificate.1).unwrap();
+            assert_eq!(cert.tbs.issuer, issuer_cert.tbs.subject, "{id:?}");
+            // OpenSSL 3.0 signed the self-signed SM2 certificate with an empty identifier, which
+            // `issued_by` does not try (`assets/generate-identities.sh`)
+            assert!(
+                id == Identity::Sm2 || x509::issued_by(files.certificate.1, issuer.certificate.1),
+                "{id:?}: not signed by its issuer"
+            );
+            let extensions = cert.tbs.extensions.clone().unwrap_or_default();
+            let value = |oid: &Vec<u8>| {
+                extensions
+                    .iter()
+                    .find(|e| e.oid.0 == *oid)
+                    .map(|e| e.value.0.clone())
+            };
+            // BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER
+            // OPTIONAL }
+            let (is_ca, path_len) = value(&basic_constraints).map_or((false, None), |v| {
+                let (_, content, _) = der::split(&v).unwrap();
+                let fields = der::elements(content).unwrap();
+                let is_ca = fields.first().is_some_and(|f| f[0] == 0x01 && f[2] == 0xff);
+                let path_len = fields
+                    .iter()
+                    .find(|f| f[0] == 0x02)
+                    .map(|f| der::split(f).unwrap().1[0]);
+                (is_ca, path_len)
+            });
+            // KeyUsage ::= BIT STRING, keyCertSign (5) the third bit of the first byte
+            let cert_sign = value(&key_usage).map_or(true, |v| {
+                let (_, content, _) = der::split(&v).unwrap();
+                content.get(1).is_some_and(|b| b & 0x04 != 0)
+            });
+            assert_eq!(profile.issues, is_ca && cert_sign, "{id:?}: issues");
+            assert_eq!(profile.path_len, path_len, "{id:?}: pathLenConstraint");
+            let valid = seconds_of(&cert.tbs.validity.not_before) <= VERIFICATION_TIME
+                && VERIFICATION_TIME <= seconds_of(&cert.tbs.validity.not_after);
+            assert_eq!(profile.valid, valid, "{id:?}: validity");
+        }
+    }
+
+    /// The slot of the key of each identity of the PKI is that of its key (an RSA or an EC
+    /// SubjectPublicKeyInfo): a harness holds it in the slot `key_slot` says.
+    #[test]
+    fn the_key_slots_of_the_pki() {
+        use crate::tls::rustls::x509::der;
+        let rsa = der::oid(&[1, 2, 840, 113_549, 1, 1, 1]);
+        let ec = der::oid(&[1, 2, 840, 10045, 2, 1]);
+        let pki = IDENTITIES
+            .iter()
+            .filter(|f| f.identity.get_u16() >= Identity::RootA.get_u16());
+        for files in pki {
+            let has = |oid: &[u8]| files.public_key.windows(oid.len()).any(|w| w == oid);
+            let expected = if has(&rsa) {
+                KeySlot::Rsa
+            } else {
+                assert!(has(&ec), "{:?}", files.identity);
+                KeySlot::Ec
+            };
+            assert_eq!(key_slot(files.identity), expected, "{:?}", files.identity);
+        }
+    }
 
     /// Every symbol of the signature without argument that produces a private key of the static
     /// identities is listed in [`KEY_SYMBOLS`], with the certificate of that key; and every line
