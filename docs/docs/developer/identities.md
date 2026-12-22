@@ -96,6 +96,20 @@ The seeds of `tls/seeds_credentials.rs` give an agent two identities whose keys 
 and ECDSA P-384, RSA and Ed25519), which every PUT with the capabilities holds together, and a peer
 that accepts the schemes of one of them.
 
+In TLS 1.2 a client authenticates as an identity too (`tls/seeds_auth12.rs`): its Certificate is
+`fn_cert_of_id(identity)` and its CertificateVerify signs the handshake messages
+(`fn_certificate_verify_content12`, RFC 5246 §7.4.8) with `fn_key_of_id(identity)` under a scheme
+of the server's CertificateRequest. That request (`fn_certificate_request12`) names the types of
+certificate the server takes (`fn_client_certificate_type_rsa_sign`, `…_ecdsa_sign` for ECDSA and
+EdDSA keys, RFC 8422 §5.5), its schemes, and its authorities, the subjects
+`fn_subject_of_id(identity)` (the option `certificate_authorities` of a server gives them to a PUT).
+A client of each family of `seeds_sigalgs::Family` that TLS 1.2 has (Ed25519, Ed448, ECDSA P-384
+and P-521, RSASSA-PSS) authenticates to a PUT server, and a PUT client of each to a PUT server
+where both set their schemes; a TLS 1.2 client's ECDSA key is on a curve it offers in its
+`supported_groups` (RFC 8422 §5.1: OpenSSL checks it). Without an identity, a client answers a
+CertificateRequest with an empty Certificate, which a server whose client certificate is optional
+(the option `client_certificate_policy`) accepts.
+
 ## Adding an identity
 
 1. Add it to `assets/generate-identities.sh` and run the script (an existing key is kept: only its

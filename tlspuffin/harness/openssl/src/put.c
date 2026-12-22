@@ -644,7 +644,7 @@ static bool openssl_set_sigalgs_list(void *ssl_ctx, const char *names)
 // authorities, the issuer matching (BoringSSL's: ignored), the extended master secret, the
 // Diffie-Hellman group of a server, encrypt-then-MAC, the truncated MAC (logged: OpenSSL implements
 // none).
-PUFFIN_TLS_OPTIONS_HANDLED(20);
+PUFFIN_TLS_OPTIONS_HANDLED(21);
 
 // Encrypt-then-MAC of TLS 1.2 CBC records (RFC 7366): OpenSSL offers and accepts it from 1.1.0 on,
 // and disables it with SSL_OP_NO_ENCRYPT_THEN_MAC; the truncated MAC (RFC 6066 §7), OpenSSL has
@@ -920,7 +920,22 @@ static bool openssl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *d
         }
         SSL_CTX_set0_CA_list(ssl_ctx, names);
 #else
-        _log(PUFFIN.warn, "OpenSSL < 1.1.1 has no certificate_authorities: the list is ignored");
+        // no certificate_authorities extension before 1.1.1: a server names the authorities in the
+        // CertificateRequest of TLS 1.2 (its client CA list, RFC 5246 §7.4.4)
+        if (descriptor->role == SERVER)
+        {
+            STACK_OF(X509_NAME) *names = make_ca_names(&descriptor->certificate_authorities);
+            if (names == NULL)
+            {
+                return false;
+            }
+            SSL_CTX_set_client_CA_list(ssl_ctx, names);
+        }
+        else
+        {
+            _log(PUFFIN.warn,
+                 "OpenSSL < 1.1.1 has no certificate_authorities: the list is ignored");
+        }
 #endif
     }
 
@@ -1025,7 +1040,27 @@ AGENT openssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
 
     if (descriptor->client_authentication)
     {
-        SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+        // the client certificate policy: a server that continues without a certificate of its
+        // client (RFC 5246 §7.4.6) requests one without SSL_VERIFY_FAIL_IF_NO_PEER_CERT
+        int mode = SSL_VERIFY_PEER;
+        if (descriptor->client_certificate_policy != TLS_CLIENT_CERTIFICATE_OPTIONAL)
+        {
+            mode |= SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+        }
+        SSL_CTX_set_verify(ssl_ctx, mode, NULL);
+
+        // the context of its sessions, which a server that verifies its client must set: without
+        // it the library refuses to resume one of its sessions (ssl_get_prev_session), and
+        // OpenSSL 4 promises no ticket (tls_construct_stoc_session_ticket)
+        static const unsigned char session_id_context[] = "tlspuffin";
+        if (SSL_CTX_set_session_id_context(ssl_ctx,
+                                           session_id_context,
+                                           sizeof(session_id_context) - 1) != 1)
+        {
+            _log(PUFFIN.error, "could not set the session id context");
+            SSL_CTX_free(ssl_ctx);
+            return NULL;
+        }
 
         ssl_ctx = set_store(ssl_ctx, descriptor->store, descriptor->store_length);
         if (ssl_ctx == NULL)

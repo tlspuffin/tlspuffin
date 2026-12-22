@@ -431,6 +431,57 @@ fn server_authentication_applies_to_clients_only() {
     }
 }
 
+/// The client certificate policy is an option of servers: mutable on a server, which a server of
+/// the other policy does not reuse; not on a client, whose reuse ignores it. A trace before the
+/// option (no entry of its tag) reads as `Required`, the behaviour it had.
+#[test_log::test]
+fn the_client_certificate_policy_is_a_server_option() {
+    let mut server = TLSDescriptorConfig {
+        client_authentication: true,
+        ..TLSDescriptorConfig::default()
+    };
+    assert_eq!(
+        server.client_certificate_policy,
+        ClientCertificatePolicy::Required
+    );
+    assert!(server
+        .mutable_options()
+        .iter()
+        .any(|o| o.name == "client_certificate_policy"));
+    let optional = TLSDescriptorConfig {
+        client_certificate_policy: ClientCertificatePolicy::Optional,
+        ..server.clone()
+    };
+    assert!(!server.is_reusable_with(&optional));
+    assert_eq!(postcard_round_trip(&optional), optional);
+    assert_eq!(json_round_trip(&optional), optional);
+    let without: Vec<(u16, Vec<u8>)> = optional
+        .encode_options()
+        .into_iter()
+        .filter(|(tag, _)| *tag != 22)
+        .collect();
+    assert_eq!(
+        TLSDescriptorConfig::decode_options(&without)
+            .unwrap()
+            .client_certificate_policy,
+        ClientCertificatePolicy::Required
+    );
+
+    let mut client = TLSDescriptorConfig {
+        typ: AgentType::Client,
+        ..TLSDescriptorConfig::default()
+    };
+    assert!(!client
+        .mutable_options()
+        .iter()
+        .any(|o| o.name == "client_certificate_policy"));
+    let other = TLSDescriptorConfig {
+        client_certificate_policy: ClientCertificatePolicy::Optional,
+        ..client.clone()
+    };
+    assert!(client.is_reusable_with(&other));
+}
+
 /// The cipher suites of the legacy default (TLS 1.2 half, IANA names) are those of the table,
 /// in the same order: the typed default is the configuration the agents had.
 #[test_log::test]

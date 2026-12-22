@@ -408,7 +408,7 @@ static void boringssl_msg_callback(int write_p,
 // ignoring them (logged) the extended master secret (always offered and accepted, no setting) and
 // the Diffie-Hellman group (BoringSSL has no DHE), encrypt-then-MAC and the truncated MAC
 // (BoringSSL implements neither).
-PUFFIN_TLS_OPTIONS_HANDLED(20);
+PUFFIN_TLS_OPTIONS_HANDLED(21);
 
 #if BORINGSSL_API_VERSION >= 40
 // The names of <names> (DER Names) as CRYPTO_BUFFERs, or NULL if one cannot be made (logged).
@@ -904,7 +904,14 @@ static AGENT boringssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
 
     if (descriptor->client_authentication)
     {
-        SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+        // the client certificate policy: a server that continues without a certificate of its
+        // client (RFC 5246 §7.4.6) requests one without SSL_VERIFY_FAIL_IF_NO_PEER_CERT
+        int mode = SSL_VERIFY_PEER;
+        if (descriptor->client_certificate_policy != TLS_CLIENT_CERTIFICATE_OPTIONAL)
+        {
+            mode |= SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+        }
+        SSL_CTX_set_verify(ssl_ctx, mode, NULL);
         ssl_ctx = set_store(ssl_ctx, descriptor->store, descriptor->store_length);
         if (ssl_ctx == NULL)
         {

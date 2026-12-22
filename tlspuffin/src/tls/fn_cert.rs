@@ -306,6 +306,20 @@ pub fn fn_certificate_verify_content13(
     ))
 }
 
+/// What a TLS 1.2 CertificateVerify signs (RFC 5246 §7.4.8): the handshake messages of
+/// `transcript` themselves, headers included, from the ClientHello up to the CertificateVerify
+/// (which `transcript` does not hold yet). A transcript read from a claim is a digest without its
+/// messages: an error.
+pub fn fn_certificate_verify_content12(transcript: &HandshakeHash) -> Result<Vec<u8>, FnError> {
+    if transcript.is_override() {
+        return Err(FnError::Malformed(
+            "[fn_certificate_verify_content12] a transcript hash has no messages to sign"
+                .to_owned(),
+        ));
+    }
+    Ok(transcript.messages(transcript.hint()))
+}
+
 fn certificate_verify_content13(transcript_hash: &[u8], client: bool) -> Vec<u8> {
     if client {
         construct_tls13_client_verify_message_raw(transcript_hash)

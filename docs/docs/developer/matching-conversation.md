@@ -78,7 +78,9 @@ master secret): the attacker could only relay their messages.
    authenticate as that identity, a partner holding that identity talked to it. An anonymous suite
    (DH_anon, ECDH_anon: no certificate, RFC 5246 §7.4.2) that the agent's list of TLS 1.2 suites holds
    needs none; one its list does not hold (the library's default, which the oracle does not know) is
-   checked as any other. This is what makes an
+   checked as any other. A server whose client certificate is optional (`client_certificate_policy`
+   `Optional`, RFC 5246 §7.4.6) may hold none: its client is then unauthenticated; a certificate it
+   holds is checked as any other. This is what makes an
    accepted signature that the attacker could not produce visible, between two PUTs or with one.
 
 What it does not do: compare handshakes nobody completed; check a server's choice among values both

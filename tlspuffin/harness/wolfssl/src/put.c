@@ -477,33 +477,45 @@ static void fill_claim(AGENT agent, struct Claim *claim)
     memcpy(claim->session_id.data, session->sessionID, claim->session_id.length);
 
     int buffer_size = wolfSSL_get_client_random(agent->ssl, NULL, 0);
-    if (buffer_size > 0)
+    if (buffer_size > CLAIM_SESSION_ID_LENGTH)
     {
-        if (buffer_size > CLAIM_SESSION_ID_LENGTH)
-        {
-            buffer_size = CLAIM_SESSION_ID_LENGTH;
-            _log(PUFFIN.warn, "not enough space in client random buffer in claim");
-        }
-        wolfSSL_get_client_random(agent->ssl, claim->client_random.data, buffer_size);
+        buffer_size = CLAIM_SESSION_ID_LENGTH;
+        _log(PUFFIN.warn, "not enough space in client random buffer in claim");
     }
-    else
+    if (buffer_size <= 0 ||
+        wolfSSL_get_client_random(agent->ssl, claim->client_random.data, buffer_size) == 0)
     {
-        _log(PUFFIN.warn, "unable to get client random buffer");
+        // wolfSSL gives none without wolfSSL_KeepArrays (4.x: `saveArrays`): the random of its
+        // arrays, kept by cache_randoms (the claim of the end reads the same)
+        cache_randoms(agent);
+        if (agent->has_cached_client_random)
+        {
+            memcpy(claim->client_random.data, agent->cached_client_random, RAN_LEN);
+        }
+        else
+        {
+            _log(PUFFIN.warn, "unable to get client random buffer");
+        }
     }
 
     buffer_size = wolfSSL_get_server_random(agent->ssl, NULL, 0);
-    if (buffer_size > 0)
+    if (buffer_size > CLAIM_SESSION_ID_LENGTH)
     {
-        if (buffer_size > CLAIM_SESSION_ID_LENGTH)
-        {
-            buffer_size = CLAIM_SESSION_ID_LENGTH;
-            _log(PUFFIN.warn, "not enough space in server random buffer in claim");
-        }
-        wolfSSL_get_server_random(agent->ssl, claim->server_random.data, buffer_size);
+        buffer_size = CLAIM_SESSION_ID_LENGTH;
+        _log(PUFFIN.warn, "not enough space in server random buffer in claim");
     }
-    else
+    if (buffer_size <= 0 ||
+        wolfSSL_get_server_random(agent->ssl, claim->server_random.data, buffer_size) == 0)
     {
-        _log(PUFFIN.warn, "unable to get server random buffer");
+        cache_randoms(agent);
+        if (agent->has_cached_server_random)
+        {
+            memcpy(claim->server_random.data, agent->cached_server_random, RAN_LEN);
+        }
+        else
+        {
+            _log(PUFFIN.warn, "unable to get server random buffer");
+        }
     }
 
     /* wolfSSL_get_ciphers_compat() internally filters out ciphers whose minor
@@ -1533,20 +1545,26 @@ static void wolfssl_message_callback(int write_p,
     // To be able to find CVEs we want to be able to send out of order messages. Therefore we cannot
     // make verifications based on earlier messages like CCS. Instead we only accept a buffer whose
     // handshake length field matches its size. It rarely does but it can happen.
-    if (write_p == 1 && handshake_length_correct((const uint8_t *)buf, len))
+    // The CertificateVerify the agent sends (TLS 1.2: in clear), as the message alone or, from
+    // wolfSSL 5.5.2 on, as its record (with its header: see the ClientKeyExchange below).
+    if (write_p == 1)
     {
-        switch (type)
+        const uint8_t *body = NULL;
+        size_t body_length = 0;
+        if (handshake_length_correct((const uint8_t *)buf, len) && type == 0x0f)
         {
-        case 0x0f:
-            /* CertificateVerify body: [type(1)][len(3)][sig_algo(2)][sig_len(2)][sig] */
-            if (len >= 6)
-            {
-                const uint8_t *body = (const uint8_t *)buf;
-                agent->local_sig_wire_value = ((uint16_t)body[4] << 8) | body[5];
-            }
-            break;
-        default:
-            break;
+            body = (const uint8_t *)buf;
+            body_length = len;
+        }
+        else if (record_holds_handshake_message((const uint8_t *)buf, len, 0x0f))
+        {
+            body = (const uint8_t *)buf + 5;
+            body_length = len - 5;
+        }
+        /* CertificateVerify body: [type(1)][len(3)][sig_algo(2)][sig_len(2)][sig] */
+        if (body != NULL && body_length >= 6)
+        {
+            agent->local_sig_wire_value = ((uint16_t)body[4] << 8) | body[5];
         }
     }
 
@@ -1612,6 +1630,15 @@ static void claim_tls12_client_finished_transcript(AGENT agent)
     }
     claim_transcript(agent, CLAIM_TRANSCRIPT_CH_CLIENT_FIN);
     agent->ch_client_fin_claimed = true;
+    // and its Finished claim, as the other harnesses make it when the client sends its Finished:
+    // the randoms and the master secret of the handshake are claimed before the server's
+    // Finished. A server that authenticates its client completes on reading this Finished, and
+    // the oracle relates it to the client by them (the client's other Finished claim comes when
+    // it reads the server's).
+    struct Claim claim = {};
+    claim.typ = CLAIM_FINISHED;
+    fill_claim(agent, &claim);
+    agent->claimer.notify(agent->claimer.context, &claim);
 }
 
 // Register a claimer. If claimer is NULL, then register DEFAULT_CLAIMER_CB
@@ -2236,7 +2263,7 @@ static bool wolfssl_set_groups(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *des
 // before the development branch), the certificate authorities (from 5.8.4 on), the issuer
 // matching (BoringSSL's: logged), the extended master secret, the Diffie-Hellman group of a server,
 // encrypt-then-MAC and the truncated MAC (wolfssl_apply_record_mode, on the agent's WOLFSSL).
-PUFFIN_TLS_OPTIONS_HANDLED(20);
+PUFFIN_TLS_OPTIONS_HANDLED(21);
 
 // Encrypt-then-MAC (RFC 7366, HAVE_ENCRYPT_THEN_MAC, on by default) and the truncated MAC of a
 // client (RFC 6066 §7, HAVE_TRUNCATED_HMAC: the modifier truncatedhmac), set on the WOLFSSL once
@@ -2688,7 +2715,14 @@ static AGENT wolfssl_create_agent(TLS_AGENT_DESCRIPTOR const *descriptor,
 
     if (peer_authentication)
     {
-        wolfSSL_CTX_set_verify(agent->ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+        // the client certificate policy: a server that continues without a certificate of its
+        // client (RFC 5246 §7.4.6) requests one without SSL_VERIFY_FAIL_IF_NO_PEER_CERT
+        int mode = SSL_VERIFY_PEER;
+        if (!is_server || descriptor->client_certificate_policy != TLS_CLIENT_CERTIFICATE_OPTIONAL)
+        {
+            mode |= SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+        }
+        wolfSSL_CTX_set_verify(agent->ctx, mode, NULL);
 
         size_t trusted = 0;
         for (size_t i = 0; i < descriptor->store_length; ++i)

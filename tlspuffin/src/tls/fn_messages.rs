@@ -332,10 +332,86 @@ pub fn fn_server_key_exchange(data: &Vec<u8>) -> Result<Message, FnError> {
         }),
     })
 }
-/// CertificateRequest => 0x0d,
+/// CertificateRequest => 0x0d, of TLS 1.2 (RFC 5246 §7.4.4): the types of certificate the server
+/// accepts, the signature schemes of the client's CertificateVerify and certificates, the names of
+/// the authorities. Each list may be empty, against the lower bounds of the RFC
+/// (`certificate_types<1..2^8-1>`, `supported_signature_algorithms<2..2^16-2>`, erratum 2865).
+pub fn fn_certificate_request12(
+    types: &Vec<ClientCertificateType>,
+    schemes: &Vec<SignatureScheme>,
+    names: &DistinguishedNames,
+) -> Result<Message, FnError> {
+    Ok(Message {
+        version: ProtocolVersion::TLSv1_2,
+        payload: MessagePayload::Handshake(HandshakeMessagePayload {
+            typ: HandshakeType::CertificateRequest,
+            payload: HandshakePayload::CertificateRequest(CertificateRequestPayload {
+                certtypes: ClientCertificateTypes(types.clone()),
+                sigschemes: SupportedSignatureSchemes(schemes.clone()),
+                canames: names.clone(),
+            }),
+        }),
+    })
+}
+
+// The types of certificate of a TLS 1.2 CertificateRequest (IANA "TLS ClientCertificateType
+// Identifiers", RFC 5246 §7.4.4, RFC 8422 §5.5); GOST (RFC 9189) is out of scope.
+
+/// `rsa_sign` (1)
+pub fn fn_client_certificate_type_rsa_sign() -> Result<ClientCertificateType, FnError> {
+    Ok(ClientCertificateType::RSASign)
+}
+/// `dss_sign` (2)
+pub fn fn_client_certificate_type_dss_sign() -> Result<ClientCertificateType, FnError> {
+    Ok(ClientCertificateType::DSSSign)
+}
+/// `rsa_fixed_dh` (3), deprecated by RFC 10015
+pub fn fn_client_certificate_type_rsa_fixed_dh() -> Result<ClientCertificateType, FnError> {
+    Ok(ClientCertificateType::RSAFixedDH)
+}
+/// `dss_fixed_dh` (4), deprecated by RFC 10015
+pub fn fn_client_certificate_type_dss_fixed_dh() -> Result<ClientCertificateType, FnError> {
+    Ok(ClientCertificateType::DSSFixedDH)
+}
+/// `rsa_ephemeral_dh_RESERVED` (5): a value RFC 5246 §7.4.4 says "may not be used"
+pub fn fn_client_certificate_type_reserved() -> Result<ClientCertificateType, FnError> {
+    Ok(ClientCertificateType::RSAEphemeralDH)
+}
+/// `ecdsa_sign` (64): an ECDSA or EdDSA key (RFC 8422 §5.5)
+pub fn fn_client_certificate_type_ecdsa_sign() -> Result<ClientCertificateType, FnError> {
+    Ok(ClientCertificateType::ECDSASign)
+}
+/// `rsa_fixed_ecdh` (65), deprecated by RFC 8422 and RFC 10015
+pub fn fn_client_certificate_type_rsa_fixed_ecdh() -> Result<ClientCertificateType, FnError> {
+    Ok(ClientCertificateType::RSAFixedECDH)
+}
+/// `ecdsa_fixed_ecdh` (66), deprecated by RFC 8422 and RFC 10015
+pub fn fn_client_certificate_type_ecdsa_fixed_ecdh() -> Result<ClientCertificateType, FnError> {
+    Ok(ClientCertificateType::ECDSAFixedECDH)
+}
+/// 0: an unassigned value
+pub fn fn_client_certificate_type_unassigned() -> Result<ClientCertificateType, FnError> {
+    Ok(ClientCertificateType::Unknown(0))
+}
+
+/// An empty list of types of certificate.
+pub fn fn_client_certificate_types_new() -> Result<Vec<ClientCertificateType>, FnError> {
+    Ok(vec![])
+}
+
+/// `types` and `typ` after them.
+pub fn fn_client_certificate_types_append(
+    types: &Vec<ClientCertificateType>,
+    typ: &ClientCertificateType,
+) -> Result<Vec<ClientCertificateType>, FnError> {
+    let mut types = types.clone();
+    types.push(*typ);
+    Ok(types)
+}
+
+/// Deprecated: a fixed TLS 1.2 CertificateRequest (`rsa_sign`, `ed25519`, a name that is not DER),
+/// kept to read the traces that use it; [`fn_certificate_request12`] builds one from terms.
 pub fn fn_certificate_request() -> Result<Message, FnError> {
-    // todo unclear where the arguments come from here, needs manual trace implementation
-    //      https://github.com/tlspuffin/tlspuffin/issues/155
     Ok(Message {
         version: ProtocolVersion::TLSv1_2,
         payload: MessagePayload::Handshake(HandshakeMessagePayload {

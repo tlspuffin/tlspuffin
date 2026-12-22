@@ -584,9 +584,49 @@ impl ProtocolTypes for TLSProtocolTypes {
             if only_one_server_hello_extension_differs(diff, "ECPointFormats") {
                 return false;
             }
+            // and the types of certificate and the signature schemes of a TLS 1.2
+            // CertificateRequest: the server's own lists (RFC 5246 §7.4.4), which each library
+            // fills from its suites and keys (OpenSSL rsa_sign, BoringSSL rsa_sign and
+            // ecdsa_sign, LibreSSL rsa_fixed_dh too, wolfSSL the type of the suite) and from a
+            // list of schemes LibreSSL cannot set. Its certificate_authorities are compared.
+            if only_certificate_request12_lists_differ(diff) {
+                return false;
+            }
         }
         true
     }
+}
+
+/// Whether the changes of the CertificateRequest that `diff` describes are its types of
+/// certificate and its signature schemes only (`[Payload(BothCertificateRequest([Certtypes(…),
+/// Sigschemes(…)]))]`, one of them or both).
+fn only_certificate_request12_lists_differ(diff: &str) -> bool {
+    const START: &str = "[Payload(BothCertificateRequest([";
+    let Some(changes) = diff
+        .strip_prefix(START)
+        .and_then(|rest| rest.strip_suffix("]))]"))
+    else {
+        return false;
+    };
+    // the changes at depth 0, separated by ", "
+    let mut items = vec![];
+    let (mut depth, mut start) = (0i32, 0);
+    for (i, c) in changes.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                items.push(changes[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(changes[start..].trim());
+    !items.is_empty()
+        && items
+            .iter()
+            .all(|item| item.starts_with("Certtypes(") || item.starts_with("Sigschemes("))
 }
 
 /// Whether the one change of the EncryptedExtensions that `diff` describes is a supported_groups
@@ -786,5 +826,30 @@ mod tests {
         assert!(!differs(&two, "ECPointFormats"));
         let other = added.replace("BothServerHello", "BothClientHello");
         assert!(!differs(&other, "ECPointFormats"));
+    }
+}
+
+#[cfg(test)]
+mod certificate_request12_diff_tests {
+    use super::only_certificate_request12_lists_differ;
+
+    #[test]
+    fn the_lists_of_a_certificate_request12_are_its_servers() {
+        assert!(only_certificate_request12_lists_differ(
+            "[Payload(BothCertificateRequest([Certtypes(ClientCertificateTypesChange([Added(1, ECDSASign)]))]))]"
+        ));
+        assert!(only_certificate_request12_lists_differ(
+            "[Payload(BothCertificateRequest([Certtypes(ClientCertificateTypesChange([Added(1, ECDSASign)])), Sigschemes(SupportedSignatureSchemesChange([Changed(1, Different(RSA_PSS_SHA384, RSA_PKCS1_SHA256))]))]))]"
+        ));
+        // the authorities, or another message, are compared
+        assert!(!only_certificate_request12_lists_differ(
+            "[Payload(BothCertificateRequest([Canames(DistinguishedNamesChange([Added(0, x)]))]))]"
+        ));
+        assert!(!only_certificate_request12_lists_differ(
+            "[Payload(BothCertificateRequest([Certtypes(X), Canames(Y)]))]"
+        ));
+        assert!(!only_certificate_request12_lists_differ(
+            "[Payload(BothServerHello([Certtypes(X)]))]"
+        ));
     }
 }

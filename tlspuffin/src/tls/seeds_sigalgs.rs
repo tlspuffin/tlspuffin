@@ -278,14 +278,18 @@ pub fn set_identities(
 
 /// The groups of `agent` in `trace` that accept the certificate of `family` in TLS 1.2, if its
 /// default may not.
-fn set_groups12(trace: &mut Trace<TLSProtocolTypes>, agent: AgentName, family: Family) {
+pub(crate) fn set_groups12(trace: &mut Trace<TLSProtocolTypes>, agent: AgentName, family: Family) {
     if let Some(groups) = family.groups12() {
         config_of(trace, agent).groups = ListSetting::of(&groups);
     }
 }
 
 /// The TLS 1.2 suites of `agent` in `trace`: `suites`.
-fn set_suites12(trace: &mut Trace<TLSProtocolTypes>, agent: AgentName, suites: &[CipherSuite]) {
+pub(crate) fn set_suites12(
+    trace: &mut Trace<TLSProtocolTypes>,
+    agent: AgentName,
+    suites: &[CipherSuite],
+) {
     config_of(trace, agent).cipher_suites_tls12 = ListSetting::of(suites);
 }
 

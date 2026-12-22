@@ -29,11 +29,14 @@ use crate::query::TlsQueryMatcher;
 use crate::tls::fn_impl::fn_key_share::KeyShareVariant;
 use crate::tls::fn_impl::*;
 use crate::tls::rustls::key::Certificate;
-use crate::tls::rustls::msgs::enums::{CipherSuite, HandshakeType, NamedGroup};
+use crate::tls::rustls::msgs::enums::{
+    CipherSuite, ClientCertificateType, HandshakeType, Identity, NamedGroup, SignatureScheme,
+};
 use crate::tls::rustls::msgs::handshake::{Random, SessionID};
 use crate::tls::rustls::msgs::message::Message;
 use crate::tls::seeds_groups::variant_term;
 use crate::tls::seeds_record::{library_of, replace_everywhere};
+use crate::tls::seeds_sigalgs::{identity_term, scheme_term};
 
 type T = Term<TLSProtocolTypes>;
 
@@ -153,6 +156,84 @@ impl Kx12 {
     }
 }
 
+/// The authentication of an attacker client of a PUT server that authenticates its client (RFC
+/// 5246 §7.4.4-7.4.8): after the server's CertificateRequest, the client's Certificate before its
+/// ClientKeyExchange, and its CertificateVerify after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientAuth12 {
+    /// None: the server sends no CertificateRequest.
+    None,
+    /// The certificate of `identity`, the CertificateVerify signed with its key and `scheme`.
+    Signed(Identity, SignatureScheme),
+    /// A Certificate without certificate, no CertificateVerify (RFC 5246 §7.4.6).
+    Empty,
+}
+
+/// The CertificateRequest of an attacker server, and whether the PUT client answers with a
+/// certificate and a CertificateVerify (it holds a credential, `client_authentication`) or with an
+/// empty Certificate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerAuth12 {
+    pub request: T,
+    pub client_signs: bool,
+}
+
+/// The CertificateRequest of TLS 1.2 (RFC 5246 §7.4.4) with `types`, `schemes` and the subjects
+/// of `authorities`.
+#[must_use]
+pub fn certificate_request12(
+    types: &[ClientCertificateType],
+    schemes: &[SignatureScheme],
+    authorities: &[Identity],
+) -> T {
+    let types = types
+        .iter()
+        .fold(term! { fn_client_certificate_types_new }, |list, typ| {
+            let typ = certificate_type_term(*typ);
+            term! { fn_client_certificate_types_append((@list), (@typ)) }
+        });
+    let schemes = schemes.iter().fold(
+        term! { fn_supported_signature_schemes_extension_new },
+        |list, scheme| {
+            let scheme = scheme_term(*scheme);
+            term! { fn_supported_signature_schemes_extension_append((@list), (@scheme)) }
+        },
+    );
+    let names = authorities
+        .iter()
+        .fold(term! { fn_distinguished_names_new }, |list, identity| {
+            let identity = identity_term(*identity);
+            term! { fn_distinguished_names_append((@list), (fn_subject_of_id((@identity)))) }
+        });
+    term! { fn_certificate_request12((@types), (@schemes), (@names)) }
+}
+
+/// The constant of the type of certificate `typ`.
+#[must_use]
+pub fn certificate_type_term(typ: ClientCertificateType) -> T {
+    use ClientCertificateType as C;
+    match typ {
+        C::RSASign => term! { fn_client_certificate_type_rsa_sign },
+        C::DSSSign => term! { fn_client_certificate_type_dss_sign },
+        C::RSAFixedDH => term! { fn_client_certificate_type_rsa_fixed_dh },
+        C::DSSFixedDH => term! { fn_client_certificate_type_dss_fixed_dh },
+        C::RSAEphemeralDH => term! { fn_client_certificate_type_reserved },
+        C::ECDSASign => term! { fn_client_certificate_type_ecdsa_sign },
+        C::RSAFixedECDH => term! { fn_client_certificate_type_rsa_fixed_ecdh },
+        C::ECDSAFixedECDH => term! { fn_client_certificate_type_ecdsa_fixed_ecdh },
+        C::Unknown(0) => term! { fn_client_certificate_type_unassigned },
+        other => panic!("{other:?}: no constant"),
+    }
+}
+
+/// The Certificate of `identity` (TLS 1.2: a list of certificates).
+fn certificate_of(identity: Identity) -> T {
+    let id = identity_term(identity);
+    term! {
+        fn_certificate((fn_append_certificate(fn_new_certificates, (fn_certificate_from_vec_u8((fn_cert_of_id((@id))))))))
+    }
+}
+
 fn server_message(server: AgentName, typ: HandshakeType) -> T {
     term! { (server, 0)[Some(TlsQueryMatcher::Handshake(Some(typ)))]/Message }
 }
@@ -268,12 +349,26 @@ fn client_hello(kx: Kx12, ems: bool) -> T {
 /// What an attacker client of the PUT `server` computes in a full handshake of `kx`.
 struct ClientHandshake {
     client_hello: T,
+    /// The client's Certificate, when the server authenticates its client
+    certificate: Option<T>,
     client_key_exchange: T,
+    /// The client's CertificateVerify, when it signs one
+    certificate_verify: Option<T>,
     finished: T,
     master: T,
 }
 
 fn client_handshake(server: AgentName, kx: Kx12, ems: bool) -> ClientHandshake {
+    client_handshake_auth(server, kx, ems, ClientAuth12::None)
+}
+
+/// [`client_handshake`] with the authentication of the client `auth`.
+fn client_handshake_auth(
+    server: AgentName,
+    kx: Kx12,
+    ems: bool,
+    auth: ClientAuth12,
+) -> ClientHandshake {
     let suite = kx.suite_term();
     let client_hello = client_hello(kx, ems);
     let ske = server_message_bytes(server, HandshakeType::ServerKeyExchange);
@@ -295,10 +390,24 @@ fn client_handshake(server: AgentName, kx: Kx12, ems: bool) -> ClientHandshake {
             &server_message(server, HandshakeType::ServerKeyExchange),
         );
     }
+    if auth != ClientAuth12::None {
+        transcript = append(
+            &transcript,
+            &server_message(server, HandshakeType::CertificateRequest),
+        );
+    }
     transcript = append(
         &transcript,
         &server_message(server, HandshakeType::ServerHelloDone),
     );
+    let certificate = match auth {
+        ClientAuth12::None => None,
+        ClientAuth12::Signed(identity, _) => Some(certificate_of(identity)),
+        ClientAuth12::Empty => Some(term! { fn_certificate(fn_new_certificates) }),
+    };
+    if let Some(certificate) = &certificate {
+        transcript = append(&transcript, certificate);
+    }
 
     let (body, premaster) = match kx {
         Kx12::Ecdhe | Kx12::EcdhAnon => (
@@ -319,6 +428,24 @@ fn client_handshake(server: AgentName, kx: Kx12, ems: bool) -> ClientHandshake {
     };
     let client_key_exchange = term! { fn_client_key_exchange((@body)) };
     let session = append(&transcript, &client_key_exchange);
+    // RFC 5246 §7.4.8: the messages up to the ClientKeyExchange, signed
+    let certificate_verify = match auth {
+        ClientAuth12::Signed(identity, scheme) => {
+            let scheme = scheme_term(scheme);
+            let id = identity_term(identity);
+            Some(term! {
+                fn_certificate_verify(
+                    (@scheme),
+                    (fn_payload_u16((fn_sign((@scheme), (fn_key_of_id((@id))), (fn_certificate_verify_content12((@session)))))))
+                )
+            })
+        }
+        _ => None,
+    };
+    let finished_transcript = match &certificate_verify {
+        Some(cv) => append(&session, cv),
+        None => session.clone(),
+    };
 
     let client_random = term! { fn_new_random };
     let server_random = term! { (server, 0)/Random };
@@ -330,7 +457,8 @@ fn client_handshake(server: AgentName, kx: Kx12, ems: bool) -> ClientHandshake {
         &server_random,
         &suite,
     );
-    let verify_data = term! { fn_client_verify_data12((@master), (@session), (@suite)) };
+    let verify_data =
+        term! { fn_client_verify_data12((@master), (@finished_transcript), (@suite)) };
     let finished = protected_finished(
         &verify_data,
         &master,
@@ -341,7 +469,9 @@ fn client_handshake(server: AgentName, kx: Kx12, ems: bool) -> ClientHandshake {
     );
     ClientHandshake {
         client_hello,
+        certificate,
         client_key_exchange,
+        certificate_verify,
         finished,
         master,
     }
@@ -374,16 +504,35 @@ fn server_descriptor(server: AgentName, kx: Kx12) -> AgentDescriptor<TLSDescript
 /// extended master secret if `ems`. The handshake succeeds.
 #[must_use]
 pub fn client_attacker12_kx(server: AgentName, kx: Kx12, ems: bool) -> Trace<TLSProtocolTypes> {
-    let handshake = client_handshake(server, kx, ems);
+    client_attacker12_auth(server, kx, ems, ClientAuth12::None)
+}
+
+/// [`client_attacker12_kx`] whose client authenticates as `auth` says; the PUT server requests a
+/// certificate (`client_authentication`) unless `auth` is [`ClientAuth12::None`].
+#[must_use]
+pub fn client_attacker12_auth(
+    server: AgentName,
+    kx: Kx12,
+    ems: bool,
+    auth: ClientAuth12,
+) -> Trace<TLSProtocolTypes> {
+    let handshake = client_handshake_auth(server, kx, ems, auth);
+    let mut descriptor = server_descriptor(server, kx);
+    descriptor.protocol_config.client_authentication = auth != ClientAuth12::None;
+    let mut steps = vec![input(server, handshake.client_hello)];
+    if let Some(certificate) = handshake.certificate {
+        steps.push(input(server, certificate));
+    }
+    steps.push(input(server, handshake.client_key_exchange));
+    if let Some(certificate_verify) = handshake.certificate_verify {
+        steps.push(input(server, certificate_verify));
+    }
+    steps.push(input(server, term! { fn_change_cipher_spec }));
+    steps.push(input(server, handshake.finished));
     Trace {
         prior_traces: vec![],
-        descriptors: vec![server_descriptor(server, kx)],
-        steps: vec![
-            input(server, handshake.client_hello),
-            input(server, handshake.client_key_exchange),
-            input(server, term! { fn_change_cipher_spec }),
-            input(server, handshake.finished),
-        ],
+        descriptors: vec![descriptor],
+        steps,
         ..Default::default()
     }
 }
@@ -457,6 +606,20 @@ pub fn client_attacker12_resume(
 /// succeeds.
 #[must_use]
 pub fn server_attacker12_kx(client: AgentName, kx: Kx12, ems: bool) -> Trace<TLSProtocolTypes> {
+    server_attacker12_auth(client, kx, ems, None)
+}
+
+/// [`server_attacker12_kx`] whose server requests a certificate of the PUT client with
+/// `auth.request`, after its ServerKeyExchange (RFC 5246 §7.3); the client answers with its
+/// Certificate, and its CertificateVerify if `auth.client_signs` (its configuration holds a
+/// credential then: `client_authentication`).
+#[must_use]
+pub fn server_attacker12_auth(
+    client: AgentName,
+    kx: Kx12,
+    ems: bool,
+    auth: Option<ServerAuth12>,
+) -> Trace<TLSProtocolTypes> {
     let suite = kx.suite_term();
     let client_hello = term! { (client, 0)[Some(TlsQueryMatcher::Handshake(Some(HandshakeType::ClientHello)))]/Message };
     let client_key_exchange = term! { (client, 0)[Some(TlsQueryMatcher::Handshake(Some(HandshakeType::ClientKeyExchange)))]/Message };
@@ -530,7 +693,14 @@ pub fn server_attacker12_kx(client: AgentName, kx: Kx12, ems: bool) -> Trace<TLS
     if let Some(ske) = &server_key_exchange {
         transcript = append(&transcript, ske);
     }
+    if let Some(auth) = &auth {
+        transcript = append(&transcript, &auth.request);
+    }
     transcript = append(&transcript, &term! { fn_server_hello_done });
+    if auth.is_some() {
+        let certificate = term! { (client, 0)[Some(TlsQueryMatcher::Handshake(Some(HandshakeType::Certificate)))]/Message };
+        transcript = append(&transcript, &certificate);
+    }
     let session = append(&transcript, &client_key_exchange);
 
     let master = master_secret(
@@ -548,7 +718,16 @@ pub fn server_attacker12_kx(client: AgentName, kx: Kx12, ems: bool) -> Trace<TLS
             fn_seq_0
         )
     };
-    let finished_transcript = append(&session, &client_finished);
+    let verified = match &auth {
+        Some(ServerAuth12 {
+            client_signs: true, ..
+        }) => {
+            let certificate_verify = term! { (client, 0)[Some(TlsQueryMatcher::Handshake(Some(HandshakeType::CertificateVerify)))]/Message };
+            append(&session, &certificate_verify)
+        }
+        _ => session.clone(),
+    };
+    let finished_transcript = append(&verified, &client_finished);
     let verify_data =
         term! { fn_server_verify_data12((@master), (@finished_transcript), (@suite)) };
     let finished = protected_finished(
@@ -562,12 +741,17 @@ pub fn server_attacker12_kx(client: AgentName, kx: Kx12, ems: bool) -> Trace<TLS
 
     let mut descriptor = TLSDescriptorConfig::new_client(client, TLSVersion::V1_2);
     kx.configure(&mut descriptor.protocol_config, false);
+    descriptor.protocol_config.client_authentication =
+        auth.as_ref().is_some_and(|a| a.client_signs);
     let mut steps = vec![OutputAction::new_step(client), input(client, server_hello)];
     if kx.certificate() {
         steps.push(input(client, certificate));
     }
     if let Some(ske) = server_key_exchange {
         steps.push(input(client, ske));
+    }
+    if let Some(auth) = auth {
+        steps.push(input(client, auth.request));
     }
     steps.push(input(client, term! { fn_server_hello_done }));
     // the client's ClientKeyExchange, ChangeCipherSpec and Finished
