@@ -146,6 +146,49 @@ const ORACLE_FINDINGS: &[Finding] = &[
     },
 ];
 
+/// A seed whose outcome on a library, on the versions `from..until` (`until` excluded), is not the
+/// same from one run to the next: the outcomes a run has, as measured.
+struct Unstable {
+    seed: &'static str,
+    library: &'static str,
+    from: [u32; 3],
+    until: [u32; 3],
+    outcomes: &'static [&'static str],
+}
+
+/// The seeds whose outcome varies between two runs on a PUT.
+///
+/// `seed_client_attacker_records_invalid_inner_type` protects the client's Finished with the inner
+/// type 0 and zero padding: the last non-zero byte of the plaintext, the content type a receiver
+/// reads (RFC 9846 §5.4), is the last byte of its verify_data. A PUT whose handshakes do not repeat
+/// (wolfSSL 4.3.0: no deterministic time, `XTIME` is set from 4.4.0 to 5.2.0 only; the reseed
+/// changes nothing) reads another type each run: 22 (handshake: the Finished a byte short, a
+/// pending fragment, the trace ends without success), 21 (an alert of the wrong size), 23
+/// (application data before the Finished), any other byte (unknown). Measured on 4.3.0, 500 runs
+/// with and without the oracle, each outcome with the byte it read (the same on 8fccd337, before
+/// the X.509 terms); 4.4.0, 5.1.0, 5.3.0, 5.4.0, 5.5.2, 5.7.2, 5.8.0 and 5.8.4 read the same byte
+/// at each of 200 runs.
+const UNSTABLE: &[Unstable] = &[Unstable {
+    seed: "seed_client_attacker_records_invalid_inner_type",
+    library: "wolfssl",
+    from: [4, 3, 0],
+    until: [4, 4, 0],
+    outcomes: &[
+        "error in PUT : unknown type in record hdr",
+        "error in PUT : Buffer error, output too small or input too big",
+        "error in PUT : Out of order message, fatal",
+        "Ok(successful=false)",
+    ],
+}];
+
+/// The outcome of a run, as [`Unstable::outcomes`] names it.
+fn outcome_of(result: &Result<Ctx, Error>) -> String {
+    match result {
+        Ok(ctx) => format!("Ok(successful={})", ctx.agents_successful()),
+        Err(e) => e.to_string(),
+    }
+}
+
 /// Every seed of the default and extra corpora: no violation, and the same outcome as without the
 /// oracle (how far the trace runs, whether its agents succeed); on the seeds of
 /// `ORACLE_FINDINGS`, the violation of the deviation.
@@ -157,6 +200,11 @@ fn the_seeds_violate_nothing(put: &str) {
     traces.extend(create_extra_corpus(factory));
     let (library_name, version) = library(put);
     for (trace, name) in traces {
+        // a run first, whose outcome is not compared: the two runs below find the PUT's
+        // process-wide state as the trace leaves it (LibreSSL keeps the result of each signature
+        // it verified, `x509_issuer_cache`: the first failed verification of a certificate adds
+        // `EVP lib` to the error queue, the next ones read the cache and do not)
+        let _ = (&runner).execute_config(&trace, without_oracle(), &mut 0);
         let mut until_off = 0;
         let off = (&runner).execute_config(&trace, without_oracle(), &mut until_off);
         let mut until_on = 0;
@@ -179,6 +227,22 @@ fn the_seeds_violate_nothing(put: &str) {
         }
         if let Err(Error::SecurityClaim(violation)) = &on {
             panic!("{put} {name}: the oracle reports '{violation}'");
+        }
+        if let Some(Unstable { outcomes, .. }) = UNSTABLE.iter().find(|u| {
+            name.ends_with(u.seed)
+                && u.library == library_name
+                && version.as_slice() >= &u.from[..]
+                && version.as_slice() < &u.until[..]
+        }) {
+            // each run has one of the outcomes measured, not necessarily the same
+            for (run, result) in [("without", &off), ("with", &on)] {
+                let outcome = outcome_of(result);
+                assert!(
+                    outcomes.contains(&outcome.as_str()),
+                    "{put} {name}: '{outcome}' {run} the oracle, none of {outcomes:?}"
+                );
+            }
+            continue;
         }
         assert_eq!(until_on, until_off, "{put} {name}: ran to another step");
         match (off, on) {

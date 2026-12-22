@@ -47,6 +47,7 @@ use crate::tls::rustls::msgs::handshake::{
 use crate::tls::rustls::msgs::heartbeat::HeartbeatPayload;
 use crate::tls::rustls::msgs::message::{try_read_bytes, Message, MessagePayload, OpaqueMessage};
 use crate::tls::rustls::msgs::{self};
+use crate::tls::rustls::x509::*;
 use crate::tls::violation::TlsSecurityViolationPolicy;
 use crate::tls::TLS_SIGNATURE;
 
@@ -325,9 +326,52 @@ impl OpaqueProtocolMessage<TLSProtocolTypes> for OpaqueMessage {
 }
 
 atom_extract_knowledge!(TLSProtocolTypes, CertReqExtension);
-atom_extract_knowledge!(TLSProtocolTypes, CertificateEntry);
+/// A CertificateEntry, and the certificate it holds when the X.509 terms read it: the attacker can
+/// mutate the certificate a PUT sent (`crate::tls::fn_impl::fn_x509`).
+impl Extractable<TLSProtocolTypes> for CertificateEntry {
+    fn extract_knowledge<'a>(
+        &'a self,
+        knowledges: &mut Vec<Knowledge<'a, TLSProtocolTypes>>,
+        matcher: Option<TlsQueryMatcher>,
+        source: &'a Source,
+    ) -> Result<(), Error> {
+        knowledges.push(Knowledge {
+            source,
+            matcher,
+            data: self,
+        });
+        if let Some(x509) = &self.x509 {
+            knowledges.push(Knowledge {
+                source,
+                matcher,
+                data: x509,
+            });
+        }
+        Ok(())
+    }
+}
 atom_extract_knowledge!(TLSProtocolTypes, CertificateExtension);
-atom_extract_knowledge!(TLSProtocolTypes, CertificatePayloadTLS13);
+/// A TLS 1.3 Certificate: itself, and each of its entries (with the certificate each holds,
+/// [`CertificateEntry`]). Its other fields (the context, the list) stay inside it: the knowledge of
+/// the types queried before (`PayloadU8`…) does not move.
+impl Extractable<TLSProtocolTypes> for CertificatePayloadTLS13 {
+    fn extract_knowledge<'a>(
+        &'a self,
+        knowledges: &mut Vec<Knowledge<'a, TLSProtocolTypes>>,
+        matcher: Option<TlsQueryMatcher>,
+        source: &'a Source,
+    ) -> Result<(), Error> {
+        knowledges.push(Knowledge {
+            source,
+            matcher,
+            data: self,
+        });
+        for entry in &self.entries.0 {
+            entry.extract_knowledge(knowledges, matcher, source)?;
+        }
+        Ok(())
+    }
+}
 atom_extract_knowledge!(TLSProtocolTypes, CertificateRequestPayload);
 atom_extract_knowledge!(TLSProtocolTypes, CertificateRequestPayloadTLS13);
 atom_extract_knowledge!(TLSProtocolTypes, CertificateStatus);
@@ -351,6 +395,25 @@ atom_extract_knowledge!(TLSProtocolTypes, KeyShareIndex);
 atom_extract_knowledge!(TLSProtocolTypes, PreMasterSecret12);
 atom_extract_knowledge!(TLSProtocolTypes, PrivateKeyDer);
 atom_extract_knowledge!(TLSProtocolTypes, PublicKeyDer);
+atom_extract_knowledge!(TLSProtocolTypes, X509Certificate);
+atom_extract_knowledge!(TLSProtocolTypes, X509Tbs);
+atom_extract_knowledge!(TLSProtocolTypes, X509Version);
+atom_extract_knowledge!(TLSProtocolTypes, X509Integer);
+atom_extract_knowledge!(TLSProtocolTypes, X509AlgorithmId);
+atom_extract_knowledge!(TLSProtocolTypes, X509Params);
+atom_extract_knowledge!(TLSProtocolTypes, X509Oid);
+atom_extract_knowledge!(TLSProtocolTypes, X509Name);
+atom_extract_knowledge!(TLSProtocolTypes, X509Rdn);
+atom_extract_knowledge!(TLSProtocolTypes, X509Attribute);
+atom_extract_knowledge!(TLSProtocolTypes, X509String);
+atom_extract_knowledge!(TLSProtocolTypes, X509Tag);
+atom_extract_knowledge!(TLSProtocolTypes, X509Time);
+atom_extract_knowledge!(TLSProtocolTypes, X509Validity);
+atom_extract_knowledge!(TLSProtocolTypes, X509Extension);
+atom_extract_knowledge!(TLSProtocolTypes, X509Criticality);
+atom_extract_knowledge!(TLSProtocolTypes, X509ExtValue);
+atom_extract_knowledge!(TLSProtocolTypes, X509GeneralName);
+atom_extract_knowledge!(TLSProtocolTypes, X509KeyUsage);
 atom_extract_knowledge!(TLSProtocolTypes, MasterSecret12);
 atom_extract_knowledge!(TLSProtocolTypes, DhParams);
 atom_extract_knowledge!(TLSProtocolTypes, RsaPadding);

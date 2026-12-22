@@ -78,8 +78,11 @@ master secret): the attacker could only relay their messages.
    exchange: the attacker ran one with each of them; legitimate only if each one that completed and
    required its peer to authenticate holds a certificate the attacker can authenticate as.
 3. **Authentication**, for every completed handshake whose agent requires its peer to authenticate:
-   it holds a certificate of its peer (or resumed a session), one it trusts, and if the attacker cannot
-   authenticate as that identity, a partner holding that identity talked to it. An anonymous suite
+   it holds a certificate of its peer (or resumed a session), one it trusts or one that a certificate
+   it trusts issued (its signature verifies with the trusted key, `x509::issued_by`: the certificates
+   the attacker builds with [the X.509 terms](./x509); the rest of path validation, RFC 5280 §6, is
+   the PUT's), and if the attacker cannot authenticate as that identity (it holds no key of the
+   certificate's public key), a partner holding that identity talked to it. An anonymous suite
    (DH_anon, ECDH_anon: no certificate, RFC 5246 §7.4.2) that the agent's list of TLS 1.2 suites holds
    needs none; one its list does not hold (the library's default, which the oracle does not know) is
    checked as any other. A server whose client certificate is optional (`client_certificate_policy`

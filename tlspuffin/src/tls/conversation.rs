@@ -615,6 +615,7 @@ mod tests {
     use crate::protocol::TLSVersion;
     use crate::static_certs::{ALICE_CERT, BOB_CERT, EVE_CERT};
     use crate::tls::rustls::msgs::enums::NamedGroup;
+    use crate::tls::rustls::x509;
     use crate::tls::violation::{check, TlsFacts};
 
     const V13: ClaimTLSVersion = ClaimTLSVersion::CLAIM_TLS_VERSION_V1_3;
@@ -1032,6 +1033,139 @@ mod tests {
             check(&[client.done(anonymous)], &TlsFacts::unknown_trace()),
             Some("Authentication bypass")
         );
+    }
+
+    /// A certificate the attacker built (`fn_x509_*`): accepted legitimately when a certificate the
+    /// agent trusts issued it (its key signed it) and the attacker holds the key it certifies; a
+    /// bypass when no trusted key signed it, or when it certifies a key the attacker lacks.
+    #[test]
+    fn a_certificate_a_trusted_identity_issued() {
+        use crate::tls::fn_impl::*;
+        use crate::tls::rustls::msgs::enums::{Identity, SignatureScheme};
+        // a leaf of the key of `holder`, which names `issuer` and is signed by the key of `signer`
+        let leaf = |holder: Identity, issuer: Identity, signer: Identity| -> Vec<u8> {
+            let scheme = match signer {
+                Identity::EcdsaP384 => SignatureScheme::ECDSA_NISTP384_SHA384,
+                Identity::RandomEc => SignatureScheme::ECDSA_NISTP256_SHA256,
+                Identity::Ed25519 => SignatureScheme::ED25519,
+                Identity::RsaPss => SignatureScheme::RSA_PSS_PSS_SHA256,
+                _ => SignatureScheme::RSA_PKCS1_SHA256,
+            };
+            let alg = fn_x509_alg_of_scheme(&scheme).unwrap();
+            let tbs = fn_x509_tbs(
+                &fn_x509_version_v3().unwrap(),
+                &fn_x509_integer_of(&7).unwrap(),
+                &alg,
+                &fn_x509_name_of_id(&issuer).unwrap(),
+                &fn_x509_validity_of_id(&issuer).unwrap(),
+                &fn_x509_name_of_id(&holder).unwrap(),
+                &fn_pk_of_id(&holder).unwrap(),
+                &fn_x509_extensions_new().unwrap(),
+            )
+            .unwrap();
+            let key = fn_key_of_id(&signer).unwrap();
+            let signature =
+                fn_sign_certificate(&scheme, &key, &fn_x509_tbs_bytes(&tbs).unwrap()).unwrap();
+            fn_x509_der(&fn_x509_certificate(&tbs, &alg, &signature).unwrap()).unwrap()
+        };
+        let (client, _) = agents();
+        let accepts = |certificate: Vec<u8>, facts: &TlsFacts| {
+            let mut d = done(AgentType::Client, 10);
+            d.peer_certificate = Some(certificate);
+            check(&[client.done(d)], facts)
+        };
+        let bypass = Some("Authentication bypass");
+        let alice = TlsFacts {
+            corrupted: vec![ALICE_CERT.1],
+            ..TlsFacts::default()
+        };
+        let p384 = || {
+            crate::identities::files_of(Identity::EcdsaP384)
+                .unwrap()
+                .certificate
+                .1
+        };
+        // Alice's key, issued by ecdsa-p384, which the client trusts
+        let issued = leaf(Identity::Alice, Identity::EcdsaP384, Identity::EcdsaP384);
+        assert!(x509::issued_by(&issued, p384()));
+        assert_eq!(accepts(issued.clone(), &alice), None);
+        assert_eq!(accepts(issued.clone(), &TlsFacts::unknown_trace()), None);
+        // the attacker holds the issuer's key only: it cannot sign as Alice
+        let issuer_only = TlsFacts {
+            corrupted: vec![p384()],
+            ..TlsFacts::default()
+        };
+        assert_eq!(accepts(issued.clone(), &issuer_only), bypass);
+        assert_eq!(accepts(issued, &TlsFacts::default()), bypass);
+        // named ecdsa-p384 but signed by Bob's key: no trusted key signed it
+        let forged = leaf(Identity::Alice, Identity::EcdsaP384, Identity::Bob);
+        assert!(!x509::issued_by(&forged, p384()));
+        assert_eq!(accepts(forged, &TlsFacts::unknown_trace()), bypass);
+        // issued by random_ec, which the client does not trust
+        let untrusted = leaf(Identity::Alice, Identity::RandomEc, Identity::RandomEc);
+        assert_eq!(accepts(untrusted, &TlsFacts::unknown_trace()), bypass);
+        // Eve's key, issued by a trusted identity: the attacker cannot sign as Eve
+        let eve = leaf(Identity::Eve, Identity::EcdsaP384, Identity::EcdsaP384);
+        assert_eq!(accepts(eve, &TlsFacts::unknown_trace()), bypass);
+        // bytes that are no certificate
+        assert_eq!(
+            accepts(vec![0x30, 0x00], &TlsFacts::unknown_trace()),
+            bypass
+        );
+
+        // a server that requires a certificate, of a client it does not hold the partner of:
+        // Bob's key, issued by Ed25519 and by RSASSA-PSS (its parameters), which it trusts
+        // (and the same whether the certificate of the client is required or optional)
+        let bob = TlsFacts {
+            corrupted: vec![BOB_CERT.1],
+            ..TlsFacts::default()
+        };
+        for policy in [
+            ClientCertificatePolicy::Required,
+            ClientCertificatePolicy::Optional,
+        ] {
+            let server = Agent::with(
+                AgentName::first().next(),
+                TLSDescriptorConfig {
+                    client_authentication: true,
+                    client_certificate_policy: policy,
+                    ..config(AgentType::Server)
+                },
+            );
+            let server_accepts = |certificate: Vec<u8>, facts: &TlsFacts| {
+                let mut d = done(AgentType::Server, 10);
+                d.peer_certificate = Some(certificate);
+                d.peer_signature_scheme = Some(0x0804);
+                check(&[server.done(d)], facts)
+            };
+            assert_eq!(
+                server_accepts(BOB_CERT.1.to_vec(), &bob),
+                None,
+                "{policy:?}"
+            );
+            for issuer in [Identity::Ed25519, Identity::RsaPss] {
+                let anchor = crate::identities::files_of(issuer).unwrap().certificate.1;
+                let issued = leaf(Identity::Bob, issuer, issuer);
+                assert!(x509::issued_by(&issued, anchor), "{issuer:?}");
+                assert_eq!(
+                    server_accepts(issued.clone(), &bob),
+                    None,
+                    "{issuer:?} {policy:?}"
+                );
+                assert_eq!(
+                    server_accepts(issued, &TlsFacts::default()),
+                    bypass,
+                    "{issuer:?} {policy:?}"
+                );
+            }
+            // issued by Alice, which the server does not trust
+            let untrusted = leaf(Identity::Bob, Identity::Alice, Identity::Alice);
+            assert_eq!(
+                server_accepts(untrusted, &TlsFacts::unknown_trace()),
+                bypass,
+                "{policy:?}"
+            );
+        }
     }
 
     #[test]

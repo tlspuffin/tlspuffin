@@ -52,6 +52,9 @@ leaves it out of the store and logs it.
   `fn_private_key_of_bytes`, `fn_public_key_of_bytes` (any bytes, a certificate, as a key) and
   `fn_bytes_of_private_key`, `fn_bytes_of_public_key` (a key as bytes, in a Certificate message
   say) keep the substitutions between them; bit-level mutations on a key ignore its type.
+- The fields of an identity's certificate (`fn_x509_name_of_id`, `fn_x509_serial_of_id`,
+  `fn_x509_validity_of_id`, `fn_x509_extensions_of_id`, `fn_x509_ski_of_id`) build certificates
+  field by field, issued by an identity: see [the X.509 terms](./x509).
 - `fn_sign(scheme, key, data)` signs with every scheme of `crypto_tables::SCHEMES` (see
   [the cryptography of the mapper](./mapper-crypto)); an ECDSA signature takes the curve of its
   key and the hash of its scheme, so that a term can sign over P-384 under `ecdsa_secp256r1_sha256`

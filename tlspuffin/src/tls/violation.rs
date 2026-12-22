@@ -14,9 +14,10 @@
 //!    point both claimed. With the same randoms but another key exchange, the attacker was the peer
 //!    of both: legitimate only if it could authenticate as the peer each of them required.
 //! 3. **Authentication**: a completed handshake whose agent requires its peer to authenticate holds
-//!    a certificate it trusts (a server whose client certificate is optional may hold none, RFC
-//!    5246 §7.4.6); and if the attacker cannot sign as that identity (no symbol of the trace gives
-//!    its key, see [`TlsFacts`]), a partner holding that identity talked to it.
+//!    a certificate it trusts, or one that a certificate it trusts issued (signed with its key:
+//!    [`x509::issued_by`]); a server whose client certificate is optional may hold none (RFC 5246
+//!    §7.4.6); and if the attacker cannot sign with the key of that certificate (no symbol of the
+//!    trace gives it, see [`TlsFacts`]), a partner holding that identity talked to it.
 //! 4. **Alerts**: no handshake completes after a fatal or closure alert of its connection, and the
 //!    levels of the alerts sent follow the RFC ([`crate::tls::alert_oracle`]).
 //!
@@ -35,14 +36,15 @@ use security_claims::ClaimTLSVersion;
 use crate::claims::TlsClaim;
 use crate::config::probes::{session_probe, Scope};
 use crate::identities::{
-    certificate_of_key_symbol, certificates_of_key_of_identity, short_name, KEY_OF_IDENTITY_SYMBOL,
-    KEY_SYMBOLS,
+    certificate_of_key_symbol, certificates_of_key_of_identity, public_key_of, short_name,
+    KEY_OF_IDENTITY_SYMBOL, KEY_SYMBOLS,
 };
 use crate::protocol::{AgentType, TLSProtocolTypes};
 use crate::psks::{psks_of_key_of_id, PSK_KEY_OF_ID_SYMBOL};
 use crate::tls::conversation::{first_disagreement, relation, sessions, Relation, Session};
 use crate::tls::rustls::msgs::enums::{CipherSuite, NamedGroup, PskId};
 use crate::tls::rustls::tls12::record::TRUNCATED_MAC_LEN;
+use crate::tls::rustls::x509;
 
 /// What the policy knows of the trace of an execution: the certificates of the identities whose
 /// private key a term of the trace (prior traces included) produces, the identities the attacker
@@ -134,10 +136,15 @@ impl TlsFacts {
         }
     }
 
-    /// Whether the attacker can authenticate as the holder of `certificate`.
+    /// Whether the attacker can authenticate as the holder of `certificate`: it is the certificate
+    /// of an identity whose key the attacker holds, or another certificate of that key (a
+    /// certificate the attacker built, `fn_x509_*`, with `fn_pk_of_id` of that identity).
     #[must_use]
     pub fn is_corrupted(&self, certificate: &[u8]) -> bool {
-        self.corrupted.iter().any(|c| *c == certificate)
+        let key = public_key_of(certificate);
+        self.corrupted
+            .iter()
+            .any(|c| *c == certificate || (key.is_some() && public_key_of(c) == key))
     }
 
     /// Whether the attacker holds the external PSK `id`.
@@ -455,10 +462,14 @@ fn authentication(
         }
         return None;
     }
+    // a certificate it trusts, or one a certificate it trusts issued (its key signed it: a
+    // certificate the attacker built with the key of a trusted identity, `fn_x509_*`). Whether the
+    // agent should have accepted that certificate (its extensions, its validity) is not checked
+    // here: X.509 path validation (RFC 5280 §6) is not this policy's
     if !expectations
         .trusted_certificates
         .iter()
-        .any(|trusted| *trusted == certificate.as_slice())
+        .any(|trusted| *trusted == certificate.as_slice() || x509::issued_by(&certificate, trusted))
     {
         error!(
             "matching conversation: {} accepted a peer certificate it does not trust",

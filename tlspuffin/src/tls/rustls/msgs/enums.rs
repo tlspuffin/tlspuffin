@@ -820,7 +820,10 @@ enum_builder! {
         SM2SIG_SM3 => 0x0708,
         RSA_PKCS1_SHA256_LEGACY => 0x0420,
         RSA_PKCS1_SHA384_LEGACY => 0x0520,
-        RSA_PKCS1_SHA512_LEGACY => 0x0620
+        RSA_PKCS1_SHA512_LEGACY => 0x0620,
+        // TLS 1.2 (hash md5(1), signature rsa(1), RFC 5246 §7.4.1.4.1): the mapper signs a
+        // certificate with it only (`fn_sign_certificate`)
+        RSA_PKCS1_MD5 => 0x0101
     }
 }
 

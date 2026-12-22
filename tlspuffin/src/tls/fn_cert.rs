@@ -218,10 +218,10 @@ pub fn fn_certificate_entry_extensions(
     cert: &Vec<u8>,
     extensions: &CertificateExtensions,
 ) -> Result<CertificateEntry, FnError> {
-    Ok(CertificateEntry {
-        cert: Certificate(cert.clone()),
-        exts: extensions.clone(),
-    })
+    Ok(CertificateEntry::with_extensions(
+        Certificate(cert.clone()),
+        extensions.clone(),
+    ))
 }
 
 pub fn fn_certificate_from_vec_u8(cert: &Vec<u8>) -> Result<Certificate, FnError> {
