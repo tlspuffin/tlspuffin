@@ -446,29 +446,10 @@ impl Codec for X509Tbs {
         let issuer = X509Name::read(&mut r)?;
         let validity = X509Validity::read(&mut r)?;
         let subject = X509Name::read(&mut r)?;
-        let spki = der::read_whole(&mut r)?;
-        if spki.first() != Some(&tag::SEQUENCE) {
-            return None;
-        }
-        let spki = PublicKeyDer(spki.to_vec());
-        let optional = |r: &mut Reader, t: u8| -> Option<Option<Vec<u8>>> {
-            if der::peek_tag(r) != Some(t) {
-                return Some(None);
-            }
-            der::read(r).map(|(_, content)| Some(content.to_vec()))
-        };
-        let issuer_unique_id = optional(&mut r, tag::context_primitive(1))?;
-        let subject_unique_id = optional(&mut r, tag::context_primitive(2))?;
-        let extensions = match optional(&mut r, tag::context_constructed(3))? {
-            None => None,
-            Some(explicit) => {
-                let (tag::SEQUENCE, list, []) = der::split(&explicit)? else {
-                    return None;
-                };
-                Some(read_all::<Vec<X509Extension>>(list)?)
-            }
-        };
-        (!r.any_left()).then_some(Self {
+        let rest = r.rest();
+        let (spki, issuer_unique_id, subject_unique_id, extensions) =
+            read_tbs_end(rest).unwrap_or_else(|| (PublicKeyDer(rest.to_vec()), None, None, None));
+        Some(Self {
             version,
             serial,
             signature,
@@ -481,6 +462,45 @@ impl Codec for X509Tbs {
             extensions,
         })
     }
+}
+
+/// The end of a TBSCertificate, after its subject: the SubjectPublicKeyInfo (one SEQUENCE), the
+/// unique identifiers and the extensions. `None` if they do not read: the TBS then keeps the bytes
+/// as its SubjectPublicKeyInfo, which encodes them back as they are (a key of any bytes, from
+/// `fn_public_key_of_bytes`, reads back so).
+#[allow(clippy::type_complexity)]
+fn read_tbs_end(
+    bytes: &[u8],
+) -> Option<(
+    PublicKeyDer,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<Vec<X509Extension>>,
+)> {
+    let mut r = Reader::init(bytes);
+    let spki = der::read_whole(&mut r)?;
+    if spki.first() != Some(&tag::SEQUENCE) {
+        return None;
+    }
+    let spki = PublicKeyDer(spki.to_vec());
+    let optional = |r: &mut Reader, t: u8| -> Option<Option<Vec<u8>>> {
+        if der::peek_tag(r) != Some(t) {
+            return Some(None);
+        }
+        der::read(r).map(|(_, content)| Some(content.to_vec()))
+    };
+    let issuer_unique_id = optional(&mut r, tag::context_primitive(1))?;
+    let subject_unique_id = optional(&mut r, tag::context_primitive(2))?;
+    let extensions = match optional(&mut r, tag::context_constructed(3))? {
+        None => None,
+        Some(explicit) => {
+            let (tag::SEQUENCE, list, []) = der::split(&explicit)? else {
+                return None;
+            };
+            Some(read_all::<Vec<X509Extension>>(list)?)
+        }
+    };
+    (!r.any_left()).then_some((spki, issuer_unique_id, subject_unique_id, extensions))
 }
 
 /// A Certificate (RFC 5280 §4.1): the TBSCertificate, the algorithm of its signature and the

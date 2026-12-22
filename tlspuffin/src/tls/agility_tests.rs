@@ -343,7 +343,9 @@ fn keys_have_their_own_types() {
         [
             "fn_cert_public_key",
             "fn_pk_of_id",
-            "fn_public_key_of_bytes"
+            "fn_public_key_of_bytes",
+            // the SubjectPublicKeyInfo of an X.509 TBSCertificate
+            "fn_x509_spki_of"
         ]
     );
 

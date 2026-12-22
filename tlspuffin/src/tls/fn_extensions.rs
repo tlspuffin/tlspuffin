@@ -384,6 +384,13 @@ pub fn fn_sig_scheme_rsa_pkcs1_sha1() -> Result<SignatureScheme, FnError> {
     Ok(SignatureScheme::RSA_PKCS1_SHA1)
 }
 
+/// RSASSA-PKCS1-v1_5 with MD5 (0x0101 of TLS 1.2, RFC 5246 §7.4.1.4.1): `md5WithRSAEncryption`
+/// for [`fn_sign_certificate`](super::fn_sign_certificate), which RFC 9846 §4.5.1.3 requires a
+/// receiver to refuse; [`fn_sign`](super::fn_sign) does not sign with it.
+pub fn fn_sig_scheme_rsa_pkcs1_md5() -> Result<SignatureScheme, FnError> {
+    Ok(SignatureScheme::RSA_PKCS1_MD5)
+}
+
 pub fn fn_sig_scheme_ecdsa_sha1() -> Result<SignatureScheme, FnError> {
     Ok(SignatureScheme::ECDSA_SHA1_Legacy)
 }

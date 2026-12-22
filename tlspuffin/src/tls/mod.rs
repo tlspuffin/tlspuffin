@@ -55,6 +55,7 @@ pub mod fn_impl {
     pub mod fn_record;
     pub mod fn_transcript;
     pub mod fn_utils;
+    pub mod fn_x509;
 
     pub use fn_cert::*;
     pub use fn_constants::*;
@@ -67,6 +68,7 @@ pub mod fn_impl {
     pub use fn_record::*;
     pub use fn_transcript::*;
     pub use fn_utils::*;
+    pub use fn_x509::*;
 }
 
 impl From<rustls::error::Error> for Error {
@@ -262,6 +264,7 @@ define_signature!(
     fn_sig_scheme_rsa_pkcs1_sha384_legacy
     fn_sig_scheme_rsa_pkcs1_sha512_legacy
     fn_sig_scheme_rsa_pkcs1_sha1
+    fn_sig_scheme_rsa_pkcs1_md5 // a certificate signed with MD5 (fn_sign_certificate only)
     fn_sig_scheme_ecdsa_sha1
     fn_signature_algorithm_extension
     fn_signature_algorithm_cert_req_extension
@@ -687,4 +690,147 @@ define_signature!(
     fn_rsa_pkcs1_signature_algorithm [no_mutate]
     fn_invalid_signature_algorithm
     fn_ecdsa_signature_algorithm [no_mutate]
+    // X.509 terms (fn_x509, RFC 5280 §4.1, §4.2): certificates field by field, signed by
+    // fn_sign_certificate; the lists encode as the concatenation of their elements, the value
+    // that holds them adds their SEQUENCE ([list])
+    fn_x509_certificate
+    fn_x509_tbs
+    fn_x509_tbs_v1
+    fn_x509_tbs_with_unique_ids [get] // the identifiers go inside the TBS
+    fn_x509_tbs_bytes
+    fn_x509_der
+    fn_x509_parse
+    fn_x509_of_certificate [opaque] // the certificate without the length of the message's field
+    fn_x509_leaf_of [opaque] // the first certificate of the list
+    fn_x509_leaf_of_message [opaque] // the first certificate of the message
+    fn_x509_tbs_of [get] // a field of the certificate
+    fn_x509_issuer_of [get] // a field of the TBSCertificate
+    fn_x509_subject_of [get] // a field of the TBSCertificate
+    fn_x509_spki_of [get] // a field of the TBSCertificate
+    fn_x509_serial_of [get] // a field of the TBSCertificate
+    fn_x509_extensions_of [get] // a field of the TBSCertificate
+    fn_x509_name_of_id [opaque] // from the certificate of the identity, not its code
+    fn_x509_serial_of_id [opaque] // idem
+    fn_x509_validity_of_id [opaque] // idem
+    fn_x509_extensions_of_id [opaque] // idem
+    fn_x509_ski_of_id [opaque] // idem
+    fn_x509_alg_of_scheme [opaque] // an OID and parameters, not the code point
+    fn_sign_certificate [opaque] // a signature
+    fn_x509_alg
+    fn_x509_params_absent
+    fn_x509_params_null
+    fn_x509_version_absent
+    fn_x509_version_v1
+    fn_x509_version_v2
+    fn_x509_version_v3
+    fn_x509_version_v4
+    fn_x509_integer
+    fn_x509_integer_of [opaque] // the minimal content of the INTEGER, not the u64
+    fn_x509_rdns_new [list]
+    fn_x509_rdns_append [list]
+    fn_x509_attributes_new [list]
+    fn_x509_attributes_append [list]
+    fn_x509_name
+    fn_x509_rdn
+    fn_x509_attribute
+    fn_x509_string
+    fn_distinguished_name_of_x509
+    fn_x509_tag_utf8_string
+    fn_x509_tag_printable_string
+    fn_x509_tag_ia5_string
+    fn_x509_tag_teletex_string
+    fn_x509_tag_bmp_string
+    fn_x509_tag_universal_string
+    fn_x509_tag_utc_time
+    fn_x509_tag_generalized_time
+    fn_x509_text_tlspuffin_leaf
+    fn_x509_text_localhost
+    fn_x509_text_loopback_ip
+    fn_x509_validity
+    fn_x509_time
+    fn_x509_time_identity_start
+    fn_x509_time_identity_end
+    fn_x509_time_past
+    fn_x509_time_far_future
+    fn_x509_extensions_new [list]
+    fn_x509_extensions_append [list]
+    fn_x509_extension
+    fn_x509_noncritical
+    fn_x509_critical
+    fn_x509_critical_false_explicit
+    fn_x509_ext_value
+    fn_x509_oids_new [list]
+    fn_x509_oids_append [list]
+    fn_x509_general_names_new [list]
+    fn_x509_general_names_append [list]
+    fn_x509_basic_constraints [get] // cA is a DER BOOLEAN, not the encoding of a bool
+    fn_x509_basic_constraints_no_path_len [opaque] // cA is a DER BOOLEAN, not the encoding of a bool
+    fn_x509_key_usage
+    fn_x509_ku_union [opaque] // the bits of both, in one minimal BIT STRING
+    fn_x509_ku_none
+    fn_x509_ku_digital_signature
+    fn_x509_ku_content_commitment
+    fn_x509_ku_key_encipherment
+    fn_x509_ku_data_encipherment
+    fn_x509_ku_key_agreement
+    fn_x509_ku_key_cert_sign
+    fn_x509_ku_crl_sign
+    fn_x509_ku_encipher_only
+    fn_x509_ku_decipher_only
+    fn_x509_ext_key_usage
+    fn_x509_general_names
+    fn_x509_gn_other_name
+    fn_x509_gn_email
+    fn_x509_gn_dns
+    fn_x509_gn_directory
+    fn_x509_gn_uri
+    fn_x509_gn_ip
+    fn_x509_gn_registered_id [opaque] // [8] IMPLICIT: the OID without its tag
+    fn_x509_ski
+    fn_x509_aki_key_id
+    fn_x509_aki_issuer_serial [get] // [2] IMPLICIT: the serial without its tag
+    fn_x509_name_constraints [opaque] // a SEQUENCE around each name
+    fn_x509_certificate_policies [opaque] // a SEQUENCE around each OID
+    fn_x509_policy_mappings [opaque] // a SEQUENCE around each pair
+    fn_x509_policy_constraints [opaque] // the INTEGERs in their tagged elements
+    fn_x509_inhibit_any_policy
+    fn_x509_crl_distribution_points
+    fn_x509_access_description
+    fn_x509_oid
+    fn_x509_oid_authority_key_identifier
+    fn_x509_oid_subject_key_identifier
+    fn_x509_oid_key_usage
+    fn_x509_oid_certificate_policies
+    fn_x509_oid_policy_mappings
+    fn_x509_oid_subject_alt_name
+    fn_x509_oid_issuer_alt_name
+    fn_x509_oid_subject_directory_attributes
+    fn_x509_oid_basic_constraints
+    fn_x509_oid_name_constraints
+    fn_x509_oid_policy_constraints
+    fn_x509_oid_ext_key_usage
+    fn_x509_oid_crl_distribution_points
+    fn_x509_oid_inhibit_any_policy
+    fn_x509_oid_freshest_crl
+    fn_x509_oid_authority_info_access
+    fn_x509_oid_subject_info_access
+    fn_x509_oid_common_name
+    fn_x509_oid_country
+    fn_x509_oid_organization
+    fn_x509_oid_organizational_unit
+    fn_x509_oid_locality
+    fn_x509_oid_state
+    fn_x509_oid_serial_number
+    fn_x509_oid_domain_component
+    fn_x509_oid_email_address
+    fn_x509_oid_kp_server_auth
+    fn_x509_oid_kp_client_auth
+    fn_x509_oid_kp_code_signing
+    fn_x509_oid_kp_email_protection
+    fn_x509_oid_kp_time_stamping
+    fn_x509_oid_kp_ocsp_signing
+    fn_x509_oid_any_extended_key_usage
+    fn_x509_oid_any_policy
+    fn_x509_oid_ad_ocsp
+    fn_x509_oid_ad_ca_issuers
 );
