@@ -20,6 +20,7 @@ use crate::tls::rustls::msgs::handshake::{Random, ServerExtensions, SessionID};
 use crate::tls::rustls::msgs::message::{Message, OpaqueMessage};
 use crate::tls::seeds_alert::*;
 use crate::tls::seeds_auth12::*;
+use crate::tls::seeds_chains::*;
 use crate::tls::seeds_credentials::*;
 use crate::tls::seeds_groups::*;
 use crate::tls::seeds_kx12::*;
@@ -330,6 +331,27 @@ pub fn create_corpus(
         seed_server_attacker12_rsa_ems_x509: put.supports("kx_rsa") && put.supports("extended_master_secret"),
         seed_successful12_x509: put.supports("tls12") && !put.supports("tls12_session_resumption"),
         seed_successful12_with_tickets_x509: put.supports("tls12") && put.supports("tls12_session_resumption"),
+        // Certificate chains (seeds_chains.rs): identities of the PKI presented with their
+        // intermediates, by the attacker as a server and as a client and by a PUT, to agents
+        // whose trust anchors, partial chains and depth decide
+        seed_server_attacker_chain: put.supports("tls13"),
+        seed_server_attacker_chain_deep: put.supports("tls13"),
+        seed_server_attacker_chain_unordered: put.supports("tls13") && !requires_ordered_chains(put),
+        seed_server_attacker_chain_with_root: put.supports("tls13"),
+        seed_server_attacker_chain_anchors: put.supports("tls13"),
+        seed_server_attacker_chain_partial: put.supports("tls13") && put.supports("partial_chain"),
+        seed_server_attacker12_chain: put.supports("tls12"),
+        seed_server_attacker12_chain_deep: put.supports("tls12"),
+        seed_client_attacker_auth_chain: put.supports("tls13") && put.supports("client_authentication_transcript_extraction"),
+        seed_client_attacker12_auth_chain: put.supports("tls12"),
+        seed_successful_chain: put.supports("tls13"),
+        seed_successful_chain_reversed: put.supports("tls13") && !requires_ordered_chains(put),
+        seed_successful_chain_with_root: put.supports("tls13"),
+        seed_successful_client_auth_chain: put.supports("tls13"),
+        seed_successful12_chain: put.supports("tls12") && !put.supports("tls12_session_resumption"),
+        seed_successful12_with_tickets_chain: put.supports("tls12") && put.supports("tls12_session_resumption"),
+        seed_successful_chains_of_credentials_ec: sets_the_offered_schemes(put),
+        seed_successful_chains_of_credentials_rsa: sets_the_offered_schemes(put),
     )
 }
 
@@ -567,6 +589,26 @@ pub fn create_extra_corpus(
         seed_server_attacker12_rsa_ems_x509_no_key_encipherment: put.supports("kx_rsa") && put.supports("extended_master_secret"),
         seed_successful12_x509_reissued: put.supports("tls12") && !put.supports("tls12_session_resumption"),
         seed_successful12_with_tickets_x509_reissued: put.supports("tls12") && put.supports("tls12_session_resumption"),
+        // Certificate chains (seeds_chains.rs): each breaks one rule of the path (RFC 5280 §6.1),
+        // the PUT refuses the certificate
+        seed_server_attacker_chain_leaf_only: put.supports("tls13"),
+        seed_server_attacker_chain_expired: put.supports("tls13"),
+        seed_server_attacker_chain_not_ca: put.supports("tls13"),
+        seed_server_attacker_chain_no_cert_sign: put.supports("tls13"),
+        seed_server_attacker_chain_path_len: put.supports("tls13"),
+        seed_server_attacker_chain_unknown_root: put.supports("tls13"),
+        seed_server_attacker_chain_partial_default: put.supports("tls13"),
+        seed_server_attacker_chain_too_deep: put.supports("tls13"),
+        seed_server_attacker12_chain_leaf_only: put.supports("tls12"),
+        seed_server_attacker12_chain_expired: put.supports("tls12"),
+        seed_server_attacker12_chain_not_ca: put.supports("tls12"),
+        seed_client_attacker_auth_chain_leaf_only: put.supports("tls13") && put.supports("client_authentication_transcript_extraction"),
+        seed_client_attacker12_auth_chain_leaf_only: put.supports("tls12"),
+        seed_successful_chain_leaf_only: put.supports("tls13"),
+        seed_successful_chain_unknown_root: put.supports("tls13"),
+        // intermediates out of order: the PUTs that refuse them (default corpus otherwise)
+        seed_server_attacker_chain_unordered: put.supports("tls13") && requires_ordered_chains(put),
+        seed_successful_chain_reversed: put.supports("tls13") && requires_ordered_chains(put),
         seed_client_attacker12_plaintext_overflow: put.supports("cipher_cbc_sha384"),
         seed_client_attacker12_ciphertext_overflow: put.supports("cipher_cbc_sha384"),
         seed_client_attacker12_resume_etm_dropped: put.supports("encrypt_then_mac") && resumes_by_session_id(put),
