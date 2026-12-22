@@ -17,7 +17,9 @@ use crate::claims::{
     TranscriptPoint,
 };
 use crate::config::probes::session_probe;
-use crate::config::{Declared, EmsSetting, EtmSetting, TruncatedHmacSetting};
+use crate::config::{
+    ClientCertificatePolicy, Declared, EmsSetting, EtmSetting, TruncatedHmacSetting,
+};
 use crate::identities;
 use crate::protocol::{AgentType, TLSDescriptorConfig, TLSVersion};
 
@@ -115,6 +117,16 @@ impl Expectations {
             .iter()
             .find(|(option, _)| *option == name)
             .map(|(_, values)| values.as_slice())
+    }
+
+    /// Whether the agent, which authenticates its peer, may complete a handshake in which the peer
+    /// presented no certificate: a server whose client certificate is optional
+    /// (`client_certificate_policy`, RFC 5246 §7.4.6). The client is then unauthenticated; a
+    /// certificate it presents is judged as any other.
+    #[must_use]
+    pub fn accepts_no_peer_certificate(&self) -> bool {
+        self.config.typ == AgentType::Server
+            && self.config.client_certificate_policy == ClientCertificatePolicy::Optional
     }
 
     /// Whether the agent accepts to negotiate `version`.
@@ -924,6 +936,74 @@ mod tests {
         let claims = vec![client.done(bob)];
         assert_eq!(
             check(&claims, &TlsFacts::unknown_trace()),
+            Some("Authentication bypass")
+        );
+    }
+
+    /// A server that authenticates its client completes without a certificate of its client only
+    /// if the certificate is optional (RFC 5246 §7.4.6); a certificate it holds is judged alike
+    /// whatever the policy.
+    #[test]
+    fn a_server_whose_client_certificate_is_optional_may_complete_without_one() {
+        let server_with = |policy| {
+            Agent::with(
+                AgentName::first().next(),
+                TLSDescriptorConfig {
+                    client_authentication: true,
+                    client_certificate_policy: policy,
+                    ..config(AgentType::Server)
+                },
+            )
+        };
+        let required = server_with(ClientCertificatePolicy::Required);
+        let optional = server_with(ClientCertificatePolicy::Optional);
+        assert!(!required.expectations.accepts_no_peer_certificate());
+        assert!(optional.expectations.accepts_no_peer_certificate());
+
+        // no certificate of the client
+        let none = done(AgentType::Server, 10);
+        assert_eq!(
+            check(&[required.done(none.clone())], &TlsFacts::unknown_trace()),
+            Some("Authentication bypass")
+        );
+        assert_eq!(
+            check(&[optional.done(none.clone())], &TlsFacts::unknown_trace()),
+            None
+        );
+        // a client the server did not authenticate needs no partner: the attacker was the client
+        assert_eq!(check(&[optional.done(none)], &TlsFacts::default()), None);
+
+        // Eve's certificate, which the attacker cannot sign for: a bypass whatever the policy
+        for server in [&required, &optional] {
+            let mut eve = done(AgentType::Server, 10);
+            eve.peer_certificate = Some(EVE_CERT.1.to_vec());
+            assert_eq!(
+                check(&[server.done(eve)], &TlsFacts::unknown_trace()),
+                Some("Authentication bypass")
+            );
+        }
+        // Bob's certificate with Bob's key in the trace: legitimate whatever the policy
+        for server in [&required, &optional] {
+            let mut bob = done(AgentType::Server, 10);
+            bob.peer_certificate = Some(BOB_CERT.1.to_vec());
+            let facts = TlsFacts {
+                corrupted: vec![BOB_CERT.1],
+            };
+            assert_eq!(check(&[server.done(bob)], &facts), None);
+        }
+        // a client never accepts a server without a certificate, whatever the option (a server's)
+        let client = Agent::with(
+            AgentName::first(),
+            TLSDescriptorConfig {
+                client_certificate_policy: ClientCertificatePolicy::Optional,
+                ..config(AgentType::Client)
+            },
+        );
+        assert!(!client.expectations.accepts_no_peer_certificate());
+        let mut anonymous = done(AgentType::Client, 10);
+        anonymous.peer_certificate = Some(vec![]);
+        assert_eq!(
+            check(&[client.done(anonymous)], &TlsFacts::unknown_trace()),
             Some("Authentication bypass")
         );
     }

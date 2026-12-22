@@ -367,8 +367,10 @@ fn authentication(
     }
     let certificate = peer_certificate(session)?;
     if certificate.is_empty() {
-        // a resumed handshake authenticates its peer by the key of the session it resumes
-        if done.resumed == Some(false) {
+        // a server whose client certificate is optional continues without one: the client is
+        // unauthenticated (RFC 5246 §7.4.6); a resumed handshake authenticates its peer by the key
+        // of the session it resumes
+        if done.resumed == Some(false) && !expectations.accepts_no_peer_certificate() {
             error!(
                 "matching conversation: {} requires its peer to authenticate and completed a \
                  handshake without a certificate of its peer",
