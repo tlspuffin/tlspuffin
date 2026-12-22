@@ -6,7 +6,43 @@
 pub mod der;
 mod types;
 
+use puffin::codec::Codec;
 pub use types::*;
+
+use crate::tls::crypto;
+use crate::tls::crypto::sign::SigAlg;
+
+/// Whether the certificate `certificate` (DER) was issued by the certificate `issuer` (DER): its
+/// signature verifies with the public key of `issuer`, in an algorithm of
+/// [`X509_SIG_ALGS`](crate::tls::fn_impl::X509_SIG_ALGS) of its `signatureAlgorithm` OID (ECDSA on
+/// every curve). Only the signature: not the names, the extensions, the validity (RFC 5280 §6).
+/// `false` if either does not read.
+#[must_use]
+pub fn issued_by(certificate: &[u8], issuer: &[u8]) -> bool {
+    let (Some(cert), Some(issuer)) = (
+        X509Certificate::parse(certificate),
+        X509Certificate::parse(issuer),
+    ) else {
+        return false;
+    };
+    let tbs = cert.tbs.get_encoding();
+    let key = &issuer.tbs.spki.0;
+    crate::tls::fn_impl::X509_SIG_ALGS
+        .iter()
+        .filter(|(_, oid, ..)| der::oid(oid) == cert.signature_algorithm.oid.0)
+        .flat_map(|(.., alg)| match *alg {
+            SigAlg::Ecdsa(_, hash) => crypto::kx::Curve::ALL
+                .into_iter()
+                .filter(|c| *c != crypto::kx::Curve::Sm2)
+                .map(|curve| SigAlg::Ecdsa(curve, hash))
+                .collect(),
+            alg => vec![alg],
+        })
+        .any(|alg| {
+            cert.unused_bits == 0
+                && crypto::sign::verify(alg, key, &tbs, &cert.signature).unwrap_or(false)
+        })
+}
 
 // Additional x509/asn1 functions to those provided in webpki/ring.
 
