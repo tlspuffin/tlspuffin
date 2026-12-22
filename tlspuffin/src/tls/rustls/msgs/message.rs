@@ -24,8 +24,9 @@ use crate::tls::rustls::msgs::ccs::ChangeCipherSpecPayload;
 use crate::tls::rustls::msgs::enums::ContentType::ApplicationData;
 use crate::tls::rustls::msgs::enums::ProtocolVersion::TLSv1_3;
 use crate::tls::rustls::msgs::enums::{
-    AlertDescription, AlertLevel, CipherSuite, Compression, ContentType, ECPointFormat,
-    HandshakeType, Identity, MaxFragmentLength, NamedGroup, ProtocolVersion, SignatureScheme,
+    AlertDescription, AlertLevel, CipherSuite, ClientCertificateType, Compression, ContentType,
+    ECPointFormat, HandshakeType, Identity, MaxFragmentLength, NamedGroup, ProtocolVersion,
+    SignatureScheme,
 };
 use crate::tls::rustls::msgs::handshake::{
     CertReqExtension, CertificateEntries, CertificateEntry, CertificateExtension,
@@ -473,6 +474,7 @@ impl VecCodecWoSize for KeyShareEntry {} //u16
 impl VecCodecWoSize for ECPointFormat {} //u8
                                          // impl VecCodecWoSize for PSKKeyExchangeMode {} //u8
 impl VecCodecWoSize for SignatureScheme {} //u16
+impl VecCodecWoSize for ClientCertificateType {} // u8
 impl VecCodecWoSize for ServerName {} //u16
 
 #[macro_export]
@@ -612,6 +614,8 @@ pub fn try_read_bytes(
         // ECPointFormatList,
         Vec<ECPointFormat>,
         ECPointFormat,
+        Vec<ClientCertificateType>,
+        ClientCertificateType,
         KeyShareVariant,
         KeyShareIndex,
         PreMasterSecret12,

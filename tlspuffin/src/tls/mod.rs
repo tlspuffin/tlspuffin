@@ -14,6 +14,8 @@ use crate::protocol::TLSProtocolTypes;
 
 #[cfg(test)]
 mod agility_tests;
+#[cfg(test)]
+mod auth12_tests;
 /// The cryptographic provider ([`tlspuffin_crypto`]), under its former path
 pub use tlspuffin_crypto as crypto;
 pub mod crypto_tables;
@@ -156,8 +158,21 @@ define_signature!(
     fn_application_data
     fn_certificate
     fn_certificate13
-    fn_certificate_request
+    // deprecated: fixed values; the fuzzer introduces fn_certificate_request12 instead
+    fn_certificate_request [no_mutate]
+    fn_certificate_request12
     fn_certificate_request13
+    fn_client_certificate_type_rsa_sign
+    fn_client_certificate_type_dss_sign
+    fn_client_certificate_type_rsa_fixed_dh
+    fn_client_certificate_type_dss_fixed_dh
+    fn_client_certificate_type_reserved
+    fn_client_certificate_type_ecdsa_sign
+    fn_client_certificate_type_rsa_fixed_ecdh
+    fn_client_certificate_type_ecdsa_fixed_ecdh
+    fn_client_certificate_type_unassigned
+    fn_client_certificate_types_new [list]
+    fn_client_certificate_types_append [list]
     fn_certificate_status
     fn_certificate_verify
     fn_change_cipher_spec
@@ -625,6 +640,7 @@ define_signature!(
     // signatures: one function for every scheme and role, deterministic
     fn_sign [opaque]
     fn_certificate_verify_content13 [opaque]
+    fn_certificate_verify_content12 [opaque]
     // deprecated: kept so that the traces and the witnesses that use them still deserialize and
     // execute, never introduced by the fuzzer (`no_mutate`); fn_sign replaces the four signing
     // symbols and fn_sig_scheme_* the three scheme constants, which repeat their values
