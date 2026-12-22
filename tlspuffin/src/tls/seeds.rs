@@ -19,6 +19,7 @@ use crate::tls::rustls::msgs::enums::{CipherSuite, Compression, HandshakeType, P
 use crate::tls::rustls::msgs::handshake::{Random, ServerExtensions, SessionID};
 use crate::tls::rustls::msgs::message::{Message, OpaqueMessage};
 use crate::tls::seeds_alert::*;
+use crate::tls::seeds_auth12::*;
 use crate::tls::seeds_credentials::*;
 use crate::tls::seeds_groups::*;
 use crate::tls::seeds_kx12::*;
@@ -225,6 +226,33 @@ pub fn create_corpus(
         seed_successful12_dh_anon: anonymous_suites_known(put),
         seed_successful12_ems_disabled: put.supports("tls12") && put.supports("allow_disabling_ems_client"),
         seed_client_attacker12_resume_ems: put.supports("extended_master_secret") && resumes_by_session_id(put),
+        // TLS 1.2 client authentication (seeds_auth12.rs), in each role, a family of signatures
+        // where the PUT has it in TLS 1.2 (two PUTs: where it sets the schemes of both agents, the
+        // CertificateRequest of LibreSSL offers its own); the client certificate policy Optional in
+        // TLS 1.2 and 1.3
+        seed_client_attacker12_auth: put.supports("tls12"),
+        // rsa_pss_rsae_* in TLS 1.2 (RFC 8446 §4.2.3) came with TLS 1.3: OpenSSL 1.0.x has neither
+        seed_client_attacker12_auth_rsa_pss: put.supports("tls12") && put.supports("tls13"),
+        seed_client_attacker12_auth_ems: put.supports("tls12") && put.supports("extended_master_secret"),
+        seed_client_attacker12_auth_rsa_kx: put.supports("kx_rsa"),
+        seed_client_attacker12_auth_empty_optional: put.supports("tls12"),
+        seed_client_attacker12_auth_ed25519: has_family12(put, Family::Ed25519),
+        seed_client_attacker12_auth_ed448: has_family12(put, Family::Ed448),
+        seed_client_attacker12_auth_ecdsa_p384: has_family12(put, Family::EcdsaP384),
+        seed_client_attacker12_auth_ecdsa_p521: has_family12(put, Family::EcdsaP521),
+        seed_client_attacker12_auth_rsa_pss_pss: has_family12(put, Family::RsaPssPss) && verifies_rsa_pss_pss12(put),
+        seed_server_attacker12_auth: put.supports("tls12"),
+        seed_server_attacker12_auth_authorities: put.supports("tls12"),
+        seed_server_attacker12_auth_ems: put.supports("tls12") && put.supports("extended_master_secret"),
+        seed_server_attacker12_auth_no_credential: put.supports("tls12"),
+        seed_successful12_client_auth: put.supports("tls12"),
+        seed_successful12_client_auth_optional: put.supports("tls12"),
+        seed_successful_client_auth_optional: put.supports("tls13"),
+        seed_successful12_client_auth_ed25519: has_family12(put, Family::Ed25519) && put.supports("allow_setting_sigalgs") && signs_with_an_offered_scheme12(put, Family::Ed25519),
+        seed_successful12_client_auth_ed448: has_family12(put, Family::Ed448) && put.supports("allow_setting_sigalgs") && signs_with_an_offered_scheme12(put, Family::Ed448),
+        seed_successful12_client_auth_ecdsa_p384: has_family12(put, Family::EcdsaP384) && put.supports("allow_setting_sigalgs") && signs_with_an_offered_scheme12(put, Family::EcdsaP384),
+        seed_successful12_client_auth_ecdsa_p521: has_family12(put, Family::EcdsaP521) && put.supports("allow_setting_sigalgs") && signs_with_an_offered_scheme12(put, Family::EcdsaP521),
+        seed_successful12_client_auth_rsa_pss_pss: has_family12(put, Family::RsaPssPss) && put.supports("allow_setting_sigalgs") && signs_rsa_pss_pss(put, false) && verifies_rsa_pss_pss12(put),
         // TLS 1.2 record ciphers (seeds_record12.rs): each family where the PUT has it, in each
         // role, with encrypt-then-MAC and the truncated MAC where the PUT has them
         seed_client_attacker12_cbc: put.supports("cipher_cbc"),
@@ -452,6 +480,20 @@ pub fn create_extra_corpus(
         seed_client_attacker12_ems_required: put.supports("tls12") && put.supports("allow_requiring_ems"),
         seed_server_attacker12_ems_required: put.supports("tls12") && put.supports("allow_requiring_ems"),
         seed_client_attacker12_dh_anon_refused: anonymous_suites_known(put) && put.supports("allow_setting_security_level"),
+        // TLS 1.2 client authentication (seeds_auth12.rs): messages a PUT must refuse, or whose
+        // outcome it chooses (measured)
+        seed_client_attacker12_auth_empty_required: put.supports("tls12"),
+        seed_client_attacker12_auth_no_certificate_verify: put.supports("tls12"),
+        seed_client_attacker12_auth_bad_signature: put.supports("tls12"),
+        // a wolfSSL 4.3.0 server ends with SIGFPE on it (survives_an_rsa_signature_above_the_modulus)
+        seed_client_attacker12_auth_wrong_key: put.supports("tls12") && survives_an_rsa_signature_above_the_modulus(put),
+        seed_client_attacker12_auth_unoffered_scheme: put.supports("tls12") && put.supports("allow_setting_sigalgs"),
+        seed_client_attacker12_auth_sha1: put.supports("tls12"),
+        seed_client_attacker12_auth_unsolicited: put.supports("tls12"),
+        seed_server_attacker12_auth_dh_anon: anonymous_suites_known(put),
+        seed_server_attacker12_auth_no_schemes: put.supports("tls12"),
+        seed_server_attacker12_auth_no_types: put.supports("tls12"),
+        seed_successful12_client_auth_missing: put.supports("tls12"),
         // TLS 1.2 record ciphers (seeds_record12.rs): records a PUT must refuse, extensions it
         // must refuse or answers as it chooses
         seed_client_attacker12_cbc_truncated: put.supports("cipher_cbc") && put.supports("truncated_hmac"),
