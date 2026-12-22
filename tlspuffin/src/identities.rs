@@ -14,6 +14,7 @@ use crate::config::{ChainSetting, ListSetting};
 use crate::protocol::{AgentType, TLSDescriptorConfig};
 use crate::static_certs::*;
 use crate::tls::rustls::msgs::enums::Identity;
+use crate::tls::rustls::x509::X509Certificate;
 
 /// The files of an identity.
 #[derive(Debug)]
@@ -532,7 +533,7 @@ pub fn trust_anchors(config: &TLSDescriptorConfig) -> Vec<Identity> {
 }
 
 /// The certificates the agent trusts ([`trust_anchors`]): a peer's certificate must chain to one of
-/// them (RFC 5280 §6).
+/// them (RFC 5280 §6), see [`accepts_static`].
 #[must_use]
 pub fn trusted_certificates(config: &TLSDescriptorConfig) -> Vec<&'static PEMDER> {
     trust_anchors(config)
@@ -565,6 +566,70 @@ pub fn chain_of(identity: Identity, setting: ChainSetting) -> Vec<Identity> {
         ChainSetting::WithRoot => path.into_iter().chain(root).collect(),
         ChainSetting::Reversed => path.into_iter().rev().collect(),
     }
+}
+
+/// Whether the certificate of `identity` is self-issued: its subject is its issuer (RFC 5280
+/// §6.1).
+#[must_use]
+pub fn self_issued(identity: Identity) -> bool {
+    files_of(identity)
+        .and_then(|f| X509Certificate::parse(f.certificate.1))
+        .is_some_and(|c| c.tbs.subject == c.tbs.issuer)
+}
+
+/// Whether a certificate that `issuer` signed, below which `below` intermediate certificates of
+/// the path come that are not self-issued, chains to one of `anchors` through certificates that
+/// RFC 5280 §6.1 accepts: every certificate of the path up to the anchor may issue certificates
+/// ([`Profile::issues`]), is valid at the time of verification, and allows the intermediates
+/// below it ([`Profile::path_len`], which does not count the self-issued ones: §4.2.1.9,
+/// §6.1.4 (l)). The anchor itself is not checked: the agent's store is its policy (an
+/// intermediate or a leaf of the store ends the path, as with `X509_V_FLAG_PARTIAL_CHAIN`).
+#[must_use]
+pub fn path_valid(issuer: Identity, below: usize, anchors: &[Identity]) -> bool {
+    let mut current = issuer;
+    let mut below = below;
+    loop {
+        if anchors.contains(&current) {
+            return true;
+        }
+        let Some(files) = files_of(current) else {
+            return false;
+        };
+        let profile = files.profile;
+        if !profile.issues
+            || !profile.valid
+            || profile.path_len.is_some_and(|n| below > usize::from(n))
+            || below > IDENTITIES.len()
+        {
+            return false;
+        }
+        let Some(next) = profile.issuer else {
+            // a self-signed certificate the agent does not trust
+            return false;
+        };
+        if !self_issued(current) {
+            below += 1;
+        }
+        current = next;
+    }
+}
+
+/// Whether an agent of trust anchors `anchors` accepts the certificate of `identity` by RFC 5280
+/// §6: it is one of the anchors, or it is valid at the time of verification and its issuer chains
+/// to an anchor ([`path_valid`]).
+#[must_use]
+pub fn accepts_static(identity: Identity, anchors: &[Identity]) -> bool {
+    if anchors.contains(&identity) {
+        return true;
+    }
+    let Some(files) = files_of(identity) else {
+        return false;
+    };
+    files.profile.valid
+        && files
+            .profile
+            .issuer
+            .is_some_and(|issuer| path_valid(issuer, 0, anchors))
 }
 
 /// Whether the agent requires its peer to authenticate: a client that requires the server to, a
@@ -881,6 +946,62 @@ mod tests {
         assert_eq!(chain_of(I::ServerB, ChainSetting::WithRoot), [I::RootB]);
         assert!(chain_of(I::Alice, ChainSetting::WithRoot).is_empty());
         assert!(chain_of(I::RootA, ChainSetting::WithRoot).is_empty());
+    }
+
+    /// The identities of the PKI an agent trusting `RootA` (or another anchor) accepts by RFC 5280
+    /// §6, as `openssl verify` accepts them (`assets/pki/generate.sh`).
+    #[test]
+    fn the_paths_of_the_pki() {
+        use Identity as I;
+        let root_a = [I::RootA];
+        for valid in [
+            I::RootA,
+            I::IntermediateA,
+            I::ServerA,
+            I::ClientA,
+            I::ServerCnOnly,
+            I::IntermediateUnderA,
+            I::IntermediateB,
+            I::IntermediateC,
+            I::ServerDeep,
+        ] {
+            assert!(accepts_static(valid, &root_a), "{valid:?}");
+        }
+        for invalid in [
+            I::ServerExpired,
+            I::ServerUnderPathLen,
+            I::ServerUnderNotCa,
+            I::ServerUnderNoCertSign,
+            I::ServerB,
+            I::RootB,
+            I::Alice,
+        ] {
+            assert!(!accepts_static(invalid, &root_a), "{invalid:?}");
+        }
+        // an intermediate of the store ends the path: its own constraints are the agent's choice
+        assert!(accepts_static(
+            I::ServerUnderPathLen,
+            &[I::IntermediateUnderA]
+        ));
+        assert!(accepts_static(I::ServerUnderNotCa, &[I::IntermediateNotCa]));
+        assert!(accepts_static(I::ServerA, &[I::IntermediateA]));
+        assert!(!accepts_static(I::ServerA, &[I::IntermediateB]));
+        assert!(accepts_static(I::ServerB, &[I::RootB, I::RootA]));
+        // a certificate the store holds is accepted as it is
+        assert!(accepts_static(I::ServerExpired, &[I::ServerExpired]));
+        // below intermediate-a (pathLenConstraint 0) no other intermediate
+        assert!(path_valid(I::IntermediateA, 0, &root_a));
+        assert!(!path_valid(I::IntermediateA, 1, &root_a));
+        // but a self-issued one (§4.2.1.9): intermediate-self-issued may sign a leaf, not an
+        // intermediate that is not self-issued; intermediate-under-a, which is not, signs nothing
+        assert!(self_issued(I::IntermediateSelfIssued));
+        assert!(!self_issued(I::IntermediateUnderA));
+        assert!(path_valid(I::IntermediateSelfIssued, 0, &root_a));
+        assert!(!path_valid(I::IntermediateSelfIssued, 1, &root_a));
+        assert!(!path_valid(I::IntermediateUnderA, 0, &root_a));
+        assert!(path_valid(I::IntermediateB, 1, &root_a));
+        assert!(!path_valid(I::ServerA, 0, &root_a));
+        assert!(!path_valid(I::IntermediateNotCa, 0, &root_a));
     }
 
     /// The default trust anchors: those of the identities before the PKI, and `RootA`; an explicit
