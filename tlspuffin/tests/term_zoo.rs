@@ -1,3 +1,8 @@
+//! The term-zoo checks of the TLS signature (see `puffin::test_utils::ZooTest`). They run no PUT:
+//! the CI runs them once, in its `unit-tests` job; the jobs that test a PUT set
+//! `TLSPUFFIN_SKIP_TERM_ZOO`, which leaves this binary empty (see `build.rs`).
+#![cfg(not(skip_term_zoo))]
+
 use puffin::algebra::{DYTerm, TermType};
 use puffin::error::Error;
 use puffin::libafl_bolts::rands::StdRand;
