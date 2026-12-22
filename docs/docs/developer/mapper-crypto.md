@@ -343,10 +343,22 @@ What is signed belongs to the message:
 
 ```
 fn_certificate_verify_content13(transcript, suite, client)   // RFC 9846 §4.5.2
+fn_certificate_verify_content12(transcript)                  // RFC 5246 §7.4.8
 fn_server_key_exchange_signed_content12(client_random, server_random, params)   // RFC 5246 §7.4.3
 ```
 
-and a TLS 1.2 ServerKeyExchange is assembled from its parts: `fn_ecdh_params12(group, public)`
+A TLS 1.3 CertificateVerify signs a digest of the transcript; a TLS 1.2 one signs the handshake
+messages themselves (headers included, from the ClientHello up to the ClientKeyExchange), which the
+transcript keeps ([agility](#agility)): `fn_certificate_verify_content12` gives them, and fails on a
+transcript read from a claim (a digest without its messages). `fn_sign` then hashes them with the
+hash of its scheme (RSASSA-PKCS1-v1_5, RSASSA-PSS, ECDSA) or signs them as they are (Ed25519, Ed448,
+RFC 8422 §5.8). Both versions share `fn_certificate_verify(scheme, signature)`. The CertificateRequest
+of TLS 1.2 is built from terms too: `fn_certificate_request12(types, schemes, names)`, the types of
+certificate `fn_client_certificate_type_*` (IANA, RFC 5246 §7.4.4, RFC 8422 §5.5), the lists of
+schemes and of distinguished names the extensions use; any list may be empty, against the RFC. The
+fixed `fn_certificate_request` is deprecated (`[no_mutate]`).
+
+A TLS 1.2 ServerKeyExchange is assembled from its parts: `fn_ecdh_params12(group, public)`
 and `fn_server_key_exchange_body12(params, scheme, signature)`.
 
 `SCHEMES` (`crypto_tables.rs`) has a row for every code point of `SignatureScheme` (which leaves

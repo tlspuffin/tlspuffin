@@ -225,6 +225,19 @@ RFC 5246, RFC 7627 and RFC 7919 is in the tests of `tls/seeds_kx12.rs` (`rules_e
 ServerHello with the extended master secret it did not offer and fails at the Finished only; a
 LibreSSL or wolfSSL client accepts DH parameters of generator 1.
 
+The authentication of the client in TLS 1.2 and the option `client_certificate_policy` (every PUT)
+were measured with the seeds of `tls/seeds_auth12.rs` (an attacker client per family of signatures,
+an attacker server, two PUTs, the policy `Optional` in TLS 1.2 and 1.3, the messages a PUT must
+refuse) on every build of the `fast` profile: `openssl101f` (ASan), `openssl102u`, `openssl111k`,
+`openssl312`, `openssl340`, `openssl341`, `openssl411` and the ASan builds of 3.1.2, 3.4.0 and
+3.4.1; the two BoringSSL builds; the three LibreSSL builds; `wolfssl430`, `wolfssl440`,
+`wolfssl510`, `wolfssl530` (and ASan), `wolfssl540`, `wolfssl584`, `wolfssl594`. What a PUT does
+differently from the RFCs, by version, is the table `COMPLETES` of that file and its predicates
+(`verifies_rsa_pss_pss12`, `signs_with_an_offered_scheme12`): a SHA-1 CertificateVerify that the
+server's own list allows is accepted by BoringSSL, LibreSSL, OpenSSL before 3.x and wolfSSL before
+5.8.4 (RFC 9155 §5 requires an abort); an empty `certificate_types` is accepted by every client but
+BoringSSL's; a wolfSSL client signs with the hash of the suite, not of its key.
+
 ## SSH (*sshpuffin*)
 
 *sshpuffin* builds its PUTs the same way, from the `libssh` and `wolfssh` presets (e.g. `./tools/mk_vendor make libssh:0.12.2,asan`).

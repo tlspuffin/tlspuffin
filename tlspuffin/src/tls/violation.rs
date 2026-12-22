@@ -14,8 +14,9 @@
 //!    point both claimed. With the same randoms but another key exchange, the attacker was the peer
 //!    of both: legitimate only if it could authenticate as the peer each of them required.
 //! 3. **Authentication**: a completed handshake whose agent requires its peer to authenticate holds
-//!    a certificate it trusts; and if the attacker cannot sign as that identity (no symbol of the
-//!    trace gives its key, see [`TlsFacts`]), a partner holding that identity talked to it.
+//!    a certificate it trusts (a server whose client certificate is optional may hold none, RFC
+//!    5246 §7.4.6); and if the attacker cannot sign as that identity (no symbol of the trace gives
+//!    its key, see [`TlsFacts`]), a partner holding that identity talked to it.
 //! 4. **Alerts**: no handshake completes after a fatal or closure alert of its connection, and the
 //!    levels of the alerts sent follow the RFC ([`crate::tls::alert_oracle`]).
 //!

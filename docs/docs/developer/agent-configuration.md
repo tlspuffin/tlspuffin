@@ -112,6 +112,16 @@ Two options of the TLS 1.2 records (tags 20 and 21, `tls.h`: `TLS_ETM_*`, `TLS_T
   ask for a MAC truncated to 10 bytes. A wolfSSL server accepts what a client asks for: no server
   option. The other libraries implement no truncated MAC.
 
+`client_certificate_policy` (tag 22, a choice, server only: `Required`, `Optional`; `tls.h`:
+`TLS_CLIENT_CERTIFICATE_*`; every PUT) says what a server that authenticates its client
+(`client_authentication`) does with a client that sends no certificate (RFC 5246 §7.4.6, RFC 9846
+§4.5.2.4): it aborts (`Required`, the default and the behaviour of the traces before the option:
+`SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT`) or continues without client authentication
+(`Optional`: `SSL_VERIFY_PEER` alone), in TLS 1.2 and 1.3. A certificate the client presents is
+verified whatever the policy. The matching-conversation oracle accepts that a server of the policy
+`Optional` completes without a certificate of its client, and judges a certificate it holds as for
+`Required`.
+
 The claims of the end of a handshake tell the mode the agent negotiated (`encrypt_then_mac`,
 `mac_length`), and the oracle checks it against these options: encrypt-then-MAC negotiated by an
 agent that disabled it, a truncated MAC a client did not ask for.
@@ -139,7 +149,10 @@ Three options steer the choice of the peer's credential:
   §4.3.4) of a client's ClientHello and of a server's CertificateRequest, the subjects of the
   identities (their issuers: the certificates are self-signed). OpenSSL ≥ 1.1.1
   (`SSL_CTX_set0_CA_list`), BoringSSL (`SSL_set0_CA_names`, `SSL_CTX_set0_client_CAs`), wolfSSL ≥
-  5.8.4 (`wolfSSL_CTX_set0_CA_list`).
+  5.8.4 (`wolfSSL_CTX_set0_CA_list`). A server's list is also the `certificate_authorities` field of
+  its TLS 1.2 CertificateRequest (RFC 5246 §7.4.4): the libraries above use the same list, and
+  LibreSSL and OpenSSL < 1.1.1, which have no extension, name it there alone
+  (`SSL_CTX_set_client_CA_list`).
 - `issuer_matching` (a choice: `Off`, `AllButLast`, `All`, capability
   `credential_issuer_matching`: BoringSSL): the credentials that BoringSSL presents only to a peer
   that names their issuer in `certificate_authorities` (`SSL_CREDENTIAL_set_must_match_issuer`):
