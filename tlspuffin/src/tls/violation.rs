@@ -39,8 +39,9 @@ use crate::identities::{
     KEY_SYMBOLS,
 };
 use crate::protocol::{AgentType, TLSProtocolTypes};
+use crate::psks::{psks_of_key_of_id, PSK_KEY_OF_ID_SYMBOL};
 use crate::tls::conversation::{first_disagreement, relation, sessions, Relation, Session};
-use crate::tls::rustls::msgs::enums::{CipherSuite, NamedGroup};
+use crate::tls::rustls::msgs::enums::{CipherSuite, NamedGroup, PskId};
 use crate::tls::rustls::tls12::record::TRUNCATED_MAC_LEN;
 
 /// What the policy knows of the trace of an execution: the certificates of the identities whose
@@ -49,6 +50,9 @@ use crate::tls::rustls::tls12::record::TRUNCATED_MAC_LEN;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TlsFacts {
     pub corrupted: Vec<&'static [u8]>,
+    /// The external PSKs whose key a term of the trace produces (`fn_psk_key_of_id`): the attacker
+    /// can authenticate as either peer of them.
+    pub known_psks: Vec<PskId>,
 }
 
 impl TlsFacts {
@@ -56,10 +60,24 @@ impl TlsFacts {
     #[must_use]
     pub fn of(trace: &Trace<TLSProtocolTypes>) -> Self {
         let mut corrupted: Vec<&'static [u8]> = vec![];
+        let mut known_psks: Vec<PskId> = vec![];
         let mut visit = |term: &Term<TLSProtocolTypes>| {
             for subterm in term {
                 if let DYTerm::Application(function, arguments) = &subterm.term {
                     let name = short_name(function.name());
+                    if name == PSK_KEY_OF_ID_SYMBOL {
+                        let argument = arguments.first().and_then(|a| match &a.term {
+                            DYTerm::Application(f, args) if args.is_empty() => {
+                                Some(short_name(f.name()))
+                            }
+                            _ => None,
+                        });
+                        for id in psks_of_key_of_id(argument) {
+                            if !known_psks.contains(&id) {
+                                known_psks.push(id);
+                            }
+                        }
+                    }
                     let certificates = if name == KEY_OF_IDENTITY_SYMBOL {
                         // the identity its argument names when it is a constant, else any
                         let argument = arguments.first().and_then(|a| match &a.term {
@@ -93,7 +111,10 @@ impl TlsFacts {
                 }
             }
         }
-        Self { corrupted }
+        Self {
+            corrupted,
+            known_psks,
+        }
     }
 
     /// The facts when the trace is not known: every identity whose key a symbol of the mapper
@@ -107,13 +128,22 @@ impl TlsFacts {
                 corrupted.push(cert);
             }
         }
-        Self { corrupted }
+        Self {
+            corrupted,
+            known_psks: psks_of_key_of_id(None),
+        }
     }
 
     /// Whether the attacker can authenticate as the holder of `certificate`.
     #[must_use]
     pub fn is_corrupted(&self, certificate: &[u8]) -> bool {
         self.corrupted.iter().any(|c| *c == certificate)
+    }
+
+    /// Whether the attacker holds the external PSK `id`.
+    #[must_use]
+    pub fn knows_psk(&self, id: PskId) -> bool {
+        self.known_psks.contains(&id)
     }
 }
 
@@ -173,6 +203,7 @@ pub fn check(claims: &[TlsClaim], facts: &TlsFacts) -> Option<&'static str> {
                         !s.accepted()
                             || !s.expectations.authenticates_peer
                             || peer_certificate(s).is_some_and(|cert| facts.is_corrupted(&cert))
+                            || used_psk(s).is_some_and(|id| facts.knows_psk(id))
                     };
                     if !impersonable(client) || !impersonable(server) {
                         if let Some(violation) = disagreement(client, server) {
@@ -343,6 +374,12 @@ fn peer_certificate(session: &Session) -> Option<Vec<u8>> {
     session.done?.peer_certificate.clone()
 }
 
+/// The external PSK of the agent a completed handshake used, if it used one the agent holds.
+fn used_psk(session: &Session) -> Option<PskId> {
+    let identity = session.done?.psk_identity.as_ref()?;
+    session.expectations.psk_of_identity(identity)
+}
+
 /// The authentication of the peer of a completed handshake.
 fn authentication(
     session: &Session,
@@ -365,6 +402,43 @@ fn authentication(
         // does not list (the library's default list, which the oracle does not know) is not
         // exempt.
         return None;
+    }
+    if done.psk_identity.as_ref().is_some_and(|i| !i.is_empty()) {
+        // a handshake with an external PSK (RFC 9846 §4.3.11) authenticates its peer by the PSK:
+        // one the agent holds, which the attacker knows or a partner holds (the same PSK under
+        // that identity: a partner need not have completed, as for a certificate)
+        let Some(identity) = done.psk_identity.as_deref() else {
+            return None;
+        };
+        let Some(id) = used_psk(session) else {
+            error!(
+                "matching conversation: {} completed a handshake with an external PSK it does not \
+                 hold",
+                session.agent
+            );
+            return Some("Authentication bypass");
+        };
+        if facts.knows_psk(id) {
+            return None;
+        }
+        let partner = sessions.iter().any(|other| {
+            other.role != session.role
+                && other.agent != session.agent
+                && other.expectations.psk_of_identity(identity) == Some(id)
+                && match session.role {
+                    AgentType::Client => relation(session, other),
+                    AgentType::Server => relation(other, session),
+                } == Some(Relation::Partners)
+        });
+        if partner {
+            return None;
+        }
+        error!(
+            "matching conversation: {} completed a handshake with the external PSK {id:?}, which \
+             neither the attacker nor a partner holds",
+            session.agent
+        );
+        return Some("Authentication bypass");
     }
     let certificate = peer_certificate(session)?;
     if certificate.is_empty() {

@@ -20,8 +20,9 @@ use crate::config::probes::session_probe;
 use crate::config::{
     ClientCertificatePolicy, Declared, EmsSetting, EtmSetting, TruncatedHmacSetting,
 };
-use crate::identities;
 use crate::protocol::{AgentType, TLSDescriptorConfig, TLSVersion};
+use crate::tls::rustls::msgs::enums::PskId;
+use crate::{identities, psks};
 
 /// What an agent expects of its handshakes, from the configuration it runs with: every claim of
 /// the agent carries it (see `TlsClaim::expectations`), for the security policy.
@@ -51,6 +52,9 @@ pub struct Expectations {
     /// client that does not ask for it (option `truncated_hmac` `Default`, or a PUT that cannot
     /// apply `Enabled`) never does.
     pub truncated_hmac: Option<bool>,
+    /// The external PSKs the agent holds ([`psks::effective_psks`]), each with its identities on
+    /// the wire ([`psks::wire_identities`]).
+    pub psks: Vec<(PskId, Vec<Vec<u8>>)>,
 }
 
 impl Expectations {
@@ -103,6 +107,10 @@ impl Expectations {
             encrypt_then_mac: (config.encrypt_then_mac == EtmSetting::Disabled
                 && supports("allow_disabling_etm"))
             .then_some(false),
+            psks: psks::effective_psks(config, &supports)
+                .into_iter()
+                .map(|spec| (spec.id, psks::wire_identities(spec)))
+                .collect(),
             truncated_hmac: (config.typ == AgentType::Client
                 && (config.truncated_hmac == TruncatedHmacSetting::Default
                     || !supports("truncated_hmac")))
@@ -127,6 +135,15 @@ impl Expectations {
     pub fn accepts_no_peer_certificate(&self) -> bool {
         self.config.typ == AgentType::Server
             && self.config.client_certificate_policy == ClientCertificatePolicy::Optional
+    }
+
+    /// The PSK the agent holds whose identity on the wire is `identity`.
+    #[must_use]
+    pub fn psk_of_identity(&self, identity: &[u8]) -> Option<PskId> {
+        self.psks
+            .iter()
+            .find(|(_, identities)| identities.iter().any(|i| i.as_slice() == identity))
+            .map(|(id, _)| *id)
     }
 
     /// Whether the agent accepts to negotiate `version`.
@@ -452,6 +469,11 @@ pub const AGREEMENT: &[Agreement] = &[
         values: |c, s| done_field(c, s, |d| d.resumed.map(|r| [u8::from(r)])),
     },
     Agreement {
+        name: "PSK identity",
+        violation: "Mismatching PSK identities",
+        values: |c, s| done_field(c, s, |d| d.psk_identity.clone()),
+    },
+    Agreement {
         name: "early secret",
         violation: "Mismatching early secrets",
         values: |c, s| done_field(c, s, |d| d.early_secret.clone()),
@@ -711,6 +733,7 @@ mod tests {
             extended_master_secret: None,
             encrypt_then_mac: None,
             mac_length: None,
+            psk_identity: None,
         }
     }
 
@@ -874,6 +897,7 @@ mod tests {
         let client = Agent::with(AgentName::first(), config);
         let facts = TlsFacts {
             corrupted: vec![ALICE_CERT.1],
+            ..TlsFacts::default()
         };
         for suite in [CipherSuite::TLS_SM4_GCM_SM3, CipherSuite::TLS_SHA256_SHA256] {
             let mut tls13 = done(AgentType::Client, 10);
@@ -912,7 +936,8 @@ mod tests {
             check(
                 &alone,
                 &TlsFacts {
-                    corrupted: vec![ALICE_CERT.1]
+                    corrupted: vec![ALICE_CERT.1],
+                    ..TlsFacts::default()
                 }
             ),
             None
@@ -988,6 +1013,7 @@ mod tests {
             bob.peer_certificate = Some(BOB_CERT.1.to_vec());
             let facts = TlsFacts {
                 corrupted: vec![BOB_CERT.1],
+                ..TlsFacts::default()
             };
             assert_eq!(check(&[server.done(bob)], &facts), None);
         }
@@ -1024,6 +1050,7 @@ mod tests {
         ];
         let alice = TlsFacts {
             corrupted: vec![ALICE_CERT.1],
+            ..TlsFacts::default()
         };
         assert_eq!(check(&claims, &alice), None, "it can sign as Alice");
         assert_eq!(
@@ -1054,8 +1081,98 @@ mod tests {
         ];
         let alice = TlsFacts {
             corrupted: vec![ALICE_CERT.1],
+            ..TlsFacts::default()
         };
         assert_eq!(check(&alone, &alice), None);
+    }
+
+    /// A handshake with an external PSK (RFC 9846 §4.3.11): the partners claim the same identity,
+    /// or the oracle reports it; a client alone is authenticated only if the attacker knows the PSK
+    /// (`fn_psk_key_of_id` in the trace), never by a PSK it does not hold.
+    #[test]
+    fn an_external_psk_authenticates_only_who_holds_it() {
+        use crate::psks::{spec_of, wire_identities};
+        use crate::tls::rustls::msgs::enums::PskId;
+
+        let wire = |id: PskId| wire_identities(spec_of(id).unwrap()).remove(0);
+        let name = AgentName::first();
+        let with_psks = |role: AgentType| {
+            let mut config = config(role);
+            config.external_psks = ListSetting::of(&[PskId::Psk1]);
+            config
+        };
+        let client = Agent::with(name, with_psks(AgentType::Client));
+        let server = Agent::with(name.next(), with_psks(AgentType::Server));
+        let psk_done = |role: AgentType, identity: Vec<u8>| {
+            let mut d = done(role, 10);
+            d.psk_identity = Some(identity);
+            d.peer_certificate = Some(vec![]);
+            d.signature_scheme = Some(0);
+            d.peer_signature_scheme = Some(0);
+            d
+        };
+        let claims = |client_identity: Vec<u8>, server_identity: Vec<u8>| {
+            let mut claims = handshake(&client, &server, 10);
+            let (c, s) = (claims.len() - 2, claims.len() - 1);
+            claims[c] = client.done(psk_done(AgentType::Client, client_identity));
+            claims[s] = server.done(psk_done(AgentType::Server, server_identity));
+            claims
+        };
+        // partners that used Psk1: authenticated by each other, the attacker not knowing it
+        assert_eq!(
+            check(
+                &claims(wire(PskId::Psk1), wire(PskId::Psk1)),
+                &TlsFacts::default()
+            ),
+            None
+        );
+        // the server has not completed yet (the client completes first): it holds Psk1
+        let mut first = claims(wire(PskId::Psk1), wire(PskId::Psk1));
+        first.pop();
+        assert_eq!(check(&first, &TlsFacts::default()), None);
+        // a server that holds another key under that identity is no partner of the PSK
+        let other_key = {
+            let mut config = config(AgentType::Server);
+            config.external_psks = ListSetting::of(&[PskId::Psk1OtherKey]);
+            Agent::with(name.next(), config)
+        };
+        let mut other = handshake(&client, &other_key, 10);
+        other.pop();
+        let c = other.len() - 1;
+        other[c] = client.done(psk_done(AgentType::Client, wire(PskId::Psk1)));
+        assert_eq!(
+            check(&other, &TlsFacts::default()),
+            Some("Authentication bypass")
+        );
+        // the server claims another identity
+        assert_eq!(
+            check(
+                &claims(wire(PskId::Psk1), wire(PskId::Psk2)),
+                &TlsFacts::default()
+            ),
+            Some("Mismatching PSK identities")
+        );
+        // the client alone: the attacker played the server, it must know Psk1
+        let alone = |identity: Vec<u8>| {
+            vec![
+                client.transcript_sh(10),
+                client.done(psk_done(AgentType::Client, identity)),
+            ]
+        };
+        assert_eq!(
+            check(&alone(wire(PskId::Psk1)), &TlsFacts::default()),
+            Some("Authentication bypass")
+        );
+        let knows = TlsFacts {
+            known_psks: vec![PskId::Psk1],
+            ..TlsFacts::default()
+        };
+        assert_eq!(check(&alone(wire(PskId::Psk1)), &knows), None);
+        // a PSK the client does not hold, even one the attacker knows
+        assert_eq!(
+            check(&alone(wire(PskId::Psk2)), &TlsFacts::unknown_trace()),
+            Some("Authentication bypass")
+        );
     }
 
     #[test]

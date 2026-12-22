@@ -80,7 +80,8 @@ typedef enum ClaimType
  *   verified from its peer in this handshake, 0 if none.
  * - PEER_CERT: `peer_cert` (its DER in `data`, `data_length` 0 if the agent holds no certificate of
  *   its peer) and `peer_authentication` (1 if it holds one).
- * - RESUMED: `resumed`, 1 if the handshake resumed a session (ticket, session id or PSK).
+ * - RESUMED: `resumed`, 1 if the handshake resumed a session (ticket, session id or the PSK of a
+ *   ticket). A handshake with an external PSK (RFC 9846 §4.3.11, RFC 9258) resumes nothing: 0.
  * - The secrets, zero-padded to CLAIM_MAX_SECRET_SIZE: TLS 1.3 ones as the key schedule derived
  *   them in this handshake (the application traffic secrets before any KeyUpdate); TLS 1.2's
  *   `master_secret_12`.
@@ -97,6 +98,10 @@ typedef enum ClaimType
  * - MAC_LENGTH: `mac_length`, the length in bytes of the MAC of the TLS 1.2 records the agent
  *   sends: 0 for an AEAD suite, 10 for a truncated MAC (RFC 6066 §7), the length of the hash of the
  *   suite's HMAC otherwise.
+ * - PSK_IDENTITY: `psk_identity`, the identity of the external PSK of TLS 1.3 the handshake used,
+ *   as on the wire (an imported PSK: the encoding of its ImportedIdentity, RFC 9258 §5.1);
+ *   `length` 0 if it used none (a handshake authenticated by certificates, or a resumption). An
+ *   identity longer than CLAIM_MAX_PSK_IDENTITY_LENGTH leaves the bit unset.
  */
 typedef enum ClaimField
 {
@@ -120,6 +125,7 @@ typedef enum ClaimField
     CLAIM_FIELD_EXTENDED_MASTER_SECRET = 17,
     CLAIM_FIELD_ENCRYPT_THEN_MAC = 18,
     CLAIM_FIELD_MAC_LENGTH = 19,
+    CLAIM_FIELD_PSK_IDENTITY = 20,
 } ClaimField;
 
 #define CLAIM_FIELD_BIT(field) (((uint64_t)1) << (field))
@@ -180,6 +186,14 @@ typedef struct ClaimSessionId
     int length;
     unsigned char data[CLAIM_SESSION_ID_LENGTH];
 } ClaimSessionId;
+
+#define CLAIM_MAX_PSK_IDENTITY_LENGTH 64
+
+typedef struct ClaimPskIdentity
+{
+    uint16_t length;
+    unsigned char data[CLAIM_MAX_PSK_IDENTITY_LENGTH];
+} ClaimPskIdentity;
 
 typedef struct ClaimTranscript
 {
@@ -263,6 +277,9 @@ typedef struct Claim
     // CLAIM_FIELD_ENCRYPT_THEN_MAC, CLAIM_FIELD_MAC_LENGTH
     uint8_t encrypt_then_mac;
     uint8_t mac_length;
+
+    // CLAIM_FIELD_PSK_IDENTITY
+    ClaimPskIdentity psk_identity;
 } Claim;
 
 typedef void (*claim_t)(Claim claim, void *ctx);
