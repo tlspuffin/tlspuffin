@@ -41,8 +41,8 @@ use crate::tls::rustls::msgs::handshake::{
     CertReqExtension, CertificateEntry, CertificateExtension, CertificatePayloadTLS13,
     CertificateRequestPayload, CertificateRequestPayloadTLS13, CertificateStatus,
     ClientSessionTicket, DigitallySignedStruct, HandshakeMessagePayload, HelloRetryExtension,
-    NewSessionTicketExtension, NewSessionTicketPayloadTLS13, PresharedKeyIdentity, Random,
-    ServerExtension, SessionID, UnknownExtension,
+    ImportedIdentity, NewSessionTicketExtension, NewSessionTicketPayloadTLS13,
+    PresharedKeyIdentity, Random, ServerExtension, SessionID, UnknownExtension,
 };
 use crate::tls::rustls::msgs::heartbeat::HeartbeatPayload;
 use crate::tls::rustls::msgs::message::{try_read_bytes, Message, MessagePayload, OpaqueMessage};
@@ -339,6 +339,7 @@ atom_extract_knowledge!(TLSProtocolTypes, HelloRetryExtension);
 atom_extract_knowledge!(TLSProtocolTypes, NewSessionTicketExtension);
 atom_extract_knowledge!(TLSProtocolTypes, NewSessionTicketPayloadTLS13);
 atom_extract_knowledge!(TLSProtocolTypes, PresharedKeyIdentity);
+atom_extract_knowledge!(TLSProtocolTypes, ImportedIdentity);
 atom_extract_knowledge!(TLSProtocolTypes, Random);
 atom_extract_knowledge!(TLSProtocolTypes, FragmentLength);
 atom_extract_knowledge!(TLSProtocolTypes, RecordPadding);

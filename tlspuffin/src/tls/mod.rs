@@ -50,6 +50,7 @@ pub mod fn_impl {
     pub mod fn_key_share;
     pub mod fn_kx12;
     pub mod fn_messages;
+    pub mod fn_psk;
     pub mod fn_record;
     pub mod fn_transcript;
     pub mod fn_utils;
@@ -61,6 +62,7 @@ pub mod fn_impl {
     pub use fn_key_share::*;
     pub use fn_kx12::*;
     pub use fn_messages::*;
+    pub use fn_psk::*;
     pub use fn_record::*;
     pub use fn_transcript::*;
     pub use fn_utils::*;
@@ -297,6 +299,37 @@ define_signature!(
     fn_cookie_hello_retry_extension
     fn_psk_exchange_mode_dhe_ke_extension
     fn_psk_exchange_mode_ke_extension
+    // external PSKs of TLS 1.3, several identities and binders, binder labels, the binder after a
+    // HelloRetryRequest, the PSK importer (RFC 9846 §4.3.9, §4.3.11; RFC 9258)
+    fn_psk_id_1
+    fn_psk_id_2
+    fn_psk_id_3_sha384
+    fn_psk_id_short
+    fn_psk_id_1_other_key
+    fn_psk_id_imported_1
+    fn_psk_id_imported_2_sha384
+    fn_psk_key_of_id [opaque]
+    fn_psk_identity_of_id [opaque]
+    fn_preshared_key_identity
+    fn_psk_binder_placeholder [opaque]
+    fn_preshared_keys_extension
+    fn_psk_mode_ke
+    fn_psk_mode_dhe_ke
+    fn_empty_psk_modes
+    fn_append_psk_mode [list]
+    fn_psk_exchange_modes_extension
+    fn_binder_label_resumption
+    fn_binder_label_external
+    fn_binder_label_imported
+    fn_derive_psk_binder [opaque]
+    fn_derive_psk_binder_hrr [opaque]
+    fn_fill_psk_binders [opaque]
+    fn_kdf_hkdf_sha256
+    fn_kdf_hkdf_sha384
+    fn_imported_identity
+    // its encoding holds that of the ImportedIdentity and of the age: no flag
+    fn_imported_psk_identity
+    fn_import_psk [opaque]
     // deprecated: fixed values (a name that is not DER); the fuzzer introduces the extensions
     // below instead (`no_mutate`)
     fn_certificate_authorities_extension [no_mutate]

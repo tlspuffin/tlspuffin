@@ -11,11 +11,14 @@ use crate::tls::crypto::hash::HashAlg;
 use crate::tls::crypto::CryptoResult;
 use crate::tls::rustls::cipher::Iv;
 use crate::tls::rustls::key_log::KeyLog;
+use crate::tls::rustls::msgs::enums::PskBinderLabel;
 
 /// The kinds of secret we can extract from `KeySchedule`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum SecretKind {
     ResumptionPskBinderKey,
+    ExternalPskBinderKey,
+    ImportedPskBinderKey,
     ClientEarlyTrafficSecret,
     ClientHandshakeTrafficSecret,
     ServerHandshakeTrafficSecret,
@@ -31,6 +34,9 @@ impl SecretKind {
         use self::SecretKind::*;
         match self {
             ResumptionPskBinderKey => b"res binder",
+            ExternalPskBinderKey => b"ext binder",
+            // RFC 9258 §5.2
+            ImportedPskBinderKey => b"imp binder",
             ClientEarlyTrafficSecret => b"c e traffic",
             ClientHandshakeTrafficSecret => b"c hs traffic",
             ServerHandshakeTrafficSecret => b"s hs traffic",
@@ -101,11 +107,22 @@ impl KeyScheduleEarly {
         &self,
         hs_hash: &[u8],
     ) -> CryptoResult<Vec<u8>> {
-        let resumption_psk_binder_key = self
-            .ks
-            .derive_for_empty_hash(SecretKind::ResumptionPskBinderKey)?;
-        self.ks
-            .sign_verify_data_raw(&resumption_psk_binder_key, hs_hash)
+        self.psk_binder(PskBinderLabel::Resumption, hs_hash)
+    }
+
+    /// The binder of a PSK over the transcript hash `hs_hash` (RFC 9846 §4.3.11.2), its binder key
+    /// derived with the label of `label` (RFC 9846 §7.1, RFC 9258 §5.2). An unknown label derives
+    /// with `ext binder`.
+    pub fn psk_binder(&self, label: PskBinderLabel, hs_hash: &[u8]) -> CryptoResult<Vec<u8>> {
+        let kind = match label {
+            PskBinderLabel::Resumption => SecretKind::ResumptionPskBinderKey,
+            PskBinderLabel::Imported => SecretKind::ImportedPskBinderKey,
+            PskBinderLabel::External | PskBinderLabel::Unknown(_) => {
+                SecretKind::ExternalPskBinderKey
+            }
+        };
+        let binder_key = self.ks.derive_for_empty_hash(kind)?;
+        self.ks.sign_verify_data_raw(&binder_key, hs_hash)
     }
 }
 

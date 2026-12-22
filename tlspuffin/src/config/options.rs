@@ -13,10 +13,11 @@ use serde::Serialize;
 
 use super::tables::{
     NameRow, CIPHER_SUITES_TLS12, CIPHER_SUITES_TLS13, DEFAULT_CIPHER_SUITES_TLS12,
-    DEFAULT_CIPHER_SUITES_TLS13, GROUPS, IDENTITY_NAMES, MAX_FRAGMENT_LENGTHS, SIGNATURE_SCHEMES,
+    DEFAULT_CIPHER_SUITES_TLS13, GROUPS, IDENTITY_NAMES, MAX_FRAGMENT_LENGTHS, PSK_NAMES,
+    SIGNATURE_SCHEMES,
 };
 use crate::tls::rustls::msgs::enums::{
-    CipherSuite, Identity, MaxFragmentLength, NamedGroup, SignatureScheme,
+    CipherSuite, Identity, MaxFragmentLength, NamedGroup, PskId, SignatureScheme,
 };
 
 /// The roles an option applies to. For the other role, the configuration mutators never change
@@ -224,6 +225,24 @@ impl CodePoint for Identity {
     }
 }
 
+impl CodePoint for PskId {
+    fn code(&self) -> u16 {
+        self.get_u16()
+    }
+
+    fn from_code(code: u16) -> Self {
+        Self::from(code)
+    }
+
+    fn row(&self) -> Option<&'static NameRow<Self>> {
+        find_row(&[PSK_NAMES], self)
+    }
+
+    fn rows() -> Vec<&'static NameRow<Self>> {
+        PSK_NAMES.iter().collect()
+    }
+}
+
 impl CodePoint for MaxFragmentLength {
     fn code(&self) -> u16 {
         u16::from(self.get_u8())
@@ -348,6 +367,20 @@ impl ListSpec for Identities {
     /// The identity of the role: not one list for both roles.
     fn default_values() -> Option<&'static [Identity]> {
         None
+    }
+}
+
+/// The external PSKs of an agent ([`crate::psks`]), in order of preference; default: none.
+pub struct ExternalPsks;
+impl ListSpec for ExternalPsks {
+    type Value = PskId;
+
+    fn domain() -> Vec<PskId> {
+        PSK_NAMES.iter().map(|r| r.value).collect()
+    }
+
+    fn default_values() -> Option<&'static [PskId]> {
+        Some(&[])
     }
 }
 

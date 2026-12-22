@@ -137,6 +137,7 @@ pub mod config;
 pub mod debug;
 pub mod identities;
 pub mod protocol;
+pub mod psks;
 pub mod put;
 pub mod put_registry;
 pub mod query;

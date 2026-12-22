@@ -25,16 +25,16 @@ use crate::tls::rustls::msgs::enums::ContentType::ApplicationData;
 use crate::tls::rustls::msgs::enums::ProtocolVersion::TLSv1_3;
 use crate::tls::rustls::msgs::enums::{
     AlertDescription, AlertLevel, CipherSuite, ClientCertificateType, Compression, ContentType,
-    ECPointFormat, HandshakeType, Identity, MaxFragmentLength, NamedGroup, ProtocolVersion,
-    SignatureScheme,
+    ECPointFormat, HandshakeType, Identity, KdfId, MaxFragmentLength, NamedGroup,
+    PSKKeyExchangeMode, ProtocolVersion, PskBinderLabel, PskId, SignatureScheme,
 };
 use crate::tls::rustls::msgs::handshake::{
     CertReqExtension, CertificateEntries, CertificateEntry, CertificateExtension,
     CertificateExtensions, CipherSuites, ClientExtension, ClientExtensions, Compressions,
-    HandshakeMessagePayload, HelloRetryExtension, HelloRetryExtensions, KeyShareEntries,
-    KeyShareEntry, NewSessionTicketExtension, NewSessionTicketExtensions, PresharedKeyIdentity,
-    Random, ServerExtension, ServerExtensions, ServerName, ServerNameRequest, SessionID,
-    SupportedSignatureSchemes, VecU16OfPayloadU16, VecU16OfPayloadU8,
+    HandshakeMessagePayload, HelloRetryExtension, HelloRetryExtensions, ImportedIdentity,
+    KeyShareEntries, KeyShareEntry, NewSessionTicketExtension, NewSessionTicketExtensions,
+    PresharedKeyIdentity, Random, ServerExtension, ServerExtensions, ServerName, ServerNameRequest,
+    SessionID, SupportedSignatureSchemes, VecU16OfPayloadU16, VecU16OfPayloadU8,
 };
 use crate::tls::rustls::msgs::heartbeat::HeartbeatPayload;
 
@@ -472,7 +472,7 @@ impl VecCodecWoSize for PresharedKeyIdentity {} //u16
 impl VecCodecWoSize for NamedGroup {} //u16
 impl VecCodecWoSize for KeyShareEntry {} //u16
 impl VecCodecWoSize for ECPointFormat {} //u8
-                                         // impl VecCodecWoSize for PSKKeyExchangeMode {} //u8
+impl VecCodecWoSize for PSKKeyExchangeMode {} //u8
 impl VecCodecWoSize for SignatureScheme {} //u16
 impl VecCodecWoSize for ClientCertificateType {} // u8
 impl VecCodecWoSize for ServerName {} //u16
@@ -624,9 +624,12 @@ pub fn try_read_bytes(
         PublicKeyDer,
         DhParams,
         RsaPadding,
-        // PSKKeyExchangeModes,
-        // Vec<PSKKeyExchangeMode>,
-        // PSKKeyExchangeMode,
+        Vec<PSKKeyExchangeMode>,
+        PSKKeyExchangeMode,
+        PskId,
+        PskBinderLabel,
+        KdfId,
+        ImportedIdentity,
         SupportedSignatureSchemes,
         Vec<SignatureScheme>,
         ServerNameRequest,

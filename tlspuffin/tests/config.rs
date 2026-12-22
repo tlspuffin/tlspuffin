@@ -28,7 +28,9 @@ use tlspuffin::config::probes::probe;
 use tlspuffin::config::{AgentReuse, Declared, ListSetting, TLSDescriptorConfig};
 use tlspuffin::protocol::{AgentType, TLSProtocolBehavior, TLSProtocolTypes};
 use tlspuffin::test_utils::prelude::*;
-use tlspuffin::tls::rustls::msgs::enums::{CipherSuite, Identity, NamedGroup, SignatureScheme};
+use tlspuffin::tls::rustls::msgs::enums::{
+    CipherSuite, Identity, NamedGroup, PskId, SignatureScheme,
+};
 use tlspuffin::tls::seeds::*;
 
 type T = Trace<TLSProtocolTypes>;
@@ -87,8 +89,8 @@ fn list_options() -> Vec<(&'static str, Vec<Encoded>)> {
 fn pair_patterns() {
     let options = list_options();
     // cipher suites (1.3 and 1.2), groups, signature schemes, identities, schemes of
-    // certificates, certificate authorities
-    assert_eq!(options.len(), 7);
+    // certificates, certificate authorities, external PSKs
+    assert_eq!(options.len(), 8);
     let signature = TLSProtocolTypes::signature();
     let mut constants = ConstantTable::new(signature);
 
@@ -183,6 +185,7 @@ fn pair_patterns() {
                 "groups" => TypeId::of::<NamedGroup>(),
                 "signature_schemes" | "signature_schemes_cert" => TypeId::of::<SignatureScheme>(),
                 "identities" | "certificate_authorities" => TypeId::of::<Identity>(),
+                "external_psks" => TypeId::of::<PskId>(),
                 _ => TypeId::of::<CipherSuite>(),
             };
             let domain = &options.iter().find(|(n, _)| *n == name).unwrap().1;

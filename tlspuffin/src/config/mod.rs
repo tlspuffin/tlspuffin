@@ -31,12 +31,12 @@ use serde::ser::SerializeTuple;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub use self::options::{
-    Choice, CipherSuites12, CipherSuites13, CodePoint, Groups, Identities, ListSetting, ListSpec,
-    MaxFragmentLengths, OptionInfo, Roles, SignatureSchemes, ValueSpec,
+    Choice, CipherSuites12, CipherSuites13, CodePoint, ExternalPsks, Groups, Identities,
+    ListSetting, ListSpec, MaxFragmentLengths, OptionInfo, Roles, SignatureSchemes, ValueSpec,
 };
 use crate::protocol::{AgentType, TLSVersion};
 use crate::tls::rustls::msgs::enums::{
-    CipherSuite, Identity, MaxFragmentLength, NamedGroup, SignatureScheme,
+    CipherSuite, Identity, MaxFragmentLength, NamedGroup, PskId, SignatureScheme,
 };
 
 /// The first element of a serialized configuration: the format. The configurations serialized
@@ -361,8 +361,62 @@ impl ClientCertificatePolicy {
     }
 }
 
+/// The PSK key exchange modes of TLS 1.3 an agent offers (client) or accepts (server) (RFC 9846
+/// §4.3.9). `Default`: the library's, as the harness sets it (OpenSSL: a client offers
+/// `psk_dhe_ke` alone, a server takes both, with `SSL_OP_ALLOW_NO_DHE_KEX`; wolfSSL: both, a server
+/// preferring `psk_dhe_ke`; BoringSSL: `psk_dhe_ke` alone). `DheKeOnly`:
+/// `psk_dhe_ke` alone. `KeOnly`: `psk_ke` alone (wolfSSL `wolfSSL_no_dhe_psk`). `Both`: both, a
+/// server preferring `psk_dhe_ke`. `BothPreferKe`: both, a server preferring `psk_ke` (OpenSSL >=
+/// 3.3 `SSL_OP_PREFER_NO_DHE_KEX`; a client offers both). A value the PUT cannot apply is logged
+/// and left out ([`PskModes::capability`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PskModes {
+    Default,
+    DheKeOnly,
+    KeOnly,
+    Both,
+    BothPreferKe,
+}
+
+impl PskModes {
+    /// The value of the harness (`TLS_PSK_MODES_*`).
+    #[must_use]
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Default => 0,
+            Self::DheKeOnly => 1,
+            Self::KeOnly => 2,
+            Self::Both => 3,
+            Self::BothPreferKe => 4,
+        }
+    }
+
+    /// The capability of a PUT whose agent of role `role` applies this value; `None`: every PUT.
+    #[must_use]
+    pub fn capability(self, role: AgentType) -> Option<&'static str> {
+        match (self, role) {
+            (Self::Default, _) => None,
+            (Self::DheKeOnly | Self::Both, _) | (Self::BothPreferKe, AgentType::Client) => {
+                Some("allow_setting_psk_modes")
+            }
+            (Self::KeOnly, _) => Some("psk_modes_ke_only"),
+            (Self::BothPreferKe, AgentType::Server) => Some("psk_modes_prefer_ke"),
+        }
+    }
+}
+
 impl Choice for ClientCertificatePolicy {
     const ALL: &'static [Self] = &[Self::Required, Self::Optional];
+}
+
+impl Choice for PskModes {
+    const ALL: &'static [Self] = &[
+        Self::Default,
+        Self::DheKeOnly,
+        Self::KeOnly,
+        Self::Both,
+        Self::BothPreferKe,
+    ];
 }
 
 impl Choice for DhParameters {
@@ -735,6 +789,18 @@ tls_config! {
         /// certificate or continues without one ([`ClientCertificatePolicy`]).
         22 => client_certificate_policy: ClientCertificatePolicy = ClientCertificatePolicy::Required,
             kind = choice, roles = Server, reuse = true, c = true, capability = None;
+        /// The external PSKs of TLS 1.3 the agent holds ([`crate::psks`]), in order of preference:
+        /// a client offers them, a server accepts them (RFC 9846 §4.3.11, RFC 9258); default:
+        /// none. The harness receives those the PUT can hold ([`crate::psks::effective_psks`]).
+        /// A client that holds one accepts a server authenticated by its certificate only with
+        /// `server_authentication` (BoringSSL).
+        23 => external_psks: ListSetting<PskId> = ListSetting::Default,
+            kind = list(ExternalPsks), roles = Both, reuse = true, c = true,
+            capability = Some("external_psks");
+        /// The PSK key exchange modes of TLS 1.3 (RFC 9846 §4.3.9).
+        24 => psk_modes: PskModes = PskModes::Default,
+            kind = choice, roles = Both, reuse = true, c = true,
+            capability = Some("allow_setting_psk_modes");
     }
 }
 

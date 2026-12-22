@@ -8,6 +8,8 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <puffin/puffin.h>
@@ -140,6 +142,109 @@ extern "C"
         }
         _log(PUFFIN.debug, "%s: %s", what, taken);
         return true;
+    }
+
+/* The longest identity and key of an external PSK a harness keeps. */
+#define PUFFIN_PSK_IDENTITY_MAX 128
+#define PUFFIN_PSK_KEY_MAX 64
+
+    /*
+     * An external PSK of the agent (TLS_PSK of tls.h), copied: the PSK callbacks of the libraries
+     * read it after the descriptor is gone.
+     */
+    typedef struct
+    {
+        uint16_t id;
+        uint8_t identity[PUFFIN_PSK_IDENTITY_MAX];
+        size_t identity_len;
+        uint8_t key[PUFFIN_PSK_KEY_MAX];
+        size_t key_len;
+        uint8_t hash;
+        bool imported;
+    } PUFFIN_PSK;
+
+    /*
+     * The external PSKs of an agent and, for the claim of the end of a handshake
+     * (CLAIM_FIELD_PSK_IDENTITY), the identity of the one its library chose, as its callbacks saw
+     * it.
+     */
+    typedef struct
+    {
+        PUFFIN_PSK *items;
+        size_t length;
+        bool chosen_set;
+        uint8_t chosen[PUFFIN_PSK_IDENTITY_MAX];
+        size_t chosen_len;
+    } PUFFIN_PSKS;
+
+    /*
+     * Copies the PSKs of <list> into <psks>, which owns them (puffin_psks_free). A PSK whose
+     * identity or key is too long is left out and logged. Returns false if it cannot allocate.
+     */
+    static inline bool puffin_psks_copy(PUFFIN_PSKS *psks, const TLS_PSK_LIST *list)
+    {
+        memset(psks, 0, sizeof(*psks));
+        if (list->length == 0)
+        {
+            return true;
+        }
+        psks->items = (PUFFIN_PSK *)calloc(list->length, sizeof(PUFFIN_PSK));
+        if (psks->items == NULL)
+        {
+            return false;
+        }
+        for (size_t i = 0; i < list->length; i++)
+        {
+            const TLS_PSK *psk = &list->items[i];
+            if (psk->identity_len == 0 || psk->identity_len > PUFFIN_PSK_IDENTITY_MAX ||
+                psk->key_len > PUFFIN_PSK_KEY_MAX)
+            {
+                _log(PUFFIN.error, "external PSK %u: identity or key too long, left out", psk->id);
+                continue;
+            }
+            PUFFIN_PSK *copy = &psks->items[psks->length++];
+            copy->id = psk->id;
+            memcpy(copy->identity, psk->identity, psk->identity_len);
+            copy->identity_len = psk->identity_len;
+            memcpy(copy->key, psk->key, psk->key_len);
+            copy->key_len = psk->key_len;
+            copy->hash = psk->hash;
+            copy->imported = psk->imported;
+        }
+        return true;
+    }
+
+    static inline void puffin_psks_free(PUFFIN_PSKS *psks)
+    {
+        free(psks->items);
+        memset(psks, 0, sizeof(*psks));
+    }
+
+    /* The PSK of <psks> whose identity is <identity>, NULL if none. */
+    static inline const PUFFIN_PSK *
+    puffin_psks_find(const PUFFIN_PSKS *psks, const uint8_t *identity, size_t identity_len)
+    {
+        for (size_t i = 0; i < psks->length; i++)
+        {
+            if (psks->items[i].identity_len == identity_len &&
+                memcmp(psks->items[i].identity, identity, identity_len) == 0)
+            {
+                return &psks->items[i];
+            }
+        }
+        return NULL;
+    }
+
+    /* Records <identity> as the identity of the PSK the library chose; NULL: none. */
+    static inline void
+    puffin_psks_choose(PUFFIN_PSKS *psks, const uint8_t *identity, size_t identity_len)
+    {
+        psks->chosen_set = identity != NULL && identity_len <= PUFFIN_PSK_IDENTITY_MAX;
+        psks->chosen_len = psks->chosen_set ? identity_len : 0;
+        if (psks->chosen_set)
+        {
+            memcpy(psks->chosen, identity, identity_len);
+        }
     }
 
 #ifdef __cplusplus
