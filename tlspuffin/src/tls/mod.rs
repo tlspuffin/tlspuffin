@@ -33,6 +33,7 @@ pub mod seeds_credentials;
 pub mod seeds_groups;
 pub mod seeds_kx12;
 pub mod seeds_pq;
+pub mod seeds_psk13;
 pub mod seeds_record;
 pub mod seeds_record12;
 pub mod seeds_sigalgs;

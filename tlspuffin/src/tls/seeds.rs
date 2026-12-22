@@ -24,6 +24,7 @@ use crate::tls::seeds_credentials::*;
 use crate::tls::seeds_groups::*;
 use crate::tls::seeds_kx12::*;
 use crate::tls::seeds_pq::*;
+use crate::tls::seeds_psk13::*;
 use crate::tls::seeds_record::*;
 use crate::tls::seeds_record12::*;
 use crate::tls::seeds_sigalgs::*;
@@ -299,6 +300,22 @@ pub fn create_corpus(
         seed_successful12_chacha_ecdsa: has_ecdsa12(put) && put.supports("cipher_chacha12"),
         seed_successful12_ecdh_anon: put.supports("kx_ecdh_anon") && put.supports("allow_setting_tls12_ciphers"),
         seed_successful12_cbc_truncated: accepts_the_truncated_mac_echo(put),
+        // External PSKs of TLS 1.3 (seeds_psk13.rs): raw ones (OpenSSL, wolfSSL), imported ones
+        // (RFC 9258, BoringSSL); LibreSSL has no PSK of TLS 1.3
+        seed_client_attacker_psk: put.supports("tls13_external_psk"),
+        seed_client_attacker_psk_ke: put.supports("tls13_external_psk") && put.supports("psk_ke_support"),
+        seed_client_attacker_psk_several: put.supports("tls13_external_psk"),
+        seed_client_attacker_psk_sha384: put.supports("tls13_external_psk"),
+        seed_client_attacker_psk_hrr: put.supports("tls13_external_psk"),
+        seed_client_attacker_psk_imported: put.supports("tls13_psk_importer"),
+        seed_server_attacker_psk: put.supports("tls13_external_psk"),
+        seed_server_attacker_psk_ke: put.supports("tls13_external_psk") && put.supports("allow_setting_psk_modes"),
+        seed_server_attacker_psk_imported: put.supports("tls13_psk_importer"),
+        seed_successful_psk: put.supports("tls13_external_psk"),
+        seed_successful_psk_imported: put.supports("tls13_psk_importer"),
+        seed_client_attacker_psk_prefer_ke: put.supports("tls13_external_psk") && put.supports("psk_modes_prefer_ke"),
+        seed_server_attacker_psk_second: put.supports("tls13_external_psk") && put.supports("multiple_client_psks") && put.supports("allow_setting_tls13_ciphers"),
+        seed_successful_psk_second: put.supports("tls13_external_psk") && put.supports("multiple_client_psks") && put.supports("allow_setting_tls13_ciphers"),
     )
 }
 
@@ -548,6 +565,19 @@ pub fn create_extra_corpus(
         seed_server_attacker12_truncated_unsolicited: put.supports("cipher_cbc") && put.supports("encrypt_then_mac"),
         seed_server_attacker_etm_in_tls13: put.supports("tls13"),
         seed_server_attacker_truncated_hmac_in_tls13: put.supports("tls13"),
+        // External PSKs of TLS 1.3 (seeds_psk13.rs): each breaks one rule of RFC 9846 §4.3.9 or
+        // §4.3.11 and the handshake fails, but for an identity the server does not hold (it goes on
+        // with its certificate)
+        seed_client_attacker_psk_wrong_binder: put.supports("tls13_external_psk"),
+        seed_client_attacker_psk_resumption_label: put.supports("tls13_external_psk"),
+        seed_client_attacker_psk_no_modes: put.supports("tls13_external_psk"),
+        seed_client_attacker_psk_ke_groups_without_share: put.supports("tls13_external_psk") && put.supports("psk_ke_support"),
+        seed_client_attacker_psk_not_last: put.supports("tls13_external_psk"),
+        seed_client_attacker_psk_unknown: put.supports("tls13_external_psk"),
+        seed_server_attacker_psk_out_of_range: put.supports("tls13_external_psk"),
+        seed_server_attacker_psk_other_hash: put.supports("tls13_external_psk"),
+        seed_server_attacker_psk_ke_not_offered: put.supports("tls13_external_psk") && put.supports("allow_setting_psk_modes"),
+        seed_successful_psk_other_key: put.supports("tls13_external_psk") && put.supports("allow_setting_tls13_ciphers"),
     )
 }
 

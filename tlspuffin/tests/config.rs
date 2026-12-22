@@ -32,6 +32,7 @@ use tlspuffin::tls::rustls::msgs::enums::{
     CipherSuite, Identity, NamedGroup, PskId, SignatureScheme,
 };
 use tlspuffin::tls::seeds::*;
+use tlspuffin::tls::seeds_psk13::seed_client_attacker_psk;
 
 type T = Trace<TLSProtocolTypes>;
 
@@ -570,6 +571,21 @@ fn coherent_and_local(put: &str) {
             pss256.clone(),
             pss384.clone(),
             Local::MayAccept,
+        );
+    }
+
+    // client attacker, TLS 1.3: the server's external PSK (configuration only: the server holds
+    // another PSK and goes on with its certificate, the attacker's Finished is of the PSK)
+    if supports(put, "tls13_external_psk") {
+        check_coherent_and_local(
+            put,
+            "client attacker 1.3, external PSK",
+            &seed_client_attacker_psk.build_trace(),
+            "external_psks",
+            TypeId::of::<PskId>(),
+            PskId::Psk1.get_encoding(),
+            PskId::Psk2.get_encoding(),
+            Local::Fails,
         );
     }
 
