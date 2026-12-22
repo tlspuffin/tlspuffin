@@ -1182,3 +1182,124 @@ fn identity_keys_sign() {
             .unwrap_or_else(|e| panic!("{name}: {e}"));
     }
 }
+
+/// `verify` accepts what `sign` produces, with the public key in a SubjectPublicKeyInfo of the
+/// identities (`tlspuffin/assets`) or bare, and refuses an altered signature or other data; an
+/// SM2 signature verifies under its own identifier only.
+#[test]
+fn verify_what_sign_produces() {
+    const ALICE_SPKI: &[u8] = include_bytes!("../../tlspuffin/assets/alice-spki.der");
+    const P384_KEY: &[u8] = include_bytes!("../../tlspuffin/assets/ecdsa-p384-key.der");
+    const P384_SPKI: &[u8] = include_bytes!("../../tlspuffin/assets/ecdsa-p384-spki.der");
+    const ED25519_KEY: &[u8] = include_bytes!("../../tlspuffin/assets/ed25519-key.der");
+    const ED25519_SPKI: &[u8] = include_bytes!("../../tlspuffin/assets/ed25519-spki.der");
+    const ED448_KEY: &[u8] = include_bytes!("../../tlspuffin/assets/ed448-key.der");
+    const ED448_SPKI: &[u8] = include_bytes!("../../tlspuffin/assets/ed448-spki.der");
+    const SM2_KEY: &[u8] = include_bytes!("../../tlspuffin/assets/sm2-key.der");
+    const SM2_SPKI: &[u8] = include_bytes!("../../tlspuffin/assets/sm2-spki.der");
+    const PSS_KEY: &[u8] = include_bytes!("../../tlspuffin/assets/rsa-pss-key.der");
+    const PSS_SPKI: &[u8] = include_bytes!("../../tlspuffin/assets/rsa-pss-spki.der");
+    const P256_KEY: &[u8] = include_bytes!("../../tlspuffin/assets/random-ec-key.pkcs8.der");
+    const P256_SPKI: &[u8] = include_bytes!("../../tlspuffin/assets/random-ec-spki.der");
+    const P521_KEY: &[u8] = include_bytes!("../../tlspuffin/assets/ecdsa-p521-key.der");
+    const P521_SPKI: &[u8] = include_bytes!("../../tlspuffin/assets/ecdsa-p521-spki.der");
+    const BP256_KEY: &[u8] = include_bytes!("../../tlspuffin/assets/brainpool-p256-key.der");
+    const BP256_SPKI: &[u8] = include_bytes!("../../tlspuffin/assets/brainpool-p256-spki.der");
+    const BP384_KEY: &[u8] = include_bytes!("../../tlspuffin/assets/brainpool-p384-key.der");
+    const BP384_SPKI: &[u8] = include_bytes!("../../tlspuffin/assets/brainpool-p384-spki.der");
+    const BP512_KEY: &[u8] = include_bytes!("../../tlspuffin/assets/brainpool-p512-key.der");
+    const BP512_SPKI: &[u8] = include_bytes!("../../tlspuffin/assets/brainpool-p512-spki.der");
+    let cases: &[(SigAlg, &[u8], &[u8])] = &[
+        (SigAlg::RsaPkcs1(HashAlg::Sha256), ALICE_KEY, ALICE_SPKI),
+        (SigAlg::RsaPkcs1(HashAlg::Sha1), ALICE_KEY, ALICE_SPKI),
+        (SigAlg::RsaPkcs1(HashAlg::Sha384), ALICE_KEY, ALICE_SPKI),
+        (SigAlg::RsaPkcs1(HashAlg::Sha512), ALICE_KEY, ALICE_SPKI),
+        (SigAlg::RsaPkcs1Md5, ALICE_KEY, ALICE_SPKI),
+        (SigAlg::RsaPss(HashAlg::Sha256), ALICE_KEY, ALICE_SPKI),
+        (SigAlg::RsaPss(HashAlg::Sha384), PSS_KEY, PSS_SPKI),
+        (SigAlg::RsaPss(HashAlg::Sha512), ALICE_KEY, ALICE_SPKI),
+        (
+            SigAlg::Ecdsa(Curve::P256, HashAlg::Sha256),
+            P256_KEY,
+            P256_SPKI,
+        ),
+        (
+            SigAlg::Ecdsa(Curve::P384, HashAlg::Sha384),
+            P384_KEY,
+            P384_SPKI,
+        ),
+        (
+            SigAlg::Ecdsa(Curve::P521, HashAlg::Sha512),
+            P521_KEY,
+            P521_SPKI,
+        ),
+        (
+            SigAlg::Ecdsa(Curve::BrainpoolP256r1, HashAlg::Sha256),
+            BP256_KEY,
+            BP256_SPKI,
+        ),
+        (
+            SigAlg::Ecdsa(Curve::BrainpoolP384r1, HashAlg::Sha384),
+            BP384_KEY,
+            BP384_SPKI,
+        ),
+        (
+            SigAlg::Ecdsa(Curve::BrainpoolP512r1, HashAlg::Sha512),
+            BP512_KEY,
+            BP512_SPKI,
+        ),
+        (SigAlg::Ed25519, ED25519_KEY, ED25519_SPKI),
+        (SigAlg::Ed448, ED448_KEY, ED448_SPKI),
+        (SigAlg::Sm2Sm3, SM2_KEY, SM2_SPKI),
+        (SigAlg::Sm2Sm3Certificate, SM2_KEY, SM2_SPKI),
+    ];
+    for (alg, key, spki) in cases {
+        let sig = sign(*alg, key, b"tlspuffin").unwrap();
+        assert!(
+            sign::verify(*alg, spki, b"tlspuffin", &sig).unwrap(),
+            "{alg:?}"
+        );
+        assert!(
+            !sign::verify(*alg, spki, b"tlspuffim", &sig).unwrap(),
+            "{alg:?}"
+        );
+        let mut altered = sig.clone();
+        *altered.last_mut().unwrap() ^= 1;
+        assert!(
+            !sign::verify(*alg, spki, b"tlspuffin", &altered).unwrap(),
+            "{alg:?}"
+        );
+        assert!(
+            !sign::verify(*alg, spki, b"tlspuffin", &[]).unwrap(),
+            "{alg:?}"
+        );
+    }
+    // ML-DSA and SLH-DSA: no verification yet, an error (not a refusal)
+    for alg in [
+        SigAlg::MlDsa(MlDsaLevel::MlDsa44),
+        SigAlg::SlhDsa(SlhDsaParam::Sha2_128s),
+    ] {
+        assert!(
+            sign::verify(alg, ALICE_SPKI, b"m", b"s").is_err(),
+            "{alg:?}"
+        );
+    }
+    // a bare EdDSA key, a bare RSA key (PKCS#1)
+    let sig = sign(SigAlg::Ed25519, ED25519_KEY, b"m").unwrap();
+    assert!(sign::verify(
+        SigAlg::Ed25519,
+        &ED25519_SPKI[ED25519_SPKI.len() - 32..],
+        b"m",
+        &sig
+    )
+    .unwrap());
+    // the two SM2 identifiers differ
+    let sig = sign(SigAlg::Sm2Sm3Certificate, SM2_KEY, b"m").unwrap();
+    assert!(!sign::verify(SigAlg::Sm2Sm3, SM2_SPKI, b"m", &sig).unwrap());
+    // MD5 and SHA-256 PKCS#1 differ (the DigestInfo names the hash)
+    let sig = sign(SigAlg::RsaPkcs1Md5, ALICE_KEY, b"m").unwrap();
+    assert!(!sign::verify(SigAlg::RsaPkcs1(HashAlg::Sha256), ALICE_SPKI, b"m", &sig).unwrap());
+    // a key that does not suit the algorithm
+    assert!(sign::verify(SigAlg::Ed25519, ALICE_SPKI, b"m", &sig).is_err());
+    assert!(sign::verify(SigAlg::MlDsa(MlDsaLevel::MlDsa44), ALICE_SPKI, b"m", &sig).is_err());
+}

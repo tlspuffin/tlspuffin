@@ -23,6 +23,9 @@ hex = { workspace = true }
 sha1 = { version = "0.11", features = ["oid"] }
 sha2 = { version = "0.11", features = ["oid"] }
 sm3 = "0.5"
+# MD5, only for the signature of an X.509 certificate md5WithRSAEncryption (RFC 3279 §2.2.1), which
+# a receiver MUST refuse (RFC 9846 §4.5.1.3): no TLS hash uses it
+md-5 = { version = "0.11", features = ["oid"] }
 hmac = "0.13"
 aead = "0.6"
 aes = "0.9"
