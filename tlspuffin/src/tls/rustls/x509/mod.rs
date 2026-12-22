@@ -149,6 +149,82 @@ mod codec_tests {
     use super::*;
     use crate::identities::IDENTITIES;
 
+    /// A TLS 1.3 Certificate message gives, besides itself, each of its entries and the
+    /// certificate each holds as an X509Certificate, read from the bytes of the message; the
+    /// other fields of the payload (its context, its list) stay inside it, so that the knowledge
+    /// of the types queried before does not move. `fn_x509_leaf_of_message` reads its leaf, and
+    /// the leaf of a TLS 1.2 Certificate.
+    #[test]
+    fn a_certificate_message_gives_its_x509_certificates() {
+        use puffin::protocol::Extractable;
+
+        use crate::tls::fn_impl::fn_x509_leaf_of_message;
+        use crate::tls::rustls::key::Certificate;
+        use crate::tls::rustls::msgs::base::PayloadU8;
+        use crate::tls::rustls::msgs::enums::{HandshakeType, ProtocolVersion};
+        use crate::tls::rustls::msgs::handshake::{
+            CertificateEntries, CertificateEntry, CertificatePayload, CertificatePayloadTLS13,
+            HandshakeMessagePayload, HandshakePayload,
+        };
+        use crate::tls::rustls::msgs::message::{Message, MessagePayload};
+
+        let (alice, bob) = (
+            crate::static_certs::ALICE_CERT.1,
+            crate::static_certs::BOB_CERT.1,
+        );
+        let entries = [alice.to_vec(), vec![0x30, 0x00], bob.to_vec()]
+            .map(|der| CertificateEntry::new(Certificate(der)));
+        let payload = CertificatePayloadTLS13 {
+            context: PayloadU8::empty(),
+            entries: CertificateEntries(entries.to_vec()),
+        };
+        // the entries of a message read from its bytes hold their certificates
+        let payload = CertificatePayloadTLS13::read_bytes(&payload.get_encoding()).unwrap();
+        let message = |payload: HandshakePayload| Message {
+            version: ProtocolVersion::TLSv1_3,
+            payload: MessagePayload::Handshake(HandshakeMessagePayload {
+                typ: HandshakeType::Certificate,
+                payload,
+            }),
+        };
+        let tls13 = message(HandshakePayload::CertificateTLS13(payload));
+        let source = puffin::trace::Source::Agent(puffin::agent::AgentName::first());
+        let mut knowledges = vec![];
+        tls13
+            .extract_knowledge(&mut knowledges, None, &source)
+            .unwrap();
+        let x509: Vec<Vec<u8>> = knowledges
+            .iter()
+            .filter_map(|k| k.data.as_any().downcast_ref::<X509Certificate>())
+            .map(|c| c.get_encoding())
+            .collect();
+        assert_eq!(x509, vec![alice.to_vec(), bob.to_vec()]);
+        let entries = knowledges
+            .iter()
+            .filter(|k| k.data.as_any().is::<CertificateEntry>())
+            .count();
+        assert_eq!(entries, 3);
+        for inside in [
+            std::any::TypeId::of::<PayloadU8>(),
+            std::any::TypeId::of::<CertificateEntries>(),
+        ] {
+            assert!(
+                knowledges
+                    .iter()
+                    .all(|k| k.data.as_any().type_id() != inside),
+                "a field of the payload became a knowledge"
+            );
+        }
+        assert_eq!(
+            fn_x509_leaf_of_message(&tls13).unwrap().get_encoding(),
+            alice
+        );
+        let tls12 = message(HandshakePayload::Certificate(CertificatePayload(vec![
+            Certificate(bob.to_vec()),
+        ])));
+        assert_eq!(fn_x509_leaf_of_message(&tls12).unwrap().get_encoding(), bob);
+    }
+
     /// Every certificate of the identities reads, and encodes back to the same bytes; its parts
     /// are those of `identities` (subject, public key).
     #[test]

@@ -716,6 +716,7 @@ define_signature!(
     fn_x509_ski_of_id [opaque] // idem
     fn_x509_alg_of_scheme [opaque] // an OID and parameters, not the code point
     fn_sign_certificate [opaque] // a signature
+    fn_x509_issue [get] // the TBSCertificate signed: a bit-level mutation under it breaks the signature
     fn_x509_alg
     fn_x509_params_absent
     fn_x509_params_null

@@ -486,6 +486,19 @@ pub fn fn_sign_certificate(
     Ok(crypto::sign::sign(alg, &key.0, data)?)
 }
 
+/// The certificate of `tbs` that `key` issues: [`fn_x509_certificate`] of `tbs`, the
+/// AlgorithmIdentifier of `scheme` ([`fn_x509_alg_of_scheme`]) and the signature of `tbs` by
+/// `key` in `scheme` ([`fn_sign_certificate`]). The TBSCertificate appears once in the term: a
+/// TLS 1.2 seed repeats its certificate in its transcripts.
+pub fn fn_x509_issue(
+    tbs: &X509Tbs,
+    scheme: &SignatureScheme,
+    key: &PrivateKeyDer,
+) -> Result<X509Certificate, FnError> {
+    let signature = fn_sign_certificate(scheme, key, &fn_x509_tbs_bytes(tbs)?)?;
+    fn_x509_certificate(tbs, &fn_x509_alg_of_scheme(scheme)?, &signature)
+}
+
 /// An AlgorithmIdentifier of any OID and parameters.
 pub fn fn_x509_alg(oid: &X509Oid, params: &X509Params) -> Result<X509AlgorithmId, FnError> {
     Ok(X509AlgorithmId {
