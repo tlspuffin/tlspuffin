@@ -1533,20 +1533,26 @@ static void wolfssl_message_callback(int write_p,
     // To be able to find CVEs we want to be able to send out of order messages. Therefore we cannot
     // make verifications based on earlier messages like CCS. Instead we only accept a buffer whose
     // handshake length field matches its size. It rarely does but it can happen.
-    if (write_p == 1 && handshake_length_correct((const uint8_t *)buf, len))
+    // The CertificateVerify the agent sends (TLS 1.2: in clear), as the message alone or, from
+    // wolfSSL 5.5.2 on, as its record (with its header: see the ClientKeyExchange below).
+    if (write_p == 1)
     {
-        switch (type)
+        const uint8_t *body = NULL;
+        size_t body_length = 0;
+        if (handshake_length_correct((const uint8_t *)buf, len) && type == 0x0f)
         {
-        case 0x0f:
-            /* CertificateVerify body: [type(1)][len(3)][sig_algo(2)][sig_len(2)][sig] */
-            if (len >= 6)
-            {
-                const uint8_t *body = (const uint8_t *)buf;
-                agent->local_sig_wire_value = ((uint16_t)body[4] << 8) | body[5];
-            }
-            break;
-        default:
-            break;
+            body = (const uint8_t *)buf;
+            body_length = len;
+        }
+        else if (record_holds_handshake_message((const uint8_t *)buf, len, 0x0f))
+        {
+            body = (const uint8_t *)buf + 5;
+            body_length = len - 5;
+        }
+        /* CertificateVerify body: [type(1)][len(3)][sig_algo(2)][sig_len(2)][sig] */
+        if (body != NULL && body_length >= 6)
+        {
+            agent->local_sig_wire_value = ((uint16_t)body[4] << 8) | body[5];
         }
     }
 
@@ -1612,6 +1618,15 @@ static void claim_tls12_client_finished_transcript(AGENT agent)
     }
     claim_transcript(agent, CLAIM_TRANSCRIPT_CH_CLIENT_FIN);
     agent->ch_client_fin_claimed = true;
+    // and its Finished claim, as the other harnesses make it when the client sends its Finished:
+    // the randoms and the master secret of the handshake are claimed before the server's
+    // Finished. A server that authenticates its client completes on reading this Finished, and
+    // the oracle relates it to the client by them (the client's other Finished claim comes when
+    // it reads the server's).
+    struct Claim claim = {};
+    claim.typ = CLAIM_FINISHED;
+    fill_claim(agent, &claim);
+    agent->claimer.notify(agent->claimer.context, &claim);
 }
 
 // Register a claimer. If claimer is NULL, then register DEFAULT_CLAIMER_CB
