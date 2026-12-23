@@ -10,6 +10,7 @@
 #include <openssl/evp.h>
 #include <openssl/opensslv.h>
 #include <openssl/rand.h>
+#include <openssl/sha.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
@@ -1147,6 +1148,70 @@ static AGENT boringssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
     return agent;
 }
 
+// One field of the session context: its length (8 bytes, big-endian), then its bytes, so that two
+// configurations never hash the same bytes.
+static void session_context_field(SHA256_CTX *sha, const void *bytes, size_t length)
+{
+    uint8_t prefix[8];
+    for (size_t i = 0; i < sizeof(prefix); i++)
+    {
+        prefix[i] = (uint8_t)((uint64_t)length >> (8 * (7 - i)));
+    }
+    SHA256_Update(sha, prefix, sizeof(prefix));
+    SHA256_Update(sha, bytes, length);
+}
+
+// The context of the sessions of a server (SSL_CTX_set_session_id_context): a hash of everything
+// that decides how it authenticates its peer. A session keeps the authentication of its handshake
+// (the certificate the server verified, the PSK it used), and every server of this harness encrypts
+// its tickets with FIXED_TICKET_KEYS: BoringSSL resumes a session only at a server of the same
+// context (ssl_session_is_resumable), so that a server never resumes a session that another
+// configuration authenticated. Two servers of the same configuration share it.
+//
+// What enters here: every option of the descriptor that changes which peer the server accepts, in
+// the order of the configuration. Today: whether it authenticates its client, and then its client
+// certificate policy, partial chains, verification depth and trust store; its external PSKs (their
+// identity, key, hash and import). An option added later that decides it (an expected identity of
+// the peer, its name checks…) is added here, as one more field.
+static bool boringssl_set_session_context(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    SHA256_CTX sha;
+    SHA256_Init(&sha);
+
+    const uint8_t client_authentication = descriptor->client_authentication ? 1 : 0;
+    session_context_field(&sha, &client_authentication, 1);
+    if (descriptor->client_authentication)
+    {
+        const uint8_t policy[3] = {
+            descriptor->client_certificate_policy,
+            descriptor->partial_chain,
+            (uint8_t)descriptor->verify_depth,
+        };
+        session_context_field(&sha, policy, sizeof(policy));
+        const uint64_t anchors = descriptor->store_length;
+        session_context_field(&sha, &anchors, sizeof(anchors));
+        for (size_t i = 0; i < descriptor->store_length; i++)
+        {
+            session_context_field(&sha, descriptor->store[i]->bytes, descriptor->store[i]->length);
+        }
+    }
+
+    const uint64_t psks = descriptor->external_psks.length;
+    session_context_field(&sha, &psks, sizeof(psks));
+    for (size_t i = 0; i < descriptor->external_psks.length; i++)
+    {
+        const TLS_PSK *psk = &descriptor->external_psks.items[i];
+        session_context_field(&sha, psk->identity, psk->identity_len);
+        session_context_field(&sha, psk->key, psk->key_len);
+        const uint8_t kind[2] = {psk->hash, psk->imported ? 1 : 0};
+        session_context_field(&sha, kind, sizeof(kind));
+    }
+
+    uint8_t context[SHA256_DIGEST_LENGTH];
+    SHA256_Final(context, &sha);
+    return SSL_CTX_set_session_id_context(ssl_ctx, context, sizeof(context)) == 1;
+}
+
 static AGENT boringssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     SSL_CTX *ssl_ctx = configure_common(descriptor);
@@ -1189,6 +1254,14 @@ static AGENT boringssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
             boringssl_release_psks(&psks, psk_credentials);
             return NULL;
         }
+    }
+
+    if (!boringssl_set_session_context(ssl_ctx, descriptor))
+    {
+        _log(PUFFIN.error, "could not set the session id context");
+        boringssl_release_psks(&psks, psk_credentials);
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
     }
 
     AGENT agent = make_agent(ssl_ctx, descriptor);
