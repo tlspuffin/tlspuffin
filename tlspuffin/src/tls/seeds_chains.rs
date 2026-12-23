@@ -1305,6 +1305,243 @@ mod tests {
         }
     }
 
+    /// [`seed_session_resumption_dhe`] whose client attacker authenticated to `initial_server`
+    /// (TLS 1.3, which requires a certificate) with `ClientA` and its intermediate: it resumes that
+    /// session at `server`, of the same configuration, with the first ticket the first server
+    /// issued.
+    fn resumption_after_client_auth(
+        initial_server: AgentName,
+        server: AgentName,
+    ) -> Trace<TLSProtocolTypes> {
+        use puffin::trace::OutputAction;
+
+        use crate::tls::seeds::seed_session_resumption_dhe;
+        use crate::tls::seeds_record::with_client_extension;
+
+        let mut initial =
+            client_attacker_auth_chain(initial_server, &[I::ClientA, I::IntermediateA]);
+        // the flight after its Finished: the tickets
+        initial.steps.push(OutputAction::new_step(initial_server));
+        // a server issues tickets to a client that offers a mode of their use (RFC 8446 §4.2.9:
+        // BoringSSL does not otherwise)
+        let Action::Input(first) = &initial.steps[0].action else {
+            unreachable!("the trace begins with the ClientHello")
+        };
+        let client_hello = first.recipe.clone();
+        replace_everywhere(
+            &mut initial,
+            &client_hello,
+            &with_client_extension(
+                &client_hello,
+                &term! { fn_psk_exchange_mode_dhe_ke_extension },
+            ),
+        );
+        let mut trace = seed_session_resumption_dhe(initial_server, server);
+        trace.descriptors[0].protocol_config = initial.descriptors[0].protocol_config.clone();
+        trace.prior_traces = vec![initial];
+        trace
+    }
+
+    /// The trust policies of a resumption: the same configuration as the first server (the agent
+    /// is reused), another store, another depth; whether the session resumes.
+    fn trust_changes() -> [(
+        &'static str,
+        fn(&mut crate::protocol::TLSDescriptorConfig),
+        bool,
+    ); 3] {
+        [
+            ("same configuration", |_| {}, true),
+            (
+                "another store",
+                |c| c.trust_anchors = ListSetting::of(&[I::RootB]),
+                false,
+            ),
+            (
+                "another depth",
+                |c| c.verify_depth = VerifyDepth::Two,
+                false,
+            ),
+        ]
+    }
+
+    /// Whether `agent` completed a handshake, and resumed it.
+    fn resumed(ctx: &Ctx, agent: AgentName) -> Option<bool> {
+        ctx.find_claim(agent, TypeShape::of::<HandshakeDone>())
+            .and_then(|c| c.as_any().downcast_ref::<HandshakeDone>().cloned())
+            .and_then(|d| d.resumed)
+    }
+
+    /// Runs `trace` with each change of [`trust_changes`] made to the configuration of `server`:
+    /// the session resumes only when the policy is the same, and the oracle reports nothing. The
+    /// abbreviated handshake of the attacker completes only if `server` resumes (its Finished is
+    /// keyed by the first session): its completion tells whether it resumed, and the claim of the
+    /// end, when the PUT makes one (not OpenSSL 1.0), says the same.
+    fn resumes_only_under_the_same_trust(
+        put: &str,
+        server: AgentName,
+        trace: &Trace<TLSProtocolTypes>,
+    ) {
+        let mut failures = vec![];
+        for (name, change, resumes) in trust_changes() {
+            let mut trace = trace.clone();
+            change(&mut trace.descriptors[0].protocol_config);
+            let (result, ctx) = run(put, &trace);
+            let completed = result.is_ok() && ctx.agents_successful();
+            let claimed = resumed(&ctx, server);
+            if completed != resumes || claimed.is_some_and(|c| c != completed) {
+                failures.push(format!(
+                    "{name}: {result:?}, completed {completed}, resumed {claimed:?}"
+                ));
+            }
+            if let Err(puffin::error::Error::SecurityClaim(v)) = &result {
+                failures.push(format!("{name}: violation {v}"));
+            }
+        }
+        assert!(failures.is_empty(), "{put}: {failures:#?}");
+    }
+
+    /// A session in which the server authenticated its client is resumed only by a server of the
+    /// same trust policy (TLS 1.3, by its ticket): a server that does not trust the client's
+    /// certificate, or not to that depth, does not resume it, and the conversation oracle reports
+    /// nothing.
+    #[apply(test_puts, filter = all(tls13, tls13_session_resumption, client_authentication_transcript_extraction))]
+    fn a_session_resumes_only_under_the_same_trust(put: &str) {
+        let b = A.next();
+        let trace = resumption_after_client_auth(A, b);
+        resumes_only_under_the_same_trust(put, b, &trace);
+    }
+
+    /// [`a_session_resumes_only_under_the_same_trust`] in TLS 1.2, by a session ticket (RFC
+    /// 5077): the client authenticated as Bob in the first handshake.
+    #[apply(test_puts, filter = all(tls12, tls12_session_resumption))]
+    fn a_session_resumes_only_under_the_same_trust12(put: &str) {
+        use crate::tls::rustls::msgs::enums::SignatureScheme;
+        use crate::tls::seeds_kx12::{client_attacker12_resume_ticket, ClientAuth12};
+        let b = A.next();
+        let bob = ClientAuth12::Signed(I::Bob, SignatureScheme::RSA_PKCS1_SHA256);
+        // wolfSSL renews the ticket (measured on wolfSSL 5.8.4)
+        let renews = holds(put, |p| library_of(p).0 == "wolfssl");
+        let trace = client_attacker12_resume_ticket(A, b, bob, renews);
+        resumes_only_under_the_same_trust(put, b, &trace);
+    }
+
+    /// The first `fn_psk(…)` of `trace`: the key its client attacker finishes with.
+    fn psk_term(trace: &Trace<TLSProtocolTypes>) -> puffin::algebra::Term<TLSProtocolTypes> {
+        use puffin::algebra::DYTerm;
+        fn search(
+            term: &puffin::algebra::Term<TLSProtocolTypes>,
+        ) -> Option<puffin::algebra::Term<TLSProtocolTypes>> {
+            match &term.term {
+                DYTerm::Application(f, args) => {
+                    if f.name().rsplit("::").next() == Some("fn_psk") {
+                        return Some(term.clone());
+                    }
+                    args.iter().find_map(search)
+                }
+                DYTerm::Variable(_) => None,
+            }
+        }
+        trace
+            .steps
+            .iter()
+            .find_map(|s| match &s.action {
+                Action::Input(i) => search(&i.recipe),
+                Action::Output(_) => None,
+            })
+            .expect("the trace finishes with an external PSK")
+    }
+
+    /// [`seed_session_resumption_dhe`] whose first handshake `initial` was authenticated by an
+    /// external PSK (a seed of `seeds_psk13`): the ticket of `initial_server` is offered to
+    /// `server`, of the configuration of `initial_server` changed by `change`. The binder of the
+    /// offer is wrong (the attacker derives the resumption PSK as after a handshake without PSK):
+    /// a server that takes the ticket checks it and aborts before its ServerHello; a server that
+    /// cannot use the ticket ignores the offer and goes on with a full handshake.
+    fn ticket_of_psk_handshake(
+        mut initial: Trace<TLSProtocolTypes>,
+        initial_server: AgentName,
+        server: AgentName,
+        change: impl Fn(&mut crate::protocol::TLSDescriptorConfig),
+    ) -> Trace<TLSProtocolTypes> {
+        use puffin::trace::OutputAction;
+
+        use crate::tls::seeds::seed_session_resumption_dhe;
+
+        initial.steps.push(OutputAction::new_step(initial_server));
+        let psk = psk_term(&initial);
+        let mut trace = seed_session_resumption_dhe(initial_server, server);
+        // the flight of the tickets is protected by the keys of the PSK handshake
+        replace_everywhere(&mut trace, &term! { fn_no_psk }, &psk);
+        trace.descriptors[0].protocol_config = initial.descriptors[0].protocol_config.clone();
+        change(&mut trace.descriptors[0].protocol_config);
+        trace.prior_traces = vec![initial];
+        trace
+    }
+
+    /// Whether `agent` sent a ServerHello.
+    fn sent_server_hello(ctx: &Ctx, agent: AgentName) -> bool {
+        use crate::tls::rustls::msgs::message::Message;
+        ctx.find_variable(
+            TypeShape::of::<Message>(),
+            &Query {
+                source: Some(Source::Agent(agent)),
+                matcher: Some(TlsQueryMatcher::Handshake(Some(HandshakeType::ServerHello))),
+                counter: 0,
+                concatenate_all: false,
+            },
+        )
+        .is_some()
+    }
+
+    /// A session authenticated by an external PSK is resumed only by a server of the same PSKs
+    /// (TLS 1.3): the server of the same configuration takes its ticket (and refuses the binder),
+    /// the server of another PSK does not (a full handshake). The raw `Psk1` against `Psk2`, or,
+    /// for a PUT that imports its PSKs alone (BoringSSL), `Imported1` against `Imported2Sha384`.
+    #[apply(test_puts, filter = all(tls13, tls13_session_resumption))]
+    fn a_psk_session_resumes_only_with_the_same_psks(put: &str) {
+        use crate::tls::rustls::msgs::enums::PskId;
+        use crate::tls::seeds_psk13::{
+            seed_client_attacker_psk, seed_client_attacker_psk_imported,
+        };
+        let b = A.next();
+        let (initial, other) = if holds(put, |p| p.supports("tls13_external_psk")) {
+            (seed_client_attacker_psk(A), PskId::Psk2)
+        } else if holds(put, |p| p.supports("tls13_psk_importer")) {
+            (seed_client_attacker_psk_imported(A), PskId::Imported2Sha384)
+        } else {
+            return;
+        };
+        let cases: [(
+            &str,
+            Box<dyn Fn(&mut crate::protocol::TLSDescriptorConfig)>,
+            bool,
+        ); 2] = [
+            ("same PSKs", Box::new(|_| {}), true),
+            (
+                "another PSK",
+                Box::new(move |c| c.external_psks = ListSetting::of(&[other])),
+                false,
+            ),
+        ];
+        let mut failures = vec![];
+        for (name, change, takes) in cases {
+            let trace = ticket_of_psk_handshake(initial.clone(), A, b, change);
+            let (result, ctx) = run(put, &trace);
+            let hello = sent_server_hello(&ctx, b);
+            // the binder of the offer does not verify (OpenSSL, wolfSSL: "binder does not verify",
+            // wolfSSL < 5.3.0 "Binder value does not match", BoringSSL DIGEST_CHECK_FAILED)
+            let binder = matches!(&result, Err(puffin::error::Error::Put(e))
+                if e.to_lowercase().contains("binder") || e.contains("DIGEST_CHECK_FAILED"));
+            if hello == takes || binder != takes {
+                failures.push(format!("{name}: {result:?}, ServerHello {hello}"));
+            }
+            if let Err(puffin::error::Error::SecurityClaim(v)) = &result {
+                failures.push(format!("{name}: violation {v}"));
+            }
+        }
+        assert!(failures.is_empty(), "{put}: {failures:#?}");
+    }
+
     /// The seeds of a certificate on an invalid path give the attacker the leaf's key alone, none
     /// with which it could issue an intermediate: a PUT that accepts the certificate is reported
     /// (`violation::trusts`, rule (c)).
