@@ -67,6 +67,7 @@ declare -a CAPABILITIES=(
     $<$<BOOL:@allow_setting_sigalgs_cert@>:allow_setting_sigalgs_cert>
     $<$<BOOL:@allow_setting_certificate_authorities@>:allow_setting_certificate_authorities>
     $<$<BOOL:@credential_issuer_matching@>:credential_issuer_matching>
+    $<$<BOOL:@partial_chain@>:partial_chain>
     $<$<BOOL:@group_x448@>:group_x448>
     $<$<BOOL:@group_ffdhe2048@>:group_ffdhe2048>
     $<$<BOOL:@group_ffdhe3072@>:group_ffdhe3072>

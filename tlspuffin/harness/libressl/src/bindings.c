@@ -124,10 +124,30 @@ X509_STORE *make_store(const PEM *const *pems, size_t store_length)
     return store;
 }
 
-// Loads into <ssl_ctx> the credentials of <credentials>, a certificate and its private key each,
-// in order (tlspuffin passes those the library can hold: one per type of key, identities.rs); the
-// library chooses the one it presents. A credential the library cannot read or use (a key type it
-// does not have) is logged and left out. Returns NULL (the context freed) if it loads none.
+// Adds the chain of <credential> (the certificates sent after its own) to the certificate
+// <ssl_ctx> took last (SSL_CTX_add1_chain_cert: the chain of its slot, in every version of the
+// presets). Returns whether every certificate is added.
+static bool add_chain(SSL_CTX *ssl_ctx, const TLS_CREDENTIAL *credential)
+{
+    for (size_t i = 0; i < credential->chain_length; ++i)
+    {
+        X509 *cert = load_inmem_cert(&credential->chain[i]);
+        int added = cert != NULL ? SSL_CTX_add1_chain_cert(ssl_ctx, cert) : 0;
+        X509_free(cert);
+        if (added != 1)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Loads into <ssl_ctx> the credentials of <credentials>, a certificate, its private key and its
+// chain each (and none built from the store when the chain is empty), in order (tlspuffin passes
+// those the library can hold: one per type of key, identities.rs); the library chooses the one it
+// presents. A credential the library cannot read or use (a key type it does not have) is logged and
+// left out. Returns NULL (the context freed) if it loads none, or if it cannot load the chain of
+// one it loads.
 SSL_CTX *set_credentials(SSL_CTX *ssl_ctx, const TLS_CREDENTIAL_LIST *credentials)
 {
     // NULL: an earlier step failed and freed the context
@@ -145,6 +165,29 @@ SSL_CTX *set_credentials(SSL_CTX *ssl_ctx, const TLS_CREDENTIAL_LIST *credential
         if (cert != NULL && pkey != NULL && SSL_CTX_use_certificate(ssl_ctx, cert) == 1 &&
             SSL_CTX_use_PrivateKey(ssl_ctx, pkey) == 1)
         {
+            if (!add_chain(ssl_ctx, credential))
+            {
+                char *reason = get_error_reason();
+                _log(PUFFIN.error,
+                     "credential of identity %#06x: the library cannot load its chain (%s)",
+                     credential->identity,
+                     reason != NULL ? reason : "");
+                free(reason);
+                X509_free(cert);
+                EVP_PKEY_free(pkey);
+                SSL_CTX_free(ssl_ctx);
+                return NULL;
+            }
+            // a certificate that is not self-signed sent without a chain: no chain built from
+            // the store in its place. Only then: LibreSSL 3.3.3 clears its error queue after the
+            // chain it builds (tls13_server_certificate_send), which also clears the error its
+            // choice of a certificate left (ssl_sigalg_select on a key of no offered scheme), and
+            // without it SSL_get_error reports that error for a handshake that goes on
+            // (measured: a server of ECDSA P-384 then RSA, to a client that offers RSA-PSS alone)
+            if (credential->chain_length == 0 && X509_check_issued(cert, cert) != X509_V_OK)
+            {
+                SSL_CTX_set_mode(ssl_ctx, SSL_MODE_NO_AUTO_CHAIN);
+            }
             ++loaded;
         }
         else

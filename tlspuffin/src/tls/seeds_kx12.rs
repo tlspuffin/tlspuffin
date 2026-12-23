@@ -35,7 +35,7 @@ use crate::tls::rustls::msgs::enums::{
 use crate::tls::rustls::msgs::handshake::{Random, SessionID};
 use crate::tls::rustls::msgs::message::Message;
 use crate::tls::seeds_groups::variant_term;
-use crate::tls::seeds_record::{library_of, replace_everywhere};
+use crate::tls::seeds_record::{library_of, replace_everywhere, with_client_extension};
 use crate::tls::seeds_sigalgs::{identity_term, scheme_term};
 
 type T = Term<TLSProtocolTypes>;
@@ -358,11 +358,8 @@ struct ClientHandshake {
     master: T,
 }
 
-fn client_handshake(server: AgentName, kx: Kx12, ems: bool) -> ClientHandshake {
-    client_handshake_auth(server, kx, ems, ClientAuth12::None)
-}
-
-/// [`client_handshake`] with the authentication of the client `auth`.
+/// What an attacker client of the PUT `server` computes in a full handshake of `kx`, with the
+/// authentication of the client `auth`.
 fn client_handshake_auth(
     server: AgentName,
     kx: Kx12,
@@ -553,15 +550,37 @@ pub fn client_attacker12_resume(
     ems_first: bool,
     ems_resume: bool,
 ) -> Trace<TLSProtocolTypes> {
+    client_attacker12_resume_auth(
+        initial_server,
+        server,
+        ems_first,
+        ems_resume,
+        ClientAuth12::None,
+    )
+}
+
+/// [`client_attacker12_resume`] whose client authenticates in the first handshake as `auth` says:
+/// both servers request a certificate (`client_authentication`) unless `auth` is
+/// [`ClientAuth12::None`]. The abbreviated handshake has no Certificate (RFC 5246 §7.3): the
+/// session carries the certificate of the first.
+#[must_use]
+pub fn client_attacker12_resume_auth(
+    initial_server: AgentName,
+    server: AgentName,
+    ems_first: bool,
+    ems_resume: bool,
+    auth: ClientAuth12,
+) -> Trace<TLSProtocolTypes> {
     let kx = Kx12::Ecdhe;
     let suite = kx.suite_term();
-    let mut initial = client_attacker12_kx(initial_server, kx, ems_first);
+    let mut initial = client_attacker12_auth(initial_server, kx, ems_first, auth);
     // a session whose connection was not closed is not resumed (OpenSSL removes it from its cache
     // when it frees the connection, `ssl_clear_bad_session`; RFC 5246 §7.2.1 allows it no longer)
     config(&mut initial, initial_server).close_notify = CloseNotify::AfterHandshake;
     let mut server_descriptor = server_descriptor(server, kx);
     server_descriptor.protocol_config.close_notify = CloseNotify::AfterHandshake;
-    let master = client_handshake(initial_server, kx, ems_first).master;
+    server_descriptor.protocol_config.client_authentication = auth != ClientAuth12::None;
+    let master = client_handshake_auth(initial_server, kx, ems_first, auth).master;
 
     let session_id = term! { (initial_server, 0)/SessionID };
     let client_hello = client_hello_with(&suite, &kx.group_term(), ems_resume, &session_id);
@@ -598,6 +617,66 @@ pub fn client_attacker12_resume(
         ],
         ..Default::default()
     }
+}
+
+/// [`client_attacker12_resume_auth`] (without the extended master secret) by a session ticket
+/// (RFC 5077 §3.4) instead of a session id: the first ClientHello requests a ticket, the
+/// `initial_server` issues one in its NewSessionTicket (in clear, before its ChangeCipherSpec), the
+/// ClientHello of `server` presents it with a new session id, which `server` echoes if it accepts
+/// the ticket, then sends a NewSessionTicket before its ChangeCipherSpec if `renews` (RFC 5077
+/// §3.3: it renews the ticket).
+#[must_use]
+pub fn client_attacker12_resume_ticket(
+    initial_server: AgentName,
+    server: AgentName,
+    auth: ClientAuth12,
+    renews: bool,
+) -> Trace<TLSProtocolTypes> {
+    let kx = Kx12::Ecdhe;
+    let suite = kx.suite_term();
+    let mut trace = client_attacker12_resume_auth(initial_server, server, false, false, auth);
+    let mut initial = trace.prior_traces.remove(0);
+    let group = kx.group_term();
+    let new_session = term! { fn_new_session_id };
+    let request = term! { fn_session_ticket_request_extension };
+    replace_everywhere(
+        &mut initial,
+        &client_hello(kx, false),
+        &with_client_extension(&client_hello(kx, false), &request),
+    );
+    let ticket = term! {
+        (initial_server, 0)[Some(TlsQueryMatcher::Handshake(Some(HandshakeType::NewSessionTicket)))]/Vec<u8>
+    };
+    let offer = term! { fn_session_ticket_offer_extension((@ticket)) };
+    // the master secret of the session (without the extended master secret) does not depend on
+    // the ClientHello: the abbreviated handshake keeps it
+    let resumption = with_client_extension(
+        &client_hello_with(&suite, &group, false, &new_session),
+        &offer,
+    );
+    replace_everywhere(
+        &mut trace,
+        &client_hello_with(
+            &suite,
+            &group,
+            false,
+            &term! { (initial_server, 0)/SessionID },
+        ),
+        &resumption,
+    );
+    if renews {
+        let hello = append(
+            &append(&term! { fn_new_transcript }, &resumption),
+            &server_message(server, HandshakeType::ServerHello),
+        );
+        let renewed = append(
+            &hello,
+            &server_message(server, HandshakeType::NewSessionTicket),
+        );
+        replace_everywhere(&mut trace, &hello, &renewed);
+    }
+    trace.prior_traces = vec![initial];
+    trace
 }
 
 /// A seed where the attacker is the server of the PUT `client`, with `kx`; with the extended master

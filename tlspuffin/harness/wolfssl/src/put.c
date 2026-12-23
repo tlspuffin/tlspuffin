@@ -1136,6 +1136,30 @@ static char *get_result_information(WOLFSSL *ssl, int retval, RESULT_CODE *resul
     }
     char *error_msg = (char *)calloc(1, WOLFSSL_MAX_ERROR_SZ);
     wolfSSL_ERR_error_string_n(error_code, error_msg, WOLFSSL_MAX_ERROR_SZ);
+#ifdef OPENSSL_EXTRA
+    // the result of the verification of the peer's certificates when it failed, as OpenSSL
+    // names it: which rule of RFC 5280 §6 the path broke. Not when the agent does not verify its
+    // peer (verifyNone: the failure it tolerated is not the cause of the error;
+    // wolfSSL_get_verify_mode is absent before 5.0)
+    long verify = ssl != NULL ? wolfSSL_get_verify_result(ssl) : 0;
+    if (verify != 0 && !ssl->options.verifyNone) // 0: X509_V_OK (WOLFSSL_X509_V_OK, from 5.0)
+    {
+        const char *what = wolfSSL_X509_verify_cert_error_string(verify);
+        size_t length = strlen(error_msg) + strlen(what) + 64;
+        char *message = malloc(length);
+        if (message != NULL)
+        {
+            snprintf(message,
+                     length,
+                     "%s; certificate verification: %s (%ld)",
+                     error_msg,
+                     what,
+                     verify);
+            free(error_msg);
+            error_msg = message;
+        }
+    }
+#endif
     return error_msg;
 }
 
@@ -2346,8 +2370,12 @@ static bool wolfssl_set_groups(WOLFSSL_CTX *ctx, const TLS_AGENT_DESCRIPTOR *des
 // before the development branch), the certificate authorities (from 5.8.4 on), the issuer
 // matching (BoringSSL's: logged), the extended master secret, the Diffie-Hellman group of a server,
 // encrypt-then-MAC and the truncated MAC (wolfssl_apply_record_mode, on the agent's WOLFSSL), the
-// external PSKs of TLS 1.3 (raw ones: wolfSSL has no PSK importer) and the PSK modes (from 5.0 on).
-PUFFIN_TLS_OPTIONS_HANDLED(23);
+// external PSKs of TLS 1.3 (raw ones: wolfSSL has no PSK importer), the PSK modes (from 5.0 on),
+// the trust anchors (the store), the chain of each credential (wolfssl_certificate_chain), the
+// partial chains (logged: wolfSSL's handshake has none, X509_V_FLAG_PARTIAL_CHAIN is for
+// X509_STORE_CTX only), the verification depth. The certificates are verified at the fixed time of
+// tls.h, the harness's clock (time_cb).
+PUFFIN_TLS_OPTIONS_HANDLED(27);
 
 #ifdef PUFFIN_WOLFSSL_PSK13
 // The size of the hash of the TLS 1.3 suite <name> (wolfSSL's names: TLS13-...-SHA256, -SHA384).
@@ -2597,6 +2625,41 @@ static bool wolfssl_apply_psks(AGENT agent, WOLFSSL *ssl, const TLS_AGENT_DESCRI
     return true;
 }
 
+// Whether this wolfSSL has the certificate callback with which a server chooses one of its
+// credentials on each connection (WOLFSSL_CERT_SETUP_CB from 5.8.x on, OPENSSL_EXTRA in 5.7.2).
+#if LIBWOLFSSL_VERSION_HEX >= 0x05007002 &&                                                        \
+    (defined(WOLFSSL_CERT_SETUP_CB) || defined(OPENSSL_EXTRA))
+#define WOLFSSL_HARNESS_CERT_CB 1
+#else
+#define WOLFSSL_HARNESS_CERT_CB 0
+#endif
+
+// The certificate of <credential> and its chain, PEM after PEM, as
+// wolfSSL_use_certificate_chain_buffer reads them (the certificate first); NULL if out of memory.
+static uint8_t *wolfssl_certificate_chain(const TLS_CREDENTIAL *credential, size_t *length)
+{
+    size_t total = credential->cert->length + 1;
+    for (size_t i = 0; i < credential->chain_length; ++i)
+    {
+        total += credential->chain[i].length + 1;
+    }
+    uint8_t *chain = malloc(total);
+    if (chain == NULL)
+    {
+        return NULL;
+    }
+    size_t at = 0;
+    for (size_t i = 0; i <= credential->chain_length; ++i)
+    {
+        const PEM *pem = i == 0 ? credential->cert : &credential->chain[i - 1];
+        memcpy(chain + at, pem->bytes, pem->length);
+        at += pem->length;
+        chain[at++] = '\n';
+    }
+    *length = at;
+    return chain;
+}
+
 // Encrypt-then-MAC (RFC 7366, HAVE_ENCRYPT_THEN_MAC, on by default) and the truncated MAC of a
 // client (RFC 6066 §7, HAVE_TRUNCATED_HMAC: the modifier truncatedhmac), set on the WOLFSSL once
 // its side is set (wolfSSL_set_connect_state and wolfSSL_set_accept_state re-initialise options of
@@ -2725,9 +2788,7 @@ static bool wolfssl_key_signs_with(uint8_t key_type, uint8_t first, uint8_t seco
     }
 }
 
-// (the API: WOLFSSL_CERT_SETUP_CB from 5.8.x on, OPENSSL_EXTRA in 5.7.2)
-#if LIBWOLFSSL_VERSION_HEX >= 0x05007002 &&                                                        \
-    (defined(WOLFSSL_CERT_SETUP_CB) || defined(OPENSSL_EXTRA))
+#if WOLFSSL_HARNESS_CERT_CB
 // The certificate callback of a server with several credentials (wolfSSL holds one per context):
 // loads on the connection the first credential whose type of key signs with a scheme of the
 // client's signature_algorithms (RFC 9846 §4.5.1.2: the server's certificate MUST suit them), the
@@ -2763,10 +2824,14 @@ static int wolfssl_choose_credential(WOLFSSL *ssl, void *arg)
         }
     }
     const struct WOLFSSL_HARNESS_CREDENTIAL *credential = &agent->credentials[chosen];
-    if (wolfSSL_use_certificate_buffer(ssl,
-                                       credential->cert,
-                                       (long)credential->cert_length,
-                                       SSL_FILETYPE_PEM) != WOLFSSL_SUCCESS ||
+    // wolfSSL_use_certificate_chain_buffer of a certificate without a chain leaves the chain the
+    // connection holds ("Already consumed data", ProcessUserChain): drop the credential an earlier
+    // handshake of the connection loaded (kept by wolfSSL_clear). The context holds no chain
+    // (wolfssl_create_agent), which a new connection would take.
+    wolfSSL_UnloadCertsKeys(ssl);
+    if (wolfSSL_use_certificate_chain_buffer(ssl,
+                                             credential->cert,
+                                             (long)credential->cert_length) != WOLFSSL_SUCCESS ||
         wolfSSL_use_PrivateKey_buffer(ssl,
                                       credential->key,
                                       (long)credential->key_length,
@@ -2791,9 +2856,7 @@ static bool wolfssl_keep_credentials(AGENT agent, const TLS_AGENT_DESCRIPTOR *de
     {
         return true;
     }
-// (the API: WOLFSSL_CERT_SETUP_CB from 5.8.x on, OPENSSL_EXTRA in 5.7.2)
-#if LIBWOLFSSL_VERSION_HEX >= 0x05007002 &&                                                        \
-    (defined(WOLFSSL_CERT_SETUP_CB) || defined(OPENSSL_EXTRA))
+#if WOLFSSL_HARNESS_CERT_CB
     agent->credentials = calloc(credentials->length, sizeof(*agent->credentials));
     if (agent->credentials == NULL)
     {
@@ -2806,14 +2869,13 @@ static bool wolfssl_keep_credentials(AGENT agent, const TLS_AGENT_DESCRIPTOR *de
         struct WOLFSSL_HARNESS_CREDENTIAL *to = &agent->credentials[i];
         to->identity = from->identity;
         to->key_type = from->key_type;
-        to->cert = malloc(from->cert->length);
+        // the certificate and its chain
+        to->cert = wolfssl_certificate_chain(from, &to->cert_length);
         to->key = malloc(from->key->length);
         if (to->cert == NULL || to->key == NULL)
         {
             return false;
         }
-        memcpy(to->cert, from->cert->bytes, from->cert->length);
-        to->cert_length = from->cert->length;
         memcpy(to->key, from->key->bytes, from->key->length);
         to->key_length = from->key->length;
     }
@@ -3080,6 +3142,14 @@ static AGENT wolfssl_create_agent(TLS_AGENT_DESCRIPTOR const *descriptor,
             snprintf(error_msg, 128, "wolfssl setting store failed: %d", int_retval);
             goto ERROR__wolfssl_create_agent;
         }
+        if (descriptor->verify_depth >= 0)
+        {
+            wolfSSL_CTX_set_verify_depth(agent->ctx, descriptor->verify_depth);
+        }
+        if (descriptor->partial_chain == TLS_PARTIAL_CHAIN_ALLOWED)
+        {
+            _log(PUFFIN.warn, "wolfSSL's handshake has no partial chains: the option is ignored");
+        }
     }
     else
     {
@@ -3094,12 +3164,23 @@ static AGENT wolfssl_create_agent(TLS_AGENT_DESCRIPTOR const *descriptor,
         // it keeps (a use-after-free in fill_claim). wolfSSL_get_certificate makes the X509 of the
         // claims from the buffer.
         // the first credential; a server with several chooses on each connection
-        // (wolfssl_keep_credentials)
+        // (wolfssl_keep_credentials), with the chain of the one it chooses: its context holds the
+        // first certificate without its chain, which a credential without one would send
+        // (wolfssl_choose_credential). Otherwise with its chain
+        // (wolfSSL_CTX_use_certificate_chain_buffer: the certificate first).
         const TLS_CREDENTIAL *first = &descriptor->credentials.items[0];
-        int_retval = wolfSSL_CTX_use_certificate_buffer(agent->ctx,
-                                                        first->cert->bytes,
-                                                        first->cert->length,
-                                                        SSL_FILETYPE_PEM);
+        bool chooses = WOLFSSL_HARNESS_CERT_CB && is_server && descriptor->credentials.length >= 2;
+        size_t chain_length = 0;
+        uint8_t *chain = chooses ? NULL : wolfssl_certificate_chain(first, &chain_length);
+        int_retval =
+            chooses ? wolfSSL_CTX_use_certificate_buffer(agent->ctx,
+                                                         first->cert->bytes,
+                                                         (long)first->cert->length,
+                                                         SSL_FILETYPE_PEM)
+            : chain == NULL
+                ? WOLFSSL_FAILURE
+                : wolfSSL_CTX_use_certificate_chain_buffer(agent->ctx, chain, (long)chain_length);
+        free(chain);
         if (int_retval != WOLFSSL_SUCCESS)
         {
             snprintf(error_msg, 128, "wolfssl use certificat failed: %d", int_retval);

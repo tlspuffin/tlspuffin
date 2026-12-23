@@ -113,6 +113,9 @@ endif()
 set(multiple_credentials yes)
 set(multiple_client_credentials yes)
 set(credentials_rsa_and_ec yes)
+# A certificate of the trust store that is not self-signed ends a path (X509_V_FLAG_PARTIAL_CHAIN,
+# include/openssl/x509_vfy.h), in every version of the presets (3.3.3 included)
+set(partial_chain yes)
 # Key-exchange groups: the curves 1 to 29 of ssl/t1_lib.c, brainpoolP256/384/512r1 (RFC 7027) among
 # them; neither X448 nor an FFDHE group (tlsfuzzer's TLS 1.3 FFDHE and X448 tests are among the
 # "unsupported" ones of regress/lib/libssl/tlsfuzzer, master included), nor curveSM2

@@ -150,8 +150,37 @@ static bool libressl_set_groups_list(void *ssl_ctx, const char *names)
 // authorities and the issuer matching; the extended master secret (logged: LibreSSL implements
 // none, RFC 7627); the Diffie-Hellman group of a server; encrypt-then-MAC and the truncated MAC
 // (logged: LibreSSL implements neither); the external PSKs and the PSK modes (logged: LibreSSL
-// implements no PSK of TLS 1.3, its pre_shared_key handlers are stubs).
-PUFFIN_TLS_OPTIONS_HANDLED(23);
+// implements no PSK of TLS 1.3, its pre_shared_key handlers are stubs); the trust anchors (the
+// store), the chain of each credential (bindings.c), the partial chains, the verification depth.
+PUFFIN_TLS_OPTIONS_HANDLED(27);
+
+// The verification of the peer's certificate: at the fixed time of tls.h (RFC 5280 §6.1.1 (b)),
+// with the partial chains of the option (X509_V_FLAG_PARTIAL_CHAIN) and its depth. The agent sends
+// the chain of its credential, as the option `chain` gives it (set_credentials, bindings.c).
+static bool libressl_apply_verification(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    X509_VERIFY_PARAM *param = X509_VERIFY_PARAM_new();
+    if (param == NULL)
+    {
+        return false;
+    }
+    X509_VERIFY_PARAM_set_time(param, (time_t)PUFFIN_VERIFICATION_TIME);
+    if (descriptor->partial_chain == TLS_PARTIAL_CHAIN_ALLOWED)
+    {
+        X509_VERIFY_PARAM_set_flags(param, X509_V_FLAG_PARTIAL_CHAIN);
+    }
+    int set = SSL_CTX_set1_param(ssl_ctx, param);
+    X509_VERIFY_PARAM_free(param);
+    if (set != 1)
+    {
+        return false;
+    }
+    if (descriptor->verify_depth >= 0)
+    {
+        SSL_CTX_set_verify_depth(ssl_ctx, descriptor->verify_depth);
+    }
+    return true;
+}
 
 // The Diffie-Hellman group of a server (DHE, DH_anon): LibreSSL has no DHE without one. TLS_DH_AUTO
 // lets LibreSSL choose by the strength of the suite (SSL_CTX_set_dh_auto); the others set the prime
@@ -223,6 +252,10 @@ static STACK_OF(X509_NAME) * make_ca_names(const TLS_DN_LIST *names)
 static bool libressl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     openssl_set_protocol_version(ssl_ctx, descriptor->tls_version);
+    if (!libressl_apply_verification(ssl_ctx, descriptor))
+    {
+        return false;
+    }
 
     if (descriptor->extended_master_secret != TLS_EMS_DEFAULT)
     {
@@ -1724,11 +1757,34 @@ static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor
     return agent;
 }
 
+// `reason` (freed), followed by the result of the verification of the peer's certificates when it
+// failed: the library's error queue says only "certificate verify failed", this says which rule of
+// RFC 5280 §6 the path broke. Not when the agent does not verify its peer (SSL_VERIFY_NONE: the
+// failure it tolerated is not the cause of the error).
+static char *with_verify_result(SSL *ssl, char *reason)
+{
+    long verify = SSL_get_verify_result(ssl);
+    if (verify == X509_V_OK || SSL_get_verify_mode(ssl) == SSL_VERIFY_NONE)
+    {
+        return reason;
+    }
+    const char *what = X509_verify_cert_error_string(verify);
+    size_t length = strlen(reason) + strlen(what) + 64;
+    char *message = malloc(length);
+    if (message == NULL)
+    {
+        return reason;
+    }
+    snprintf(message, length, "%scertificate verification: %s (%ld)\n", reason, what, verify);
+    free(reason);
+    return message;
+}
+
 static RESULT get_result(AGENT agent, int retcode, bool allow_would_block)
 {
     int ssl_ecode = SSL_get_error(agent->ssl, retcode);
 
-    char *reason = get_error_reason();
+    char *reason = with_verify_result(agent->ssl, get_error_reason());
     char *error_type;
     RESULT_CODE res = RESULT_OK;
 

@@ -14,10 +14,13 @@
 //!    point both claimed. With the same randoms but another key exchange, the attacker was the peer
 //!    of both: legitimate only if it could authenticate as the peer each of them required.
 //! 3. **Authentication**: a completed handshake whose agent requires its peer to authenticate holds
-//!    a certificate it trusts, or one that a certificate it trusts issued (signed with its key:
-//!    [`x509::issued_by`]); a server whose client certificate is optional may hold none (RFC 5246
-//!    §7.4.6); and if the attacker cannot sign with the key of that certificate (no symbol of the
-//!    trace gives it, see [`TlsFacts`]), a partner holding that identity talked to it.
+//!    a certificate that chains to its trust store, as far as the static identities and the keys
+//!    the attacker holds tell (a certificate of the store or one it issued, signed with its key:
+//!    [`x509::issued_by`]; an identity whose path to the store RFC 5280 Â§6 accepts; a certificate
+//!    the attacker could issue: see `trusts`); a server whose client certificate is optional may
+//!    hold none (RFC 5246 Â§7.4.6); and if the attacker cannot sign with the key of that
+//!    certificate (no symbol of the trace gives it, see [`TlsFacts`]), a partner holding that
+//!    identity talked to it.
 //! 4. **Alerts**: no handshake completes after a fatal or closure alert of its connection, and the
 //!    levels of the alerts sent follow the RFC ([`crate::tls::alert_oracle`]).
 //!
@@ -36,25 +39,44 @@ use security_claims::ClaimTLSVersion;
 use crate::claims::TlsClaim;
 use crate::config::probes::{session_probe, Scope};
 use crate::identities::{
-    certificate_of_key_symbol, certificates_of_key_of_identity, public_key_of, short_name,
-    KEY_OF_IDENTITY_SYMBOL, KEY_SYMBOLS,
+    self, certificate_of_key_symbol, certificates_of_key_of_identity, identity_of_certificate,
+    public_key_of, short_name, IdentityFiles, IDENTITIES, KEY_OF_IDENTITY_SYMBOL, KEY_SYMBOLS,
 };
 use crate::protocol::{AgentType, TLSProtocolTypes};
 use crate::psks::{psks_of_key_of_id, PSK_KEY_OF_ID_SYMBOL};
-use crate::tls::conversation::{first_disagreement, relation, sessions, Relation, Session};
+use crate::tls::conversation::{
+    first_disagreement, relation, sessions, Expectations, Relation, Session,
+};
 use crate::tls::rustls::msgs::enums::{CipherSuite, NamedGroup, PskId};
 use crate::tls::rustls::tls12::record::TRUNCATED_MAC_LEN;
-use crate::tls::rustls::x509;
+use crate::tls::rustls::x509::{self, X509Certificate};
 
 /// What the policy knows of the trace of an execution: the certificates of the identities whose
 /// private key a term of the trace (prior traces included) produces, the identities the attacker
-/// can authenticate as.
+/// can authenticate as; and whether a term makes a private key of its own.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TlsFacts {
     pub corrupted: Vec<&'static [u8]>,
     /// The external PSKs whose key a term of the trace produces (`fn_psk_key_of_id`): the attacker
     /// can authenticate as either peer of them.
     pub known_psks: Vec<PskId>,
+    /// A term makes a private key from bytes that no key symbol gives
+    /// (`fn_private_key_of_bytes`): a key of no identity, which the attacker holds.
+    pub own_keys: bool,
+}
+
+/// The symbol that makes a private key of any bytes.
+const KEY_OF_BYTES_SYMBOL: &str = "fn_private_key_of_bytes";
+
+/// Whether `term` holds a symbol that gives the private key of an identity.
+fn gives_a_key_of_an_identity(term: &Term<TLSProtocolTypes>) -> bool {
+    term.into_iter().any(|subterm| match &subterm.term {
+        DYTerm::Application(function, _) => {
+            let name = short_name(function.name());
+            name == KEY_OF_IDENTITY_SYMBOL || certificate_of_key_symbol(name).is_some()
+        }
+        DYTerm::Variable(_) => false,
+    })
 }
 
 impl TlsFacts {
@@ -63,6 +85,7 @@ impl TlsFacts {
     pub fn of(trace: &Trace<TLSProtocolTypes>) -> Self {
         let mut corrupted: Vec<&'static [u8]> = vec![];
         let mut known_psks: Vec<PskId> = vec![];
+        let mut own_keys = false;
         let mut visit = |term: &Term<TLSProtocolTypes>| {
             for subterm in term {
                 if let DYTerm::Application(function, arguments) = &subterm.term {
@@ -79,6 +102,9 @@ impl TlsFacts {
                                 known_psks.push(id);
                             }
                         }
+                    }
+                    if name == KEY_OF_BYTES_SYMBOL && !gives_a_key_of_an_identity(subterm) {
+                        own_keys = true;
                     }
                     let certificates = if name == KEY_OF_IDENTITY_SYMBOL {
                         // the identity its argument names when it is a constant, else any
@@ -116,6 +142,7 @@ impl TlsFacts {
         Self {
             corrupted,
             known_psks,
+            own_keys,
         }
     }
 
@@ -133,6 +160,7 @@ impl TlsFacts {
         Self {
             corrupted,
             known_psks: psks_of_key_of_id(None),
+            own_keys: true,
         }
     }
 
@@ -375,6 +403,73 @@ fn conformance(session: &Session) -> Option<&'static str> {
     None
 }
 
+/// Whether an agent of expectations `expectations` may accept `certificate` as its peer's, by what
+/// the static identities and the keys the attacker holds tell (the claim holds the peer's
+/// certificate, not the chain it came with). A certificate is accepted when:
+/// - it is the certificate of an identity, one of the store or whose path to the store is valid by
+///   RFC 5280 §6 ([`identities::accepts_static`]: the issuers may issue, are valid at the time of
+///   verification, allow the intermediates below them; the certificate is valid);
+/// - (a) an anchor of the agent issued it: the key of the anchor signed it and it names the anchor
+///   as its issuer (§6.1.3 (a)(2), (a)(4));
+/// - (b) an identity whose path to the store is valid, and that may issue, issued it (its key, its
+///   name);
+/// - (c) the attacker could have issued its issuer, an intermediate that names the issuer the
+///   certificate names, for the key that signed it. It may issue an intermediate of any name when
+///   it holds the key of an anchor or of a certificate whose path allows one intermediate below it
+///   ([`identities::path_valid`]); a self-issued one (the name of the certificate whose key it
+///   holds), which no pathLenConstraint counts (§4.2.1.9), when that path allows none. The key that
+///   signed the certificate must be one it holds: the key of an identity of the trace, or, when the
+///   trace makes keys of its own, a key of no identity. The certificate of an identity was signed
+///   by its static issuer: an intermediate of that name and that key, which the attacker issues,
+///   makes it valid if it is valid itself (its dates; a reissued issuer brings no constraint of the
+///   static one).
+///
+/// An anchor is the agent's policy: its own extensions are not checked (§6.1.1 (d)), as for the
+/// identities. Not checked: whether the agent should have accepted a certificate the attacker
+/// built (its extensions, its names, its validity, its key); the chain the attacker sent with it
+/// (an attacker that holds the key of an anchor or of a CA below the store may present any leaf
+/// it signs, under any issuer name: an intermediate it sent that breaks §6, no CA or no
+/// keyCertSign, is not seen, it could have sent a valid one); the verification depth of the
+/// agent. Names are compared byte for byte, not by the rules of §7.1.
+fn trusts(expectations: &Expectations, certificate: &[u8], facts: &TlsFacts) -> bool {
+    let anchors = &expectations.trust_anchors;
+    let Some(parsed) = X509Certificate::parse(certificate) else {
+        return false;
+    };
+    let issuer_name = parsed.tbs.issuer;
+    let subject =
+        |f: &IdentityFiles| X509Certificate::parse(f.certificate.1).map(|c| c.tbs.subject);
+    let held = |f: &IdentityFiles| facts.corrupted.contains(&f.certificate.1);
+    // the attacker could issue an intermediate named `issuer_name`: below a key it holds, of any
+    // name, or self-issued
+    let attacker_issues = IDENTITIES.iter().any(|f| {
+        held(f)
+            && (identities::path_valid(f.identity, 1, anchors)
+                || identities::path_valid(f.identity, 0, anchors)
+                    && subject(f).as_ref() == Some(&issuer_name))
+    });
+    // the certificate of an identity: its profile says whether RFC 5280 §6 accepts it (one the
+    // store holds, or one whose path to the store is valid), not only who signed it; or the
+    // attacker reissues its issuer
+    if let Some(identity) = identity_of_certificate(certificate) {
+        return identities::accepts_static(identity, anchors)
+            || attacker_issues && identities::files_of(identity).is_some_and(|f| f.profile.valid);
+    }
+    let signed = |f: &IdentityFiles| x509::issued_by(certificate, f.certificate.1);
+    // (a), (b)
+    if IDENTITIES.iter().any(|f| {
+        subject(f).as_ref() == Some(&issuer_name)
+            && (anchors.contains(&f.identity) || identities::path_valid(f.identity, 0, anchors))
+            && signed(f)
+    }) {
+        return true;
+    }
+    // (c)
+    attacker_issues
+        && (IDENTITIES.iter().any(|f| held(f) && signed(f))
+            || facts.own_keys && !IDENTITIES.iter().any(signed))
+}
+
 /// The certificate of its peer a completed handshake holds: `None` if the claim does not tell,
 /// empty if it holds none.
 fn peer_certificate(session: &Session) -> Option<Vec<u8>> {
@@ -462,15 +557,7 @@ fn authentication(
         }
         return None;
     }
-    // a certificate it trusts, or one a certificate it trusts issued (its key signed it: a
-    // certificate the attacker built with the key of a trusted identity, `fn_x509_*`). Whether the
-    // agent should have accepted that certificate (its extensions, its validity) is not checked
-    // here: X.509 path validation (RFC 5280 §6) is not this policy's
-    if !expectations
-        .trusted_certificates
-        .iter()
-        .any(|trusted| *trusted == certificate.as_slice() || x509::issued_by(&certificate, trusted))
-    {
+    if !trusts(expectations, &certificate, facts) {
         error!(
             "matching conversation: {} accepted a peer certificate it does not trust",
             session.agent
@@ -529,4 +616,45 @@ fn authentication(
         session.agent
     );
     Some("Authentication bypass")
+}
+
+#[cfg(test)]
+mod tests {
+    use puffin::agent::AgentName;
+    use puffin::term;
+    use puffin::trace::{InputAction, Trace};
+
+    use super::*;
+    use crate::static_certs::ALICE_CERT;
+    use crate::tls::fn_impl::*;
+
+    fn facts_of(recipe: Term<TLSProtocolTypes>) -> TlsFacts {
+        TlsFacts::of(&Trace {
+            steps: vec![InputAction::new_step(AgentName::first(), recipe)],
+            ..Default::default()
+        })
+    }
+
+    /// A key the trace makes from bytes is a key of its own, unless the bytes are those of the key
+    /// of an identity (which is then corrupted).
+    #[test]
+    fn the_keys_a_trace_makes() {
+        let own = facts_of(term! {
+            fn_bytes_of_private_key((fn_private_key_of_bytes(fn_empty_bytes_vec)))
+        });
+        assert!(own.own_keys);
+        assert!(own.corrupted.is_empty());
+        let alice = facts_of(term! {
+            fn_bytes_of_private_key((fn_private_key_of_bytes(
+                (fn_bytes_of_private_key((fn_key_of_id(fn_identity_alice))))
+            )))
+        });
+        assert!(!alice.own_keys);
+        assert_eq!(alice.corrupted, vec![ALICE_CERT.1]);
+        assert!(
+            !facts_of(term! { fn_bytes_of_private_key((fn_key_of_id(fn_identity_alice))) })
+                .own_keys
+        );
+        assert!(TlsFacts::unknown_trace().own_keys);
+    }
 }

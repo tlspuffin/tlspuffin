@@ -121,8 +121,8 @@ impl Choice for CloseNotify {
 }
 
 /// Which credentials of a BoringSSL agent are used only for a peer that names their issuer in its
-/// `certificate_authorities` extension (`SSL_CREDENTIAL_set_must_match_issuer`; the certificates
-/// of the identities are self-signed: the issuer of one is its subject). `Off`: the library's
+/// `certificate_authorities` extension (`SSL_CREDENTIAL_set_must_match_issuer`: the issuer of a
+/// certificate of its chain). `Off`: the library's
 /// default. `All`: with a peer that names no authority, no credential applies and the handshake
 /// fails, as the library documents it (expected, not a deviation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -417,6 +417,90 @@ impl Choice for PskModes {
         Self::Both,
         Self::BothPreferKe,
     ];
+}
+
+/// The certificates an agent sends after its own (RFC 9846 §4.5.1, RFC 5246 §7.4.2): those of the
+/// path of each of its credentials to its root ([`crate::identities::chain_of`]). `Default`: the
+/// intermediates, issuer after issuee, the root left out (a peer has it). `LeafOnly`: none.
+/// `WithRoot`: the intermediates and the self-signed root. `Reversed`: the intermediates in the
+/// reverse order (the root first when there are several; RFC 9846 asks a receiver to tolerate any
+/// order after the leaf). A credential issued by no other identity sends none whatever the value.
+/// Every library applies it (OpenSSL < 1.0.2 with `SSL_CTX_add_extra_chain_cert`: one chain for
+/// the context, and it holds one credential).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ChainSetting {
+    Default,
+    LeafOnly,
+    WithRoot,
+    Reversed,
+}
+
+impl Choice for ChainSetting {
+    const ALL: &'static [Self] = &[
+        Self::Default,
+        Self::LeafOnly,
+        Self::WithRoot,
+        Self::Reversed,
+    ];
+}
+
+/// Whether an agent takes a certificate of its trust store that is not self-signed as a trust
+/// anchor (an intermediate or a leaf ends the path: RFC 5280 §6.1.1 (d) lets the relying party
+/// choose its anchors). `Default`: the library's (OpenSSL, LibreSSL, BoringSSL: only a self-signed
+/// certificate of the store ends a path; wolfSSL: any certificate of its store that is a CA).
+/// `Allowed`: `X509_V_FLAG_PARTIAL_CHAIN` (capability `partial_chain`: wolfSSL has the flag for
+/// `X509_STORE_CTX` only, not for its handshakes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PartialChain {
+    Default,
+    Allowed,
+}
+
+impl PartialChain {
+    /// The value of the harness (`TLS_PARTIAL_CHAIN_*`).
+    #[must_use]
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Default => 0,
+            Self::Allowed => 1,
+        }
+    }
+}
+
+impl Choice for PartialChain {
+    const ALL: &'static [Self] = &[Self::Default, Self::Allowed];
+}
+
+/// The verification depth of an agent (`SSL_CTX_set_verify_depth`): how many intermediate
+/// certificates may come between the peer's certificate and the anchor in the path it verifies.
+/// OpenSSL, BoringSSL and wolfSSL from 5.0.0 so count, the anchor not counted; LibreSSL counts the
+/// anchor (one intermediate fewer), and from 4.2.1 takes 0 for no limit; wolfSSL before 5.0.0
+/// accepts one intermediate at a depth of 1 or 2 (not two), and no path at 0 (measured: the test
+/// `the_verification_depth`). `Default`: the library's (100 for OpenSSL, LibreSSL and BoringSSL;
+/// wolfSSL's `MAX_CHAIN_DEPTH`, 9). Every library applies it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VerifyDepth {
+    Default,
+    Zero,
+    One,
+    Two,
+}
+
+impl VerifyDepth {
+    /// The value of the harness: the depth, -1 for the library's default.
+    #[must_use]
+    pub fn code(self) -> i8 {
+        match self {
+            Self::Default => -1,
+            Self::Zero => 0,
+            Self::One => 1,
+            Self::Two => 2,
+        }
+    }
+}
+
+impl Choice for VerifyDepth {
+    const ALL: &'static [Self] = &[Self::Default, Self::Zero, Self::One, Self::Two];
 }
 
 impl Choice for DhParameters {
@@ -790,17 +874,32 @@ tls_config! {
         22 => client_certificate_policy: ClientCertificatePolicy = ClientCertificatePolicy::Required,
             kind = choice, roles = Server, reuse = true, c = true, capability = None;
         /// The external PSKs of TLS 1.3 the agent holds ([`crate::psks`]), in order of preference:
-        /// a client offers them, a server accepts them (RFC 9846 §4.3.11, RFC 9258); default:
+        /// a client offers them, a server accepts them (RFC 9846 Â§4.3.11, RFC 9258); default:
         /// none. The harness receives those the PUT can hold ([`crate::psks::effective_psks`]).
         /// A client that holds one accepts a server authenticated by its certificate only with
         /// `server_authentication` (BoringSSL).
         23 => external_psks: ListSetting<PskId> = ListSetting::Default,
             kind = list(ExternalPsks), roles = Both, reuse = true, c = true,
             capability = Some("external_psks");
-        /// The PSK key exchange modes of TLS 1.3 (RFC 9846 §4.3.9).
+        /// The PSK key exchange modes of TLS 1.3 (RFC 9846 Â§4.3.9).
         24 => psk_modes: PskModes = PskModes::Default,
             kind = choice, roles = Both, reuse = true, c = true,
             capability = Some("allow_setting_psk_modes");
+        /// The trust store of the agent, by identity: a peer's certificate must chain to one of
+        /// them (RFC 5280 Â§6). Default: the identity of the other role, Eve's, those of the
+        /// signature schemes and the root `RootA` of the PKI ([`crate::identities::trust_anchors`]).
+        25 => trust_anchors: ListSetting<Identity> = ListSetting::Default,
+            kind = list(Identities), roles = Both, reuse = true, c = true, capability = None;
+        /// The certificates the agent sends after its own.
+        26 => chain: ChainSetting = ChainSetting::Default,
+            kind = choice, roles = Both, reuse = true, c = true, capability = None;
+        /// Whether a certificate of the store that is not self-signed ends a path.
+        27 => partial_chain: PartialChain = PartialChain::Default,
+            kind = choice, roles = Both, reuse = true, c = true,
+            capability = Some("partial_chain");
+        /// The verification depth of the agent.
+        28 => verify_depth: VerifyDepth = VerifyDepth::Default,
+            kind = choice, roles = Both, reuse = true, c = true, capability = None;
     }
 }
 

@@ -239,10 +239,42 @@ X509_STORE *make_store(const PEM *const *pems, size_t store_length)
     return store;
 }
 
-// Loads into <ssl_ctx> the credentials of <credentials>, a certificate and its private key each,
-// in order (tlspuffin passes those the library can hold: one per type of key, identities.rs); the
-// library chooses the one it presents. A credential the library cannot read or use (a key type it
-// does not have) is logged and left out. Returns NULL (the context freed) if it loads none.
+// Adds the chain of <credential> (the certificates sent after its own) to the certificate
+// <ssl_ctx> took last: SSL_CTX_add1_chain_cert from 1.0.2 on (a chain per certificate); before,
+// SSL_CTX_add_extra_chain_cert, one chain for the context, sent with any certificate (OpenSSL <
+// 1.1.1 holds one credential: multiple_credentials). Returns whether every certificate is added.
+static bool add_chain(SSL_CTX *ssl_ctx, const TLS_CREDENTIAL *credential)
+{
+    for (size_t i = 0; i < credential->chain_length; ++i)
+    {
+        X509 *cert = load_inmem_cert(&credential->chain[i]);
+        if (cert == NULL)
+        {
+            return false;
+        }
+#if OPENSSL_VERSION_NUMBER >= 0x10002000L
+        int added = SSL_CTX_add1_chain_cert(ssl_ctx, cert);
+        X509_free(cert);
+#else
+        int added = SSL_CTX_add_extra_chain_cert(ssl_ctx, cert); // takes the certificate
+        if (added != 1)
+        {
+            X509_free(cert);
+        }
+#endif
+        if (added != 1)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Loads into <ssl_ctx> the credentials of <credentials>, a certificate, its private key and its
+// chain each, in order (tlspuffin passes those the library can hold: one per type of key,
+// identities.rs); the library chooses the one it presents. A credential the library cannot read or
+// use (a key type it does not have) is logged and left out. Returns NULL (the context freed) if it
+// loads none, or if it cannot load the chain of one it loads.
 SSL_CTX *set_credentials(SSL_CTX *ssl_ctx, const TLS_CREDENTIAL_LIST *credentials)
 {
     // NULL: an earlier step failed and freed the context
@@ -260,6 +292,19 @@ SSL_CTX *set_credentials(SSL_CTX *ssl_ctx, const TLS_CREDENTIAL_LIST *credential
         if (cert != NULL && pkey != NULL && SSL_CTX_use_certificate(ssl_ctx, cert) == 1 &&
             SSL_CTX_use_PrivateKey(ssl_ctx, pkey) == 1)
         {
+            if (!add_chain(ssl_ctx, credential))
+            {
+                char *reason = get_error_reason();
+                _log(PUFFIN.error,
+                     "credential of identity %#06x: the library cannot load its chain (%s)",
+                     credential->identity,
+                     reason != NULL ? reason : "");
+                free(reason);
+                X509_free(cert);
+                EVP_PKEY_free(pkey);
+                SSL_CTX_free(ssl_ctx);
+                return NULL;
+            }
             ++loaded;
         }
         else

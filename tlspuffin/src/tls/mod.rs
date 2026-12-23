@@ -29,6 +29,7 @@ pub mod rustls;
 pub mod seeds;
 pub mod seeds_alert;
 pub mod seeds_auth12;
+pub mod seeds_chains;
 pub mod seeds_credentials;
 pub mod seeds_groups;
 pub mod seeds_kx12;
@@ -656,6 +657,25 @@ define_signature!(
     fn_identity_brainpool_p384
     fn_identity_brainpool_p512
     fn_identity_sm2
+    fn_identity_root_a
+    fn_identity_intermediate_a
+    fn_identity_server_a
+    fn_identity_client_a
+    fn_identity_server_cn_only
+    fn_identity_server_expired
+    fn_identity_intermediate_under_a
+    fn_identity_server_under_path_len
+    fn_identity_intermediate_b
+    fn_identity_intermediate_c
+    fn_identity_server_deep
+    fn_identity_intermediate_not_ca
+    fn_identity_server_under_not_ca
+    fn_identity_intermediate_no_cert_sign
+    fn_identity_server_under_no_cert_sign
+    fn_identity_root_b
+    fn_identity_server_b
+    fn_identity_server_ec
+    fn_identity_intermediate_self_issued
     fn_cert_of_id [opaque]
     fn_key_of_id [opaque]
     fn_subject_of_id [opaque]

@@ -789,8 +789,10 @@ static bool openssl_set_sigalgs_list(void *ssl_ctx, const char *names)
 // security level, the credentials, the schemes of certificates (no API: ignored), the certificate
 // authorities, the issuer matching (BoringSSL's: ignored), the extended master secret, the
 // Diffie-Hellman group of a server, encrypt-then-MAC, the truncated MAC (logged: OpenSSL implements
-// none), the external PSKs of TLS 1.3 (raw ones: OpenSSL has no PSK importer) and the PSK modes.
-PUFFIN_TLS_OPTIONS_HANDLED(23);
+// none), the external PSKs of TLS 1.3 (raw ones: OpenSSL has no PSK importer), the PSK modes, the
+// trust anchors (the store), the chain of each credential (bindings.c), the partial chains, the
+// verification depth.
+PUFFIN_TLS_OPTIONS_HANDLED(27);
 
 // The PSK key exchange modes of TLS 1.3 (RFC 9846 §4.3.9), OpenSSL >= 1.1.1:
 // SSL_OP_ALLOW_NO_DHE_KEX lets a client offer psk_ke besides psk_dhe_ke (never alone) and a server
@@ -854,6 +856,40 @@ static void openssl_apply_psk_modes(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR
         _log(PUFFIN.warn, "OpenSSL < 1.1.1 has no TLS 1.3: the PSK options are ignored");
     }
 #endif
+}
+
+// The verification of the peer's certificate: at the fixed time of tls.h (RFC 5280 §6.1.1 (b)),
+// with the partial chains of the option (X509_V_FLAG_PARTIAL_CHAIN, from 1.0.2 on) and its depth.
+// And no chain built from the store for the agent's own certificate (SSL_MODE_NO_AUTO_CHAIN): it
+// sends the chain of its credential, as the option `chain` gives it.
+static bool openssl_apply_verification(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    SSL_CTX_set_mode(ssl_ctx, SSL_MODE_NO_AUTO_CHAIN);
+    X509_VERIFY_PARAM *param = X509_VERIFY_PARAM_new();
+    if (param == NULL)
+    {
+        return false;
+    }
+    X509_VERIFY_PARAM_set_time(param, (time_t)PUFFIN_VERIFICATION_TIME);
+    if (descriptor->partial_chain == TLS_PARTIAL_CHAIN_ALLOWED)
+    {
+#ifdef X509_V_FLAG_PARTIAL_CHAIN
+        X509_VERIFY_PARAM_set_flags(param, X509_V_FLAG_PARTIAL_CHAIN);
+#else
+        _log(PUFFIN.warn, "OpenSSL < 1.0.2 has no partial chains: the option is ignored");
+#endif
+    }
+    int set = SSL_CTX_set1_param(ssl_ctx, param);
+    X509_VERIFY_PARAM_free(param);
+    if (set != 1)
+    {
+        return false;
+    }
+    if (descriptor->verify_depth >= 0)
+    {
+        SSL_CTX_set_verify_depth(ssl_ctx, descriptor->verify_depth);
+    }
+    return true;
 }
 
 // Encrypt-then-MAC of TLS 1.2 CBC records (RFC 7366): OpenSSL offers and accepts it from 1.1.0 on,
@@ -989,6 +1025,10 @@ static bool openssl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *d
     openssl_apply_ems(ssl_ctx, descriptor->extended_master_secret);
     openssl_apply_record_mode(ssl_ctx, descriptor);
     openssl_apply_psk_modes(ssl_ctx, descriptor);
+    if (!openssl_apply_verification(ssl_ctx, descriptor))
+    {
+        return false;
+    }
     if (descriptor->role == SERVER && !openssl_apply_dh(ssl_ctx, descriptor->dh_parameters))
     {
         return false;
@@ -1356,11 +1396,34 @@ static AGENT make_agent(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor
     return agent;
 }
 
+// `reason` (freed), followed by the result of the verification of the peer's certificates when it
+// failed: the library's error queue says only "certificate verify failed", this says which rule of
+// RFC 5280 §6 the path broke. Not when the agent does not verify its peer (SSL_VERIFY_NONE: the
+// failure it tolerated is not the cause of the error).
+static char *with_verify_result(SSL *ssl, char *reason)
+{
+    long verify = SSL_get_verify_result(ssl);
+    if (verify == X509_V_OK || SSL_get_verify_mode(ssl) == SSL_VERIFY_NONE)
+    {
+        return reason;
+    }
+    const char *what = X509_verify_cert_error_string(verify);
+    size_t length = strlen(reason) + strlen(what) + 64;
+    char *message = malloc(length);
+    if (message == NULL)
+    {
+        return reason;
+    }
+    snprintf(message, length, "%scertificate verification: %s (%ld)\n", reason, what, verify);
+    free(reason);
+    return message;
+}
+
 static RESULT get_result(AGENT agent, int retcode, bool allow_would_block)
 {
     int ssl_ecode = SSL_get_error(agent->ssl, retcode);
 
-    char *reason = get_error_reason();
+    char *reason = with_verify_result(agent->ssl, get_error_reason());
     char *error_type;
     RESULT_CODE res = RESULT_OK;
 

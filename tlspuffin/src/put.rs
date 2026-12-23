@@ -213,14 +213,29 @@ impl CAgent {
             .iter()
             .map(|f| (pem!(f.certificate), pem!(f.private_key)))
             .collect();
+        // the certificates each credential sends after its own
+        let chain_setting = protocol_config.chain;
+        let chains: Vec<Vec<PEM>> = files
+            .iter()
+            .map(|f| {
+                identities::chain_of(f.identity, chain_setting)
+                    .into_iter()
+                    .filter_map(identities::files_of)
+                    .map(|c| pem!(c.certificate))
+                    .collect()
+            })
+            .collect();
         let credentials: Vec<TLS_CREDENTIAL> = files
             .iter()
             .zip(&pems)
-            .map(|(f, (cert, key))| TLS_CREDENTIAL {
+            .zip(&chains)
+            .map(|((f, (cert, key)), chain)| TLS_CREDENTIAL {
                 identity: f.identity.code(),
                 key_type: identities::key_slot(f.identity).code(),
                 cert: cert as *const _,
                 key: key as *const _,
+                chain: chain.as_ptr(),
+                chain_length: chain.len(),
             })
             .collect();
         let subjects: Vec<Vec<u8>> = match &protocol_config.certificate_authorities {
@@ -569,6 +584,8 @@ fn make_descriptor(
             length: psks.len(),
         },
         psk_modes: config.descriptor.protocol_config.psk_modes.code(),
+        partial_chain: config.descriptor.protocol_config.partial_chain.code(),
+        verify_depth: config.descriptor.protocol_config.verify_depth.code(),
 
         store: store.as_ptr(),
         store_length: store.len() as libc::size_t,

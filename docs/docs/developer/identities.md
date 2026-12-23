@@ -29,9 +29,65 @@ a self-signed SM2 certificate with an empty one (the identifier of RFC 8998 §3.
 certificates an anchor signs).
 
 By default an agent presents the identity of its role (Alice for a server, Bob for a client) and
-trusts the identity of the other role, Eve's and every identity of the table besides Alice, Bob and
-RandomEc. A library that cannot read one of them (a key or a signature algorithm it does not have)
-leaves it out of the store and logs it.
+trusts the identity of the other role, Eve's, every identity of `generate-identities.sh` and the
+root `RootA` of the PKI below (the option `trust_anchors` replaces this store). A library that
+cannot read one of them (a key or a signature algorithm it does not have) leaves it out of the
+store and logs it.
+
+## The PKI: chains and trust anchors
+
+The identities of `assets/pki/generate.sh` form a PKI (RFC 5280): two roots, intermediates and
+leaves, each certificate signed by its issuer, each with its own subject (`CN=tlspuffin <name>`), a
+subjectKeyIdentifier and an authorityKeyIdentifier. The leaves are RSA-2048 (but `ServerEc`), the
+CAs P-256 (but `RootA`), so that a chain mixes signature algorithms.
+
+| Identity | Issuer | What RFC 5280 §6.1 makes of it |
+|---|---|---|
+| `RootA` (RSA), `RootB` (P-256) | itself | anchors |
+| `IntermediateA` | `RootA` | CA, pathLenConstraint 0 |
+| `ServerA`, `ClientA`, `ServerCnOnly` | `IntermediateA` | valid leaves; `ServerA` names `server.tlspuffin.test`, `*.wild.tlspuffin.test`, 127.0.0.1 and ::1, `ClientA` `client@tlspuffin.test`, `ServerCnOnly` has no subjectAltName |
+| `ServerExpired` | `IntermediateA` | expired at the time of verification (§6.1.3 (a)(2)) |
+| `IntermediateUnderA`, `ServerUnderPathLen` | `IntermediateA`, `IntermediateUnderA` | a CA too many below a pathLenConstraint of 0 (§6.1.4 (l)) |
+| `IntermediateB`, `IntermediateC` | `RootA`, `IntermediateB` | CAs |
+| `ServerDeep`, `ServerEc` (P-256) | `IntermediateC` | valid leaves, three certificates below the anchor |
+| `IntermediateNotCa`, `ServerUnderNotCa` | `RootA`, `IntermediateNotCa` | an issuer that is no CA (§6.1.4 (k)) |
+| `IntermediateNoCertSign`, `ServerUnderNoCertSign` | `RootA`, `IntermediateNoCertSign` | an issuer whose keyUsage lacks keyCertSign (§6.1.4 (n)) |
+| `ServerB` | `RootB` | valid leaf |
+
+`IdentityFiles::profile` says this of each identity (its issuer, whether it may issue, its
+pathLenConstraint, whether it is valid at the time of verification); a test reads the certificates
+back to check it (`the_profiles_are_those_of_the_certificates`). The validity of every certificate
+runs from 2023-11-13 to 2297 but `ServerExpired`'s, which ends on 2024-11-13: **the four harnesses
+verify certificates at one fixed time**, `PUFFIN_VERIFICATION_TIME` of `tls.h` (2025-03-18 14:46:13
+UTC, the fixed clock of wolfSSL's harness; `X509_VERIFY_PARAM_set_time` in the others), so that
+the outcome of a trace does not depend on the day it runs.
+
+**Chains.** An agent holding an identity of the PKI sends its intermediates after it (RFC 9846
+§4.5.1, RFC 5246 §7.4.2), as its option `chain` says: `Default` (the intermediates, from the leaf
+up), `LeafOnly`, `WithRoot` (the root too: RFC 9846 §4.5.1 lets a sender omit it) or `Reversed`
+(the intermediates from the root down: a receiver SHOULD accept any order after the leaf). Each
+credential has its own chain (`TLS_CREDENTIAL::chain`): OpenSSL ≥ 1.0.2 and LibreSSL with
+`SSL_CTX_add1_chain_cert` (the chain of the certificate just loaded), BoringSSL with
+`SSL_CREDENTIAL_set1_cert_chain`, wolfSSL with `wolfSSL_CTX_use_certificate_chain_buffer` (and in
+its certificate callback, `wolfSSL_use_certificate_chain_buffer`). OpenSSL 1.0.1f has
+`SSL_CTX_add_extra_chain_cert` only: one chain for the context, that of its single credential.
+OpenSSL agents run with `SSL_MODE_NO_AUTO_CHAIN`: a server does not complete its chain from its
+trust store, it sends what its descriptor says. LibreSSL agents set it only when a credential that
+is not self-signed has no chain, the one case where the chain built from the store would differ
+(LibreSSL 3.3.3 leaves in its error queue the error of a credential it does not choose, and clears
+it only after building that chain). A wolfSSL server that chooses its credential on each connection
+loads the chosen one alone, with its chain: a credential without a chain sends none of another's.
+
+**Trust anchors.** `trust_anchors` (a list of `Identity`) is the store of an agent. Its default is
+the store above. Two options of the store: `partial_chain` (`Allowed`:
+`X509_V_FLAG_PARTIAL_CHAIN`, an intermediate or a leaf of the store is an anchor too; capability
+`partial_chain`, not wolfSSL, whose TLS path does not read the flag) and `verify_depth` (`Default`,
+`0`, `1`, `2`: `SSL_CTX_set_verify_depth`, `wolfSSL_CTX_set_verify_depth`, whose count differs
+between the libraries: see [the configuration](./agent-configuration)).
+
+The seeds of `tls/seeds_chains.rs` present these chains, as the attacker (a server, a client) and
+as a PUT, and break one rule of the path each: their tests check that every PUT accepts the valid
+chains and refuses each invalid one with the alert it sends for it.
 
 ## In the terms
 
@@ -40,8 +96,8 @@ leaves it out of the store and logs it.
   (PKCS#8 DER) of an identity. `fn_key_of_id` of Eve is an error: the attacker never holds Eve's
   key. The matching-conversation oracle counts the identity whose key a trace uses as corrupted
   (the constant's identity, or every identity but Eve's when the argument is not a constant).
-- `fn_subject_of_id(identity)`: the subject of its certificate (a DER `Name`), the issuer of its
-  self-signed certificate: the value of a `DistinguishedName` of the extension
+- `fn_subject_of_id(identity)`: the subject of its certificate (a DER `Name`), the issuer of the
+  certificates it signs (its own, for a self-signed one): the value of a `DistinguishedName` of the extension
   `certificate_authorities` (`fn_distinguished_names_new`, `fn_distinguished_names_append`,
   `fn_certificate_authorities_client_extension`, `fn_certificate_authorities_cert_req_extension`).
   `fn_pk_of_id(identity)`: its `SubjectPublicKeyInfo` (DER).
@@ -115,10 +171,12 @@ CertificateRequest with an empty Certificate, which a server whose client certif
 
 ## Adding an identity
 
-1. Add it to `assets/generate-identities.sh` and run the script (an existing key is kept: only its
-   certificate is made again).
-2. Add its files to `static_certs.rs` (`identity_files!`), a value to `Identity`
-   (`tls/rustls/msgs/enums.rs`, at the end), a row to `IDENTITIES` and, if a peer should trust
+1. Add it to `assets/generate-identities.sh` (a self-signed identity) or `assets/pki/generate.sh`
+   (an identity of the PKI) and run the script (an existing key is kept: only its certificate is
+   made again).
+2. Add its files to `static_certs.rs` (`identity_files!`, `pki_files!`), a value to `Identity`
+   (`tls/rustls/msgs/enums.rs`, at the end), a row to `IDENTITIES` (with its profile) and, if a
+   peer should trust
    it, to `SCHEME_IDENTITIES` (`identities.rs`), a row to `IDENTITY_NAMES` (`config/tables.rs`), and
    its constant `fn_identity_<name>` (`tls/fn_cert.rs`, registered in `tls/mod.rs`).
 3. The tests of `identities.rs` check that every identity has its files and its constant.

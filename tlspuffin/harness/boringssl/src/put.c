@@ -10,6 +10,7 @@
 #include <openssl/evp.h>
 #include <openssl/opensslv.h>
 #include <openssl/rand.h>
+#include <openssl/sha.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
@@ -421,7 +422,38 @@ static void boringssl_msg_callback(int write_p,
 // (BoringSSL implements neither).
 // The external PSKs: imported ones only (BoringSSL implements no raw external PSK), from API 40
 // on; the PSK modes: logged (BoringSSL offers and accepts psk_dhe_ke alone, with no setting).
-PUFFIN_TLS_OPTIONS_HANDLED(23);
+// The trust anchors (the store), the chain of each credential, the partial chains, the
+// verification depth.
+PUFFIN_TLS_OPTIONS_HANDLED(27);
+
+// The verification of the peer's certificate: at the fixed time of tls.h (RFC 5280 §6.1.1 (b): the
+// clock of fixed_time_cb is for the sessions only, the verification reads its own), with the
+// partial chains of the option (X509_V_FLAG_PARTIAL_CHAIN) and its depth. BoringSSL builds no chain
+// for the agent's own certificate: it sends the chain of its credential.
+static bool boringssl_apply_verification(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    X509_VERIFY_PARAM *param = X509_VERIFY_PARAM_new();
+    if (param == NULL)
+    {
+        return false;
+    }
+    X509_VERIFY_PARAM_set_time(param, (time_t)PUFFIN_VERIFICATION_TIME);
+    if (descriptor->partial_chain == TLS_PARTIAL_CHAIN_ALLOWED)
+    {
+        X509_VERIFY_PARAM_set_flags(param, X509_V_FLAG_PARTIAL_CHAIN);
+    }
+    int set = SSL_CTX_set1_param(ssl_ctx, param);
+    X509_VERIFY_PARAM_free(param);
+    if (set != 1)
+    {
+        return false;
+    }
+    if (descriptor->verify_depth >= 0)
+    {
+        SSL_CTX_set_verify_depth(ssl_ctx, descriptor->verify_depth);
+    }
+    return true;
+}
 
 #if BORINGSSL_API_VERSION >= 40
 // The names of <names> (DER Names) as CRYPTO_BUFFERs, or NULL if one cannot be made (logged).
@@ -591,6 +623,10 @@ static bool boringssl_set_signature_schemes(SSL_CTX *ssl_ctx, const TLS_CODEPOIN
 // list cannot be applied: the agent would not have its configuration.
 static bool boringssl_apply_config(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
 {
+    if (!boringssl_apply_verification(ssl_ctx, descriptor))
+    {
+        return false;
+    }
     // Both lists of suites, whatever the versions of the agent (as before the lists), but an empty
     // list of a version the agent does not enable; only a list of a version the agent enables
     // makes the creation fail when BoringSSL knows none of it.
@@ -772,12 +808,29 @@ AGENT boringssl_create(const TLS_AGENT_DESCRIPTOR *descriptor)
     return NULL;
 }
 
+#if BORINGSSL_API_VERSION >= 32
+// The DER of the certificate <pem> in a CRYPTO_BUFFER, NULL if BoringSSL cannot read it.
+static CRYPTO_BUFFER *der_buffer(const PEM *pem)
+{
+    X509 *cert = load_inmem_cert(pem);
+    uint8_t *der = NULL;
+    int der_length = cert != NULL ? i2d_X509(cert, &der) : -1;
+    CRYPTO_BUFFER *buffer =
+        der_length > 0 ? CRYPTO_BUFFER_new(der, (size_t)der_length, NULL) : NULL;
+    OPENSSL_free(der);
+    X509_free(cert);
+    return buffer;
+}
+#endif
+
 // Gives <ssl_ctx> the credentials of <descriptor>, in order (BoringSSL uses the first one that
-// suits the peer): from API 32 on, one SSL_CREDENTIAL each, with the signature schemes of the
-// descriptor (SSL_CTX_set_signing_algorithm_prefs sets those of the legacy credential only) and the
-// issuer matching of the option; before, the certificate and key of the first one (tlspuffin
-// passes no more: no capability multiple_credentials). A credential BoringSSL cannot use is logged
-// and left out. Returns NULL (the context freed) if it loads none.
+// suits the peer): from API 32 on, one SSL_CREDENTIAL each, its certificate and its chain
+// (SSL_CREDENTIAL_set1_cert_chain), with the signature schemes of the descriptor
+// (SSL_CTX_set_signing_algorithm_prefs sets those of the legacy credential only) and the issuer
+// matching of the option; before, the certificate, key and chain (SSL_CTX_add1_chain_cert) of the
+// first one (tlspuffin passes no more: no capability multiple_credentials). A credential BoringSSL
+// cannot use is logged and left out. Returns NULL (the context freed) if it loads none, or if it
+// cannot read the chain of one.
 static SSL_CTX *boringssl_set_credentials(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     if (ssl_ctx == NULL)
@@ -790,15 +843,33 @@ static SSL_CTX *boringssl_set_credentials(SSL_CTX *ssl_ctx, const TLS_AGENT_DESC
     for (size_t i = 0; i < credentials->length; ++i)
     {
         const TLS_CREDENTIAL *credential = &credentials->items[i];
-        X509 *cert = load_inmem_cert(credential->cert);
         EVP_PKEY *pkey = load_inmem_pkey(credential->key);
-        uint8_t *der = NULL;
-        int der_length = cert != NULL ? i2d_X509(cert, &der) : -1;
-        CRYPTO_BUFFER *buffer =
-            der_length > 0 ? CRYPTO_BUFFER_new(der, (size_t)der_length, NULL) : NULL;
+        // the certificate, then its chain
+        size_t count = 1 + credential->chain_length;
+        CRYPTO_BUFFER **buffers = calloc(count, sizeof(CRYPTO_BUFFER *));
+        bool chain_read = buffers != NULL;
+        for (size_t j = 0; chain_read && j < count; ++j)
+        {
+            buffers[j] = der_buffer(j == 0 ? credential->cert : &credential->chain[j - 1]);
+            chain_read = buffers[j] != NULL;
+        }
+        if (!chain_read && buffers != NULL && buffers[0] != NULL)
+        {
+            _log(PUFFIN.error,
+                 "credential of identity %#06x: BoringSSL cannot read its chain",
+                 credential->identity);
+            for (size_t j = 0; j < count; ++j)
+            {
+                CRYPTO_BUFFER_free(buffers[j]);
+            }
+            free(buffers);
+            EVP_PKEY_free(pkey);
+            SSL_CTX_free(ssl_ctx);
+            return NULL;
+        }
         SSL_CREDENTIAL *cred = SSL_CREDENTIAL_new_x509();
-        bool ok = buffer != NULL && pkey != NULL && cred != NULL &&
-                  SSL_CREDENTIAL_set1_cert_chain(cred, &buffer, 1) &&
+        bool ok = chain_read && pkey != NULL && cred != NULL &&
+                  SSL_CREDENTIAL_set1_cert_chain(cred, buffers, count) &&
                   SSL_CREDENTIAL_set1_private_key(cred, pkey);
         if (ok && descriptor->signature_schemes.is_set)
         {
@@ -837,10 +908,12 @@ static SSL_CTX *boringssl_set_credentials(SSL_CTX *ssl_ctx, const TLS_AGENT_DESC
             free(reason);
         }
         SSL_CREDENTIAL_free(cred);
-        CRYPTO_BUFFER_free(buffer);
-        OPENSSL_free(der);
+        for (size_t j = 0; buffers != NULL && j < count; ++j)
+        {
+            CRYPTO_BUFFER_free(buffers[j]);
+        }
+        free(buffers);
         EVP_PKEY_free(pkey);
-        X509_free(cert);
     }
     if (loaded == 0)
     {
@@ -854,8 +927,24 @@ static SSL_CTX *boringssl_set_credentials(SSL_CTX *ssl_ctx, const TLS_AGENT_DESC
         SSL_CTX_free(ssl_ctx);
         return NULL;
     }
-    ssl_ctx = set_cert(ssl_ctx, credentials->items[0].cert);
-    return set_pkey(ssl_ctx, credentials->items[0].key);
+    const TLS_CREDENTIAL *credential = &credentials->items[0];
+    ssl_ctx = set_cert(ssl_ctx, credential->cert);
+    ssl_ctx = set_pkey(ssl_ctx, credential->key);
+    for (size_t j = 0; ssl_ctx != NULL && j < credential->chain_length; ++j)
+    {
+        X509 *cert = load_inmem_cert(&credential->chain[j]);
+        int added = cert != NULL ? SSL_CTX_add1_chain_cert(ssl_ctx, cert) : 0;
+        X509_free(cert);
+        if (added != 1)
+        {
+            _log(PUFFIN.error,
+                 "credential of identity %#06x: BoringSSL cannot read its chain",
+                 credential->identity);
+            SSL_CTX_free(ssl_ctx);
+            return NULL;
+        }
+    }
+    return ssl_ctx;
 #endif
 }
 
@@ -1059,6 +1148,70 @@ static AGENT boringssl_create_client(const TLS_AGENT_DESCRIPTOR *descriptor)
     return agent;
 }
 
+// One field of the session context: its length (8 bytes, big-endian), then its bytes, so that two
+// configurations never hash the same bytes.
+static void session_context_field(SHA256_CTX *sha, const void *bytes, size_t length)
+{
+    uint8_t prefix[8];
+    for (size_t i = 0; i < sizeof(prefix); i++)
+    {
+        prefix[i] = (uint8_t)((uint64_t)length >> (8 * (7 - i)));
+    }
+    SHA256_Update(sha, prefix, sizeof(prefix));
+    SHA256_Update(sha, bytes, length);
+}
+
+// The context of the sessions of a server (SSL_CTX_set_session_id_context): a hash of everything
+// that decides how it authenticates its peer. A session keeps the authentication of its handshake
+// (the certificate the server verified, the PSK it used), and every server of this harness encrypts
+// its tickets with FIXED_TICKET_KEYS: BoringSSL resumes a session only at a server of the same
+// context (ssl_session_is_resumable), so that a server never resumes a session that another
+// configuration authenticated. Two servers of the same configuration share it.
+//
+// What enters here: every option of the descriptor that changes which peer the server accepts, in
+// the order of the configuration. Today: whether it authenticates its client, and then its client
+// certificate policy, partial chains, verification depth and trust store; its external PSKs (their
+// identity, key, hash and import). An option added later that decides it (an expected identity of
+// the peer, its name checks…) is added here, as one more field.
+static bool boringssl_set_session_context(SSL_CTX *ssl_ctx, const TLS_AGENT_DESCRIPTOR *descriptor)
+{
+    SHA256_CTX sha;
+    SHA256_Init(&sha);
+
+    const uint8_t client_authentication = descriptor->client_authentication ? 1 : 0;
+    session_context_field(&sha, &client_authentication, 1);
+    if (descriptor->client_authentication)
+    {
+        const uint8_t policy[3] = {
+            descriptor->client_certificate_policy,
+            descriptor->partial_chain,
+            (uint8_t)descriptor->verify_depth,
+        };
+        session_context_field(&sha, policy, sizeof(policy));
+        const uint64_t anchors = descriptor->store_length;
+        session_context_field(&sha, &anchors, sizeof(anchors));
+        for (size_t i = 0; i < descriptor->store_length; i++)
+        {
+            session_context_field(&sha, descriptor->store[i]->bytes, descriptor->store[i]->length);
+        }
+    }
+
+    const uint64_t psks = descriptor->external_psks.length;
+    session_context_field(&sha, &psks, sizeof(psks));
+    for (size_t i = 0; i < descriptor->external_psks.length; i++)
+    {
+        const TLS_PSK *psk = &descriptor->external_psks.items[i];
+        session_context_field(&sha, psk->identity, psk->identity_len);
+        session_context_field(&sha, psk->key, psk->key_len);
+        const uint8_t kind[2] = {psk->hash, psk->imported ? 1 : 0};
+        session_context_field(&sha, kind, sizeof(kind));
+    }
+
+    uint8_t context[SHA256_DIGEST_LENGTH];
+    SHA256_Final(context, &sha);
+    return SSL_CTX_set_session_id_context(ssl_ctx, context, sizeof(context)) == 1;
+}
+
 static AGENT boringssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
 {
     SSL_CTX *ssl_ctx = configure_common(descriptor);
@@ -1101,6 +1254,14 @@ static AGENT boringssl_create_server(const TLS_AGENT_DESCRIPTOR *descriptor)
             boringssl_release_psks(&psks, psk_credentials);
             return NULL;
         }
+    }
+
+    if (!boringssl_set_session_context(ssl_ctx, descriptor))
+    {
+        _log(PUFFIN.error, "could not set the session id context");
+        boringssl_release_psks(&psks, psk_credentials);
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
     }
 
     AGENT agent = make_agent(ssl_ctx, descriptor);
@@ -1564,6 +1725,31 @@ void boringssl_register_claimer(AGENT agent, const CLAIMER_CB *claimer)
 // Error handling
 // ---------------------------------------------------------------------------
 
+// `reason` (freed), followed by the result of the verification of the peer's certificates when it
+// failed: the library's error queue says only "certificate verify failed", this says which rule of
+// RFC 5280 §6 the path broke. Not when the agent does not verify its peer (SSL_VERIFY_NONE: the
+// failure it tolerated is not the cause of the error), nor before any verification
+// (X509_V_ERR_INVALID_CALL, the result of a session whose certificates were not verified yet).
+static char *with_verify_result(SSL *ssl, char *reason)
+{
+    long verify = SSL_get_verify_result(ssl);
+    if (verify == X509_V_OK || SSL_get_verify_mode(ssl) == SSL_VERIFY_NONE ||
+        verify == X509_V_ERR_INVALID_CALL)
+    {
+        return reason;
+    }
+    const char *what = X509_verify_cert_error_string(verify);
+    size_t length = strlen(reason) + strlen(what) + 64;
+    char *message = malloc(length);
+    if (message == NULL)
+    {
+        return reason;
+    }
+    snprintf(message, length, "%scertificate verification: %s (%ld)\n", reason, what, verify);
+    free(reason);
+    return message;
+}
+
 static RESULT get_result(AGENT agent, int retcode, bool allow_would_block)
 {
     int err = SSL_get_error(agent->ssl, retcode);
@@ -1590,7 +1776,7 @@ static RESULT get_result(AGENT agent, int retcode, bool allow_would_block)
         return PUFFIN.make_result(RESULT_IO_WOULD_BLOCK, NULL);
     }
 
-    char *reason = get_error_reason();
+    char *reason = with_verify_result(agent->ssl, get_error_reason());
     RESULT result = PUFFIN.make_result(RESULT_ERROR_OTHER, reason);
     free(reason);
     return result;

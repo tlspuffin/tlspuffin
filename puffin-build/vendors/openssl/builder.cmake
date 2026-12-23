@@ -223,6 +223,11 @@ endif()
 if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "1.0.2")
   set(group_brainpool yes)
 endif()
+# A certificate of the trust store that is not self-signed ends a path (X509_V_FLAG_PARTIAL_CHAIN,
+# include/openssl/x509_vfy.h) from 1.0.2 on; not in the tag 1.0.1f
+if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "1.0.2")
+  set(partial_chain yes)
+endif()
 if(VENDOR_VERSION_ORDER VERSION_GREATER_EQUAL "1.1.1")
   set(group_x448 yes)
 endif()

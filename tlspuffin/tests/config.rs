@@ -90,8 +90,8 @@ fn list_options() -> Vec<(&'static str, Vec<Encoded>)> {
 fn pair_patterns() {
     let options = list_options();
     // cipher suites (1.3 and 1.2), groups, signature schemes, identities, schemes of
-    // certificates, certificate authorities, external PSKs
-    assert_eq!(options.len(), 8);
+    // certificates, certificate authorities, external PSKs, trust anchors
+    assert_eq!(options.len(), 9);
     let signature = TLSProtocolTypes::signature();
     let mut constants = ConstantTable::new(signature);
 
@@ -185,7 +185,9 @@ fn pair_patterns() {
             let ty = match name {
                 "groups" => TypeId::of::<NamedGroup>(),
                 "signature_schemes" | "signature_schemes_cert" => TypeId::of::<SignatureScheme>(),
-                "identities" | "certificate_authorities" => TypeId::of::<Identity>(),
+                "identities" | "certificate_authorities" | "trust_anchors" => {
+                    TypeId::of::<Identity>()
+                }
                 "external_psks" => TypeId::of::<PskId>(),
                 _ => TypeId::of::<CipherSuite>(),
             };

@@ -174,6 +174,84 @@ pub fn fn_identity_sm2() -> Result<Identity, FnError> {
     Ok(Identity::Sm2)
 }
 
+// the identities of the PKI (`assets/pki/generate.sh`)
+
+pub fn fn_identity_root_a() -> Result<Identity, FnError> {
+    Ok(Identity::RootA)
+}
+
+pub fn fn_identity_intermediate_a() -> Result<Identity, FnError> {
+    Ok(Identity::IntermediateA)
+}
+
+pub fn fn_identity_server_a() -> Result<Identity, FnError> {
+    Ok(Identity::ServerA)
+}
+
+pub fn fn_identity_client_a() -> Result<Identity, FnError> {
+    Ok(Identity::ClientA)
+}
+
+pub fn fn_identity_server_cn_only() -> Result<Identity, FnError> {
+    Ok(Identity::ServerCnOnly)
+}
+
+pub fn fn_identity_server_expired() -> Result<Identity, FnError> {
+    Ok(Identity::ServerExpired)
+}
+
+pub fn fn_identity_intermediate_under_a() -> Result<Identity, FnError> {
+    Ok(Identity::IntermediateUnderA)
+}
+
+pub fn fn_identity_server_under_path_len() -> Result<Identity, FnError> {
+    Ok(Identity::ServerUnderPathLen)
+}
+
+pub fn fn_identity_intermediate_b() -> Result<Identity, FnError> {
+    Ok(Identity::IntermediateB)
+}
+
+pub fn fn_identity_intermediate_c() -> Result<Identity, FnError> {
+    Ok(Identity::IntermediateC)
+}
+
+pub fn fn_identity_server_deep() -> Result<Identity, FnError> {
+    Ok(Identity::ServerDeep)
+}
+
+pub fn fn_identity_intermediate_not_ca() -> Result<Identity, FnError> {
+    Ok(Identity::IntermediateNotCa)
+}
+
+pub fn fn_identity_server_under_not_ca() -> Result<Identity, FnError> {
+    Ok(Identity::ServerUnderNotCa)
+}
+
+pub fn fn_identity_intermediate_no_cert_sign() -> Result<Identity, FnError> {
+    Ok(Identity::IntermediateNoCertSign)
+}
+
+pub fn fn_identity_server_under_no_cert_sign() -> Result<Identity, FnError> {
+    Ok(Identity::ServerUnderNoCertSign)
+}
+
+pub fn fn_identity_root_b() -> Result<Identity, FnError> {
+    Ok(Identity::RootB)
+}
+
+pub fn fn_identity_server_b() -> Result<Identity, FnError> {
+    Ok(Identity::ServerB)
+}
+
+pub fn fn_identity_server_ec() -> Result<Identity, FnError> {
+    Ok(Identity::ServerEc)
+}
+
+pub fn fn_identity_intermediate_self_issued() -> Result<Identity, FnError> {
+    Ok(Identity::IntermediateSelfIssued)
+}
+
 fn files_of_identity(identity: &Identity) -> Result<&'static IdentityFiles, FnError> {
     identities::files_of(*identity)
         .ok_or_else(|| FnError::Malformed(format!("Unknown identity {identity:?}")))
@@ -185,7 +263,8 @@ pub fn fn_cert_of_id(identity: &Identity) -> Result<Vec<u8>, FnError> {
 }
 
 /// The subject of the certificate of `identity` (DER Name), the name a `certificate_authorities`
-/// list gives for it: its certificates are self-signed, so it is also their issuer.
+/// list gives for it: the issuer of the certificates it signs (its own, for a self-signed
+/// identity; a leaf of the PKI has the subject of its intermediate as issuer).
 pub fn fn_subject_of_id(identity: &Identity) -> Result<DistinguishedName, FnError> {
     let certificate = files_of_identity(identity)?.certificate.1;
     identities::subject_of(certificate)

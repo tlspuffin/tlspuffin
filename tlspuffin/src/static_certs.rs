@@ -123,3 +123,126 @@ pub const ALICE_SPKI: &[u8] = include_bytes!("../assets/alice-spki.der");
 pub const BOB_SPKI: &[u8] = include_bytes!("../assets/bob-spki.der");
 pub const EVE_SPKI: &[u8] = include_bytes!("../assets/eve-spki.der");
 pub const RANDOM_EC_SPKI: &[u8] = include_bytes!("../assets/random-ec-spki.der");
+
+/// The identity `$name` of `assets/pki/generate.sh`, issued by another one: its certificate, its
+/// private key (PKCS#8) and its public key (SubjectPublicKeyInfo, DER).
+macro_rules! pki_files {
+    ($cert:ident, $key:ident, $spki:ident, $name:literal) => {
+        #[doc = concat!("Certificate of the identity ", $name, " of the PKI")]
+        pub const $cert: PEMDER = (
+            include_str!(concat!("../assets/pki/", $name, ".pem")),
+            include_bytes!(concat!("../assets/pki/", $name, ".der")),
+        );
+        #[doc = concat!("Private key of the identity ", $name, " of the PKI (PKCS#8)")]
+        pub const $key: PEMDER = (
+            include_str!(concat!("../assets/pki/", $name, "-key.pem")),
+            include_bytes!(concat!("../assets/pki/", $name, "-key.der")),
+        );
+        #[doc = concat!("Public key of the identity ", $name, " of the PKI (SubjectPublicKeyInfo)")]
+        pub const $spki: &[u8] = include_bytes!(concat!("../assets/pki/", $name, "-spki.der"));
+    };
+}
+pki_files!(ROOT_A_CERT, ROOT_A_PRIVATE_KEY, ROOT_A_SPKI, "root-a");
+pki_files!(
+    INTERMEDIATE_A_CERT,
+    INTERMEDIATE_A_PRIVATE_KEY,
+    INTERMEDIATE_A_SPKI,
+    "intermediate-a"
+);
+pki_files!(
+    SERVER_A_CERT,
+    SERVER_A_PRIVATE_KEY,
+    SERVER_A_SPKI,
+    "server-a"
+);
+pki_files!(
+    CLIENT_A_CERT,
+    CLIENT_A_PRIVATE_KEY,
+    CLIENT_A_SPKI,
+    "client-a"
+);
+pki_files!(
+    SERVER_CN_ONLY_CERT,
+    SERVER_CN_ONLY_PRIVATE_KEY,
+    SERVER_CN_ONLY_SPKI,
+    "server-cn-only"
+);
+pki_files!(
+    SERVER_EXPIRED_CERT,
+    SERVER_EXPIRED_PRIVATE_KEY,
+    SERVER_EXPIRED_SPKI,
+    "server-expired"
+);
+pki_files!(
+    INTERMEDIATE_UNDER_A_CERT,
+    INTERMEDIATE_UNDER_A_PRIVATE_KEY,
+    INTERMEDIATE_UNDER_A_SPKI,
+    "intermediate-under-a"
+);
+pki_files!(
+    SERVER_UNDER_PATH_LEN_CERT,
+    SERVER_UNDER_PATH_LEN_PRIVATE_KEY,
+    SERVER_UNDER_PATH_LEN_SPKI,
+    "server-under-path-len"
+);
+pki_files!(
+    INTERMEDIATE_B_CERT,
+    INTERMEDIATE_B_PRIVATE_KEY,
+    INTERMEDIATE_B_SPKI,
+    "intermediate-b"
+);
+pki_files!(
+    INTERMEDIATE_C_CERT,
+    INTERMEDIATE_C_PRIVATE_KEY,
+    INTERMEDIATE_C_SPKI,
+    "intermediate-c"
+);
+pki_files!(
+    SERVER_DEEP_CERT,
+    SERVER_DEEP_PRIVATE_KEY,
+    SERVER_DEEP_SPKI,
+    "server-deep"
+);
+pki_files!(
+    INTERMEDIATE_NOT_CA_CERT,
+    INTERMEDIATE_NOT_CA_PRIVATE_KEY,
+    INTERMEDIATE_NOT_CA_SPKI,
+    "intermediate-not-ca"
+);
+pki_files!(
+    SERVER_UNDER_NOT_CA_CERT,
+    SERVER_UNDER_NOT_CA_PRIVATE_KEY,
+    SERVER_UNDER_NOT_CA_SPKI,
+    "server-under-not-ca"
+);
+pki_files!(
+    INTERMEDIATE_NO_CERT_SIGN_CERT,
+    INTERMEDIATE_NO_CERT_SIGN_PRIVATE_KEY,
+    INTERMEDIATE_NO_CERT_SIGN_SPKI,
+    "intermediate-no-cert-sign"
+);
+pki_files!(
+    SERVER_UNDER_NO_CERT_SIGN_CERT,
+    SERVER_UNDER_NO_CERT_SIGN_PRIVATE_KEY,
+    SERVER_UNDER_NO_CERT_SIGN_SPKI,
+    "server-under-no-cert-sign"
+);
+pki_files!(ROOT_B_CERT, ROOT_B_PRIVATE_KEY, ROOT_B_SPKI, "root-b");
+pki_files!(
+    SERVER_B_CERT,
+    SERVER_B_PRIVATE_KEY,
+    SERVER_B_SPKI,
+    "server-b"
+);
+pki_files!(
+    SERVER_EC_CERT,
+    SERVER_EC_PRIVATE_KEY,
+    SERVER_EC_SPKI,
+    "server-ec"
+);
+pki_files!(
+    INTERMEDIATE_SELF_ISSUED_CERT,
+    INTERMEDIATE_SELF_ISSUED_PRIVATE_KEY,
+    INTERMEDIATE_SELF_ISSUED_SPKI,
+    "intermediate-self-issued"
+);

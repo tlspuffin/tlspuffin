@@ -847,7 +847,26 @@ enum_builder! {
         BrainpoolP256r1 => 0x000a,
         BrainpoolP384r1 => 0x000b,
         BrainpoolP512r1 => 0x000c,
-        Sm2 => 0x000d
+        Sm2 => 0x000d,
+        RootA => 0x000e,
+        IntermediateA => 0x000f,
+        ServerA => 0x0010,
+        ClientA => 0x0011,
+        ServerCnOnly => 0x0012,
+        ServerExpired => 0x0013,
+        IntermediateUnderA => 0x0014,
+        ServerUnderPathLen => 0x0015,
+        IntermediateB => 0x0016,
+        IntermediateC => 0x0017,
+        ServerDeep => 0x0018,
+        IntermediateNotCa => 0x0019,
+        ServerUnderNotCa => 0x001a,
+        IntermediateNoCertSign => 0x001b,
+        ServerUnderNoCertSign => 0x001c,
+        RootB => 0x001d,
+        ServerB => 0x001e,
+        ServerEc => 0x001f,
+        IntermediateSelfIssued => 0x0020
     }
 }
 

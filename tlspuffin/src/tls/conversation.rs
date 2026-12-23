@@ -21,7 +21,7 @@ use crate::config::{
     ClientCertificatePolicy, Declared, EmsSetting, EtmSetting, TruncatedHmacSetting,
 };
 use crate::protocol::{AgentType, TLSDescriptorConfig, TLSVersion};
-use crate::tls::rustls::msgs::enums::PskId;
+use crate::tls::rustls::msgs::enums::{Identity, PskId};
 use crate::{identities, psks};
 
 /// What an agent expects of its handshakes, from the configuration it runs with: every claim of
@@ -38,8 +38,10 @@ pub struct Expectations {
     pub authenticates_peer: bool,
     /// The certificates of the identities the agent holds (DER): it presents one of them.
     pub own_certificates: Vec<&'static [u8]>,
-    /// The certificates the agent trusts (DER).
+    /// The certificates the agent trusts (DER), those of its trust anchors.
     pub trusted_certificates: Vec<&'static [u8]>,
+    /// Its trust anchors (option `trust_anchors`, [`identities::trust_anchors`]).
+    pub trust_anchors: Vec<Identity>,
     /// Whether a TLS 1.2 handshake of the agent uses the extended master secret, if its
     /// configuration decides it and the PUT applies it (option `extended_master_secret`,
     /// [`EmsSetting::capability`]): `Disabled` false, `Required` true.
@@ -95,6 +97,7 @@ impl Expectations {
                 .iter()
                 .map(|cert| cert.1)
                 .collect(),
+            trust_anchors: identities::trust_anchors(config),
             extended_master_secret: {
                 let setting = config.extended_master_secret;
                 let applied = setting.capability(config.typ).is_some_and(&supports);
@@ -613,7 +616,7 @@ mod tests {
     };
     use crate::config::ListSetting;
     use crate::protocol::TLSVersion;
-    use crate::static_certs::{ALICE_CERT, BOB_CERT, EVE_CERT};
+    use crate::static_certs::{ALICE_CERT, BOB_CERT, EVE_CERT, RANDOM_EC_CERT};
     use crate::tls::rustls::msgs::enums::NamedGroup;
     use crate::tls::rustls::x509;
     use crate::tls::violation::{check, TlsFacts};
@@ -961,9 +964,18 @@ mod tests {
         bob.peer_certificate = Some(BOB_CERT.1.to_vec());
         let claims = vec![client.done(bob)];
         assert_eq!(
-            check(&claims, &TlsFacts::unknown_trace()),
+            check(
+                &claims,
+                &TlsFacts {
+                    corrupted: vec![BOB_CERT.1],
+                    ..TlsFacts::default()
+                }
+            ),
             Some("Authentication bypass")
         );
+        // unless it also holds the key of an anchor (Alice's, under an unknown trace): it issues
+        // an intermediate of Bob's name and key, which certifies Bob's certificate
+        assert_eq!(check(&claims, &TlsFacts::unknown_trace()), None);
     }
 
     /// A server that authenticates its client completes without a certificate of its client only
@@ -1097,13 +1109,27 @@ mod tests {
         };
         assert_eq!(accepts(issued.clone(), &issuer_only), bypass);
         assert_eq!(accepts(issued, &TlsFacts::default()), bypass);
-        // named ecdsa-p384 but signed by Bob's key: no trusted key signed it
-        let forged = leaf(Identity::Alice, Identity::EcdsaP384, Identity::Bob);
+        // named ecdsa-p384 but signed by Bob's key: no trusted key signed it. An attacker that
+        // holds Bob's key alone (the leaf's, no key of an anchor or of a CA below the store) could
+        // not have issued an intermediate of that name: a bypass. Under an unknown trace it holds
+        // the keys of the anchors (ecdsa-p384's, Alice's): it could have sent with the leaf an
+        // intermediate named ecdsa-p384, of Bob's key, that ecdsa-p384 signed
+        let bob = TlsFacts {
+            corrupted: vec![BOB_CERT.1],
+            ..TlsFacts::default()
+        };
+        let forged = leaf(Identity::Bob, Identity::EcdsaP384, Identity::Bob);
         assert!(!x509::issued_by(&forged, p384()));
-        assert_eq!(accepts(forged, &TlsFacts::unknown_trace()), bypass);
-        // issued by random_ec, which the client does not trust
-        let untrusted = leaf(Identity::Alice, Identity::RandomEc, Identity::RandomEc);
-        assert_eq!(accepts(untrusted, &TlsFacts::unknown_trace()), bypass);
+        assert_eq!(accepts(forged.clone(), &bob), bypass);
+        assert_eq!(accepts(forged, &TlsFacts::unknown_trace()), None);
+        // issued by random_ec, which the client does not trust: the same
+        let untrusted = leaf(Identity::Bob, Identity::RandomEc, Identity::RandomEc);
+        let random_ec = TlsFacts {
+            corrupted: vec![BOB_CERT.1, RANDOM_EC_CERT.1],
+            ..TlsFacts::default()
+        };
+        assert_eq!(accepts(untrusted.clone(), &random_ec), bypass);
+        assert_eq!(accepts(untrusted, &TlsFacts::unknown_trace()), None);
         // Eve's key, issued by a trusted identity: the attacker cannot sign as Eve
         let eve = leaf(Identity::Eve, Identity::EcdsaP384, Identity::EcdsaP384);
         assert_eq!(accepts(eve, &TlsFacts::unknown_trace()), bypass);
@@ -1158,12 +1184,407 @@ mod tests {
                     "{issuer:?} {policy:?}"
                 );
             }
-            // issued by Alice, which the server does not trust
+            // issued by Alice, which the server does not trust: a bypass when the attacker holds
+            // Alice's key alone. Under an unknown trace it holds Bob's, an anchor of the server: it
+            // could have sent with the leaf an intermediate named Alice, of Alice's key, that Bob
+            // signed
             let untrusted = leaf(Identity::Bob, Identity::Alice, Identity::Alice);
+            let alice_only = TlsFacts {
+                corrupted: vec![ALICE_CERT.1],
+                ..TlsFacts::default()
+            };
             assert_eq!(
-                server_accepts(untrusted, &TlsFacts::unknown_trace()),
+                server_accepts(untrusted.clone(), &alice_only),
                 bypass,
                 "{policy:?}"
+            );
+            assert_eq!(
+                server_accepts(untrusted, &TlsFacts::unknown_trace()),
+                None,
+                "{policy:?}"
+            );
+        }
+    }
+
+    /// The certificates of the PKI (`assets/pki`): accepted when they chain to the client's store
+    /// by RFC 5280 §6 (dates, cA, keyCertSign, pathLenConstraint), a bypass otherwise; a
+    /// certificate the attacker built, accepted when a certificate that chains to the store issued
+    /// it, or when the attacker could have issued its issuer (an intermediate of a name of its own
+    /// under a certificate whose key it holds).
+    #[test]
+    fn the_chains_to_the_trust_anchors() {
+        use crate::config::ListSetting;
+        use crate::identities::files_of;
+        use crate::tls::fn_impl::*;
+        use crate::tls::rustls::msgs::enums::Identity as I;
+        let cert = |id: I| files_of(id).unwrap().certificate.1;
+        let holds = |ids: &[I]| TlsFacts {
+            corrupted: ids.iter().map(|id| cert(*id)).collect(),
+            ..TlsFacts::default()
+        };
+        let client_with = |anchors: Option<&[I]>| {
+            let mut config = TLSDescriptorConfig::default();
+            config.typ = AgentType::Client;
+            if let Some(anchors) = anchors {
+                config.trust_anchors = ListSetting::of(anchors);
+            }
+            Agent {
+                expectations: Rc::new(Expectations::of(&config, |_| true)),
+                ..agents().0
+            }
+        };
+        let accepts = |client: &Agent, certificate: &[u8], facts: &TlsFacts| {
+            let mut d = done(AgentType::Client, 10);
+            d.peer_certificate = Some(certificate.to_vec());
+            check(&[client.done(d)], facts)
+        };
+        let bypass = Some("Authentication bypass");
+        let default = client_with(None);
+        // the attacker holds the key of each leaf: only the trust is judged
+        for valid in [I::ServerA, I::ClientA, I::ServerCnOnly, I::ServerDeep] {
+            assert_eq!(
+                accepts(&default, cert(valid), &holds(&[valid])),
+                None,
+                "{valid:?}"
+            );
+            // without its key and without a partner holding it, a bypass
+            assert_eq!(
+                accepts(&default, cert(valid), &TlsFacts::default()),
+                bypass,
+                "{valid:?}"
+            );
+        }
+        // a path RFC 5280 §6 refuses: a bypass when the attacker holds the leaf's key alone, or
+        // the key of a CA that allows no intermediate below it
+        let invalid = [
+            I::ServerExpired,
+            I::ServerUnderPathLen,
+            I::ServerUnderNotCa,
+            I::ServerUnderNoCertSign,
+            I::ServerB,
+        ];
+        for id in invalid {
+            assert_eq!(accepts(&default, cert(id), &holds(&[id])), bypass, "{id:?}");
+            assert_eq!(
+                accepts(&default, cert(id), &holds(&[id, I::IntermediateA])),
+                bypass,
+                "{id:?}"
+            );
+        }
+        // with the key of an anchor (Alice's, under an unknown trace) or of a CA below the store,
+        // the attacker issues an intermediate of the name and the key of the leaf's issuer
+        // (intermediate-not-ca, intermediate-under-a, root-b...) that makes the path valid: the
+        // certificate is accepted if it is valid itself, which server-expired is not
+        for id in invalid {
+            let expected = if id == I::ServerExpired { bypass } else { None };
+            for facts in [TlsFacts::unknown_trace(), holds(&[id, I::IntermediateB])] {
+                assert_eq!(accepts(&default, cert(id), &facts), expected, "{id:?}");
+            }
+        }
+        // another store: RootB alone, an intermediate alone, several anchors
+        let root_b = client_with(Some(&[I::RootB]));
+        assert_eq!(
+            accepts(&root_b, cert(I::ServerB), &holds(&[I::ServerB])),
+            None
+        );
+        assert_eq!(
+            accepts(&root_b, cert(I::ServerA), &holds(&[I::ServerA])),
+            bypass
+        );
+        let intermediate = client_with(Some(&[I::IntermediateC]));
+        assert_eq!(
+            accepts(&intermediate, cert(I::ServerDeep), &holds(&[I::ServerDeep])),
+            None
+        );
+        assert_eq!(
+            accepts(&intermediate, cert(I::ServerA), &holds(&[I::ServerA])),
+            bypass
+        );
+        let both = client_with(Some(&[I::RootB, I::IntermediateA]));
+        for id in [I::ServerB, I::ServerA, I::ServerExpired] {
+            let expected = if id == I::ServerExpired { bypass } else { None };
+            assert_eq!(accepts(&both, cert(id), &holds(&[id])), expected, "{id:?}");
+        }
+
+        let leaf = built_leaf;
+        let name_of = |id: I| fn_x509_name_of_id(&id).unwrap();
+        let fresh = fresh_name("an intermediate of the attacker");
+        // (b) issued by intermediate-c, which chains to RootA: the attacker holds the leaf's key
+        let under_c = leaf(I::ServerB, &name_of(I::IntermediateC), I::IntermediateC);
+        assert_eq!(accepts(&default, &under_c, &holds(&[I::ServerB])), None);
+        // issued by intermediate-not-ca, by server-a (no CA), or by root-b (not in the store),
+        // whose keys the attacker holds, and no key of an anchor or of a CA below the store
+        for signer in [I::IntermediateNotCa, I::ServerA, I::RootB] {
+            let forged = leaf(I::ServerB, &name_of(signer), signer);
+            assert_eq!(
+                accepts(&default, &forged, &holds(&[signer, I::ServerB])),
+                bypass,
+                "{signer:?}"
+            );
+        }
+        // (c) signed by server-a's key under a name of the attacker's: legitimate when the
+        // attacker holds a key that may issue an intermediate below the store
+        let fresh_leaf = leaf(I::ServerB, &fresh, I::ServerA);
+        let held = |ids: &[I]| holds(&[&[I::ServerA, I::ServerB], ids].concat());
+        assert_eq!(
+            accepts(&default, &fresh_leaf, &held(&[I::IntermediateB])),
+            None
+        );
+        assert_eq!(accepts(&default, &fresh_leaf, &held(&[I::RootA])), None);
+        assert_eq!(accepts(&default, &fresh_leaf, &held(&[])), bypass);
+        // intermediate-a allows no intermediate below it
+        assert_eq!(
+            accepts(&default, &fresh_leaf, &held(&[I::IntermediateA])),
+            bypass
+        );
+        // but a self-issued one (§4.2.1.9): a leaf that names intermediate-a, signed by a key the
+        // attacker holds, which a self-issued intermediate of intermediate-a would certify
+        let self_issued_leaf = leaf(I::ServerB, &name_of(I::IntermediateA), I::ServerA);
+        assert_eq!(
+            accepts(&default, &self_issued_leaf, &held(&[I::IntermediateA])),
+            None
+        );
+        assert_eq!(accepts(&default, &self_issued_leaf, &held(&[])), bypass);
+        // intermediate-self-issued of the PKI, below intermediate-a: (b) for a leaf of its name
+        // (that of intermediate-a), no intermediate of another name below it
+        let under_self_issued = leaf(
+            I::ServerB,
+            &name_of(I::IntermediateSelfIssued),
+            I::IntermediateSelfIssued,
+        );
+        assert_eq!(
+            accepts(&default, &under_self_issued, &holds(&[I::ServerB])),
+            None
+        );
+        let fresh_self_issued = leaf(I::ServerB, &fresh, I::IntermediateSelfIssued);
+        assert_eq!(
+            accepts(
+                &default,
+                &fresh_self_issued,
+                &holds(&[I::IntermediateSelfIssued, I::ServerB])
+            ),
+            bypass
+        );
+        // the same signature under the name of intermediate-c: intermediate-c's key did not sign
+        // it, and the attacker could not issue an intermediate of that name
+        let misnamed = leaf(I::ServerB, &name_of(I::IntermediateC), I::ServerA);
+        assert_eq!(accepts(&default, &misnamed, &held(&[])), bypass);
+        // intermediate-a's key signs under a name that is not intermediate-a's: an intermediate
+        // would come between them, which its pathLenConstraint of 0 forbids
+        let below_a = leaf(I::ServerB, &fresh, I::IntermediateA);
+        assert_eq!(
+            accepts(&default, &below_a, &holds(&[I::IntermediateA, I::ServerB])),
+            bypass
+        );
+        let issued_by_a = leaf(I::ServerB, &name_of(I::IntermediateA), I::IntermediateA);
+        assert_eq!(
+            accepts(
+                &default,
+                &issued_by_a,
+                &holds(&[I::IntermediateA, I::ServerB])
+            ),
+            None
+        );
+    }
+
+    /// A certificate the attacker builds: the key of `holder`, the issuer name `issuer`, signed by
+    /// the key of `signer`.
+    fn built_leaf(
+        holder: Identity,
+        issuer: &crate::tls::rustls::x509::X509Name,
+        signer: Identity,
+    ) -> Vec<u8> {
+        use Identity as I;
+
+        use crate::tls::fn_impl::*;
+        use crate::tls::rustls::msgs::enums::SignatureScheme as S;
+        let scheme = match signer {
+            I::EcdsaP384 => S::ECDSA_NISTP384_SHA384,
+            I::RandomEc
+            | I::IntermediateA
+            | I::IntermediateUnderA
+            | I::IntermediateSelfIssued
+            | I::IntermediateB
+            | I::IntermediateC
+            | I::IntermediateNotCa
+            | I::IntermediateNoCertSign
+            | I::RootB
+            | I::ServerEc => S::ECDSA_NISTP256_SHA256,
+            _ => S::RSA_PKCS1_SHA256,
+        };
+        let alg = fn_x509_alg_of_scheme(&scheme).unwrap();
+        let tbs = fn_x509_tbs_v1(
+            &fn_x509_version_v3().unwrap(),
+            &fn_x509_integer_of(&9).unwrap(),
+            &alg,
+            issuer,
+            &fn_x509_validity_of_id(&I::ServerA).unwrap(),
+            &fn_x509_name_of_id(&holder).unwrap(),
+            &fn_pk_of_id(&holder).unwrap(),
+        )
+        .unwrap();
+        let key = fn_key_of_id(&signer).unwrap();
+        let signature =
+            fn_sign_certificate(&scheme, &key, &fn_x509_tbs_bytes(&tbs).unwrap()).unwrap();
+        fn_x509_der(&fn_x509_certificate(&tbs, &alg, &signature).unwrap()).unwrap()
+    }
+
+    /// A name no identity has: `CN=<common_name>`.
+    fn fresh_name(common_name: &str) -> crate::tls::rustls::x509::X509Name {
+        use crate::tls::fn_impl::*;
+        let cn = fn_x509_attribute(
+            &fn_x509_oid_common_name().unwrap(),
+            &fn_x509_string(
+                &fn_x509_tag_utf8_string().unwrap(),
+                &common_name.as_bytes().to_vec(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        fn_x509_name(&vec![fn_x509_rdn(&vec![cn]).unwrap()]).unwrap()
+    }
+
+    /// The facts of a trace that holds the keys of `identities`.
+    fn holding(identities: &[Identity]) -> TlsFacts {
+        TlsFacts {
+            corrupted: identities
+                .iter()
+                .map(|id| crate::identities::files_of(*id).unwrap().certificate.1)
+                .collect(),
+            ..TlsFacts::default()
+        }
+    }
+
+    /// The intermediates the attacker builds, for a client and for a server that authenticates its
+    /// client. A path it could build is no violation, whatever the names and the keys of its
+    /// intermediates: from an anchor, or a CA whose path allows an intermediate below it, whose
+    /// key it holds, through intermediates of its own (several, of any name, for the key of any
+    /// identity, or a key the trace makes) to a leaf. A certificate that is no CA (a leaf of the
+    /// PKI, an intermediate without cA or keyCertSign) whose key signs a leaf is a bypass when
+    /// the attacker holds no such key: RFC 5280 §6.1.4 (k), (n) forbid that path, and the attacker
+    /// could build no other.
+    #[test]
+    fn the_intermediates_the_attacker_builds() {
+        use Identity as I;
+
+        use crate::config::ListSetting;
+        use crate::tls::fn_impl::fn_x509_name_of_id;
+        let bypass = Some("Authentication bypass");
+        let name_of = |id: I| fn_x509_name_of_id(&id).unwrap();
+        let fresh = fresh_name("an intermediate of the attacker");
+        for role in [AgentType::Client, AgentType::Server] {
+            let verifier = |anchors: Option<&[I]>| {
+                let mut config = config(role);
+                config.client_authentication = role == AgentType::Server;
+                if let Some(anchors) = anchors {
+                    config.trust_anchors = ListSetting::of(anchors);
+                }
+                Agent::with(AgentName::first(), config)
+            };
+            let accepts = |agent: &Agent, certificate: &[u8], facts: &TlsFacts| {
+                let mut d = done(role, 10);
+                d.peer_certificate = Some(certificate.to_vec());
+                check(&[agent.done(d)], facts)
+            };
+            // the peer's key: the attacker holds it in every case below
+            let peer = match role {
+                AgentType::Client => I::ServerB,
+                AgentType::Server => I::ClientA,
+            };
+            let holds = |ids: &[I]| holding(&[ids, &[peer]].concat());
+            let default = verifier(None);
+
+            // 1. RootA -> an intermediate of the attacker for the key of the identity of the
+            // verifier's role (Bob for a client, Alice for a server: not in its store), named as
+            // it (the name Alice, Bob and Eve share) -> the leaf: legitimate
+            let own_role = match role {
+                AgentType::Client => I::Bob,
+                AgentType::Server => I::Alice,
+            };
+            let under_own = built_leaf(peer, &name_of(own_role), own_role);
+            assert_eq!(
+                accepts(&default, &under_own, &holds(&[I::RootA, own_role])),
+                None,
+                "{role:?}"
+            );
+            // without the key of an anchor or of a CA below the store: no such intermediate
+            assert_eq!(
+                accepts(&default, &under_own, &holds(&[own_role])),
+                bypass,
+                "{role:?}"
+            );
+            // for the key of an identity the agent does not trust, under a name of its own
+            let under_random = built_leaf(peer, &fresh, I::RandomEc);
+            assert_eq!(
+                accepts(&default, &under_random, &holds(&[I::RootA, I::RandomEc])),
+                None,
+                "{role:?}"
+            );
+            // two intermediates of the attacker below intermediate-b, a CA of the PKI: RootA ->
+            // intermediate-b -> one for the key of ecdsa-p384 -> one for the key of the
+            // verifier's role -> the leaf
+            assert_eq!(
+                accepts(
+                    &default,
+                    &under_own,
+                    &holds(&[I::IntermediateB, I::EcdsaP384, own_role])
+                ),
+                None,
+                "{role:?}"
+            );
+            // several anchors: the attacker holds the key of the second
+            let roots = verifier(Some(&[I::RootA, I::RootB]));
+            assert_eq!(
+                accepts(&roots, &under_random, &holds(&[I::RootB, I::RandomEc])),
+                None,
+                "{role:?}"
+            );
+            let root_a = verifier(Some(&[I::RootA]));
+            assert_eq!(
+                accepts(&root_a, &under_random, &holds(&[I::RootB, I::RandomEc])),
+                bypass,
+                "{role:?}"
+            );
+            // a key of no identity, which the trace makes: its signature verifies under no key
+            // of an identity
+            let mut own = under_random.clone();
+            *own.last_mut().unwrap() ^= 0x01;
+            let mut facts = holds(&[I::RootA]);
+            assert_eq!(accepts(&default, &own, &facts), bypass, "{role:?}");
+            facts.own_keys = true;
+            assert_eq!(accepts(&default, &own, &facts), None, "{role:?}");
+
+            // 2. a certificate that is no CA, on a valid path, whose key signs a leaf, under its
+            // own name or another: a bypass
+            for no_ca in [
+                I::ServerA,
+                I::ServerDeep,
+                I::IntermediateNotCa,
+                I::IntermediateNoCertSign,
+            ] {
+                for issuer in [name_of(no_ca), fresh.clone()] {
+                    let leaf = built_leaf(peer, &issuer, no_ca);
+                    assert_eq!(
+                        accepts(&default, &leaf, &holds(&[no_ca])),
+                        bypass,
+                        "{role:?} {no_ca:?}"
+                    );
+                    // the key of an anchor or of a CA below the store lets the attacker send a
+                    // valid intermediate instead: the policy does not see the chain it sent
+                    assert_eq!(
+                        accepts(&default, &leaf, &holds(&[no_ca, I::IntermediateC])),
+                        None,
+                        "{role:?} {no_ca:?}"
+                    );
+                }
+            }
+            // the same certificate as an anchor: the agent's policy (RFC 5280 §6.1.1 (d))
+            let pinned = verifier(Some(&[I::ServerA]));
+            let leaf = built_leaf(peer, &name_of(I::ServerA), I::ServerA);
+            assert_eq!(
+                accepts(&pinned, &leaf, &holds(&[I::ServerA])),
+                None,
+                "{role:?}"
             );
         }
     }
